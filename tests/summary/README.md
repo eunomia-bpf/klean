@@ -44,8 +44,7 @@ the low band must exit when the quotient is zero. Lean checks the split,
 the strict decrease of the actual word and every feasible successor. The
 first iteration is paid separately. Each remaining band pays for one
 whole block including its terminator. Removing the ranked self edges must
-leave an acyclic graph. Unresolved cycles and switches can still use the
-path search.
+leave an acyclic graph. Unresolved cycles can still use the path search.
 
 `--loop-visits` limits only that last search (default 384, zero disables
 it). A visit tracks the predecessor, word facts and steps spent. Unknown
@@ -60,12 +59,12 @@ of scheduling, successful return or linked execution. For the contracting case,
 `InductiveBound.defined_iff` shows that the same limit suffices whenever
 a successful replay exists.
 
-Linear ranking handles single-latch strongly connected components,
-including multiple such components in one function. After removing
-the proposed latches, the remaining edges must have a finite block
-budget. A certificate uses two sets of incoming edges. The first
-traversal assumes nothing about the counter. On subsequent traversals
-a row has credit `base + scale * rank`. Ordinary edges preserve the
+Linear ranking cuts the continuing edges of a counter update. The
+update can precede the header phi or occur after a guard in another
+block. A function may have several sequential components. Removing the
+proposed cuts must leave a graph with a finite block budget. A certificate
+uses two sets of incoming edges. The first traversal assumes nothing
+about the counter. On subsequent traversals a row has credit `base + scale * rank`. Ordinary edges preserve the
 word and spend base credit. A strict edge lowers the rank and can
 spend one scale unit, enough for another traversal. Exits reserve the
 full cost of their successors, including any later loops.
@@ -81,8 +80,19 @@ phi copies and checks for intervening redefinitions. An arbitrary load
 cannot establish the counter's value. The bounds use the full word
 range and may be much larger than a tight trip count.
 
-The proposer checks the latch update and final comparison. Signed lower
-guards can justify unsigned countdowns when they exclude the negative
+A guard on the old word can establish the next step's minimum or
+concreteness. The checker follows a forced comparison through selects,
+true conjunctions and false disjunctions. It checks every arm of a
+diamond and every switch target including the default. For a switch the
+successor indices are packed in order, least significant first, in base
+equal to the table size. Large tables can be checked in consecutive
+ranges. The joining theorem covers the same array from zero to its size.
+
+A nonzero constant `add nsw` can use the distance to the signed endpoint
+in the direction of the update. The rank reserves zero for poison. A
+defined sum must stay in range, and a poisoned result cannot satisfy
+another comparison on the counter. Signed lower guards can justify
+unsigned countdowns when they exclude the negative
 half and cover the stride. A positive logical right shift decreases a
 nonzero counter. An AND consuming a decrement, as in `x & (x - 1)`, can
 only reduce the result further. The checker follows both operands through
@@ -94,7 +104,17 @@ same incoming pointer. The checker computes byte displacement from the
 element layout. A variable end permits a unit step. Larger strides need a
 constant bound leaving room before offset wrap. Cross-block pointer order,
 unrelated loads and the size of an unknown allocation supply no progress
-fact. General pointer inequality remains outside this rule.
+fact.
+
+A separate `pointer-distance` certificate checks a byte traversal. The
+entry GEP must derive the end from the starting pointer. The checker
+tracks the exact incoming phi, preserves the end and checks a unit byte
+GEP on the continuing path. For unequal pointers in the same block, the
+forward distance modulo 2^64 drops by one, including at the offset
+boundary. A stride of two can skip an odd displacement forever, so the
+rule rejects it. The proof bounds selected steps on emitted SSA. It
+does not establish that memory accesses are valid or that a fault cannot
+occur.
 
 For a nested component the search removes an outer back edge and checks
 the remaining cyclic components for independent inner latches. A plan
@@ -106,7 +126,112 @@ The outer scale includes initialization and the entire inner range. Every
 reachable branch, including early exits, has to pay for its successor.
 The checker proves strict descent of total credit by strong induction.
 
-### Zero-visit replay for #1016
+### Zero-visit loop replay for #1016
+
+Run once per snapshot on the same three Clang 19.1.7 IR inventories
+as #1136. Use a fresh JSON path for each run.
+
+```sh
+LEAN_NUM_THREADS=1 lake build Solver.Certificate.LoopBound Solver.Certificate.InductiveBound
+LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+    --step-only --loop-visits 0 --cutpoints "$OUT.json"
+```
+
+Count unique (IR file, function) pairs with an `induction` plan in the
+adjacent JSONL file. An entry is written only after kernel replay and
+AxiomGate. The denominator includes all cyclic functions, even those
+rejected before search.
+
+The first comparison uses the same two proof categories as #1136.
+`Internal` requires `LoopBound.Verified` for the entire function.
+`Direct` requires `LoopBound.Responding` for a caller with named calls.
+The nested column gives internal + direct, already included in the total.
+
+| Snapshot | Cyclic | Internal | Direct | Combined | Nested now | Pointer distance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 362 | 15 → 22 | 27 → 35 | 42 → 57 | 1 + 2 | 0 |
+| BusyBox 1.37.0 | 224 | 4 → 13 | 2 → 12 | 6 → 25 | 2 + 1 | 2 |
+| Linux 7.4 | 4,425 | 107 → 173 | 287 → 399 | 394 → 572 | 13 + 34 | 0 |
+| Total | 5,011 | 126 → 208 | 316 → 446 | 442 → 654 | 16 + 37 | 2 |
+
+These categories cover 13.05% of cyclic functions. The whole-function
+internal count is 4.15%, 42 short of 250. The two byte walks are internal
+and use the pointer distance itself for progress. Each has a conservative
+limit of 276701161105643274259 steps. An arbitrary sentinel load supplies
+no such distance. As in #1136 one musl receipt includes an unsized
+access placeholder. Excluding it gives 207 internal and 653 combined
+in the original categories.
+
+The full report also includes the disjoint `Returning` category from
+#1145 for indirect calls or inline assembly. Its theorem is
+`LoopBound.VerifiedReturning` on the returning-call machine. Neither
+caller theorem charges callee work or guarantees a return. An arbitrary
+reply cannot invalidate the caller's step bound. This does not verify
+assembly behavior. For the full totals, `Responding = Direct + Returning`
+and `Inductive = Internal + Responding`. The nested column gives the
+disjoint internal + caller-only counts.
+
+| Snapshot | Returning | Caller-only | All inductive | Nested returning | All nested |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| musl | 10 | 45 | 67 | 2 | 1 + 4 |
+| BusyBox | 4 | 16 | 29 | 0 | 2 + 1 |
+| Linux | 246 | 645 | 818 | 17 | 13 + 51 |
+| Total | 260 | 706 | 914 (18.24%) | 19 | 16 + 56 |
+
+**Where calls occur.** A caller can still have entirely internal loops.
+`OutsideOnly` counts caller proofs with a second theorem, `LocalCycles`.
+Every CFG edge preserves or lowers a component number and every edge
+leaving a block with an external call strictly lowers it. Such a block
+cannot lie on a cycle. This covers even unreachable cycles. Adding these
+proofs to `Internal` answers the loop-local question. They remain
+caller-only for the whole-function comparison.
+
+| Snapshot | Outside only (direct + returning) | No external calls in cycles | Calls in cycles | Nested without + with calls in cycles |
+| --- | ---: | ---: | ---: | ---: |
+| musl | 12 + 3 | 37 | 30 | 2 + 3 |
+| BusyBox | 6 + 1 | 20 | 9 | 3 + 0 |
+| Linux | 113 + 62 | 348 | 470 | 17 + 47 |
+| Total | 131 + 66 | 405 | 509 | 22 + 50 |
+
+For the original two categories alone, 339 have call-free cycles and
+315 have a call in a cycle. The nested split on this basis is 18 + 35.
+
+**Baseline reconciliation.** The current checker replayed all 442
+inductive plans from the historical extractor and proposer at `b8658368`
+against their original emitted functions. Of the 316 direct callers, 94
+also passed the locality test. That gives 220 with call-free cycles and
+222 with calls in cycles under the historical classification. The 31
+nested receipts split as 11 internal and 20 direct, or 12 with call-free
+cycles and 19 with calls in cycles.
+
+Matching by (IR file, function), the two original categories retain 432
+functions and gain 222. All 126 internal proofs remain internal. Six
+former direct callers now qualify as internal. Ten former direct callers
+(one musl and nine Linux) now emit `Instr.extram` for an unresolved
+alloca type and earn no credit. The comparison includes upstream changes
+to extraction and lifetime markers through `523a60f0`.
+
+**Initial rejection profile.** At `63309b96`, 345 of 471 cyclic functions
+classified as internal lacked an inductive receipt. This diagnostic
+snapshot predates the lifetime marker change. Grouping by the first
+matching row gives the following disjoint counts. The last rows describe
+instructions in the remaining cyclic component, without assuming that
+any of them proves progress.
+
+| First exclusion or shape | musl | BusyBox | Linux | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Extra instruction | 2 | 0 | 5 | 7 |
+| Unsupported operand | 0 | 0 | 13 | 13 |
+| Unsized access | 3 | 0 | 0 | 3 |
+| Switch | 5 | 8 | 50 | 63 |
+| Multiple cyclic components | 6 | 3 | 33 | 42 |
+| No phi | 0 | 0 | 4 | 4 |
+| Add | 6 | 9 | 108 | 123 |
+| GEP | 5 | 11 | 70 | 86 |
+| Shift | 0 | 0 | 1 | 1 |
+| Other | 0 | 2 | 1 | 3 |
+
+### Earlier zero-visit replay for #1016 at `b8658368`
 
 Run the following once per IR directory at `edb352b5` and again with the
 new checker, using distinct output paths. These snapshots use Clang

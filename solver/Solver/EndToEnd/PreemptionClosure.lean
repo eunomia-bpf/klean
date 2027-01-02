@@ -67,7 +67,7 @@ theorem binding {t : Tree} {th : Thread} {s : LinkedBlock.State p}
 /-- A checked function whose entry block returns without a resource action. -/
 def accepts (f : Fn) (b : Resource.Block) : Bool :=
   check (.leaf 0 f) && decide (f.sum.req = 0) && decide (f.sum.deltas = [0]) &&
-    b.acts.isEmpty && b.ret
+    b.acts.isEmpty && b.ret && Shared.localGraph (.leaf 0 f)
 
 /-- Every possible split of the actual word yields a valid framed resource
 contract. Taking the whole word as the frame is always possible. -/
@@ -81,9 +81,9 @@ theorem closed {s : LinkedBlock.State p} {f : Fn} {b : Resource.Block}
     (good : Good g s i) (live : code s i ≠ []) (ret : returnsOnly g = true)
     (first : f.blocks[0]? = some b) (ok : accepts f b = true) : Closed g i s f b := by
   simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at ok
-  obtain ⟨⟨⟨⟨checked, req⟩, net⟩, silent⟩, exit⟩ := ok
+  obtain ⟨⟨⟨⟨⟨checked, req⟩, net⟩, silent⟩, exit⟩, loc⟩ := ok
   intro addr frame held split th
-  have valid : th.Checked (.leaf 0 f) := ⟨rfl, first, by simp [th, req]⟩
+  have valid : th.Checked (.leaf 0 f) := ⟨rfl, first, by simp [th, req], loc⟩
   exact adequate checked valid net (binding good live ret valid silent exit addr split)
 
 /-- A completed invocation restores every entry word, without an ownership

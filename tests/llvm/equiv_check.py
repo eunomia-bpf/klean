@@ -20,7 +20,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.join(ROOT, "extractor", "llvm"))
 sys.path.insert(0, os.path.join(ROOT, "solver", "flow"))
 sys.path.insert(0, os.path.join(ROOT, "solver", "isa"))
+sys.path.insert(0, os.path.join(ROOT, "solver", "llvm"))
 import extract as K  # noqa: E402
+import equiv  # noqa: E402
 
 SRC_OLD = r"""
 #include <stdint.h>
@@ -166,7 +168,36 @@ def check_quiescence(work, old, new):
         assert bad.returncode and "equivalence unproved" in bad.stderr, bad.stderr
 
 
+def check_pattern_widths():
+    """A declarative operand must equal the one emitted for the same call."""
+    call = {"op": "call", "callee": "put", "indirect": False,
+            "args": ["@byte", "-1"], "arg_tys": ["ptr", "i8"]}
+    fn = {"blocks": [("entry", [call])]}
+    rendered = equiv.call_pattern(["put", "@byte", "-1"], "publication", [fn])
+    assert rendered == '("put", [(Val.glob "byte"), (Val.int 8 (255))])', rendered
+    assert K.lean_call(call).find(rendered[len('("put", '):-1]) >= 0
+
+    def sink(ty, value):
+        return dict(call, callee="sink", args=[value], arg_tys=[ty])
+
+    # Another call with the same callee and arity cannot choose the width.
+    for calls in ([sink("i8", "1"), sink("i32", "7")], [sink("i32", "7"), sink("i8", "1")]):
+        fns = [{"blocks": [("entry", [ins])]} for ins in calls]
+        rendered = equiv.call_pattern(["sink", "7"], "reception", fns)
+        assert rendered == '("sink", [(Val.int 32 (7))])', rendered
+        absent = equiv.call_pattern(["sink", "9"], "handoff readback", fns)
+        assert absent == '("sink", [(Val.int 64 (9))])', absent
+    for calls in ([sink("i8", "7"), sink("i32", "7")], [sink("i32", "7"), sink("i8", "7")]):
+        try:
+            equiv.call_pattern(["sink", "7"], "reception", [{"blocks": [("entry", calls)]}])
+        except ValueError as err:
+            assert "ambiguous reception operand widths" in str(err), err
+        else:
+            raise AssertionError("an ambiguous literal width was accepted")
+
+
 def main():
+    check_pattern_widths()
     work = sys.argv[1] if len(sys.argv) > 1 else "/tmp/klean-llvm-equiv"
     os.makedirs(work, exist_ok=True)
     c_old = os.path.join(work, "old.c")

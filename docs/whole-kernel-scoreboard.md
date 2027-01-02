@@ -2,10 +2,14 @@
 
 ## Property-relative coverage
 
-The 2027-01-01 UTC inline assembly measurement uses `bc8d092b` on
+The 2027-01-01 UTC inline assembly measurement uses `029c18f` on
 `0dfffe31`, Clang 19.1.7 and Lean 4.35.0. Fresh extraction reproduced
 the ordered site and LLVM digests of the minimal bootable build below.
 The other rows retain their earlier property-specific measurements.
+The header revision cited before this refresh, bc8d092b, does not
+resolve in this repository's history; `029c18f` is the commit that
+set this measurement and the 428-site row. `0dfffe31` resolves and is
+an ancestor of `029c18f`.
 
 Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
@@ -20,14 +24,15 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [32 guarded](ssa-counter-return.md) |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
-| [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
+| [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
+| [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
-| [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
-| [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
-| [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
+| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
+| [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
+| [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
+| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
+| [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -39,9 +44,9 @@ inline assembly inventories.
 | [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
-| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -65,6 +70,57 @@ inline assembly inventories.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Provenance refresh
+
+The rows above are property-relative measurements frozen at the commits
+cited in their sections, not a single re-run of `origin/main`. Later
+commits added rows and strengthened individual checks without
+re-measuring the frozen rows, so the counts 32, 297, 68 and 428 below
+are retained as those measurements. Every abbreviated commit id cited
+in this file resolves in git history:
+
+```sh
+python3 scripts/check_scoreboard.py --check-git
+```
+
+The two loop populations recorded in
+[`tests/summary/README.md`](../tests/summary/README.md) are disjoint and
+must not be summed into the 96 ranked-loop proposals above. `Internal`
+counts functions whose loop body is bounded directly; `Direct callers`
+counts caller-only proofs that bound the caller while paying one step
+for each call and no step inside a callee:
+
+| Snapshot | Internal-body | Caller-only (direct callers) | All inductive |
+| --- | ---: | ---: | ---: |
+| musl 1.2.5 | 15 | 27 | 42 |
+| BusyBox 1.37.0 | 4 | 2 | 6 |
+| Linux 7.4 | 107 | 287 | 394 |
+| Total | 126 | 316 | 442 |
+
+The Linux internal count rose from 96 to 107 with nested-loop ranking;
+11 of the 31 nested proofs are internal and 20 are direct callers.
+
+The linked preemption counter proof has eight Iris and MoverLogic
+witness paths, checked by `tests/resource/preempt_deps.lean` (proof
+bodies only, no types, imports or axiom-audit registrations). Both
+roots reach the four targets through `CounterTransfer.transfer`:
+
+| Root | Target | Witness path (from `CounterTransfer.transfer`) |
+| --- | --- | --- |
+| `LinkedCounter.closed` | `Iris.BI.sep_mono_left` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.closed` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.closed` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.closed` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+
+No SSA-to-binary translation-validation population is measured on
+`origin/main`. Issue #1020 is open: `Solver/Isa/JitRefinement.lean`
+provides only the PC-indexed refinement shape, with no sweep count.
+No 633-function population exists to reconcile; do not cite one.
 
 ### Linked executable memory preservation
 
@@ -102,7 +158,7 @@ requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
 with the disassembly. The kernel checks each literal address, byte list
 and partition with `LinkedBlock.replay` or
-[`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
+[`LinkedGraph.replay`](../solver/Solver/Certificate/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
@@ -183,7 +239,7 @@ with the 3,053 first-transfer receipts above.
 
 [`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
 the full function extent and bytes against an executable ELF mapping.
-The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
 taken target is canonical and uses the retired RIP to decide whether the
 branch left the symbol. Every live state can step and every step preserves
@@ -525,7 +581,7 @@ NMI or virtualization.
 
 ### Defined branch and switch selectors
 
-[Dispatch.verified](../solver/Solver/EndToEnd/Dispatch.lean) proves that
+[Dispatch.verified](../solver/Solver/Flow/Dispatch.lean) proves that
 whenever the selected CPU reaches a conditional branch or switch with
 no instructions left in the block, the selector evaluates to a word.
 The theorem starts at `Effect.enter` with one word per parameter. It covers
@@ -610,7 +666,7 @@ and its IR map SHA-256 was
 #### Functions that make calls
 
 The hardware machine has no response for an external call.
-[Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
+[Dispatch.verifiedReturning](../solver/Solver/Flow/Dispatch.lean) proves
 the same property with a return step for every direct or indirect external call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
@@ -632,7 +688,7 @@ To check the proposals from the emitted function to the kernel, run
 A certificate lists, per block, the phi results it relies on. Every edge into
 the block, back edges included, must give each of them a definite input, and
 the entry block may list none.
-[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+[Dispatch.verifiedJoins](../solver/Solver/Flow/Dispatch.lean) and its
 returning and call-result forms carry this through execution. An `unreachable`
 terminator has no selector, so its block is admitted. Reaching it is outside
 this property.
@@ -644,7 +700,7 @@ check, so the tables here keep their earlier counts.
 
 #### Selectors over callee results
 
-[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+[Dispatch.verifiedDefinedCalls](../solver/Solver/Flow/Dispatch.lean)
 covers selectors computed from the result of a direct or indirect call to a
 function that is not an LLVM intrinsic. The returning machine accepts any
 register state on return, so no contract over it can promise a word. The
@@ -669,7 +725,18 @@ a direct call to a non-weak definition in the same unit, or else to the
 one strong definition among the objects in `vmlinux.a`. It keeps the
 functions whose whole call tree stores nothing. Indirect calls, inline
 assembly, LLVM intrinsics without a scalar evaluator and unbound symbols
-exclude a function.
+exclude a function from this count.
+
+[CallGraph.ReadOnly.verifiedTemplates](../solver/Solver/CallGraph/AsmReadOnly.lean)
+also admits blank templates and the read templates of
+[Isa.ReadTemplate](../solver/Solver/Isa/ReadTemplate.lean) anywhere in the
+tree. It keeps a `binaryBinding` premise: while such a statement is pending,
+the implementation takes a hardware interleaving step or returns from it. A
+blank template executes no instruction and a read template executes one of
+its encodings. On `3a2c62e9` with the same IR snapshot, 49 further functions
+with direct calls are `ConditionallyMachineVerified` under that premise. None
+is counted as `ClosedForProperty`. Their receipts are in
+`read-only-callees-templates.jsonl`.
 
 On `beeee83a` with the IR snapshot below, 241 functions with direct calls
 are closed, 180 of them through a callee in another unit. The 1,545
@@ -681,6 +748,30 @@ To repeat the count, extract with `klean-extract llvm --pack
 tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
 `python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
 --inventory W/extract.json --lock W/lock`.
+
+### Step bounds through direct callees
+
+[CallGraph.Budget.verified](../solver/Solver/CallGraph/Budget.lean)
+bounds the steps of the selected CPU from function entry, including every
+step of every callee, the call and the pop. The bound holds on unfinished
+executions and under interference from other CPUs and devices. It does not
+say that the function returns. Symbol binding follows the write exclusion
+search above. The search keeps a function only if its whole call tree has
+no call cycle, no CFG cycle, no indirect call, no inline assembly, no
+unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
+may store.
+
+On `23835f86` with the minimal build IR, 201 functions with direct calls
+are closed, 157 of them through a callee in another unit. The median bound
+is 32 steps, the largest 156, and the largest tree has 7 callees. The step
+bound row counts functions without returning calls, so the two rows are
+disjoint. A function here can also occur in the
+[returning call](#write-exclusion-and-access-order-across-returning-calls)
+count, which bounds only its own steps.
+
+To repeat the count, extract as above and run
+`python3 usecases/linux/scripts/callees.py --step-bounds --build-dir B
+--work-dir W --inventory W/extract.json --lock W/lock`.
 
 ### Pointer casts and checked arithmetic
 
@@ -720,6 +811,27 @@ All 96 use linear ranking. A bound can be as large as the counter's word
 range and says nothing about successful return. Loops in functions that
 make calls are excluded. The replay did not repeat the inventory identity
 check of the full sweep, so the table above keeps its earlier measurement.
+A later nested-loop replay in
+[`tests/summary/README.md`](../tests/summary/README.md) raises the
+Linux internal-body count to 107 and records 287 separate caller-only
+proofs for functions that make direct calls; the 96 above is the
+pre-nested internal count of this replay.
+
+### Step bounds through `asm goto`
+
+`StepBound.VerifiedBranching` adds to the returning-call machine a step from
+an output-free inline-assembly `callbr` to any of its listed labels, with
+arbitrary memory. Each branch and each call return counts once; callee and
+assembly instructions do not. `Term.callbr` now carries every indirect label.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with `asm goto` | 58 |
+
+The emitted functions with an output-free `asm goto` include others that have
+further assembly statements or loops; this search does not submit them. The
+replay did not repeat the inventory identity check of the full sweep, so the
+table above keeps its earlier measurement.
 
 ### Write exclusion across read-only inline assembly
 
@@ -742,8 +854,8 @@ access a port or hold more than one instruction remain rejected.
 
 ### Write exclusion and access order across returning calls
 
-[ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and
-[AccessOrder.verifiedReturning](../solver/Solver/EndToEnd/AccessOrder.lean)
+[ReadOnly.verifiedReturning](../solver/Solver/Flow/ReadOnly.lean) and
+[AccessOrder.verifiedReturning](../solver/Solver/Flow/AccessOrder.lean)
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
@@ -762,6 +874,14 @@ accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
 
+The returning-call search also reads either field of a two-word call result,
+whose value the machine leaves arbitrary. A field read of any other aggregate,
+including one that reaches it through a phi or select, is replayed as an
+unmodelled member, whose value is likewise arbitrary.
+Replayed over the emitted functions of the minimal build, this adds **63** step
+bound, **10** write exclusion and **11** access order certificates, all
+accepted by the kernel. These too are outside the tables above.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol
@@ -770,7 +890,7 @@ It emits one SSA definition per candidate and audits a separate theorem for each
 unsupported instruction placeholders are excluded. Each receipt records
 the definition digest, proof inputs and residual categories.
 
-The [control projection](../solver/Solver/EndToEnd/SSA.lean) distinguishes
+The [control projection](../solver/Solver/Flow/SSA.lean) distinguishes
 a step of the selected LLVM CPU from interference, even when the event
 labels coincide. `View.frameLift_sound` lifts each control invariant to
 reachable states. Other CPUs and devices may run between steps.
@@ -1026,19 +1146,32 @@ The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
-proofs and two `cmpxchg16b` sites use the system interface. Concurrent
-atomicity and ordering remain open.
+proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
+also have atomicity receipts in the x86-TSO word model. Ordering between
+cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
 The same sites have different proof obligations in the two rows below.
 The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
-and 534 exchange-and-add sites. None establishes atomicity under interference.
-These counts are subsets of the 22,069 sites and do not increase that total.
+and 534 exchange-and-add sites. None of them alone establishes atomicity under
+interference. These counts are subsets of the 22,069 sites and do not increase that total.
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+
+`Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
+compare-exchange and 534 exchange-and-add sites through 30 instruction
+receipts. For every interleaving of other processors between LOCK and unlock,
+the value read is the one in shared memory when the lock was taken, and shared
+memory changes only by the store the decoded instruction computes from it.
+Peers may keep buffering stores while the lock is held. The status is
+conditional on two assumptions: processors implement LOCK as the
+[x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
+model does, and accesses to one cell all use its address and width. Accesses
+that overlap at other widths, page translation and device memory are outside
+the model. No source-level lock or ordering property follows.
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the
@@ -1064,7 +1197,7 @@ sites, 5,258 have no residual site in the assembly command's classification.
 The sweep independently rechecks site keys, lowering, canonical bytes
 and machine proofs. Of 15,818 conditional results, 11,391 direct sites
 use 90 distinct effects lifted by
-[`Instruction.replay`](../solver/Solver/EndToEnd/Instruction.lean) to
+[`Instruction.replay`](../solver/Solver/Isa/Instruction.lean) to
 contracts on the issuing CPU. The `binaryBinding` premise requires dispatch, bytes,
 operand allocation and the sequential step rule. Multi-instruction paths
 and system interfaces receive no credit from a constituent alone.
@@ -1111,6 +1244,34 @@ the load, including RIP advance and shadow retirement. Each receipt passes
 the axiom audit before counting. The join uses the extraction and symbol
 inventory as provenance. It does not establish compiler correctness,
 reachability, runtime text patching, address translation or fault behavior.
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost. The earlier column
+includes the [divider-clearing alternative](#divider-clearing-alternative).
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,735 | 21,753 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 334 | 316 |
+| IsaContractDebt | 202 | 184 |
+| Functions with every site discharged | 5,263 | 5,274 |
+
+The other tables in this section describe earlier revisions. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
 
 ### Register instructions
 

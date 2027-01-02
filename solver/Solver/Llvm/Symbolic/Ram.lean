@@ -17,7 +17,7 @@ def supported (f : Frame) : Bool :=
   match f.block.body with
   | [] => true
   | st :: _ => match st.body with
-    | .extram .. | .insertvalue .. => false
+    | .extram .. => false
     | .load (.i _) .. | .store (.i _) .. => true
     | .load .. | .store .. => false
     | _ => true

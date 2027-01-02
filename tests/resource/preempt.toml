@@ -2,6 +2,10 @@
 [asm_globals]
 __preempt_count = "preempt"
 
+# Bit 63 is a flag; andq/orq confined to it leave the nesting counter alone.
+[flag_masks]
+__preempt_count = 0x8000000000000000
+
 [asm.preemptInc]
 acquire = "pinned"
 

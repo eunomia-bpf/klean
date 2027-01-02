@@ -129,12 +129,38 @@ def lean_code_lines(lines, *, keep_strings=False):
 
 
 # Lower layers may never import Solver.EndToEnd: zero exceptions.
+# One-way layering (DESIGN.md): Core, Machine, and Isa never import
+# Solver.Llvm or Extractor; Llvm never imports Solver.Isa, X86, or Arm.
 LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Binary", "CallGraph", "Certificate"}
+_NO_LLM_OR_EXTRACTOR = {"Core", "Machine", "Isa"}
+
+
+def _forbidden_import(top, target):
+    """Return a description of the violated layering rule, or None."""
+    segs = target.split(".")
+    if top in _NO_LLM_OR_EXTRACTOR:
+        if segs[:2] == ["Solver", "Llvm"]:
+            return "Solver.Llvm import from Core/Machine/Isa"
+        if segs[0] == "Extractor" or segs[:2] == ["Solver", "Extractor"]:
+            return "Extractor import from Core/Machine/Isa"
+    if top == "Llvm":
+        if segs[:2] == ["Solver", "Isa"]:
+            return "Solver.Isa import from Llvm"
+        if segs[0] in ("X86", "Arm"):
+            return f"{segs[0]} import from Llvm"
+    return None
 
 
 def check_layer(module, code):
-    for match in re.finditer(r"\bimport\s+(?:all\s+)?Solver\.EndToEnd\b([\w.]*)", code):
-        yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
+    top = module.replace("/", ".").split(".")[0]
+    for match in re.finditer(r"\bimport\s+(?:all\s+)?([A-Za-z_][\w.]*)", code):
+        target = match.group(1)
+        if top in LOWER and target.split(".")[:2] == ["Solver", "EndToEnd"]:
+            yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
+            continue
+        rule = _forbidden_import(top, target)
+        if rule is not None:
+            yield f"solver/Solver/{module}.lean: forbidden import {target} ({rule})"
 
 
 for top in ("extractor", "solver", "EnvSpec", "Klean"):

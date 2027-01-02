@@ -424,6 +424,25 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
+def switch_successors(term, env):
+    """Mirror Reduced.switchTargets, including the emitted narrowing of a
+    narrow register selector."""
+    s = read(env, term["v"], 64)
+    bits = int(term["ty"][1:])
+    if s is not None and bits < 64 and term["v"].startswith("%"):
+        s = s.truncate(64, bits, {})
+    if s is None or s.hi is None:
+        return successors(term)
+    mask = (1 << 64) - 1
+    listed = [(c & mask, l.lstrip("%")) for c, l in term["cases"]]
+    labels = [l for c, l in listed if s.lo <= c <= s.hi]
+    values = {c for c, _ in listed}
+    if (s.hi - s.lo < len(listed) and
+            all(x in values for x in range(s.lo, s.hi + 1))):
+        return labels
+    return [term["default"].lstrip("%")] + labels
+
+
 def signed_guard(s, width, cut, below):
     """Intersect in each sign half before joining in unsigned order."""
     sign = 1 << (width - 1)
@@ -561,10 +580,9 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, st
     if returns is not None and term["op"] == "ret":
         width, values = returns
         values.append(read(env, term["v"], width) if term["v"] else Span(0, 0))
-    edges = [(l, env) for l in successors(term)]
-    taken = None
-    if term["op"] in ("cbr", "switch"):
-        taken = feasible(term, read(env, selector, 1 if term["op"] == "cbr" else 64))
+    targets = switch_successors(term, env) if term["op"] == "switch" else successors(term)
+    edges = [(l, env) for l in targets]
+    taken = feasible(term, read(env, selector, 1)) if term["op"] == "cbr" else None
     if term["op"] == "cbr" and len(body) > 1:
         bounds = guard_bounds(body[-2], selector, env)
         if bounds:
@@ -579,12 +597,7 @@ def feasible(term, span):
     """The only successor a singleton selector can reach, as in Reduced.exitOK."""
     if span is None or span.lo != span.hi:
         return None
-    if term["op"] == "cbr":
-        label = term["t"] if span.lo else term["f"]
-    else:
-        label = next((dst for value, dst in term.get("cases", [])
-                      if int(value) % (1 << 64) == span.lo), term["default"])
-    return label.lstrip("%")
+    return (term["t"] if span.lo else term["f"]).lstrip("%")
 
 
 def live_inputs(blocks, *, stores=False):

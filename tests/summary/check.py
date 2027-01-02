@@ -19,6 +19,7 @@ import variable_funnel
 import leading_zeros
 import modular_product
 import guard_bounds
+import switch_bounds
 import signed_guard
 import population
 import signed_remainder
@@ -507,6 +508,7 @@ if __name__ == "__main__":
     leading_zeros.main()
     modular_product.main()
     guard_bounds.main()
+    switch_bounds.main()
     signed_guard.main()
     population.main()
     signed_remainder.main()

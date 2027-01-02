@@ -297,6 +297,12 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.UserSegment.read_written,
+    ``Solver.EndToEnd.UserSegment.follow_append,
+    ``Solver.EndToEnd.UserSegment.follow_head,
+    ``Solver.EndToEnd.UserSegment.project_jmp,
+    ``Solver.EndToEnd.LinkedWrite.bindClient,
+    ``Solver.EndToEnd.LinkedWrite.supply,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -457,6 +463,10 @@ run_meta do
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
+    ``Klean.Llvm.Mem.cell_splice,
+    ``Klean.Llvm.Mem.cell_fill,
+    ``Klean.Llvm.Mem.cell_copy,
+    ``Klean.Llvm.applyMem_wf,
     ``Klean.Llvm.Effect.Hardware.frame_path,
     ``Klean.Llvm.Address.gepOf_eq,
     ``Klean.Llvm.Address.result,
@@ -1619,6 +1629,15 @@ run_cmd do
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Solver.CallGraph.ObjectFrame.fieldCall]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
+
+run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
@@ -1634,6 +1653,8 @@ run_meta do
     ``Solver.Resource.Nested.admits_handler,
     ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

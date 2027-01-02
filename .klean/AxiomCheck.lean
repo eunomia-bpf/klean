@@ -116,7 +116,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -1656,7 +1656,11 @@ run_meta do
   let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
     ``Klean.Llvm.Symbolic.Reader.Fields.verified,
     ``Solver.CallGraph.ObjectFrame.fieldPath,
-    ``Solver.CallGraph.ObjectFrame.fieldCall]
+    ``Klean.Llvm.Symbolic.Reader.Fields.written,
+    ``Klean.Llvm.Symbolic.Reader.Fields.entry,
+    ``Solver.CallGraph.ObjectFrame.fieldCallWith,
+    ``Solver.CallGraph.ObjectFrame.fieldCall,
+    ``Solver.CallGraph.ObjectFrame.closeWhole]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} private field statements)"

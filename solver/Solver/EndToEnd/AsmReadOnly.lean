@@ -18,7 +18,7 @@ variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
 
 open Solver.Isa
 
-def readTemplate (a : Call) : Option ReadTemplate.Kind :=
+def readTemplate (a : Call) : Option (List ReadTemplate.Kind) :=
   match a.callee with
   | .asm text _ => ReadTemplate.kind text
   | _ => none
@@ -39,9 +39,9 @@ private theorem acceptedTemplates {st : Stmt} (h : acceptsTemplates st = true) :
   cases eq : st.body <;> simp_all [acceptsTemplates, acceptsReturning, accepts, writesNothing]
 
 /-- The selected CPU is about to execute a recognized template. -/
-def Pending (c : CpuId) (s : System p d) (k : ReadTemplate.Kind) : Prop :=
+def Pending (c : CpuId) (s : System p d) (ks : List ReadTemplate.Kind) : Prop :=
   ∃ f name a rest, (s.cpus c).control = .running f ∧ f.block.body = ⟨name, .call a⟩ :: rest ∧
-    readTemplate a = some k
+    readTemplate a = some ks
 
 def Preserves (s t : System p d) : Prop := t.memory = s.memory ∧ t.memorySys = s.memorySys
 
@@ -49,7 +49,7 @@ def Preserves (s t : System p d) : Prop := t.memory = s.memory ∧ t.memorySys =
 def templated (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
     MachineSemantics (Dispatch.Target p d) :=
   ⟨fun s l t => (Dispatch.returning p d b c).step s l t ∧
-    ∀ k, Pending c s k → Dispatch.CallReturn c s l t → Preserves s t⟩
+    ∀ ks, Pending c s ks → Dispatch.CallReturn c s l t → Preserves s t⟩
 
 /-- How one implementation turns the x86 memory before and after an
 instruction into a change of system memory: equal x86 memories change nothing. -/
@@ -72,36 +72,64 @@ theorem Executes.preserves {commit : Commit p d} {k : ReadTemplate.Kind} {i : X8
   rw [ReadTemplate.frame encoded] at memory sys
   exact ⟨memory.trans (commit.unchanged x.mem s).1, sys.trans (commit.unchanged x.mem s).2⟩
 
+/-- A sequence of instructions executed in order from `s` to `t`: each step
+commits the step of one instruction from the system the previous step
+produced. -/
+def ExecutesList (commit : Commit p d) : List X86.Instr → System p d → System p d → Prop
+  | [], s, t => Preserves s t
+  | i :: is, s, t => ∃ u, Executes commit i s u ∧ ExecutesList commit is u t
+
+theorem ExecutesList.preserves {commit : Commit p d}
+    {ks : List ReadTemplate.Kind} {is : List X86.Instr}
+    (encoded : ReadTemplate.EncodesList ks is) {s t : System p d}
+    (run : ExecutesList commit is s t) : Preserves s t := by
+  cases ks with
+  | nil =>
+      cases is with
+      | nil => exact run
+      | cons _ _ => cases encoded
+  | cons k ks =>
+      cases is with
+      | nil => cases encoded
+      | cons i is =>
+          obtain ⟨head, tail⟩ := encoded
+          obtain ⟨u, step, rest⟩ := run
+          have h1 : Preserves s u := step.preserves head
+          have h2 : Preserves u t := ExecutesList.preserves tail rest
+          exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
+
 /-- Assembly and decoding correspondence: each template return executes one of
 the template's encodings. It states no property of that instruction. -/
 def templateBinding (commit : Commit p d) (M : MachineSemantics (Dispatch.Target p d))
     (b : Binding) (c : CpuId) : Assumption :=
   ⟨"read template binding", .binaryBinding,
     ∀ s l t, M.step s l t → (Dispatch.returning p d b c).step s l t ∧
-      ∀ k, Pending c s k → Dispatch.CallReturn c s l t →
-        ∃ i, ReadTemplate.Encodes k i ∧ Executes commit i s t⟩
+      ∀ ks, Pending c s ks → Dispatch.CallReturn c s l t →
+        ∃ is, ReadTemplate.EncodesList ks is ∧ ExecutesList commit is s t⟩
 
 theorem binding_refines {commit : Commit p d} {M : MachineSemantics (Dispatch.Target p d)}
     (bound : (templateBinding commit M b c).proposition) {s t : System p d} {l : Label}
     (step : M.step s l t) : (templated p d b c).step s l t := by
   obtain ⟨run, reads⟩ := bound s l t step
-  refine ⟨run, fun k pending returned => ?_⟩
-  obtain ⟨_, encoded, executed⟩ := reads k pending returned
+  refine ⟨run, fun ks pending returned => ?_⟩
+  obtain ⟨_, encoded, executed⟩ := reads ks pending returned
   exact executed.preserves encoded
+
+/-- Witness executions for `Commit.none` from any memory-preserving pair. -/
+theorem executesList_witness {ks : List ReadTemplate.Kind} {s t : System p d}
+    (h : Preserves s t) :
+    ExecutesList Commit.none (ks.map ReadTemplate.witness) s t := by
+  induction ks generalizing s t with
+  | nil => exact h
+  | cons k ks ih => exact ⟨s, ⟨{}, ⟨rfl, rfl⟩⟩, ih h⟩
 
 /-- The binding premise is satisfiable on every platform. -/
 theorem templated_binds :
     (templateBinding Commit.none (templated p d b c) b c).proposition := by
   intro s l t step
-  refine ⟨step.1, fun k pending returned => ?_⟩
-  have run : ∀ i, Executes Commit.none i s t :=
-    fun _ => ⟨{}, step.2 k pending returned⟩
-  cases k with
-  | load => exact ⟨⟨.mov .q (.reg .rax) (.reg .rax), 0⟩, ⟨_, _, _, _, rfl⟩, run _⟩
-  | scan => exact ⟨⟨.bitcnt .bsf .q .rax (.reg .rax), 0⟩, ⟨_, _, _, _, _, rfl⟩, run _⟩
-  | relax => exact ⟨⟨.hintop .pause, 0⟩, ⟨_, rfl⟩, run _⟩
-  | test => exact ⟨⟨.bit .bt .q (.reg .rax) (.reg .rax), 0⟩, ⟨_, _, _, _, rfl⟩, run _⟩
-  | trap => exact ⟨⟨.ud2, 0⟩, ⟨_, rfl⟩, run _⟩
+  refine ⟨step.1, fun ks pending returned => ?_⟩
+  refine ⟨ks.map ReadTemplate.witness, ReadTemplate.EncodesList_witness ks, ?_⟩
+  exact executesList_witness (step.2 ks pending returned)
 
 def templateContract (M : MachineSemantics (Dispatch.Target p d)) (b : Binding) (c : CpuId) :
     Contract (Dispatch.Target p d) where
@@ -109,7 +137,7 @@ def templateContract (M : MachineSemantics (Dispatch.Target p d)) (b : Binding) 
   post s :=
     (∀ l t, Step (DMA.platform p d) (Hardware.resolve b s c) (Handle p d b) c s l t →
       t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ readLabel l) ∧
-    ∀ k l t, Pending c s k → M.step s l t → Dispatch.CallReturn c s l t → Preserves s t
+    ∀ ks l t, Pending c s ks → M.step s l t → Dispatch.CallReturn c s l t → Preserves s t
   rely _ _ := True
   guarantee s t := valid acceptsTemplates (s.cpus c).control →
     valid acceptsTemplates (t.cpus c).control
@@ -161,6 +189,6 @@ theorem verifiedTemplates {f : Fn} (ok : checkTemplates f = true) : VerifiedTemp
       (Inv := fun u => valid acceptsTemplates (u.cpus c).control) initial
       (fun _ _ _ h edge => templateKeeps (binding_refines ledger.1 edge).1 h) a hr
     exact ⟨fun l t step => (cpu step (fun _ => acceptedTemplates) inv).2,
-      fun k l t pending step returned => (binding_refines ledger.1 step).2 k pending returned⟩
+      fun ks l t pending step returned => (binding_refines ledger.1 step).2 ks pending returned⟩
 
 end Solver.EndToEnd.ReadOnly

@@ -1,21 +1,23 @@
 import X86.Semantics
 
-/-! x86-64 inline assembly templates whose single instruction cannot store to
-memory. A template is recognized from its mnemonic and operand shapes, so the
-result does not depend on the symbols or registers substituted into it.
+/-! x86-64 inline assembly templates whose instructions cannot store to
+memory. A template is a `;`-separated sequence of instructions; each one is
+recognized from its mnemonic and operand shapes, so the result does not
+depend on the symbols or registers substituted into it.
 
 A segment-relative first operand is a memory operand. No `mov` has two of
 those, and the bit-counting group only writes a register, so every encoding of
-a recognized template has a register destination. BT writes only flags,
-whatever its operands are, and UD2 faults. -/
+a recognized template has a register destination. A `cmp` writes only flags
+and a `cmov` writes only its register destination, so both preserve memory
+whatever their source operands are. -/
 namespace Solver.Isa.ReadTemplate
 
 inductive Kind where
   | load
   | scan
   | relax
-  | test
-  | trap
+  | cmp
+  | cmov
   deriving Repr, DecidableEq
 
 /-- Split at blanks and commas. Neither occurs inside an LLVM placeholder. -/
@@ -26,6 +28,14 @@ def words (text : List Char) : List (List Char) :=
     else (c :: acc.1, acc.2)
   let done := text.foldr step ([], [])
   if done.1.isEmpty then done.2 else done.1 :: done.2
+
+/-- Split at `;`. Empty segments are kept, so a leading, trailing or doubled
+separator is rejected by the per-instruction recognition below. -/
+def segments (text : List Char) : List (List Char) :=
+  let step (c : Char) (acc : List Char × List (List Char)) :=
+    if c == ';' then ([], acc.1 :: acc.2) else (c :: acc.1, acc.2)
+  let done := text.foldr step ([], [])
+  done.1 :: done.2
 
 /-- `$3` or `${3:q}`. A literal `$$5` is an immediate and is rejected. -/
 def placeholder : List Char → Bool
@@ -42,29 +52,66 @@ def loadMnemonics : List String := ["movb", "movw", "movl", "movq"]
 def scanMnemonics : List String :=
   ["tzcnt", "lzcnt", "popcnt", "bsf", "bsr"].flatMap fun m => [m, m ++ "w", m ++ "l", m ++ "q"]
 
-def testMnemonics : List String := ["bt", "btw", "btl", "btq"]
+def cmpMnemonics : List String := ["cmp", "cmpb", "cmpw", "cmpl", "cmpq"]
 
-def kind (template : String) : Option Kind :=
-  match words template.toList with
-  | [op] =>
-    if op == "pause".toList then some .relax
-    else if op == "ud2".toList then some .trap
-    else none
+/-- The condition a `cmov` mnemonic names, from the condition table. -/
+def cmovCond (op : List Char) : Option X86.Cc :=
+  (X86.Cc.all.flatMap fun c => c.suffixes.map fun s => (("cmov" ++ s).toList, c))
+    |>.find? (·.1 == op) |>.map Prod.snd
+
+/-- Recognize one instruction's words. -/
+def singleKind (ws : List (List Char)) : Option Kind :=
+  match ws with
+  | [op] => if op == "pause".toList then some .relax else none
   | [op, src, dst] =>
     if !placeholder dst then none
     else if loadMnemonics.any (·.toList == op) && segmentOperand src then some .load
     else if scanMnemonics.any (·.toList == op) && placeholder src then some .scan
-    else if testMnemonics.any (·.toList == op) && placeholder src then some .test
+    else if cmpMnemonics.any (·.toList == op) && placeholder src then some .cmp
+    else if (cmovCond op).isSome && placeholder src then some .cmov
     else none
   | _ => none
+
+/-- Recognize a template as the kinds of its `;`-separated instructions. -/
+def kind (template : String) : Option (List Kind) :=
+  (segments template.toList).foldr (fun seg acc => match singleKind (words seg), acc with
+    | some k, some ks => some (k :: ks)
+    | _, _ => none) (some [])
 
 /-- The instructions a recognized template may assemble to. -/
 def Encodes : Kind → X86.Instr → Prop
   | .load, i => ∃ sz r src len, i = ⟨.mov sz (.reg r) src, len⟩
   | .scan, i => ∃ op sz r src len, i = ⟨.bitcnt op sz r src, len⟩
   | .relax, i => ∃ len, i = ⟨.hintop .pause, len⟩
-  | .test, i => ∃ sz dst off len, i = ⟨.bit .bt sz dst off, len⟩
-  | .trap, i => ∃ len, i = ⟨.ud2, len⟩
+  | .cmp, i => ∃ sz dst src len, i = ⟨.bin .cmp sz dst src, len⟩
+  | .cmov, i => ∃ c sz dst src len, i = ⟨.cmov c sz dst src, len⟩
+
+/-- The instruction sequences a recognized template may assemble to. -/
+def EncodesList : List Kind → List X86.Instr → Prop
+  | [], [] => True
+  | k :: ks, i :: is => Encodes k i ∧ EncodesList ks is
+  | _, _ => False
+
+/-- One representative encoding of each kind. -/
+def witness : Kind → X86.Instr
+  | .load => ⟨.mov .q (.reg .rax) (.reg .rax), 0⟩
+  | .scan => ⟨.bitcnt .bsf .q .rax (.reg .rax), 0⟩
+  | .relax => ⟨.hintop .pause, 0⟩
+  | .cmp => ⟨.bin .cmp .q (.reg .rax) (.reg .rax), 0⟩
+  | .cmov => ⟨.cmov .e .q .rax (.reg .rax), 0⟩
+
+theorem witness_encodes (k : Kind) : Encodes k (witness k) := by
+  cases k
+  · exact ⟨_, _, _, _, rfl⟩
+  · exact ⟨_, _, _, _, _, rfl⟩
+  · exact ⟨_, rfl⟩
+  · exact ⟨_, _, _, _, rfl⟩
+  · exact ⟨_, _, _, _, _, rfl⟩
+
+theorem EncodesList_witness (ks : List Kind) : EncodesList ks (ks.map witness) := by
+  induction ks with
+  | nil => exact trivial
+  | cons k ks ih => exact ⟨witness_encodes k, ih⟩
 
 private theorem scanned (rev : Bool) (sz : X86.Size) (r : X86.GPR) (a next : BitVec 64)
     (s : X86.Cpu) : (X86.bitScanStep rev sz r a next s).mem = s.mem := by
@@ -113,24 +160,27 @@ theorem frame {k : Kind} {i : X86.Instr} (encoded : Encodes k i) (s : X86.Cpu) :
     split
     · exact halted _ _
     rfl
-  | test =>
-    obtain ⟨sz, dst, off, len, rfl⟩ := encoded
+  | cmp =>
+    obtain ⟨sz, dst, src, len, rfl⟩ := encoded
     unfold X86.step
     split
     · rfl
     split
     · exact halted _ _
-    have tail : ∀ (t : X86.Cpu) (f : X86.Flags) (r : BitVec 64),
-        ((t.setFlags f).setRip r).mem = t.mem := fun _ _ _ => rfl
-    have undefined : ∀ t : X86.Cpu, t.undefBit.2.mem = t.mem := fun t => by
-      unfold X86.Cpu.undefBit
-      rfl
-    cases dst <;> cases off <;> dsimp only <;> (try split) <;>
-      (try simp only [halted, tail, undefined])
-  | trap =>
-    obtain ⟨len, rfl⟩ := encoded
-    cases live : s.ms with
-    | some e => simp [X86.step, X86.Cpu.stopped, live]
-    | none => simp [X86.step, X86.Cpu.stopped, live, halted]
+    dsimp only
+    split
+    · exact halted _ _
+    · rfl
+  | cmov =>
+    obtain ⟨c, sz, dst, src, len, rfl⟩ := encoded
+    unfold X86.step
+    by_cases hstop : s.stopped
+    · simp only [hstop, ite_true]
+    · simp only [hstop]
+      by_cases hlock : X86.Op.lockIllegal (.cmov c sz dst src)
+      · simp only [hlock, ite_true]
+        exact halted _ _
+      · simp only [hlock, Bool.false_eq_true, ite_false]
+        rw [X86.Cpu.setRip_mem, X86.Cpu.setReg_mem]
 
 end Solver.Isa.ReadTemplate

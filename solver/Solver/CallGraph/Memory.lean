@@ -1,6 +1,6 @@
 import Solver.CallGraph.ReadOnly
-import Solver.EndToEnd.AccessOrder
-import Solver.EndToEnd.DefinedStores
+import Solver.Flow.AccessOrder
+import Solver.Flow.DefinedStores
 
 /-! Memory properties on the same symbolic call stack as write exclusion.
 A call checks every possible entry phase and reserves the union of its

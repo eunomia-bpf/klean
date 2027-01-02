@@ -607,8 +607,7 @@ install:
 
             check(proof)
             # A graph-only site would shift the ordinal of the actual load.
-            call = ".known 0 ⟨[0, 1], [], [0, 1]⟩"
-            self.assertEqual(proof.count(call), 1)
+            call, = re.findall(r"\.candidate \d+ \d+ \d+ ⟨\[0, 1\], \[\], \[0, 1\]⟩ \w+ \w+", proof)
             check(proof.replace(call, f"{call}, {call}"), "Use.check")
 
             # No static relocation column is needed for an installation.
@@ -621,6 +620,35 @@ install:
             # Both choices must be in the checked import closure.
             self.assertIn("Footprint.Spec := ⟨[0, 1], [], []⟩", proof)
             check(proof.replace("Footprint.Spec := ⟨[0, 1]", "Footprint.Spec := ⟨[0]"), "Footprint.check")
+            # The graph keeps every effect of the unknown call, although
+            # neither candidate body has one, and callers inherit them.
+            def drop(code, row, effect):
+                found = re.findall(row, code)
+                self.assertEqual(len(found), 1, code)
+                effects = found[0][1].split(", ")
+                self.assertCountEqual(effects, [".result", ".write", ".resource"])
+                effects.remove(effect)
+                return re.sub(row, lambda m: m[1] + ", ".join(effects) + "]⟩", code)
+
+            invoke = r"(\[\.candidate \d+ \d+ \d+ ⟨[^⟩]*⟩ true true\], \[)([^\]]*)\]⟩"
+            for effect in (".result", ".write", ".resource"):
+                with self.subTest(dropped=effect):
+                    check(drop(proof, invoke, effect), "checkPart graph")
+            caller = ir + """
+define void @root(ptr %p) {
+entry:
+  call void @invoke(ptr %p)
+  ret void
+}
+"""
+            data_root = replay.scc.snapshot_inputs({"a.ll": caller}, (obj, image))
+            names = [r["name"] for r in data_root[0]]
+            graph_proof = dict(replay.scc.snapshot_modules(*data_root, (obj, image)))["GraphProof"]
+            check(graph_proof)
+            root = rf"(\[singletonSite \d+ \d+ \d+ {names.index('invoke')}\], \[)([^\]]*)\]⟩"
+            for effect in (".result", ".write", ".resource"):
+                with self.subTest(caller_dropped=effect):
+                    check(drop(graph_proof, root, effect), "checkPart graph")
             receiver = 'args := [(Val.reg "p")]'
             self.assertEqual(proof.count(receiver), 1)
             check(proof.replace(receiver, 'args := [(Val.reg "slot")]'), "Use.check")
@@ -676,6 +704,187 @@ entry:
                     for name in ("invoke", "root"):
                         self.assertNotIn("read_only", rows[name])
                         self.assertNotIn("step_bound", rows[name])
+
+    def test_site_sharing_a_candidate_list_stays_open(self):
+        ir = self._header + """
+define internal i32 @left(ptr %p) {
+entry:
+  ret i32 1
+}
+define internal i32 @right(ptr %p) {
+entry:
+  ret i32 2
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define i32 @invoke(ptr %p, i1 %c) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  %a = call i32 %fn(ptr %p)
+  %other = select i1 %c, ptr @left, ptr @right
+  %b = call i32 %other(ptr %p)
+  ret i32 %a
+}
+"""
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
+            rows = {r["name"]: r for r in result["rows"]}
+            candidate, shared = rows["invoke"]["sites"]
+            self.assertIn("installation", candidate)
+            self.assertNotIn("installation", shared)
+            self.assertEqual(candidate["initial"], shared["initial"])
+            for site in (candidate, shared):
+                self.assertNotIn("read_only_discharged", site)
+                self.assertNotIn("step_bound_discharged", site)
+            self.assertEqual(stats["resolved_indirect"], 1)
+            sys.path.insert(0, str(ROOT / "tests/callgraph"))
+            import coverage_ledger
+            sites = coverage_ledger.project(result, image)["sites"]
+            self.assertEqual([s["resolved"] for s in sites], [False, True])
+
+    def test_installation_ordinals_include_invoke_and_callbr_sites(self):
+        # The call-graph row lists an invoke or non-assembly callbr among its
+        # sites, so the installed-field receipt must index the same list. A
+        # later ordinary indirect call is ordinal 1 and still replays; a
+        # receipt naming the earlier terminator site must be rejected.
+        header = self._header
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        base = header + """
+define internal void @left(ptr %p) {
+entry:
+  ret void
+}
+define internal void @right(ptr %p) {
+entry:
+  ret void
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define void @reader(ptr %p) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  %TERM%
+after:
+  call void %fn(ptr %p)
+  ret void
+err:
+  ret void
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+            import replay
+            for term in ("invoke void %fn(ptr %p) to label %after unwind label %err",
+                         "callbr void %fn(ptr %p) to label %after [label %err]"):
+                with self.subTest(term=term.split()[0]):
+                    ir = base.replace("%TERM%", term)
+                    result, stats = self._run_scc({"a.ll": ir}, "--snapshot",
+                                                  "--slot-elf", obj, image, replay=True)
+                    caller = next(r for r in result["rows"] if r["name"] == "reader")
+                    self.assertEqual([s["targets"] for s in caller["sites"]], [[], [0, 1]])
+                    site, = result["identities"]["indirect"]["sites"]
+                    self.assertEqual(site["ordinal"], 1)
+                    self.assertEqual(result["rows"][site["row"]]["sites"][1]["installation"]["field"], 8)
+                    data = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+                    imports, body = set(), []
+                    for name, code in replay.scc.snapshot_modules(*data, (obj, image)):
+                        if name in ("GraphProof", "Images", "InstallProof") or name.startswith(
+                                ("Inputs", "UseProof")):
+                            for line in code.splitlines():
+                                if line.startswith("import Solver."):
+                                    imports.add(line)
+                                elif not line.startswith("import "):
+                                    body.append(line)
+                    proof = "\n".join([*sorted(imports), *body])
+                    use = 'Use.Bound graph installed obj linked family0 ⟨3, 1⟩'
+                    self.assertIn(use, proof)
+
+                    def check(code):
+                        result = subprocess.run(
+                            ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                             "--stdin"], cwd=ROOT, input=code, text=True, capture_output=True)
+                        log = result.stdout + result.stderr
+                        self.assertNotRegex(log.lower(),
+                                           "out of memory|killed|stack overflow|unknown identifier")
+                        return result.returncode, log
+
+                    code, log = check(proof)
+                    self.assertEqual(code, 0, log)
+                    code, log = check(proof.replace(use, use.replace("⟨3, 1⟩", "⟨3, 0⟩")))
+                    self.assertEqual(code, 1, log)
+                    self.assertIn("Use.check", log)
+                    self.assertIn("decide", log)
 
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"
@@ -773,7 +982,7 @@ entry:
             original, code = obj.read_bytes(), replay.read_text()
             with self.subTest("extra ABI-compatible target not backed by any entry"):
                 alt = caller["sites"][1]
-                old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
+                old = f'.known {alt["block"]} {alt["index"]} {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
                 extra = caller["sites"][0]["targets"]
                 forged = old.replace(f', [], {alt["targets"]}⟩', f', [], {extra}⟩')
                 self.assertIn(old, code)
@@ -876,9 +1085,9 @@ entry:
                 self.assertNotEqual(check().returncode, 0)
             with self.subTest("site has a different signature"):
                 abi = caller["sites"][0]["abi"]
-                site = f'.known {abi} ⟨{caller["sites"][0]["initial"]},'
+                site = f'.known {caller["sites"][0]["block"]} {caller["sites"][0]["index"]} {abi} ⟨{caller["sites"][0]["initial"]},'
                 self.assertIn(site, code)
-                replay.write_text(code.replace(site, site.replace(f".known {abi}", f".known {abi+1}"), 1))
+                replay.write_text(code.replace(site, site.replace(f"{abi} ⟨", f"{abi+1} ⟨"), 1))
                 failed = check()
                 self.assertNotEqual(failed.returncode, 0)
                 proof_line = next(n for n, line in enumerate(code.splitlines(), 1) if "Column.bound (" in line)

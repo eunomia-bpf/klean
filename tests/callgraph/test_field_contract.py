@@ -116,9 +116,15 @@ fail:
             field_contract.extract.emit_lean_fn(body, fn)
             count = len(row["sites"])
             self.assertEqual(count, 2 if head else 1)
+            # The ordinary call sits at body index 3 with a leading
+            # terminator, else 2. Naming it at the wrong index keeps the
+            # slot count but must not satisfy the receipt.
+            idx = 3 if head else 2
             lines += [f"namespace Case{i}", body.getvalue().split("\ndef asmSites_")[0],
-                      f"example : Relocation.readsField fn_use 0 8 false (some {count}) = "
-                      f"{'false' if head else 'true'} := by decide +kernel", f"end Case{i}"]
+                      f"example : Relocation.readsField fn_use [.unknown 0 {idx} true true] 0 8 false (some {count}) = "
+                      f"{'false' if head else 'true'} := by decide +kernel",
+                      f"example : Relocation.readsField fn_use [.unknown 0 0 true true] 0 8 false (some {count}) = false := by decide +kernel",
+                      f"end Case{i}"]
         result = self.check_lean("\n".join(lines))
         self.assertEqual(result.returncode, 0, result.stdout)
 

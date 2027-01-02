@@ -47,7 +47,7 @@ def changes (code : Code) (js : List Nat) : Bool :=
 def importOK (g : Graph) (code : Code) (r : Row) (b : Entry) (late : Bool) (a : Call) : Bool :=
   let js := b.targets a
   !js.isEmpty &&
-    (r.sites.any fun site => ReadOnly.matchesSite js site && checkSite g r site) &&
+    ReadOnly.admits r js (checkSite g r) &&
     js.all fun j => (code.lookup j).any fun dest =>
       (!late || dest.marked.contains "entry") && (!dest.mayWrite || b.mayWrite) &&
       match a.callee with

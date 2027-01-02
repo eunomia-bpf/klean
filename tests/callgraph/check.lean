@@ -4,14 +4,14 @@ open Solver.CallGraph Solver.Core
 
 namespace CallGraphTests
 
-private def target (j : Nat) : Site := .known 0 ⟨[j], [], [j]⟩
+private def target (j : Nat) : Site := .known 0 0 0 ⟨[j], [], [j]⟩
 
 private def pair (a b : Row) : Graph := .fork 1 (.leaf 0 a) (.leaf 1 b)
 
 -- Two mutually recursive bodies, one writing, and an acyclic caller.
 private def graph : Graph := .fork 2
   (pair ⟨0, 0, 0, [], [target 1], [.write]⟩ ⟨0, 0, 0, [.write], [target 0], [.write]⟩)
-  (.leaf 2 ⟨0, 1, 1, [], [.known 0 ⟨[0], [1], [0, 1]⟩], [.write]⟩)
+  (.leaf 2 ⟨0, 1, 1, [], [.known 0 0 0 ⟨[0], [1], [0, 1]⟩], [.write]⟩)
 
 example : Verified graph := verified (by decide +kernel)
 
@@ -22,17 +22,38 @@ example : check (.leaf 0 ⟨0, 0, 1, [], [target 0], []⟩) = false := by decide
 example : check (.leaf 0 ⟨0, 0, 0, [], [target 1], []⟩) = false := by decide +kernel
 example : check (pair ⟨0, 0, 0, [], [target 1], []⟩ ⟨0, 1, 0, [], [], []⟩) = false := by decide +kernel
 
+-- A candidate keeps every fallback effect, whatever its listed targets do.
+private def installed (effects : List Effect) (target : Site := .candidate 0 0 0 ⟨[0], [], [0]⟩ true true) :
+    Graph := pair ⟨0, 0, 0, [], [], []⟩ ⟨0, 0, 0, [], [target], effects⟩
+
+example : Verified (installed [.result, .write, .resource]) := verified (by decide +kernel)
+example : [[.write, .resource], [.result, .resource], [.result, .write]].all
+    (fun effects => !check (installed effects)) = true := by decide +kernel
+-- The same rows pass once the targets are the whole of a known site.
+example : check (installed [] (.known 0 0 0 ⟨[0], [], [0]⟩)) = true := by decide +kernel
+-- Its table is still checked.
+example : check (installed [.result, .write, .resource]
+    (.candidate 0 0 1 ⟨[0], [], [0]⟩ true true)) = false := by decide +kernel
+example : check (installed [.result, .write, .resource]
+    (.candidate 0 0 0 ⟨[0], [], []⟩ true true)) = false := by decide +kernel
+
+-- Imports admit a known list, but not one which a candidate site shares.
+example : ReadOnly.admits ⟨0, 0, 0, [], [target 0], []⟩ [0] (fun _ => true) = true := by
+  decide +kernel
+example : ReadOnly.admits ⟨0, 0, 0, [], [target 0, .candidate 0 0 0 ⟨[0], [], [0]⟩ false false], []⟩ [0]
+    (fun _ => true) = false := by decide +kernel
+
 -- Missing an initial field or an allowed replacement invalidates inclusion.
 example : Table.check ⟨[0, 1], [], [0]⟩ = false := by decide +kernel
 example : Table.check ⟨[0], [1], [0]⟩ = false := by decide +kernel
 example : Table.check ⟨[], [], []⟩ = false := by decide +kernel
 
 -- Arbitrary result data can coexist with a resource frame or a read-only frame.
-example : Verified (.leaf 0 ⟨0, 0, 0, [], [.unknown true false], [.result, .write]⟩) :=
+example : Verified (.leaf 0 ⟨0, 0, 0, [], [.unknown 0 0 true false], [.result, .write]⟩) :=
   verified (by decide +kernel)
-example : Verified (.leaf 0 ⟨0, 0, 0, [], [.unknown false true], [.result, .resource]⟩) :=
+example : Verified (.leaf 0 ⟨0, 0, 0, [], [.unknown 0 0 false true], [.result, .resource]⟩) :=
   verified (by decide +kernel)
-example : check (.leaf 0 ⟨0, 0, 0, [], [.unknown true true], [.result]⟩) = false := by decide +kernel
+example : check (.leaf 0 ⟨0, 0, 0, [], [.unknown 0 0 true true], [.result]⟩) = false := by decide +kernel
 
 -- A constant table needs no ownership predicate. The selector may vary.
 example {P : Platform} {M : MachineSemantics P} {init : MachineState P}
@@ -115,7 +136,7 @@ open Klean.Llvm Solver.CallGraph.Returns
 private def graph : Graph := .fork 2
   (.fork 1 (.leaf 0 ⟨11, 0, 4, [.result], [], [.result]⟩)
            (.leaf 1 ⟨12, 0, 4, [.result], [], [.result]⟩))
-  (.leaf 2 ⟨13, 1, 5, [], [.known 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
+  (.leaf 2 ⟨13, 1, 5, [], [.known 0 0 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
 
 private def result (i : Nat) (v : Val) (lo := 0) (hi := 1) : Body :=
   let fn : Fn := { name := "value", params := [], ret := .i 8, blocks := [⟨"entry", [], .ret (some v)⟩] }
@@ -181,7 +202,7 @@ private def calls : Graph := .fork 2
   (pairUpper)
 where
   pairUpper := Graph.fork 3
-    (.leaf 2 ⟨12, 1, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+    (.leaf 2 ⟨12, 1, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
     (.leaf 3 ⟨13, 2, 0, [], [target 2], []⟩)
 
 private def code (slots : List Nat) (extra : List Stmt := []) : ReadOnly.Image := .fork 2
@@ -214,7 +235,7 @@ example : ReadOnly.checkPart calls (code [0, 1])
 -- for each entry and return, and for both uses of the table.
 private def dag : Graph := .fork 2
   (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 0, [], [target 0], []⟩)
-  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
 
 private def bounded (n : Nat) (js : List Nat := [0, 1]) : Budget.Code := .fork 2
   (.fork 1
@@ -254,7 +275,7 @@ example : Budget.checkPart dag (scalar "llvm.umin.i32x") (scalar "llvm.umin.i32x
 -- A syntactically present call may have no realizable body at this ABI.
 private def mismatch : Graph := .fork 2
   (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 1, [], [target 0], []⟩)
-  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
 
 example : Budget.checkPart mismatch (bounded 13) (bounded 13) = false := by decide +kernel
 
@@ -276,7 +297,7 @@ private def saveWord (v : Val) : Stmt := ⟨none, .store (.i 32) (.reg "p") v 4�
 
 private def memoryGraph : Graph := .fork 2
   (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 0, [.write], [], [.write]⟩)
-  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], [.write]⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩], [.write]⟩)
 
 private def tableMemory (before after : List Stmt := []) (slots : List Nat := [0, 1])
     (payload : Val := .reg "v") (writes := true) : Memory.Code := .fork 2

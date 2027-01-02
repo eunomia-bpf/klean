@@ -22,7 +22,7 @@ private def unit : Stmt := ⟨none, .binop .add {} 32 (.int 32 0) (.int 32 0)⟩
 -- callees, and the direct site only key 0.
 private def graph : Graph := .fork 2
   (.fork 1 (.leaf 0 ⟨20, 0, 0, [], [], []⟩) (.leaf 1 ⟨21, 1, 0, [], [], []⟩))
-  (.leaf 2 ⟨22, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩, .known 0 ⟨[0], [], [0]⟩], []⟩)
+  (.leaf 2 ⟨22, 2, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩, .known 0 0 0 ⟨[0], [], [0]⟩], []⟩)
 
 private def caller : Fn :=
   { name := "caller", params := [], ret := .void,

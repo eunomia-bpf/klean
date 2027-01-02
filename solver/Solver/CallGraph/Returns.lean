@@ -59,8 +59,8 @@ def Group.lookup (q : Group g) (j : Nat) :=
   (q.bodies.find? (fun a => a.val.index == j)).map Subtype.val
 
 def Group.matchesSite (q : Group g) : Site → Bool
-  | .unknown .. => false
-  | .known abi t => abi == q.abi && t.initial == q.slots.initial &&
+  | .unknown .. | .candidate .. => false
+  | .known _ _ abi t => abi == q.abi && t.initial == q.slots.initial &&
       t.updates == q.slots.updates && t.targets == q.slots.targets
 
 def Group.check (q : Group g) : Bool :=
@@ -69,7 +69,7 @@ def Group.check (q : Group g) : Bool :=
       (q.lookup j).isSome && (g.lookup j).any (fun r => r.abi == q.abi)
 
 def Supplies (q : Group g) : Prop :=
-  (∃ r, g.lookup q.caller = some r ∧ Site.known q.abi q.slots ∈ r.sites) ∧
+  (∃ r block index, g.lookup q.caller = some r ∧ Site.known block index q.abi q.slots ∈ r.sites) ∧
   q.slots.check = true ∧ ∀ j ∈ q.slots.targets, ∃ a,
     q.lookup j = some a ∧ a.index = j ∧
     (∃ r, g.lookup j = some r ∧ r.abi = q.abi) ∧ Verified g a
@@ -82,14 +82,14 @@ theorem supplies (ok : q.check = true) : Supplies q := by
   refine ⟨?_, slots, ?_⟩
   · obtain ⟨r, found, anySite⟩ := (Option.any_eq_true _ _).mp member
     obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp anySite
-    refine ⟨r, found, ?_⟩
     cases s with
     | unknown => contradiction
-    | known abi t =>
-      obtain ⟨i, u, ts⟩ := t
+    | candidate => contradiction
+    | known b i abi t =>
+      obtain ⟨i', u, ts⟩ := t
       simp [Group.matchesSite] at eq
       obtain ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩ := eq
-      exact mem
+      exact ⟨r, b, i, found, mem⟩
   · intro j mem
     obtain ⟨present, abi⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp all j mem)
     obtain ⟨r, row, eq⟩ := (Option.any_eq_true _ _).mp abi

@@ -1037,10 +1037,18 @@ def step_plan(rows, components, cfgs):
     return plans
 
 
+def shares_candidates(row, site):
+    """Imports name a target list, not a call. A list which an installation
+    candidate in the same row shares admits neither site."""
+    return any("installation" in c and c["targets"] and c["initial"] == site["initial"]
+               for c in row["sites"])
+
+
 def discharged(rows, indices):
     closed = set(indices)
     return [(i, s) for i, r in enumerate(rows) for s in r["sites"] if s["targets"]
-            and not s["needs_ownership"] and all(j in closed for j in s["targets"])]
+            and not s["needs_ownership"] and not shares_candidates(r, s)
+            and all(j in closed for j in s["targets"])]
 
 
 def baseline(row, key):
@@ -1469,16 +1477,19 @@ def render(rows):
     callbacks = []
 
     def call(site):
-        if not site["targets"]:
-            flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
-            return ".unknown " + " ".join(flags)
+        if "installation" in site or not site["targets"]:
+            flags = " ".join(str(e in site["fallback"]).lower() for e in ("write", "resource"))
+            if "installation" not in site:
+                return ".unknown " + f'{site["block"]} {site["index"]}' + " " + flags
+            return (f'.candidate {site["block"]} {site["index"]} {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
+                    f'{site["targets"]}⟩ {flags}')
         if not site["indirect"]:
-            return f'singletonSite {site["abi"]} {site["targets"][0]}'
+            return f'singletonSite {site["block"]} {site["index"]} {site["abi"]} {site["targets"][0]}'
         if "callback_inputs" in site:
             name = f"callback{len(callbacks)}"
             callbacks.append(object_frame.render(site, name))
-            return f'.known {site["abi"]} {name}'
-        return (f'.known {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
+            return f'.known {site["block"]} {site["index"]} {site["abi"]} {name}'
+        return (f'.known {site["block"]} {site["index"]} {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
                 f'{site["targets"]}⟩')
 
     def body(row):
@@ -1517,7 +1528,7 @@ import Solver.AxiomGate
 open Solver.CallGraph
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
-def singletonSite (abi j : Nat) : Site := .known abi ⟨[j], [], [j]⟩
+def singletonSite (block index abi j : Nat) : Site := .known block index abi ⟨[j], [], [j]⟩
 """, *callbacks, *parts, f"def graph : Graph := {graph}", *proofs,
         f"theorem graphOK : check graph = true := {proof}",
         "theorem replay : Verified graph := verified graphOK", """
@@ -1798,8 +1809,8 @@ def receiver_module(rows, inputs):
             lines.append(f'theorem field{key} : column{key}.receiver graph {name} '
                          f'0x{row["implementation"]} {field} = true := by decide +kernel')
             lines.append(f'theorem selected{key} : column{key}.Bound graph targets reads obj linked ∧ '
-                         f'readsField {name} {k} {field} false = true ∧ '
-                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]}) ∧ '
+                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]} ∧ '
+                         f'readsField {name} r.sites {k} {field} false = true) ∧ '
                          f'∀ e ∈ column{key}.entries, e.offset = {field} := '
                          f'Column.selected bound{key} field{key}')
     if len(lines) > 6:
@@ -1904,7 +1915,9 @@ def snapshot_inputs(units, elf):
               set(step_plan(rows, components, {i: b[1] for i, b in bodies.items()})))
     indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows),
                               indirect.receiver_fields(units, rows, closed))
-    graph = {i: sorted({j for s in r["sites"] for j in s["targets"]}) for i, r in enumerate(rows)}
+    # A candidate is not a call edge: its caller keeps the unknown-call effects.
+    graph = {i: sorted({j for s in r["sites"] if "installation" not in s for j in s["targets"]})
+             for i, r in enumerate(rows)}
     needed = set(installed_footprints(rows, units))
     for i, r in enumerate(rows):
         for key in ("rank", "component_height", "effects"):

@@ -62,11 +62,19 @@ inductive Effect where
   deriving DecidableEq, Repr
 
 inductive Site where
-  | known (abi : Nat) (table : Table)
-  | unknown (mayWrite mayChangeResource : Bool)
+  | known (block index abi : Nat) (table : Table)
+  | unknown (block index : Nat) (mayWrite mayChangeResource : Bool)
+  /-- Targets which a store may have installed. Nothing shows that the load
+  reads one of them, so the effects are those of an unknown call. -/
+  | candidate (block index abi : Nat) (table : Table) (mayWrite mayChangeResource : Bool)
 
 def Site.fallback (write resource : Bool) : List Effect :=
   [.result] ++ (if write then [.write] else []) ++ (if resource then [.resource] else [])
+
+/-- The effect bounds of a site that no listed target discharges. -/
+def Site.opaque? : Site → Option (Bool × Bool)
+  | .known .. => none
+  | .unknown _ _ w c | .candidate _ _ _ _ w c => some (w, c)
 
 structure Row where
   /-- Digest of the unit and definition. The binding premise connects it
@@ -106,11 +114,13 @@ theorem Graph.member {g : Graph} {i : Nat} {r : Row} (found : g.lookup i = some 
 def covers (xs ys : List Effect) : Bool := xs.all fun e => decide (e ∈ ys)
 
 def checkSite (g : Graph) (r : Row) : Site → Bool
-  | .unknown w c => covers (Site.fallback w c) r.effects
-  | .known abi t => t.check && t.targets.all fun j =>
+  | .unknown _ _ w c => covers (Site.fallback w c) r.effects
+  | .known _ _ abi t => t.check && t.targets.all fun j =>
     match g.lookup j with
     | none => false
     | some b => (b.abi == abi && decide (b.rank ≤ r.rank)) && covers b.effects r.effects
+  | .candidate _ _ abi t w c => (covers (Site.fallback w c) r.effects && t.check) &&
+    t.targets.all fun j => (g.lookup j).any fun b => b.abi == abi
 
 def checkPart (g : Graph) (part : Graph) : Bool :=
   part.toList.all fun r => covers r.direct r.effects && r.sites.all (checkSite g r)
@@ -127,15 +137,16 @@ structure Observations where
   external : Row → Bool → Bool → Effect → Prop
 
 def ExternalsBound (g : Graph) (obs : Observations) : Prop :=
-  ∀ r ∈ g.toList, ∀ w c, Site.unknown w c ∈ r.sites →
+  ∀ r ∈ g.toList, ∀ s ∈ r.sites, ∀ w c, s.opaque? = some (w, c) →
     ∀ e, obs.external r w c e → e ∈ Site.fallback w c
 
 /-- A finite call prefix ending at an observable effect. The local projection
 overapproximates all control paths and can include any number of prior returns. -/
 inductive Emits (g : Graph) (obs : Observations) : Row → Nat → Effect → Prop where
   | here {r e} : e ∈ r.direct → Emits g obs r 0 e
-  | external {r w c e} : Site.unknown w c ∈ r.sites → obs.external r w c e → Emits g obs r 0 e
-  | call {r abi t j b n e} : Site.known abi t ∈ r.sites → obs.hit r t j →
+  | external {r s w c e} : s ∈ r.sites → s.opaque? = some (w, c) → obs.external r w c e →
+      Emits g obs r 0 e
+  | call {r abi t j b n e} : Site.known _ _ abi t ∈ r.sites → obs.hit r t j →
       g.lookup j = some b → Emits g obs b n e → Emits g obs r (n + 1) e
 
 variable {g : Graph}
@@ -146,7 +157,7 @@ private theorem covered {xs ys : List Effect} (h : covers xs ys = true) :
 
 theorem sound (ok : check g = true) {obs : Observations}
     (external : ExternalsBound g obs)
-    (targets : ∀ r ∈ g.toList, ∀ abi t, Site.known abi t ∈ r.sites → t.check = true →
+    (targets : ∀ r ∈ g.toList, ∀ block index abi t, Site.known block index abi t ∈ r.sites → t.check = true →
       ∀ j, obs.hit r t j → j ∈ t.targets) :
     ∀ r n, r ∈ g.toList → ∀ e, Emits g obs r n e → e ∈ r.effects := by
   apply bottomUp Row.rank
@@ -154,12 +165,23 @@ theorem sound (ok : check g = true) {obs : Observations}
   obtain ⟨own, calls⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok r mem)
   cases run with
   | here h => exact covered own e h
-  | external site h => exact covered (List.all_eq_true.mp calls _ site) e (external r mem _ _ site e h)
-  | @call _ abi t j b m _ site target found nested =>
+  | @external _ s w c _ site bounds h =>
+    have good := List.all_eq_true.mp calls _ site
+    have fallback : covers (Site.fallback w c) r.effects = true := by
+      cases s with
+      | known => simp [Site.opaque?] at bounds
+      | unknown =>
+        cases Option.some.inj bounds
+        exact good
+      | candidate =>
+        cases Option.some.inj bounds
+        exact (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp good).1).1
+    exact covered fallback e (external r mem s site w c bounds e h)
+  | @call _ _ _ abi t j b m _ site target found nested =>
     have good := List.all_eq_true.mp calls _ site
     unfold checkSite at good
     obtain ⟨table, edges⟩ := Bool.and_eq_true_iff.mp good
-    have edge := List.all_eq_true.mp edges j (targets r mem abi t site table j target)
+    have edge := List.all_eq_true.mp edges j (targets r mem _ _ abi t site table j target)
     simp only [found, Bool.and_eq_true, decide_eq_true_eq] at edge
     have inGraph := Graph.member found
     apply covered edge.2
@@ -180,7 +202,7 @@ def frame {R : Type} (read : MachineState P → R) (value : R) : Contract P wher
 Each table can have its own selector, memory projection and ownership token. -/
 def TablesBound (g : Graph) (M : MachineSemantics P) (init : MachineState P)
     (obs : Observations) : Prop :=
-  ∀ r ∈ g.toList, ∀ abi t, Site.known abi t ∈ r.sites →
+  ∀ r ∈ g.toList, ∀ block index abi t, Site.known block index abi t ∈ r.sites →
     ∃ read owns, ∃ actual : MachineState P → Option Nat, Binding M init t read owns ∧
       (∀ s j, Reachable M init s → actual s = some j →
         ∃ i, i < t.initial.length ∧ read s i = j) ∧
@@ -198,8 +220,8 @@ def Verified (g : Graph) : Prop :=
 theorem verified (ok : check g = true) : Verified g := by
   intro P R M init read obs r e mem absent ledger
   have safe := sound ok (obs := obs) ledger.2.1 (by
-    intro b hb abi t site table j taken
-    obtain ⟨readSlot, owns, actual, bound, dispatch, occurs⟩ := ledger.1 b hb abi t site
+    intro b hb _ _ abi t site table j taken
+    obtain ⟨readSlot, owns, actual, bound, dispatch, occurs⟩ := ledger.1 b hb _ _ abi t site
     obtain ⟨s, hr, called⟩ := occurs j taken
     exact included table bound dispatch s j hr called)
   have same : ∀ s l u, Reachable M init s → M.step s l u → read u = read s := by

@@ -11,8 +11,8 @@ private def body (name : String) (calls : List Callee) : Fn :=
 private def graph (height : Nat) : Graph := .fork 2
   (.fork 1
     (.leaf 0 ⟨10, 0, 0, [], [], []⟩)
-    (.leaf 1 ⟨11, 1, 0, [], [.known 0 ⟨[0], [], [0]⟩], []⟩))
-  (.leaf 2 ⟨12, height, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+    (.leaf 1 ⟨11, 1, 0, [], [.known 0 0 0 ⟨[0], [], [0]⟩], []⟩))
+  (.leaf 2 ⟨12, height, 0, [], [.known 0 0 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
 
 -- The first call can skip the intermediate rank. After the pop, the
 -- second call can still take the longer path through the wrapper.

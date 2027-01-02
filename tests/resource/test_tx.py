@@ -2,6 +2,7 @@
 """Counter summaries from LLVM IR through the Lean replay."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,14 @@ UNITS = {
             + straight("quoted", '  store i64 5, ptr @"__preempt_count"\n')
             + straight("escaped", '  store i64 5, ptr @"__preempt\\5Fcount"\n')
             + straight("indirectly", call("quoted"))
+            + define("via_indirect", "  %f = load ptr, ptr @fn\n  call void %f(i1 true, i64 0)\n  ret void\n")
+            + straight("via_undefined", call("missing_callee"))
+            + straight("via_asm", '  call void asm sideeffect "nop", ""()\n')
+            # Templates which spell the symbol need no operand to write it.
+            + straight("named", '  call void asm sideeffect "incq %gs:__preempt_count(%rip)", ""()\n')
+            + straight("immediate", '  call void asm sideeffect "movq $$__preempt_count, %rax", "~{rax}"()\n')
+            + straight("spelled", '  call void asm sideeffect "incq __preempt\\5Fcount+4(%rip)", ""()\n')
+            + straight("namesake", '  call void asm sideeffect "incq __preempt_count.copy(%rip)", ""()\n')
             # Reads and a global whose name only starts alike change nothing.
             + straight("reads", "  %a = load i64, ptr @__preempt_count\n",
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
@@ -93,18 +102,65 @@ UNITS = {
 }
 
 
+ALIAS_UNITS = {
+    # A public alias, an alias chain, and a local alias to a local definition.
+    "e.ll": straight("lock", INC) + straight("unlock", DEC)
+            + "@lock_alias = alias void (i1, i64), ptr @lock\n"
+            + "@lock_alias2 = alias void (i1, i64), ptr @lock_alias\n"
+            + "define internal void @held(i1 %c, i64 %v) {\n" + INC + "  ret void\n}\n"
+            + "@held_alias = internal alias void (i1, i64), ptr @held\n"
+            + "define internal void @priv(i1 %c, i64 %v) {\n" + INC + "  ret void\n}\n"
+            + "@shared = internal alias void (i1, i64), ptr @priv\n"
+            + "@loop1 = alias void (i1, i64), ptr @loop2\n"
+            + "@loop2 = alias void (i1, i64), ptr @loop1\n"
+            + "@dangling = alias void (i1, i64), ptr @missing\n"
+            + "@data_alias = alias i64, ptr @__preempt_count\n"
+            + straight("via_public_alias", call("lock_alias"))
+            + straight("via_chain", call("lock_alias2"))
+            + straight("via_internal_alias", call("held_alias"))
+            + straight("via_local_shared", call("shared"))
+            + straight("via_loop", call("loop1"))
+            + straight("via_dangling", call("dangling"))
+            + straight("via_data", call("data_alias")),
+    # The public definition of a name a local alias in another unit shadows,
+    # and a weak alias of the same name as a public definition.
+    "f.ll": straight("shared", DEC)
+            + straight("mixed", DEC)
+            + "@mixed = weak alias void (i1, i64), ptr @lock\n"
+            + straight("via_public_shared", call("shared"))
+            + straight("via_mixed", call("mixed")),
+    # A public alias to a name with several public definitions.
+    "g.ll": "@either_alias = alias void (i1, i64), ptr @either\n"
+            + straight("via_either_alias", call("either_alias")),
+    "h.ll": straight("either", INC),
+    "i.ll": straight("either"),
+}
+
+
 class ResourceTest(unittest.TestCase):
-    def run_tool(self, *extra):
+    def run_tool(self, *extra, units=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            for name, body in UNITS.items():
+            for name, body in (UNITS if units is None else units).items():
                 (tmp / name).write_text(HEAD + body)
             done = subprocess.run(
                 [sys.executable, ROOT / "solver/flow/resource_tx.py", "--work-dir", tmp,
                  "--pack", PACK, "--out-dir", tmp / "out", "--json", tmp / "r.json", *extra],
                 cwd=ROOT, text=True, capture_output=True)
             self.assertTrue((tmp / "r.json").exists(), done.stderr + done.stdout)
+            self.source = (tmp / "out/ResourceReplay.lean").read_text()
             return done.returncode, json.loads((tmp / "r.json").read_text())
+
+    def listed_handlers(self):
+        return {int(k) for group in re.findall(r"def handlers\d+ : List Nat := \[(.*)\]", self.source)
+                for k in group.split(",") if k}
+
+    def check_source(self, source):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ResourceReplay.lean"
+            path.write_text(source)
+            return subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", path],
+                                  cwd=ROOT, text=True, capture_output=True)
 
     def test_replay(self):
         code, report = self.run_tool("--root", "nested")
@@ -120,10 +176,61 @@ class ResourceTest(unittest.TestCase):
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "above": (0, 0, [0]), "take": (0, 512, [512]), "paired": (0, 512, [0]),
             "through": (0, 512, [0]), "smaller": (3, 0, [-3]),
-            "holds": (0, 4, [0])})
+            "holds": (0, 4, [0]),
+            "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
+            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 15, "callee without summary": 5, "unbounded height": 1,
+            "unmodeled counter update": 18, "callee without summary": 5, "unbounded height": 1,
             "no fixed point": 1})
+        # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
+        by_name = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(by_name["via_indirect"]["assumptions"], ["indirect"])
+        self.assertEqual(by_name["via_undefined"]["assumptions"], ["undefined"])
+        self.assertEqual(by_name["via_asm"]["assumptions"], ["assembly"])
+        # `twice` resolves to a linked choice between the two `either`s, not an assumption.
+        self.assertEqual(by_name["twice"]["assumptions"], [])
+        self.assertEqual(by_name["namesake"]["assumptions"], ["assembly"])
+        self.assertEqual(report["stats"]["assumed_callees_by_kind"],
+                         {"assembly": 2, "indirect": 1, "undefined": 1})
+        # The via_* and namesake functions carry no counter action, so none is active.
+        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {})
+        self.assertEqual(report["stats"]["largest_assumed_premise"], ["assembly", 2])
+        # The replay lists exactly the keys that require nothing and net zero.
+        listed = self.listed_handlers()
+        keys = {f["key"]: f["name"] for f in report["functions"]}
+        self.assertEqual({keys[k] for k in listed if k in keys},
+                         {"nested", "weighted", "again", "reads", "other", "namesake",
+                          "via_indirect", "via_undefined", "via_asm", "either",
+                          "above", "paired", "through", "holds"})
+        # Lean rejects a list which names a function with a net change.
+        lock = next(k for k, name in keys.items() if name == "lock")
+        forged = re.sub(r"(def handlers0 : List Nat := \[)", rf"\g<1>{lock}, ", self.source)
+        self.assertNotEqual(forged, self.source)
+        done = self.check_source(forged)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("decide", done.stdout)
+        print(f"nested handlers: {len(listed)} of {self.source.count('⟨⟨')} table entries")
+
+    def test_aliases(self):
+        code, report = self.run_tool("--propose-only", units=ALIAS_UNITS)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                 for f in report["functions"]}
+        # A public alias, an alias chain and local aliases carry the aliasee.
+        self.assertEqual(found["via_public_alias"], (0, 1, [1], False))
+        self.assertEqual(found["via_chain"], (0, 1, [1], False))
+        self.assertEqual(found["via_internal_alias"], (0, 1, [1], False))
+        self.assertEqual(found["via_local_shared"], (0, 1, [1], False))
+        # A local alias in one unit does not bind a public definition elsewhere.
+        self.assertEqual(found["via_public_shared"], (1, 0, [-1], False))
+        # Weak alias plus public definition of one name allows each candidate.
+        self.assertEqual(found["via_mixed"], (1, 1, [-1, 1], False))
+        # A public alias to a name with several definitions allows each.
+        self.assertEqual(found["via_either_alias"], (0, 1, [0, 1], False))
+        # Cycles, dangling and non-function aliases stay assumed.
+        for name in ("via_loop", "via_dangling", "via_data"):
+            self.assertEqual(found[name], (0, 0, [0], True), name)
+        self.assertEqual(report["stats"]["unsummarized"], {})
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

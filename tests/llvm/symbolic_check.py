@@ -206,7 +206,7 @@ for invalid in [call.replace("i32(", "i16("), call.replace("@llvm", "@other"),
                 call + ' [ "deopt"(i32 0) ]']:
     assert "Instr.checked" not in K.emit_insn(K.parse_one_insn(invalid))
 fields = [K.parse_one_insn(f"%v = extractvalue {{ i32, i1 }} %r, {idx}") for idx in (0, 1, 2)]
-assert K.canon_insn(fields[0], str) != K.canon_insn(fields[1], str)
+assert K.canon_insn(fields[0]) != K.canon_insn(fields[1])
 assert "Instr.extram" in K.emit_insn(fields[2])
 
 # Overflow is a defined bit even when the wrapped field is used on that

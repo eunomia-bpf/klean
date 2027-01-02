@@ -1,6 +1,7 @@
 """Regression cases for sparse joins, cutpoint ranking and ABI lowering."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -153,6 +154,41 @@ entry:
         self.assertIsNone(propose(source.replace("entry:\n  ret void", "entry:\n  br label %entry")))
         self.assertIsNone(propose(source.replace("entry:\n  ret void",
                                                  "entry:\n  call void @other()\n  ret void")))
+
+    def test_returned_value_transport(self):
+        source = """define void @caller(i8 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ %n, %entry ], [ %next, %loop ]
+  %r = call i64 @leaf()
+  %next = add i8 %i, -1
+  %more = icmp ne i8 %next, 0
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+define i64 @leaf() {
+entry:
+  ret i64 3
+}
+"""
+        def receipt(text):
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                (work / "unit.ll").write_text(text)
+                result = forward.replay(work, None, work / "bounds.json", step_only=True)["Loops"]
+                return result["Responding"], result["Transitive"]
+
+        wide = source.replace("call i64", "call i128").replace("define i64", "define i128")
+        wide = wide.replace("ret i64 3", "%wide = shl i128 1, 64\n  ret i128 %wide")
+        # The caller's own bound survives when the transitive one is withheld.
+        self.assertEqual(receipt(source), (1, 1))
+        self.assertEqual(receipt(wide), (1, 0))
+        self.assertEqual(receipt(source.replace("define i64", "define i32")
+                                 .replace("ret i64", "ret i32")), (1, 0))
+        # A discarded result has no value to transport.
+        self.assertEqual(receipt(wide.replace("%r = call", "call")), (1, 1))
 
     def test_inductive_bound(self):
         text = """define i8 @digits(i64 %input) {

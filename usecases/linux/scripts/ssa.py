@@ -48,20 +48,19 @@ SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv"
 
 
 def lowered(fn):
-    """Accept pointer casts and checked arithmetic that the emitter models.
+    """Accept pointer casts, checked arithmetic and aggregate members.
 
-    A cast can lose pointer provenance, so only properties that hold for every
-    register value may use this. A field read counts only on a checked pair.
+    A cast can lose pointer provenance, and an untracked member is any word or
+    poison, so only properties that hold for every register value may use this.
     """
-    pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
-             if i["op"] == "call" and "checked" in i}
-
     def accepts(ins):
         if "pointer_bits" in ins:
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+        # A member of a checked pair reads a field; any other member is
+        # arbitrary, and both run to completion.
+        return ins["op"] in ("extractvalue", "insertvalue") and ("idx" in ins or "member" in ins)
 
     return accepts
 

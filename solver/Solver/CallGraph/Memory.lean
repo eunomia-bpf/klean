@@ -69,7 +69,7 @@ def scan (goal : Goal) (g : Graph) (code : Code) (r : Row) (b : Entry) (term : T
         Solver.EndToEnd.DefinedStores.source ⟨[], false⟩ v) &&
       scan goal g code r b term true rest
     | .call a =>
-      if (scalarCall a).isSome then scan goal g code r b term late rest
+      if Effect.localCall a then scan goal g code r b term late rest
       else accepts g code r b late a &&
         scan goal g code r b term (late || changes code (b.targets a)) rest
     | .extram .. => false
@@ -156,8 +156,8 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : valid goal g code b 
       split
       · cases i <;> simp only [scan, Bool.and_eq_true] at suffix
         case call =>
-          simp only [internal] at localStep
-          rw [ite_eq_left localStep] at suffix
+          rename_i a _
+          rw [ite_eq_left (show Effect.localCall a = true from localStep)] at suffix
           exact cont suffix after _
         all_goals first
           | contradiction

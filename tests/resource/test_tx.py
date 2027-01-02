@@ -48,6 +48,11 @@ UNITS = {
                      + call("deeper") + DEC + "  br label %out\nout:\n  ret void\n")
             + define("grows", "  br label %loop\nloop:\n" + INC
                      + "  br i1 %c, label %loop, label %out\nout:\n  ret void\n")
+            # Callers of unbounded recursion keep their net change.
+            + straight("over", call("deeper"), INC, call("deeper"), DEC)
+            # Releasing before each recursion has no finite requirement.
+            + define("drains", "  br i1 %c, label %more, label %out\nmore:\n" + DEC
+                     + call("drains") + "  br label %out\nout:\n  ret void\n")
             + straight("twice", call("either")),
     "b.ll": straight("either", INC)
             + straight("handler_fn", INC, DEC) + straight("nonhandler_fn", INC),
@@ -79,6 +84,23 @@ UNITS = {
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
             + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
                        '  store i64 0, ptr @"__preempt_count copy"\n'),
+    # The same flag guards the acquisition and the release.
+    "e.ll": define("guarded", "  br i1 %c, label %take, label %mid\ntake:\n" + INC
+                   + "  br label %mid\nmid:\n  br i1 %c, label %drop, label %out\ndrop:\n"
+                   + DEC + "  br label %out\nout:\n  ret void\n")
+            + straight("usesguarded", call("guarded"))
+            # A new value of the flag says nothing about the old one.
+            + define("refreshed", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  %g = freeze i1 %f\n"
+                     + "  br i1 %g, label %drop, label %out\ndrop:\n" + DEC
+                     + "  br label %out\nout:\n  ret void\n")
+            # Inside a loop the flag is defined again before each use.
+            + define("looped", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  br i1 %f, label %drop, label %latch\ndrop:\n"
+                     + DEC + "  br label %latch\nlatch:\n  br i1 %c, label %head, label %out\n"
+                     + "out:\n  ret void\n"),
 }
 
 
@@ -153,19 +175,26 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            "twice": (0, 1, [0, 1]), "guarded": (0, 1, [0]), "usesguarded": (0, 1, [0]),
+            "refreshed": (1, 1, [-1, 0, 1]), "looped": (0, 1, [0]),
+            "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "handler_fn": (0, 1, [0]), "nonhandler_fn": (0, 1, [1]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
             "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
+        self.assertEqual(sorted(f["name"] for f in report["functions"] if f["split"]),
+                         ["guarded", "looped"])
+        self.assertEqual(
+            {f["name"]: (f["req"], f["deltas"]) for f in report["net_only"]},
+            {"deeper": (0, [0]), "over": (0, [0])})
         # Handler-eligible: entry requirement 0 and no nonzero net change.
-        # nested, weighted, again, reads, other, handler_fn, and both either
-        # summaries qualify; lock and nonhandler_fn do not. Among the
-        # qualifying, those resting on assumed callees are the via_* and
-        # namesake functions.
-        self.assertEqual(report["stats"]["interrupt_handlers"], 11)
-        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 7)
+        # nested, guarded, usesguarded, looped, weighted, again, reads, other,
+        # handler_fn, and both either summaries qualify; lock, refreshed and
+        # nonhandler_fn do not. Among the qualifying, those resting on assumed
+        # callees are the via_* and namesake functions.
+        self.assertEqual(report["stats"]["interrupt_handlers"], 14)
+        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 10)
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 14, "callee without summary": 3, "unbounded height": 2,
             "no fixed point": 1})
         # Root-cause blockers, largest blast radius first. `opaque` leaves
         # `above` behind and `quoted` leaves `indirectly`; the other 12
@@ -194,8 +223,8 @@ class ResourceTest(unittest.TestCase):
         listed = self.listed_handlers()
         keys = {f["key"]: f["name"] for f in report["functions"]}
         self.assertEqual({keys[k] for k in listed if k in keys},
-                         {"nested", "weighted", "again", "reads", "other", "namesake",
-                          "handler_fn",
+                         {"nested", "guarded", "usesguarded", "looped", "weighted", "again",
+                          "reads", "other", "namesake", "handler_fn",
                           "via_indirect", "via_undefined", "via_asm", "either"})
         # Lean rejects a list which names a function with a net change.
         lock = next(k for k, name in keys.items() if name == "lock")

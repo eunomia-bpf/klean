@@ -335,9 +335,21 @@ theorem StateBelow.arrive {r t : Rt} (h : StateBelow r t) (label : String) :
   simp only [Rt.arrive]
   rw [h.rest]
 
+/-- Both runs draw the same choice. -/
+private theorem StateBelow.havoc {r t : Rt} (h : StateBelow r t) (name : Option String) :
+    StateBelow (r.havoc name) (t.havoc name) := by
+  have choice : t.choices t.cursor = r.choices r.cursor := by rw [h.rest]
+  have cursor : t.cursor = r.cursor := by rw [h.rest]
+  have bound := h.bind name (.refl (Scalar.ofChoice (r.choices r.cursor)))
+  unfold Rt.havoc
+  rw [choice, cursor]
+  refine ⟨?_, bound.regs, bound.snapshot⟩
+  have eq := bound.rest
+  exact congrArg (fun s : Rt => { s with cursor := r.cursor + 1 }) eq
+
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -348,7 +360,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked | insertvalue => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -472,12 +484,18 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨x', hx', bx⟩ := scalarOp below x hx
     exact ⟨_, ⟨args', hargs', x', hx', rfl⟩, h.bind name bx⟩
   | extractvalue v index =>
-    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-      Option.some.injEq] at run ⊢
-    obtain ⟨x, hx, rfl⟩ := run
     have hpairs : t.pairs = r.pairs := by rw [h.rest]
-    exact ⟨_, ⟨x, by simpa [Rt.project, hpairs] using hx, rfl⟩, h.bind name (.refl x)⟩
-  | insertvalue => simp [applyInstr] at run
+    have hproject : t.project v index = r.project v index := by simp [Rt.project, hpairs]
+    simp only [applyInstr, hproject] at run ⊢
+    cases found : r.project v index with
+    | some x =>
+      simp only [found, Option.pure_def, Option.some.injEq] at run ⊢
+      subst out
+      exact ⟨_, rfl, h.bind name (.refl x)⟩
+    | none =>
+      simp only [found, Option.pure_def, Option.some.injEq] at run ⊢
+      subst out
+      exact ⟨_, rfl, h.havoc name⟩
   | extram => simp [applyInstr] at run
 
 def monotoneBlock (b : Block) : Bool := b.body.all fun s => monotoneInstr s.body

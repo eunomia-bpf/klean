@@ -18,6 +18,19 @@ def run(*flags):
     return data, {(row["unit"], row["name"]): row["status"] for row in data["functions"]}
 
 
+def run_ir(text, *flags):
+    """Run one raw translation unit through `--ir` and return its statuses."""
+    with tempfile.TemporaryDirectory() as out:
+        unit = Path(out) / "ret.ll"
+        unit.write_text(text)
+        report = Path(out) / "calls.json"
+        subprocess.run([ROOT / ".lake/build/bin/klean-solve", "flow", "calls",
+                        "--ir", unit, "--json", report, *flags],
+                       cwd=ROOT, check=True)
+        data = json.loads(report.read_text())
+    return data, {row["name"]: row["status"] for row in data["functions"]}
+
+
 def named(unit, **rows):
     return {(unit + ".ll", name): status.replace("_", "-") for name, status in rows.items()}
 
@@ -61,4 +74,55 @@ assert coverage["ClosedForProperty"] == 23, coverage
 assert coverage["ConditionallyMachineVerified"] == 26, coverage
 assert {row["name"] for row in data["functions"] if row.get("linked")} == \
     {"uses_twice", "outer", "uses_via"}, data["functions"]
+# Raw controls for #1616: a `ret` consumes exactly one typed operand.
+# `ret i32 1, i32 2` must not parse as `ret i32 1`, so the surplus-operand
+# function and its caller earn no closure; supported diagnostic metadata
+# (`!dbg`) and pointer values with inner commas still parse as one operand.
+IR = """
+define i32 @ordinary() {
+entry:
+  ret i32 1
+}
+
+define i32 @surplus() {
+entry:
+  ret i32 1, i32 2
+}
+
+define i32 @uses_surplus() {
+entry:
+  %v = call i32 @surplus()
+  ret i32 %v
+}
+
+define i32 @diagnosed() {
+entry:
+  ret i32 1, !dbg !1
+}
+
+define i32 @uses_diagnosed() {
+entry:
+  %v = call i32 @diagnosed()
+  ret i32 %v
+}
+
+define ptr @ptr_ret() {
+entry:
+  ret ptr null
+}
+
+define ptr @uses_ptr() {
+entry:
+  %v = call ptr @ptr_ret()
+  ret ptr %v
+}
+"""
+
+data, status = run_ir(IR)
+assert status == {"ordinary": "closed", "surplus": "control-flow",
+                  "uses_surplus": "not-closed", "diagnosed": "closed",
+                  "uses_diagnosed": "closed", "ptr_ret": "closed",
+                  "uses_ptr": "closed"}, status
+assert data["coverage"]["ClosedForProperty"] == 5, data["coverage"]
+
 print("call closure ok")

@@ -934,9 +934,9 @@ def scalar (m : Map) (s : State p) (i : CpuId) (ins : _root_.X86.Instr) :
   let ram ← writeBack m s i ws
   let c := s.cpus i
   let arch := Arch.X86.retire c.arch { a with mem := {} }
-  -- Share the immutable text across stores, including stores on the other stack.
-  let mem := if ws.isEmpty then s.memory else fun x => if m.text x then m.image x else ram x
-  return { replaceCpu s i { c with arch } with memory := mem }
+  -- `writeBack` rejects text writes and leaves every other byte of
+  -- `s.memory` untouched, so the text prior state is preserved as-is.
+  return { replaceCpu s i { c with arch } with memory := ram }
 
 /-- Successful, interrupt-free execution. The cache may always discard
 a fill. No accepted scalar operation modifies the floating point status. -/
@@ -979,6 +979,61 @@ def run (m : Map) (i : CpuId) : List Nat → State p → Option (Trace × State 
     let (l, t) ← next m i s n
     let (ls, u) ← run m i ns t
     return (l :: ls, u)
+
+/-- `writeBack` rejects text writes and preserves every other byte of
+`s.memory`, so an accepted write never changes a text address. -/
+theorem writeBack_preserves_text {m : Map} {s : State p} {i : CpuId}
+    {ws : List (Val × BitVec 8)} {ram : PhysicalMemory}
+    (h : writeBack m s i ws = some ram) {pa : PhysAddr} (ht : m.text pa = true) :
+    ram pa = s.memory pa := by
+  induction ws generalizing ram with
+  | nil => cases h; rfl
+  | cons w ws ih =>
+    cases hp : translate m s i w.1 with
+    | none => simp [writeBack, hp] at h
+    | some pa' =>
+      simp [writeBack, hp] at h
+      rw [Option.bind_eq_some_iff] at h
+      obtain ⟨_, hguard, h⟩ := h
+      rw [Option.bind_eq_some_iff] at h
+      obtain ⟨ram', hram', hlast⟩ := h
+      cases hlast
+      have hnot : m.text pa' = false := by
+        cases htp : m.text pa'
+        · rfl
+        · rw [htp] at hguard
+          cases hguard
+      show (if pa.toNat = pa'.toNat then UInt8.ofBitVec w.2 else ram' pa) =
+        s.memory pa
+      by_cases e : pa.toNat = pa'.toNat
+      · rw [ite_eq_left e]
+        have hpa : pa = pa' := UInt64.toNat.inj e
+        rw [hpa] at ht
+        rw [ht] at hnot
+        exact absurd hnot (by simp)
+      · rw [ite_eq_right e]
+        exact ih hram'
+
+/-- Regression: an accepted scalar step keeps the prior byte at every
+text address, even when it differs from the loaded image. -/
+theorem scalar_preserves_text {m : Map} {s : State p} {i : CpuId}
+    {ins : _root_.X86.Instr} {t : State p}
+    (h : scalar m s i ins = some t) {pa : PhysAddr} (ht : m.text pa = true) :
+    t.memory pa = s.memory pa := by
+  cases hr : reads (cpu s i) ins with
+  | none => simp [scalar, hr] at h
+  | some addrs =>
+    simp [scalar, hr] at h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨bytes, _, h⟩ := h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨_, _, h⟩ := h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨ws, _, h⟩ := h
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨ram, hram, hlast⟩ := h
+    cases hlast
+    exact writeBack_preserves_text hram ht
 
 theorem sound {m : Map} {i : CpuId} {ns : List Nat} {s t : State p} {ls : Trace}
     (h : run m i ns s = some (ls, t)) : Steps (machine p m i) s ls t := by

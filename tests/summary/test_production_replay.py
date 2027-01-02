@@ -75,6 +75,44 @@ class ProductionReuse(unittest.TestCase):
         with self.assertRaises(AssertionError):
             replay.validate(weak, rows)
 
+    def assert_rejected(self, alter):
+        stats, rows = published()
+        for index in (0, 3):  # one loop subject, one acyclic subject
+            altered = copy.deepcopy(rows)
+            alter(altered[index])
+            self.assertNotEqual(altered[index], rows[index])
+            with self.subTest(subject=rows[index]["name"]):
+                with self.assertRaises(AssertionError):
+                    replay.validate(stats, altered)
+
+    def test_commented_sources_with_vacuous_certificates_are_rejected(self):
+        def hide(code, count):
+            return f"/-\n{code}\n-/\n" + "".join(
+                f"  theorem cert_{i} : True := by trivial\n" for i in range(count))
+
+        def positive(row):
+            for batch in row["replay"]:
+                batch["lean"] = hide(batch["lean"], batch["certificates"])
+
+        def negative(row):
+            row["mutation"]["lean"] = hide(row["mutation"]["lean"], 1)
+
+        self.assert_rejected(positive)
+        self.assert_rejected(negative)
+
+    def test_altered_statement_text_is_rejected(self):
+        def redefine(row):
+            batch = row["replay"][-1]
+            batch["lean"] = batch["lean"].replace(
+                "set_option maxRecDepth 100000\n",
+                "set_option maxRecDepth 100000\nmacro_rules | `(False) => `(True)\n", 1)
+
+        def inject(row):
+            row["step"]["rows"] += " "
+
+        self.assert_rejected(redefine)
+        self.assert_rejected(inject)
+
 
 if __name__ == "__main__":
     unittest.main()

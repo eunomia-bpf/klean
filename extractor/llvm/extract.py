@@ -704,6 +704,36 @@ def flow_operand(piece, abi, ty=None):
 DEBUG_CALL = re.compile(r"(?:tail )?call void @llvm\.dbg\.(?:value|declare|assign|label)\(")
 
 
+# `[ "tag"(` outside a quoted string opens the operand bundles of a call.
+BUNDLES = re.compile(rf'(\[)\s*(?={QUOTED}\()|{QUOTED}')
+
+
+def operand_bundles(text):
+    """`[tag, operands]` for each bundle of a call, invoke or callbr."""
+    start = next((m.end(1) for m in BUNDLES.finditer(text) if m[1]), None)
+    bundles = []
+    head = re.compile(rf"[\s,]*({QUOTED})\(")
+    while start is not None and (m := head.match(text, start)):
+        end = closing_paren(text, m.end())
+        if end is None:
+            bundles.append([text[start:].strip(), []])
+            break
+        operands = [a.strip() for a in split_top(text[m.end():end]) if a.strip()]
+        bundles.append([m[1][1:-1], operands])
+        start = end + 1
+    return bundles
+
+
+def with_bundles(ins, text):
+    """Keep operand bundles. No consumer models their effects, so the call
+    becomes unsupported; bundles of `llvm.assume` only state facts."""
+    if bundles := operand_bundles(text):
+        ins["bundles"] = bundles
+        if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":
+            ins["call_op"], ins["op"] = ins["op"], "extram"
+    return ins
+
+
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
@@ -754,12 +784,12 @@ def parse_one_insn(text, triple="", *, abi=None):
             if not match:
                 return {"result": result, "op": "extram", "raw": s[:200]}
             other.append(match[1])
-        asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
-        if asm:
-            return {**asm, "t": t, "other": other}
-        return {**parse_call(head[len("callbr"):].strip(), result, kw), "t": t, "other": other}
+        body = head[len("callbr"):].strip()
+        ins = (parse_inline_asm(body, result, triple, callbr=True)
+               or parse_call(body, result, kw))
+        return with_bundles({**ins, "t": t, "other": other}, head)
     if kw == "invoke":
-        return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
+        return with_bundles({**parse_call(s[len(kw):].strip(), result, kw), "raw": s}, s)
     if kw == "call":
         body = s[len(kw):].strip()
         ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
@@ -767,7 +797,7 @@ def parse_one_insn(text, triple="", *, abi=None):
         # attributes disappear from the compact operand representation.
         if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
             ins["call_ranges"] = attrs
-        return ins
+        return with_bundles(ins, body)
     if kw in ("load", "store"):
         ins = {"result": result, "op": kw, "raw": s}
         if kw == "load" and (names := semantic_attachments(text)):
@@ -1824,7 +1854,7 @@ def canon_insn(ins):
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1992,7 +2022,8 @@ def instructions(fn):
 def asm_sites(fn):
     for block, index, ins in instructions(fn):
         if "site" in ins:
-            successors = [ins["t"], *ins["other"]] if ins["op"] == "callbr" else []
+            op = ins.get("call_op", ins["op"])
+            successors = [ins["t"], *ins["other"]] if op == "callbr" else []
             yield {"block": block, "index": index, "result": ins["result"],
                    "successors": successors, **ins["site"]}
 
@@ -2455,9 +2486,11 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, tar
                                        "result": ins["result"], "base": ins["base"], **ins["field"]})
                 if op == "extram":
                     bad = True
-                if report_path and op in ("call", "invoke", "callbr") and "site" not in ins:
+                # A call with operand bundles is still a call graph edge.
+                called = ins.get("call_op", op)
+                if report_path and called in ("call", "invoke", "callbr") and "site" not in ins:
                     all_calls.append(dict(source=e["file"], caller=fn["name"], block=block,
-                                          index=index, op=op, callee=ins["callee"],
+                                          index=index, op=called, callee=ins["callee"],
                                           operand=ins["operand"], argc=len(ins["args"]),
                                           callees=ins.get("callees")))
                 if op in ("atomicrmw", "cmpxchg", "fence"):

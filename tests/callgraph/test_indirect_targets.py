@@ -771,6 +771,30 @@ entry:
                 self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
             original, code = obj.read_bytes(), replay.read_text()
+            linked = image.read_bytes()
+            for target, raw in (("object", obj), ("linked", image)):
+                for field, offset, value in (("magic", 0, 0x464c457e),
+                                             ("class", 4, 1),
+                                             ("byte order", 5, 2),
+                                             ("version", 6, 2)):
+                    with self.subTest(elf_header=field, input=target):
+                        changed = bytearray(original if target == "object" else linked)
+                        changed[offset:offset + 4 if field == "magic" else offset + 1] = (
+                            value.to_bytes(4 if field == "magic" else 1, "little"))
+                        raw.write_bytes(changed)
+                        kernel_rejects()
+                        raw.write_bytes(original if target == "object" else linked)
+            phoff, = struct.unpack_from("<Q", linked, 32)
+            phstride, = struct.unpack_from("<H", linked, 54)
+            selected = phoff + first["ph"] * phstride
+            filesz, memsz = struct.unpack_from("<QQ", linked, selected + 32)
+            self.assertGreaterEqual(memsz, filesz)
+            with self.subTest("selected p_memsz below p_filesz"):
+                changed = bytearray(linked)
+                changed[selected + 40:selected + 48] = (filesz - 1).to_bytes(8, "little")
+                image.write_bytes(changed)
+                kernel_rejects()
+                image.write_bytes(linked)
             with self.subTest("extra ABI-compatible target not backed by any entry"):
                 alt = caller["sites"][1]
                 old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
@@ -901,7 +925,6 @@ entry:
                 other = start + 24 * second["index"]
                 moved[record+8:record+24] = original[other+8:other+24]
                 obj.write_bytes(moved)
-                linked = image.read_bytes()
                 rebound = bytearray(linked)
                 rebound[first["file_offset"]:first["file_offset"]+8] = (
                     linked[second["file_offset"]:second["file_offset"]+8])

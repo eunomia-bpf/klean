@@ -214,7 +214,7 @@ theorem Entry.uniqueOf {e : Entry} {n : Nat}
 absolute address of the named function. A section symbol plus addend is
 accepted because the sum is compared in the function's own section. -/
 private def Entry.relocatesAt (obj : File) (codeSlot : Bool) (e : Entry) : Bool := Option.isSome do
-  guard (obj.field 16 2 == some 1 && obj.field 18 2 == some 62)
+  guard (obj.elf64 62 && obj.field 16 2 == some 1)
   let relas ← sectionAt obj e.rela 4
   let data ← obj.field (relas.header+44) 4
   let link ← obj.field (relas.header+40) 4
@@ -245,8 +245,7 @@ private def Entry.relocatesAt (obj : File) (codeSlot : Bool) (e : Entry) : Bool 
 
 /-- The same column position is file-backed by the indexed PT_LOAD header. -/
 private def Entry.placedAt (linked : File) (codeSlot : Bool) (e : Entry) : Bool := Option.isSome do
-  guard ((linked.field 16 2 == some 2 || linked.field 16 2 == some 3) &&
-    linked.field 18 2 == some 62)
+  guard (linked.elf64 62 && (linked.field 16 2 == some 2 || linked.field 16 2 == some 3))
   let phoff ← linked.field 32 8
   let stride ← linked.field 54 2
   let count ← linked.field 56 2
@@ -256,10 +255,14 @@ private def Entry.placedAt (linked : File) (codeSlot : Bool) (e : Entry) : Bool 
   let off ← linked.field (h+8) 8
   let base ← linked.field (h+16) 8
   let len ← linked.field (h+32) 8
+  let size ← linked.field (h+40) 8
+  let flags ← linked.field (h+4) 4
+  let mapping : Mapping := ⟨off, len, base, size, flags.testBit 1⟩
+  guard (mapping.ok linked)
   let slot := e.linkedTable.value + e.offset
   let width := if codeSlot then 4 else 8
   guard (e.offset + width ≤ e.linkedTable.size && base ≤ slot && slot + width ≤ base + len &&
-    off + len ≤ linked.size && e.fileOffset == off + (slot - base))
+    e.fileOffset == off + (slot - base))
   guard (linked.symbol e.linkedTable.table e.linkedTable.slot e.linkedTable.value
     e.linkedTable.size codeSlot (some e.tableName))
   guard (linked.symbol e.linkedCode.table e.linkedCode.slot e.linkedCode.value

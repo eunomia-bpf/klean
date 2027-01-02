@@ -63,6 +63,15 @@ are a number immediately followed by the label (with an optional
 and a number and label split across a line break. The series check
 is scoped to the ``Inductive SSA loop bounds`` section.
 
+The two callee-sweep rows (write exclusion and step bounds with callee
+execution) are also cross-checked against their detailed sections: each
+section's ``On `<sha>`, <count> functions with direct calls`` statement
+must name the same producer and the same closed count as its metric
+row, so a section citing a different (but resolvable) commit or a
+stale count fails. Other ``On `<sha>``` citations in those sections
+(e.g. the distinct conditional template run) are not producers and
+are left alone.
+
 Usage: python3 scripts/check_scoreboard.py [--json] [--check-git] [--require-git-ok] [--require-ledger] [path]
 Exit status is 0 when the scoreboard is consistent, 1 otherwise.
 """
@@ -572,6 +581,95 @@ def check_loop_bound_anchor(text):
     return []
 
 
+# Callee-sweep producer agreement. The metric table names the commit
+# that produced each callee-sweep result; the detailed sections restate
+# the same producer and closed count ("On `<sha>`, <count> functions
+# with direct calls"). The two must agree: resolving both ids in git
+# history does not show they identify the same sweep. A section's other
+# `On `<sha>`...` citations (the conditional template run, etc.) do
+# not state "<count> functions with direct calls" and are not treated
+# as producer statements.
+CALLEE_SWEEP_PRODUCERS = (
+    ("Write exclusion with callee execution",
+     "### Write exclusion through direct callees"),
+    ("Step bound with callee execution",
+     "### Step bounds through direct callees"),
+)
+CALLEE_SWEEP_STATEMENT_RE = re.compile(
+    r"On `([0-9a-f]{7,12})`(?:\s*\([^)]*\))?[^.\n]*?"
+    r"(\d[\d,]*)\s+functions with direct calls\s+are closed", re.IGNORECASE)
+
+
+def _section_lines(lines, heading):
+    """Prose lines from `heading` up to the next heading of its level."""
+    level = len(heading) - len(heading.lstrip("#"))
+    start = next((i for i, (_n, line) in enumerate(lines)
+                  if line.strip() == heading), None)
+    if start is None:
+        return None
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        stripped = lines[j][1].lstrip()
+        if stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= level:
+            end = j
+            break
+    return lines[start:end]
+
+
+def check_callee_sweep_producers(text):
+    """Each callee-sweep section must cite its row's producer and count.
+
+    The producer statement is the one ending ``are closed``; the
+    conditional template run in the write-exclusion section states
+    ``49 further functions with direct calls are
+    `ConditionallyMachineVerified` `` and is a separate population.
+    A section restating a different commit (however resolvable) or a
+    different closed count than the metric table contradicts the
+    ledger even though every individual id exists. Sections that are
+    absent (fixtures) carry no claim and pass; a present section
+    without exactly one producer statement fails.
+    """
+    lines = list(prose_lines(text))
+    rows, _row_errors = check_rows(text)
+    errors = []
+    for label, heading in CALLEE_SWEEP_PRODUCERS:
+        section = _section_lines(lines, heading)
+        if section is None:
+            continue
+        joined = " ".join(line.strip() for _n, line in section)
+        statements = list(CALLEE_SWEEP_STATEMENT_RE.finditer(joined))
+        if len(statements) != 1:
+            errors.append(
+                f"{heading}: expected exactly one producer statement "
+                f"(`On `<sha>`, <count> functions with direct calls are closed`), "
+                f"found {len(statements)}")
+            continue
+        sha, count = statements[0].group(1), statements[0].group(2)
+        matches = [row for row in rows if label in row["label"]]
+        if len(matches) != 1:
+            errors.append(
+                f"{heading}: expected exactly one metric row for "
+                f"{label!r}, found {len(matches)}")
+            continue
+        row = matches[0]
+        row_shas = SHA_RE.findall(row["label"])
+        if len(row_shas) != 1:
+            errors.append(
+                f"{heading}: metric row for {label!r} has "
+                f"{len(row_shas)} producer citations, expected one")
+            continue
+        if sha != row_shas[0]:
+            errors.append(
+                f"{heading}: section cites producer `{sha}` but the "
+                f"metric row cites `{row_shas[0]}` for {label}")
+        if int(count.replace(",", "")) != row["ClosedForProperty"]:
+            errors.append(
+                f"{heading}: section states {count} functions with "
+                f"direct calls but the metric row closes "
+                f"{row['ClosedForProperty']:,} for {label}")
+    return errors
+
+
 def _inline_asm_current(text):
     """(remaining PrivAsmTCB, closed, machine tier) from the canonical row.
 
@@ -1066,7 +1164,8 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 "git": {"checked": False, "status": "skipped", "shas": []}}
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
-    errors = row_errors + link_errors + check_loop_bound_series(text)
+    errors = (row_errors + link_errors + check_loop_bound_series(text)
+              + check_callee_sweep_producers(text))
     if require_ledger:
         errors += check_subsystem_consistency(path)
         # Canonical-only requirements (anchor, consolidation revision)

@@ -553,6 +553,74 @@ class LoopBoundAnchor(unittest.TestCase):
         self.assertEqual(cs.check_loop_bound_anchor(text), [])
 
 
+class CalleeSweepProducers(unittest.TestCase):
+    """The callee-sweep sections must cite the metric row's producer."""
+
+    TABLE = table(
+        "| [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |",
+        "| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls `637ce749` | 16,979 | 201 | 201 | 201 |")
+
+    def make(self, write_sha="16ac775f", write_count="241",
+             step_sha="637ce749", step_count="201", extra=""):
+        return self.TABLE + (
+            "\n### Write exclusion through direct callees\n\n"
+            "On `3a2c62e9` with the same IR snapshot, 49 further functions "
+            "with direct calls are `ConditionallyMachineVerified` under that "
+            "premise.\n\n"
+            f"On `{write_sha}` with the IR snapshot below, {write_count} "
+            "functions with direct calls\nare closed, 180 of them through a "
+            "callee in another unit.\n\n"
+            "### Step bounds through direct callees\n\n"
+            f"On `{step_sha}` with the minimal build IR, {step_count} "
+            "functions with direct calls\nare closed, 157 of them through a "
+            "callee in another unit.\n" + extra)
+
+    def test_agreeing_sections_pass(self):
+        self.assertEqual(cs.check_callee_sweep_producers(self.make()), [])
+
+    def test_section_with_other_valid_commit_fails(self):
+        errors = cs.check_callee_sweep_producers(
+            self.make(write_sha="beeee83a"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("beeee83a", errors[0])
+        self.assertIn("16ac775f", errors[0])
+
+    def test_step_bound_section_with_other_commit_fails(self):
+        errors = cs.check_callee_sweep_producers(
+            self.make(step_sha="23835f86"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("23835f86", errors[0])
+        self.assertIn("637ce749", errors[0])
+
+    def test_stale_count_fails(self):
+        errors = cs.check_callee_sweep_producers(self.make(step_count="200"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("200", errors[0])
+        self.assertIn("201", errors[0])
+
+    def test_missing_producer_statement_fails(self):
+        text = self.TABLE + "\n### Write exclusion through direct callees\n\nNo count.\n"
+        errors = cs.check_callee_sweep_producers(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("exactly one producer statement", errors[0])
+
+    def test_template_run_citation_is_not_a_producer(self):
+        # The conditional template run (49 functions, different sha)
+        # must neither satisfy nor contradict the producer check.
+        errors = cs.check_callee_sweep_producers(
+            self.make(write_sha="beeee83a", write_count="49"))
+        self.assertEqual(len(errors), 2)
+
+    def test_fixture_without_sections_passes(self):
+        self.assertEqual(
+            cs.check_callee_sweep_producers(self.TABLE), [])
+
+    def test_real_scoreboard_passes(self):
+        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(cs.check_callee_sweep_producers(text), [])
+
+
 class SubsystemConsistency(unittest.TestCase):
     """SUBSYSTEM_REPORT.md must mark superseded totals against the ledger."""
 

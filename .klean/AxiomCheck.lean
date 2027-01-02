@@ -17,6 +17,8 @@ import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
+import Solver.Core.MustReach
+import Solver.Certificate.FrameContract
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedFlow
 import Solver.Certificate.LinkedFrame
@@ -530,6 +532,13 @@ run_meta do
     ``Solver.Core.View.sound_reachable,
     ``Solver.Core.View.sound_certificate,
     ``Solver.Core.View.frameLift_sound,
+    ``Solver.Core.MustReach.of_step,
+    ``Solver.Core.MustReach.bind,
+    ``Solver.Core.MustReach.mono,
+    ``Solver.Core.CutpointSim.total,
+    ``Solver.Certificate.FrameContract.preserve,
+    ``Solver.Certificate.syscall_compose,
+    ``Solver.Certificate.CutpointCert.check_sound,
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,

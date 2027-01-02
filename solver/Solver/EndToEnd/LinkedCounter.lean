@@ -253,18 +253,18 @@ def preempted (p : Platform) (i : CpuId) (code : List Solver.Binary.Slice) (a sp
       word a { ((s.cpus i).arch : Arch).isa with mem := m } =
         word a ((s.cpus i).arch : Arch).isa)
 
-def pair : Resource.Block := ⟨[.acq 1, .rel 1], [], true, [0]⟩
+def pair : Resource.Block := ⟨[.acq 1, .rel 1], [], true, [0], [], []⟩
 
-def summary : Resource.Fn := ⟨⟨0, 1, [0]⟩, [pair]⟩
+def summary : Resource.Fn := ⟨⟨0, 1, [0], []⟩, [pair]⟩
 
 def invocation (held : Nat) : Solver.Resource.Shared.Thread := ⟨0, summary, pair, held⟩
 
 /-- The abstract call stack is read from RIP, and is empty once RSP moved. -/
 def stack (pc : Val) (c x : Cpu) : List Resource.Frame :=
   if x.stopped = true ∨ x.regs.get .rsp ≠ c.regs.get .rsp then []
-  else if x.rip = pc + 4 + 8 then [⟨0, 0, [.rel 1]⟩]
-  else if x.rip = pc + 4 + 8 + 8 ∨ x.rip = pc + 4 + 8 + 8 + 2 then [⟨0, 0, []⟩]
-  else [⟨0, 0, [.acq 1, .rel 1]⟩]
+  else if x.rip = pc + 4 + 8 then [⟨0, 0, [.rel 1], none⟩]
+  else if x.rip = pc + 4 + 8 + 8 ∨ x.rip = pc + 4 + 8 + 8 + 2 then [⟨0, 0, [], none⟩]
+  else [⟨0, 0, [.acq 1, .rel 1], none⟩]
 
 def observe (i : CpuId) (pc a : Val) (c : Cpu) (s : MachineState (platform p)) : Solver.Resource.Shared.World :=
   ⟨(word a ((s.cpus i).arch : Arch).isa).toNat, false,
@@ -288,7 +288,7 @@ private theorem apart (pc : Val) :
 
 private theorem stack_before {pc : Val} {c x : Cpu} (live : x.stopped = false)
     (rsp : x.regs.get .rsp = c.regs.get .rsp) (at_ : x.rip = pc ∨ x.rip = pc + 4) :
-    stack pc c x = [⟨0, 0, [.acq 1, .rel 1]⟩] := by
+    stack pc c x = [⟨0, 0, [.acq 1, .rel 1], none⟩] := by
   have d := apart pc
   unfold stack
   rw [ite_eq_right (by simp [live, rsp])]
@@ -298,14 +298,14 @@ private theorem stack_before {pc : Val} {c x : Cpu} (live : x.stopped = false)
 
 private theorem stack_held {pc : Val} {c x : Cpu} (live : x.stopped = false)
     (rsp : x.regs.get .rsp = c.regs.get .rsp) (at_ : x.rip = pc + 4 + 8) :
-    stack pc c x = [⟨0, 0, [.rel 1]⟩] := by
+    stack pc c x = [⟨0, 0, [.rel 1], none⟩] := by
   unfold stack
   rw [ite_eq_right (by simp [live, rsp]), ite_eq_left at_]
 
 private theorem stack_after {pc : Val} {c x : Cpu} (live : x.stopped = false)
     (rsp : x.regs.get .rsp = c.regs.get .rsp)
     (at_ : x.rip = pc + 4 + 8 + 8 ∨ x.rip = pc + 4 + 8 + 8 + 2) :
-    stack pc c x = [⟨0, 0, []⟩] := by
+    stack pc c x = [⟨0, 0, [], none⟩] := by
   have d := apart pc
   have other : x.rip ≠ pc + 4 + 8 := by
     rcases at_ with h | h <;> rw [h]
@@ -342,7 +342,7 @@ theorem preempt {img : Image} {slot : Val} (inc dec jump : Val)
     (fetch : ∀ m, Solver.Machine.Image.Loaded img m → Bound (Binary.layout pc.toNat xs) m) :
     Preempted img pc slot xs := by
   intro p s i x cpu loaded rip live a v nz room frame held split
-  apply Solver.Resource.Shared.adequate (t := .leaf 0 summary) (by decide) ⟨rfl, rfl, Nat.zero_le _⟩ rfl
+  apply Solver.Resource.Shared.adequate (t := .leaf 0 summary) (by decide) ⟨rfl, rfl, Nat.zero_le _, rfl⟩ rfl
   let c := x.isa
   let M := preempted p i (Binary.layout pc.toNat xs) a (c.regs.get .rsp)
   let Inv := fun u : MachineState (platform p) =>

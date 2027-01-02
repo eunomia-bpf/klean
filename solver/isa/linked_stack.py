@@ -12,18 +12,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def pair(report, addresses, sources, paths):
     import cache
+    from linked_value import unique_pairs
     import scc_summary as scc
 
     # Keep every direct dependency. Ambiguous names, indirect calls and
     # missing definitions cannot be resolved by this projection.
-    roots = {}
-    for row in report["entries"]:
-        frame = row.get("frame")
-        if not frame or frame["syscall_cut"] or "ssa" in row:
-            continue
-        names = [n for n in row["symbols"] if n in sources]
-        if len(names) == 1 and len(addresses[names[0]]) == 1:
-            roots[names[0]] = row
+    roots = {name: row for row, name, _ in unique_pairs(report["entries"], addresses, sources)
+             if row.get("frame") and not row["frame"]["syscall_cut"] and "ssa" not in row}
     needed, units = set(), set()
     pending = list(roots)
     while pending:

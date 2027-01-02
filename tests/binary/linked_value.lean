@@ -76,9 +76,11 @@ private def elf : ByteArray :=
 
 private def imageLayout : LinkedImage.Layout := ⟨LinkedLeaf.region 0x1000 code.flatten, []⟩
 
-set_option maxRecDepth 20000 in
-set_option maxHeartbeats 2000000 in
-private theorem raw : parse elf false = some imageLayout.img := by rfl
+-- `rfl` would first evaluate the parser in the elaborator, which takes several
+-- GiB. With decidable equality, only the kernel evaluates it.
+deriving instance DecidableEq for Segment, Solver.Machine.Image.Image
+
+private theorem raw : parse elf false = some imageLayout.img := by decide +kernel
 
 set_option maxRecDepth 20000 in
 set_option maxHeartbeats 2000000 in

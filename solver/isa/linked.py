@@ -571,7 +571,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
     else:
-        module, stem, label = "LinkedWritesBound", "Writes", "writes"
+        module, stem, label = "LinkedWrites", "Writes", "writes"
         prop = "Sequential data write footprints through return or direct jump"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)

@@ -1936,6 +1936,11 @@ private theorem keep {name : Option String} {m : String}
     | some n => exact other v (fun e => ne (congrArg some e.symm))
   cases i
   case call c => exact False.elim (ok c rfl)
+  case insertvalue src insert idx =>
+    simp only [applyInstr, Option.bind_eq_bind] at run
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp run
+    simp only [Rt.get]
+    rw [Rt.insertPair_regs ht]
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at run

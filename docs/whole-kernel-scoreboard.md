@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `56add80b`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `a09d2a9d`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -81,7 +81,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `56add80b`.
+This refresh consolidates `origin/main` at revision `a09d2a9d`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh, except for
@@ -103,7 +103,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
 | [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
 | [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
-| Current `origin/main` HEAD | `56add80b` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
+| Current `origin/main` HEAD | `a09d2a9d` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -449,19 +449,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `56add80b` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 56add80b`.
+at `a09d2a9d` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head a09d2a9d`.
 
-| Scope at `56add80b` | Files | Physical lines | Delta | Reduction |
+| Scope at `a09d2a9d` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
 | Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |
 | Linked with ISA bridge and Python | 42 → 30 | 9,929 → 14,013 | +4,084 | −41.132037% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,361 | +996 | −29.598811% |
-| Solver Lean | 417 → 298 | 94,199 → 98,091 | +3,892 | −4.131679% |
+| Solver Lean | 417 → 299 | 94,199 → 98,396 | +4,197 | −4.455461% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 298 | 70,651 → 98,091 | +27,440 | −38.838799% |
+| Solver Lean excluding eDieSeL | 295 → 299 | 70,651 → 98,396 | +27,745 | −39.270499% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

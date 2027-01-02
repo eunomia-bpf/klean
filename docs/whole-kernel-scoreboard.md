@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `882d508f`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `b7ab47aa`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -81,7 +81,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `882d508f`.
+This refresh consolidates `origin/main` at revision `b7ab47aa`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh, except for
@@ -103,7 +103,8 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
 | [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
 | [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
-| Current `origin/main` HEAD | `882d508f` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
+| [Verified patch equivalence calculus](#verified-patch-equivalence-calculus) | `eb6340c5` (#2213) | 16 generic theorems in `Solver.Certificate.PatchEquiv`, one unbounded stream bound; first verified upstream patch: musl 1.2.5 `iconv` EUC-KR/UTF-8 bounds |
+| Current `origin/main` HEAD | `b7ab47aa` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -449,25 +450,50 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `882d508f` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 882d508f`.
+at `b7ab47aa` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head b7ab47aa`.
 
-| Scope at `882d508f` | Files | Physical lines | Delta | Reduction |
+| Scope at `b7ab47aa` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
 | Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |
 | Linked with ISA bridge and Python | 42 → 30 | 9,929 → 14,013 | +4,084 | −41.132037% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,361 | +996 | −29.598811% |
-| Solver Lean | 417 → 299 | 94,199 → 98,445 | +4,246 | −4.507479% |
+| Solver Lean | 417 → 300 | 94,199 → 98,648 | +4,449 | −4.722980% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 299 | 70,651 → 98,445 | +27,794 | −39.339854% |
+| Solver Lean excluding eDieSeL | 295 → 300 | 70,651 → 98,648 | +27,997 | −39.627181% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals
 already include those hosts. `523a60f0` externalized the 23,548 baseline
 eDieSeL lines. The 87-line saving with Python at `3a2c62e9` is already
 included. File removals, moves and externalization earn no extra credit.
+
+#### Verified patch equivalence calculus
+
+The generic calculus at `eb6340c5` (#2213) registers 16 theorems in
+`Solver.Certificate.PatchEquiv`. Every definition and theorem is
+parameterized over abstract bounds, tables, and guarded `UInt64`
+advances; the module contains no target symbol, encoding constant, or
+table content. The stream theorem `stream_advance_total` is unbounded:
+for every number of steps `n`, provided each state admits a guarded
+nonzero step, every maximal run reaches zero remaining iterations
+without cursor underflow or budget wrap. `pre_fix_underflow_witness`
+exhibits a concrete cursor for which an unguarded advance by the
+maximal word underflows.
+
+The first verified upstream patch is the musl 1.2.5 `iconv`
+EUC-KR/UTF-8 bounds patch
+(`patches/musl-1.2.5-iconv-euc-kr-utf8-bounds.patch`), recorded in
+[the verified-patch ledger](verified-patch-ledger.json) with its
+clang-19 pre/post IR diff. The Lean theorems are generic statements
+about abstract bounds and guarded advances; they do not prove that
+`wctomb_utf8` returns at most 4 bytes, that the ksc table is correct,
+or that the EUC-KR decoding of every other row is correct — those
+facts are assumed from the upstream implementation and checked only
+by the IR diff. The pre-fix counterexample is a concrete witness for
+the underflow, not a proof about the whole `iconv` function.
 
 #### Linked inline assembly
 

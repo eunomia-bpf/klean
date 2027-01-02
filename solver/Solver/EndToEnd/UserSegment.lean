@@ -1,4 +1,5 @@
 import Solver.EndToEnd.SyscallEntry
+import Solver.Binary.Save
 
 /-! Between traps, fetch user instructions through the executing CPU's
 effective translations. As in the stub machine, data operands use the
@@ -391,5 +392,244 @@ theorem Lands.result {first : Binary.Slice} {rest xs : List Binary.Slice} {dest 
   simp only [← valid.1, BitVec.ofNat_toNat, ← ms] at calcPath
   have eq : b = d := Option.some.inj (last.symm.trans calcPath)
   exact eq.symm ▸ hit
+
+/-! ### Stack frames of fetched PUSH and POP instructions -/
+
+open Solver.Binary
+open _root_.X86 (GPR Operand Op Regs)
+
+/-- The operation of a user instruction whose lock prefix, if any, is legal. -/
+def opAt (q : Binary.Slice) : Option Op :=
+  match Binary.decode q.bytes with
+  | some (.user i) => if i.op.lockIllegal then none else some i.op
+  | _ => none
+
+theorem opAt_decode {q : Binary.Slice} {op : Op} (h : opAt q = some op) :
+    Binary.decode q.bytes = some (.user ⟨op, q.bytes.length⟩) ∧ op.lockIllegal = false := by
+  unfold opAt at h
+  split at h <;> try contradiction
+  rename_i i hit
+  split at h <;> try contradiction
+  rename_i legal
+  cases h
+  refine ⟨?_, by simpa using legal⟩
+  have size : i.len = q.bytes.length := by
+    unfold Binary.decode at hit
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at hit
+    obtain ⟨_, _, hit⟩ := hit
+    split at hit
+    · simp [pure] at hit
+    · simp only [Option.bind_eq_some_iff, pure, Option.some.injEq] at hit
+      obtain ⟨_, _, hit⟩ := hit
+      cases hit
+      rfl
+  rw [hit, ← size]
+
+/-- The cuts are adjacent, starting at `pc`. -/
+def Straight : Nat → List Binary.Slice → Prop
+  | _, [] => True
+  | pc, q :: qs => q.pc = pc ∧ pc + q.bytes.length < 2^64 ∧ Straight (pc + q.bytes.length) qs
+
+instance : ∀ pc qs, Decidable (Straight pc qs)
+  | _, [] => isTrue trivial
+  | pc, q :: qs =>
+    have := instDecidableStraight (pc + q.bytes.length) qs
+    inferInstanceAs (Decidable (_ ∧ _ ∧ _))
+
+def stop (pc : Nat) (qs : List Binary.Slice) : Nat := qs.foldl (fun n q => n + q.bytes.length) pc
+
+theorem run_one {q : Binary.Slice} {qs : List Binary.Slice} {op : Op} {a : _root_.X86.Cpu}
+    (dec : opAt q = some op) (pc : a.rip.toNat = q.pc) (live : a.stopped = false) :
+    run (q :: qs) a = run qs (_root_.X86.step ⟨op, q.bytes.length⟩ a) := by
+  rw [run, ite_eq_left ⟨pc, live⟩, (opAt_decode dec).1]
+
+private theorem next_pc {a : _root_.X86.Cpu} {pc n : Nat} (at_ : a.rip.toNat = pc)
+    (fits : pc + n < 2^64) : (a.rip + BitVec.ofNat 64 n).toNat = pc + n := by
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat, at_, Nat.mod_eq_of_lt (a := n) (by omega),
+    Nat.mod_eq_of_lt fits]
+
+/-- The stack slot written by push number `i`, relative to the entry RSP. -/
+def slot (i : Nat) : X86.Val := -BitVec.ofNat 64 (8 * (i + 1))
+
+/-- Sources whose value does not depend on RSP: another register, an
+immediate, or a memory operand with neither base nor index. -/
+def independent : Operand → Bool
+  | .reg r h8 => decide (r ≠ .rsp) && !h8
+  | .imm _ => true
+  | .mem ea => ea.base.isNone && ea.index.isNone
+
+/-- The value a push at `q` would read in state `a`. -/
+def pushValue (a : _root_.X86.Cpu) (q : Binary.Slice × Operand) : X86.Val :=
+  a.readOperand .q (BitVec.ofNat 64 (q.1.pc + q.1.bytes.length)) q.2
+
+/-- A memory source stays outside every slot of the frame being built. -/
+def Clear (a : _root_.X86.Cpu) (sp : X86.Val) (n : Nat) (q : Binary.Slice × Operand) : Prop :=
+  match q.2 with
+  | .mem ea => ∀ i < n,
+      Save.Separate (ea.addr a (BitVec.ofNat 64 (q.1.pc + q.1.bytes.length))) (sp + slot i)
+  | _ => True
+
+def words (d : Nat) (vs : List X86.Val) : Save.Words :=
+  (vs.zipIdx d).map fun v => (slot v.2, v.1)
+
+private theorem write_apart (sp q : X86.Val) (m : X86.Mem) (ws : Save.Words)
+    (apart : ∀ w ∈ ws, Save.Separate q (sp + w.1)) :
+    (Save.write sp m ws).readSize .q q = m.readSize .q q := by
+  induction ws generalizing m with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [Save.write, ih _ (fun x h => apart x (.tail _ h))]
+    exact Save.preserved m q sp w.1 w.2 (apart w (.head _))
+
+structure Pushed (a : _root_.X86.Cpu) (sp : X86.Val) (d : Nat) (vs : List X86.Val)
+    (pc : Nat) (b : _root_.X86.Cpu) : Prop where
+  rsp : b.regs.get .rsp = sp - BitVec.ofNat 64 (8 * (d + vs.length))
+  regs : ∀ r, r ≠ GPR.rsp → b.regs.get r = a.regs.get r
+  mem : b.mem = Save.write sp a.mem (words d vs)
+  rip : b.rip.toNat = pc
+  live : b.stopped = false
+  gs : b.gsBase = a.gsBase
+  fs : b.fsBase = a.fsBase
+
+theorem pushes (sp : X86.Val) (n : Nat) (xs : List (Binary.Slice × Operand))
+    (tail : List Binary.Slice) (d : Nat) (bound : d + xs.length ≤ n)
+    (dec : ∀ x ∈ xs, opAt x.1 = some (.push .q x.2) ∧ independent x.2 = true)
+    {pc : Nat} (straight : Straight pc (xs.map Prod.fst))
+    (a : _root_.X86.Cpu) (live : a.stopped = false) (at_ : a.rip.toNat = pc)
+    (top : a.regs.get .rsp = sp - BitVec.ofNat 64 (8 * d))
+    (clear : ∀ x ∈ xs, Clear a sp n x) :
+    ∃ b, run (xs.map Prod.fst ++ tail) a = run tail b ∧
+      Pushed a sp d (xs.map (pushValue a)) (stop pc (xs.map Prod.fst)) b := by
+  induction xs generalizing d pc a with
+  | nil => exact ⟨a, rfl, by simpa using top, fun _ _ => rfl, rfl, at_, live, rfl, rfl⟩
+  | cons x xs ih =>
+    obtain ⟨op, free⟩ := dec x (.head _)
+    obtain ⟨here, fits, later⟩ := straight
+    have start : a.rip.toNat = x.1.pc := at_.trans here.symm
+    have next : a.rip + BitVec.ofNat 64 x.1.bytes.length =
+        BitVec.ofNat 64 (x.1.pc + x.1.bytes.length) := by
+      rw [BitVec.ofNat_add, ← start, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    let v := pushValue a x
+    let b : _root_.X86.Cpu :=
+      (a.push .q v).setRip (a.rip + BitVec.ofNat 64 x.1.bytes.length)
+    have one : _root_.X86.step ⟨.push .q x.2, x.1.bytes.length⟩ a = b := by
+      simp only [_root_.X86.step, live, (opAt_decode op).2, Bool.false_eq_true, ↓reduceIte, b, v,
+        pushValue, next]
+    have sp' : a.regs.get .rsp - BitVec.ofNat 64 X86.Size.q.bytes = sp + slot d := by
+      rw [top, show X86.Size.q.bytes = 8 by rfl, slot, ← BitVec.sub_eq_add_neg, BitVec.sub_sub,
+        ← BitVec.ofNat_add, Nat.mul_add]
+    have mem : b.mem = a.mem.writeSize .q (sp + slot d) v := by
+      change a.mem.writeSize .q (a.regs.get .rsp - BitVec.ofNat 64 X86.Size.q.bytes) v = _
+      rw [sp']
+    have top' : b.regs.get .rsp = sp - BitVec.ofNat 64 (8 * (d + 1)) := by
+      change (a.regs.set .rsp (a.regs.get .rsp - BitVec.ofNat 64 X86.Size.q.bytes)).get .rsp = _
+      rw [X86.Regs.get_set_same, sp', slot, ← BitVec.sub_eq_add_neg]
+    have keep : ∀ r, r ≠ GPR.rsp → b.regs.get r = a.regs.get r := fun r ne => by
+      change (a.regs.set .rsp _).get r = _
+      exact X86.Regs.get_set_ne _ _ _ _ (Ne.symm ne)
+    have same : ∀ y ∈ xs, pushValue b y = pushValue a y ∧ Clear b sp n y := by
+      intro y hy
+      have free' := (dec y (.tail _ hy)).2
+      have safe := clear y (.tail _ hy)
+      cases h : y.2 with
+      | reg r h8 =>
+        simp only [h, independent, Bool.and_eq_true, Bool.not_eq_true'] at free'
+        have other : r ≠ .rsp := of_decide_eq_true free'.1
+        refine ⟨?_, by simp [Clear, h]⟩
+        simp only [pushValue, h, _root_.X86.Cpu.readOperand, free'.2, _root_.X86.Cpu.getReg,
+          keep r other]
+      | imm w => exact ⟨by simp [pushValue, h, _root_.X86.Cpu.readOperand], by simp [Clear, h]⟩
+      | mem ea =>
+        simp only [h, independent, Bool.and_eq_true, Option.isNone_iff_eq_none] at free'
+        simp only [Clear, h] at safe ⊢
+        have addr : ∀ nr, ea.addr b nr = ea.addr a nr := fun nr => by
+          simp only [_root_.X86.Ea.addr, _root_.X86.Ea.offset, free'.1, free'.2]
+          rfl
+        refine ⟨?_, fun i lt => addr _ ▸ safe i lt⟩
+        simp only [pushValue, h, _root_.X86.Cpu.readOperand, addr, _root_.X86.Cpu.readMem, mem]
+        exact Save.preserved _ _ _ _ _ (safe d (by simp at bound; omega))
+    obtain ⟨c, path, out⟩ := ih (d + 1) (by simp at bound ⊢; omega)
+      (fun y hy => dec y (.tail _ hy)) later b live (next_pc at_ fits) top'
+      (fun y hy => (same y hy).2)
+    have values : xs.map (pushValue b) = xs.map (pushValue a) :=
+      List.map_congr_left fun y hy => (same y hy).1
+    rw [values] at out
+    refine ⟨c, ?_, ?_, fun r ne => (out.regs r ne).trans (keep r ne), ?_, out.rip, out.live,
+      out.gs, out.fs⟩
+    · rw [List.map_cons, List.cons_append, run_one op start live, one]
+      exact path
+    · rw [out.rsp]
+      congr 2
+      simp only [List.length_cons, List.map_cons]
+      omega
+    · rw [out.mem, mem]
+      rfl
+
+structure Popped (a : _root_.X86.Cpu) (rs : List GPR) (pc : Nat) (b : _root_.X86.Cpu) : Prop where
+  rsp : b.regs.get .rsp = a.regs.get .rsp + BitVec.ofNat 64 (8 * rs.length)
+  loaded : ∀ j (h : j < rs.length),
+    b.regs.get rs[j] = a.mem.readSize .q (a.regs.get .rsp + BitVec.ofNat 64 (8 * j))
+  kept : ∀ r, r ≠ GPR.rsp → r ∉ rs → b.regs.get r = a.regs.get r
+  mem : b.mem = a.mem
+  rip : b.rip.toNat = pc
+  live : b.stopped = false
+  gs : b.gsBase = a.gsBase
+  fs : b.fsBase = a.fsBase
+
+theorem pops (xs : List (Binary.Slice × GPR)) (tail : List Binary.Slice)
+    (dec : ∀ x ∈ xs, opAt x.1 = some (.pop .q (.reg x.2)))
+    (nodup : (xs.map Prod.snd).Nodup) (stack : GPR.rsp ∉ xs.map Prod.snd)
+    {pc : Nat} (straight : Straight pc (xs.map Prod.fst))
+    (a : _root_.X86.Cpu) (live : a.stopped = false) (at_ : a.rip.toNat = pc) :
+    ∃ b, run (xs.map Prod.fst ++ tail) a = run tail b ∧
+      Popped a (xs.map Prod.snd) (stop pc (xs.map Prod.fst)) b := by
+  induction xs generalizing pc a with
+  | nil =>
+    exact ⟨a, rfl, by simp, by simp, fun _ _ _ => rfl, rfl, at_, live, rfl, rfl⟩
+  | cons x xs ih =>
+    have op := dec x (.head _)
+    obtain ⟨here, fits, later⟩ := straight
+    have start : a.rip.toNat = x.1.pc := at_.trans here.symm
+    rw [List.map_cons, List.nodup_cons] at nodup
+    rw [List.map_cons, List.mem_cons, not_or] at stack
+    let sp := a.regs.get .rsp
+    let b : _root_.X86.Cpu :=
+      { a with regs := (a.regs.set .rsp (sp + 8)).set x.2 (a.mem.readSize .q sp)
+               rip := a.rip + BitVec.ofNat 64 x.1.bytes.length }
+    have one : _root_.X86.step ⟨.pop .q (.reg x.2), x.1.bytes.length⟩ a = b := by
+      simp only [_root_.X86.step, live, (opAt_decode op).2, Bool.false_eq_true, ↓reduceIte, b,
+        _root_.X86.Cpu.popValue, _root_.X86.Cpu.writeOperand, _root_.X86.Cpu.setReg,
+        _root_.X86.Cpu.setRip, _root_.X86.Cpu.readMem, sp]
+      rfl
+    have top : b.regs.get .rsp = sp + 8 := by
+      change ((a.regs.set .rsp (sp + 8)).set x.2 _).get .rsp = _
+      rw [X86.Regs.get_set_ne _ _ _ _ (Ne.symm stack.1), X86.Regs.get_set_same]
+    have keep : ∀ r, r ≠ GPR.rsp → r ≠ x.2 → b.regs.get r = a.regs.get r := fun r ne other => by
+      change ((a.regs.set .rsp (sp + 8)).set x.2 _).get r = _
+      rw [X86.Regs.get_set_ne _ _ _ _ (Ne.symm other), X86.Regs.get_set_ne _ _ _ _ (Ne.symm ne)]
+    obtain ⟨c, path, out⟩ := ih (fun y hy => dec y (.tail _ hy)) nodup.2 stack.2 later b live
+      (next_pc at_ fits)
+    have step8 : ∀ j, sp + 8 + BitVec.ofNat 64 (8 * j) = sp + BitVec.ofNat 64 (8 * (j + 1)) := by
+      intro j
+      rw [BitVec.add_assoc, Nat.mul_add, BitVec.ofNat_add, BitVec.add_comm 8]
+      rfl
+    refine ⟨c, ?_, ?_, ?_, ?_, out.mem, out.rip, out.live, out.gs, out.fs⟩
+    · rw [List.map_cons, List.cons_append, run_one op start live, one]
+      exact path
+    · rw [out.rsp, top, List.map_cons, List.length_cons, step8]
+    · intro j h
+      cases j with
+      | zero =>
+        simp only [List.map_cons, List.getElem_cons_zero, Nat.mul_zero, BitVec.add_zero]
+        rw [out.kept x.2 (Ne.symm stack.1) nodup.1]
+        change ((a.regs.set .rsp (sp + 8)).set x.2 _).get x.2 = _
+        exact X86.Regs.get_set_same ..
+      | succ j =>
+        have lt : j < (xs.map Prod.snd).length := by simpa using h
+        simp only [List.map_cons, List.getElem_cons_succ]
+        rw [out.loaded j lt, top, step8]
+    · intro r ne out'
+      rw [List.map_cons, List.mem_cons, not_or] at out'
+      exact (out.kept r ne out'.2).trans (keep r ne out'.1)
 
 end Solver.EndToEnd.UserSegment

@@ -308,6 +308,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
+    ``Solver.EndToEnd.UserSegment.opAt_decode,
+    ``Solver.EndToEnd.UserSegment.run_one,
+    ``Solver.EndToEnd.UserSegment.pushes,
+    ``Solver.EndToEnd.UserSegment.pops,
+    ``Solver.EndToEnd.FullWrite.Handler.restores,
+    ``Solver.EndToEnd.FullWrite.Handler.loaded,
+    ``Solver.EndToEnd.FullWrite.Handled.ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,

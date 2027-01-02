@@ -312,6 +312,7 @@ jobs:
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
+          lake env lean -DwarningAsError=true tests/boot/alternative.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
           lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean

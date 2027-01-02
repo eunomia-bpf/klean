@@ -166,6 +166,7 @@ import Solver.Resource.ConcurrentPublication
 import Solver.Certificate.ModuleCert
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
+import Solver.Machine.Alternative
 open Lean
 
 -- Audit whole proof modules, including private helpers. Shared proofs keep
@@ -330,6 +331,9 @@ run_meta do
     ``Solver.Certificate.Path.Returns.unique,
     ``Solver.Certificate.Path.Emits.unique,
     ``Solver.Certificate.Path.Realizes.unique,
+    ``Solver.Machine.Alternative.install_admissible,
+    ``Solver.Machine.Alternative.touched_frame,
+    ``Solver.Machine.Alternative.holds_loaded,
     ``Solver.Machine.Image.load_loaded,
     ``Solver.Machine.Image.Loaded.sealed,
     ``Solver.Machine.Image.fetch_range,

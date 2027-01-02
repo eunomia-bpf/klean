@@ -16,7 +16,7 @@ private def call : Klean.Llvm.Call :=
 
 example : ReaderPath [] plan (fn body) := reader (by decide +kernel)
 example : Invokes [] plan (fn body) (some "out") call :=
-  invoke (by decide +kernel) rfl rfl rfl (by decide +kernel)
+  invoke (by decide +kernel) rfl rfl rfl rfl (by decide +kernel)
 
 /- Store a field, then copy its bytes into a separate range. -/
 private def start : Rt :=
@@ -38,7 +38,7 @@ example : ∃ depth, Call.Body prog (Call.linked prog (fun _ _ => caller) (depth
     caller [⟨some "out", .call call⟩, ⟨some "after", .load (.i 16) (.reg "src") 1⟩]
     (fun t => t.get "after" = some (.word 513) ∧ t.mem.loadLE 1 5 2 = some 513) := by
   have use : Invokes [] plan (fn body) (some "out") call :=
-    invoke (by decide +kernel) rfl rfl rfl (by decide +kernel)
+    invoke (by decide +kernel) rfl rfl rfl rfl (by decide +kernel)
   refine use prog (fun _ _ => caller) caller [ptrOf 1 1] (ptrOf 1 1)
     (by intro n g h; contradiction) rfl rfl rfl ?_ ⟨rfl, by decide +kernel, rfl⟩ _ _ ?_
   · refine ⟨by decide +kernel, ?_⟩

@@ -359,13 +359,13 @@ def Invokes (deps : List Fn) (plan : Plan) (f : Fn) (dst : Option String) (c : C
       ∃ depth, Body prog (linked prog init (depth + 1)) caller (⟨dst, .call c⟩ :: rest) Q
 
 theorem invoke {deps plan f dst} {c : Call} (ok : Symbolic.Reader.check deps plan f = true)
-    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
+    (direct : c.callee = .fn f.name) (plain : scalarCall c = none) (bytes : memCall c = none)
     (ret : c.ret = some f.ret) (width : f.ret.bits ≤ 64) : Invokes deps plan f dst c := by
   intro prog init caller args ptr extends_ target actual mem ready frame rest Q k
   rw [← mem] at ready frame
   obtain ⟨depth, run⟩ := Symbolic.Reader.verified ok prog extends_ init args _ ptr ready frame
   refine ⟨depth, ?_⟩
-  simp only [Body, site, direct, plain, ret, Option.getD_some]
+  simp only [Body, site, direct, plain, bytes, ret, Option.getD_some]
   refine ⟨f, args, target, actual, rfl, f, f.blocks.length, target, ?_⟩
   refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
   rintro t _ ⟨_, x, rfl, fits⟩

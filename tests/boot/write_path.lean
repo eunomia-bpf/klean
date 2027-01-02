@@ -1,5 +1,5 @@
 import Solver.EndToEnd.WritePath
-import Solver.EndToEnd.PostedRoundtrip
+import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.LinkedWrite
 
 namespace WritePathCheck

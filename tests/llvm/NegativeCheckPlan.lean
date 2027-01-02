@@ -85,7 +85,7 @@ example : checkPlan fnBr (planCut #[
 -- through a phi with distinct entry/step names.
 private def fnLoop (delta : Nat) : Fn := ⟨"loop", [], .i 8,
   [⟨"entry", [⟨some "i0", .binop .add {} 8 (.int 8 0) (.int 8 0)⟩], .br "head"⟩,
-   ⟨"head", [⟨some "i", .phi .i8 [( (.reg "i0"), "entry"), ((.reg "next"), "head") ]⟩,
+   ⟨"head", [⟨some "i", .phi (.i 8) [( (.reg "i0"), "entry"), ((.reg "next"), "head") ]⟩,
              ⟨some "next", .binop .add {} 8 (.reg "i") (.int 8 delta)⟩],
     .br "head"⟩], false⟩
 
@@ -156,13 +156,16 @@ example : checkPlan fnSwitch (planUniform [] false) = true := by decide
 -- fails to establish the caller's post, rather than rejecting the
 -- call itself (`summary`/`callValue` read only the row's rank and
 -- post). The row's body is a separate gate: `checkTable` replays
--- it. The callee takes the caller's argument `1` and returns `1 + 6`.
+-- it. The callee returns `7` for arbitrary inputs, so the row's
+-- entry cut imposes no bound on `x` (`Row.plan` would otherwise
+-- start `checkPlan` at the unknown entry bound and `covers` would
+-- reject any literal bound against it before replaying the body).
 private def fnCount : Fn := ⟨"count", [("x", .i 32)], .i 32,
-  [⟨"entry", [⟨some "y", .binop .add {} 32 (.reg "x") (.int 32 6)⟩],
+  [⟨"entry", [⟨some "y", .binop .add {} 32 (.int 32 0) (.int 32 7)⟩],
     .ret (some (.reg "y"))⟩], false⟩
 
 private def rowCount (post : Span) : Row :=
-  ⟨fnCount, #[⟨"", "entry", [("x", some ⟨1, 1⟩)⟩]⟩, 1, some (some post), true⟩
+  ⟨fnCount, [], 1, some (some post), true⟩
 
 private def planCall (post : Span) (table : Table) (rank : Nat) : Plan :=
   { cuts := #[], table := table, rank := rank,

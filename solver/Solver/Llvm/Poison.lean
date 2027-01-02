@@ -11,7 +11,9 @@ input left poisoned therefore holds for all values of that input.
 The covered fragment is `monotoneInstr`. Stores are outside it because a
 poisoned store leaves poisoned bytes in memory, which needs a memory relation.
 `freeze` needs a relation between oracle choices, external calls need one
-between oracle answers, and `gep` is checked more strictly than LLVM here.
+between oracle answers, `gep` is checked more strictly than LLVM here, and
+`insertvalue` writes the two-field aggregate relation that `StateBelow`
+does not track.
 -/
 namespace Klean.Llvm.Poison
 
@@ -337,7 +339,7 @@ theorem StateBelow.arrive {r t : Rt} (h : StateBelow r t) (label : String) :
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -348,7 +350,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked | insertvalue => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -477,7 +479,6 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨x, hx, rfl⟩ := run
     have hpairs : t.pairs = r.pairs := by rw [h.rest]
     exact ⟨_, ⟨x, by simpa [Rt.project, hpairs] using hx, rfl⟩, h.bind name (.refl x)⟩
-  | insertvalue => simp [applyInstr] at run
   | extram => simp [applyInstr] at run
 
 def monotoneBlock (b : Block) : Bool := b.body.all fun s => monotoneInstr s.body

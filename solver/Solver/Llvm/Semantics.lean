@@ -770,6 +770,18 @@ def lifetimeMarker (c : Call) : Option Val :=
     then c.args.getLast? else none
   | _ => none
 
+/-- Insert into the two-field aggregate `checked` produces, keeping the other
+field. The aggregate is not a word, so only a pair source can be updated and
+only its two fields exist. -/
+def insertPair (r : Rt) (src insert : Val) (idx : Nat) : Option (Scalar × Scalar) := do
+  let .reg name := src | failure
+  let (_, x, y) ← r.pairs.find? (fun e => e.1 == name)
+  let v ← evalScalar r 64 insert
+  match idx with
+  | 0 => return (v, y)
+  | 1 => return (x, v)
+  | _ => failure
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -860,7 +872,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue .. | .extram .. =>
+  | .insertvalue src insert idx =>
+      return r.setPair (← name) (← insertPair r src insert idx)
+  | .extram .. =>
       -- Unsupported operations may write memory or compute any value.
       none
 

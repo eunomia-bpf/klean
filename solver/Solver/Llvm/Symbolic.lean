@@ -91,7 +91,7 @@ def exitTree (f : Fn) (blk : Block) (s : State ι) (jump : String → Tree ι) :
 /-- No fallback semantics for placeholder operations in an extracted body. -/
 def supported (st : Stmt) : Bool :=
   match st.body with
-  | .extram .. | .insertvalue .. => false
+  | .extram .. => false
   | _ => true
 
 def compile (f : Fn) : Nat → String → State ι → Tree ι

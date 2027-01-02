@@ -209,6 +209,18 @@ fields = [K.parse_one_insn(f"%v = extractvalue {{ i32, i1 }} %r, {idx}") for idx
 assert K.canon_insn(fields[0], str) != K.canon_insn(fields[1], str)
 assert "Instr.extram" in K.emit_insn(fields[2])
 
+# Pair-form insertvalue keeps the other field; the rest stays unmodelled.
+inserted = K.parse_one_insn("%p = insertvalue { i32, i1 } %q, i1 true, 1")
+assert inserted["op"] == "insertvalue" and inserted["idx"] == 1
+assert K.emit_insn(inserted) == (
+    '{ result := some "p", body := Instr.insertvalue (Val.reg "q") (Val.int 64 1) 1 }')
+assert K.canon_insn(inserted, str) != K.canon_insn(
+    K.parse_one_insn("%p = insertvalue { i32, i1 } %q, i1 true, 0"), str)
+assert "Instr.extram" in K.emit_insn(K.parse_one_insn(
+    "%p = insertvalue { i32, i32 } %q, i32 1, 0"))
+assert "Instr.extram" in K.emit_insn(K.parse_one_insn(
+    "%p = insertvalue { i32, i1 } %q, i1 true, 2"))
+
 # Overflow is a defined bit even when the wrapped field is used on that
 # edge. Freeze a poisoned projection with an arbitrary dynamic choice.
 for w in (7, 32, 64):

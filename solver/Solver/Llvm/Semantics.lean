@@ -261,11 +261,15 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
 def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
   (evalScalar r bits v).bind Scalar.concrete
 
-/-- Resolve an integer index value: a constant keeps its signed value; a
-register is read from the state at the index type's width. -/
+/-- A literal index denotes the signed value of its low `w` bits, as a
+register of the same type holding those bits does. -/
+def literalIndex (w : Nat) (k : Int) : Int := signedOf w (mask w k)
+
+/-- Resolve an integer index value. Constants and registers are both
+sign-extended from the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
   match s.value with
-  | .int _ k => some k
+  | .int _ k => some (literalIndex s.ty.bits k)
   | .reg _ | .arg _ => match evalVal r s.ty.bits s.value with
       | some v => some (signedOf s.ty.bits v)
       | none => none

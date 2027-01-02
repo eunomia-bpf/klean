@@ -1139,7 +1139,9 @@ theorem external_word (x : X86.Val) : BitVec.ofNat 64 (external x) = x :=
 
 theorem external_gep (r : Rt) (empty : r.mem = Mem.empty) (x : X86.Val) (k : Int) (ty : Ty) (w : Nat) :
     gepOf r.mem (.i 8) (external x) r [⟨ty, .int w k⟩] =
-      some (external (x + BitVec.ofInt 64 k)) := by
+      some (external (x + BitVec.ofInt 64 (literalIndex ty.bits k))) := by
+  have index : idxVal r ⟨ty, .int w k⟩ = some (literalIndex ty.bits k) := rfl
+  generalize literalIndex ty.bits k = j at index ⊢
   have blk (v : X86.Val) : blockOf (external v) = 1 := by
     unfold blockOf external ptrOf
     have := v.isLt
@@ -1148,27 +1150,28 @@ theorem external_gep (r : Rt) (empty : r.mem = Mem.empty) (x : X86.Val) (k : Int
     unfold ofsOf external ptrOf
     have := x.isLt
     omega
-  have add : mask 64 (↑x.toNat + k * ↑(allocSize (.i 8))) = (x + BitVec.ofInt 64 k).toNat := by
-    change mask 64 (↑x.toNat + k * 1) = _
+  have add : mask 64 (↑x.toNat + j * ↑(allocSize (.i 8))) = (x + BitVec.ofInt 64 j).toNat := by
+    change mask 64 (↑x.toNat + j * 1) = _
     rw [Int.mul_one]
     have cast (t : Int) : mask 64 t = (BitVec.ofInt 64 t).toNat := by
       rw [mask, BitVec.toNat_ofInt, Int.natCast_pow, show ((2 : Nat) : Int) = 2 from rfl]
     rw [cast]
     rw [BitVec.ofInt_add, BitVec.ofInt_natCast, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-  simp only [gepOf, gepOf.loop, idxVal, pure, beq_self_eq_true,
+  simp only [gepOf, gepOf.loop, index, pure, beq_self_eq_true,
     ↓reduceIte, blk, ofs, add, empty]
-  rw [show ptrOf 1 (x + BitVec.ofInt 64 k).toNat = external (x + BitVec.ofInt 64 k) from rfl, blk]
+  rw [show ptrOf 1 (x + BitVec.ofInt 64 j).toNat = external (x + BitVec.ofInt 64 j) from rfl, blk]
   rfl
 
 /-- A byte GEP must use the actual tagged entry argument. Both the register
 binding and the empty private heap are checked on the current frame. -/
 def readStep (a : X86.Cpu) (f : Effect.Frame) : Prop × Effect.Outcome :=
   match f.block.body with
-  | ⟨dst, .gep (.i 8) (.reg n) [⟨_, .int _ k⟩]⟩ :: rest =>
+  | ⟨dst, .gep (.i 8) (.reg n) [⟨ty, .int _ k⟩]⟩ :: rest =>
     let i := f.fn.params.findIdx fun p => p.1 == n
     let x := BitVec.ofNat 64 (argument a i)
     (f.rt.get n = some (.word (external x)) ∧ f.rt.mem = Mem.empty,
-      .tau (Effect.resume f rest (f.rt.bindResult dst (.word (external (x + BitVec.ofInt 64 k))))))
+      .tau (Effect.resume f rest (f.rt.bindResult dst
+        (.word (external (x + BitVec.ofInt 64 (literalIndex ty.bits k)))))))
   | _ => (True, request f)
 
 private theorem local_frame {f : Effect.Frame} {dst i rest t}

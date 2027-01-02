@@ -535,6 +535,8 @@ run_meta do
     ``Klean.Llvm.Address.distinct_blocks,
     ``Klean.Llvm.Address.in_bounds,
     ``Klean.Llvm.Address.defined,
+    ``Klean.Llvm.Address.literal_register,
+    ``Klean.Llvm.Address.literal_width,
     ``Klean.Llvm.Address.path_element,
     ``Klean.Llvm.Address.path_strided,
     ``Klean.Llvm.Address.elements_apart,

@@ -387,8 +387,8 @@ def updates(body, test, side):
             delta = op.get("byte_offset")
             if ("byte_offset" not in op and len(op["steps"]) == 1
                     and op["elem"] in ("i8", "i16", "i32", "i64")
-                    and op["steps"][0][1].isdigit()):
-                delta = int(op["steps"][0][1]) * (int(op["elem"][1:]) // 8)
+                    and (index := extract.nonnegative_index(*op["steps"][0])) is not None):
+                delta = index * (int(op["elem"][1:]) // 8)
             end = test["rhs"]
             if delta and delta > 0 and (delta == 1 or (end.lstrip("-").isdigit()
                     and int(end) % (1 << 64) + delta <= 1 << 64)):

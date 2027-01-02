@@ -404,6 +404,10 @@ origin:
                     self.assertEqual([part for f in fields for part in f["path"]], ["pair", "value"])
                     self.assertEqual(sum(f["offset_bits"] for f in fields), 96)
 
+    def test_sign_bit_literals_are_not_positive_offsets(self):
+        read = K.nonnegative_index
+        self.assertEqual([read("i8", "255"), read("i8", "-1"), read("i8", "127"),
+                          read("i64", "255")], [None, None, 127, 255])
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,7 +66,11 @@ METRICS = ("Extracted", "LocallyCertified",
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*```")
+# A fence opens with 3+ backticks or tildes (up to 3 spaces of indent);
+# a closer must use the same character, be at least as long, and carry
+# no info string. A shorter delimiter inside a longer fence is content,
+# not a toggle (CommonMark), and tilde fences are distinct from backticks.
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
@@ -103,13 +107,29 @@ HISTORICAL_INLINE_ASM_CLOSED = "10,732"
 
 
 def prose_lines(text):
-    """Yield (lineno, line) outside fenced code blocks."""
-    in_fence = False
+    """Yield (lineno, line) outside fenced code blocks.
+
+    Tracks the opening delimiter's character and length: only a
+    same-character delimiter at least as long closes the fence, so a
+    three-backtick line inside a four-backtick example (and any edge
+    inside a tilde fence) stays fenced instead of toggling state.
+    """
+    fence = None  # (delimiter char, opening length)
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
+        match = FENCE_RE.match(line)
+        if fence is None and match:
+            delim, info = match.groups()
+            # A backtick fence's info string may not contain a backtick;
+            # otherwise the line is prose, not an opener.
+            if delim[0] != "`" or "`" not in info:
+                fence = (delim[0], len(delim))
+                continue
+        if fence is not None and match:
+            delim, info = match.groups()
+            if delim[0] == fence[0] and len(delim) >= fence[1] and not info.strip():
+                fence = None
             continue
-        if not in_fence:
+        if fence is None:
             yield lineno, line
 
 

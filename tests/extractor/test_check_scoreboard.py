@@ -199,6 +199,32 @@ class FindEdges(unittest.TestCase):
         self.assertEqual(
             cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
 
+    def test_edge_after_four_backtick_example_is_seen(self):
+        # A three-backtick line inside a four-backtick example is
+        # content; the real edge after the true closer must be found.
+        text = ("````markdown\n```\n`aaaa111` → `bbbb222`\n```\n````\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_edge_inside_four_backtick_example_is_ignored(self):
+        text = ("````\n```\n`aaaa111` → `bbbb222`\n```\n````\n")
+        self.assertEqual(cs.find_edges(text), [])
+
+    def test_edges_inside_tilde_fence_ignored(self):
+        text = ("~~~\n`aaaa111` → `bbbb222`\n~~~\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_shorter_tilde_closer_does_not_close(self):
+        text = ("~~~~\n~~~\n`aaaa111` → `bbbb222`\n~~~~\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_longer_closer_closes(self):
+        text = ("```\n`aaaa111` → `bbbb222`\n````\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
 
 class ProvenanceEdges(CheckGit):
     """Explicit `prereq` → `producer` edges must be strict ancestry."""

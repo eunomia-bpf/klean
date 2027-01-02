@@ -400,7 +400,10 @@ rank. On the same executable this adds **78** first-transfer bounds: 570 of
 graph receipts in total. The other 203 graphs receive no rank and stay
 unbounded. Memory preservation and `range_bound` are counted separately and
 do not change. Pointer-slot bounds and fair exit still require a forward
-graph, so these 78 add nothing there.
+graph, so these 78 add nothing there. The 78-count sweep predates the final rebase of this PR; no `LinkedReplay.lean` or `linked.jsonl` digests from an exact-head rerun
+are recorded here, so that rerun is still owed. The 26/51/3 overlap in
+the `range_bound` section below is historical, from the pre-rank sweep,
+not recomputed by this PR.
 
 The first-transfer check ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.

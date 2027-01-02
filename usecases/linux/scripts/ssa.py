@@ -65,6 +65,31 @@ def lowered(fn):
     return accepts
 
 
+TWO_WORDS = r"\{ (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr), (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr) \}"
+FIELD = re.compile(rf"extractvalue {TWO_WORDS} (%[\w.$-]+), ([01])(?=\s*(?:,\s*!|$))")
+
+
+def call_fields(fn):
+    """Model a field read of a two-word result of a call that may return.
+
+    The returning-call machine leaves the register pairs arbitrary when the
+    selected CPU resumes, so both fields of the result are arbitrary words.
+    A read of any other aggregate stays unmodelled, since it would only fault.
+    """
+    # Assembly results count too. The planners decide which statements they admit.
+    results = {i["result"] for _, ins in fn["blocks"] for i in ins
+               if may_return(i) or i["op"] == "call_asm"}
+
+    def annotate(ins):
+        if ins["op"] == "extractvalue" and "idx" not in ins:
+            field = FIELD.match(ins["raw"])
+            if field and field[1] in results:
+                return dict(ins, v=field[1], idx=int(field[2]), call_field=True)
+        return ins
+
+    return dict(fn, blocks=[(label, [annotate(i) for i in ins]) for label, ins in fn["blocks"]])
+
+
 def read_only_candidate(fn, *, calls=False):
     """Restrict search to operations with an explicit SSA emitter."""
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
@@ -320,6 +345,7 @@ def plans(fn):
 
 def returning_plans(fn):
     """Functions with an external call, so no row overlaps its call-free one."""
+    fn = call_fields(fn)
     result = {}
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
@@ -361,7 +387,8 @@ def candidates(work, build, pack, inventory):
             if not proposed:
                 continue
             out = StringIO()
-            extract.emit_lean_fn(out, fn)
+            # The identity above hashes the parsed body; field reads are for replay.
+            extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
             # Only the reduced store proof excludes effects inside arbitrary
             # assembly calls. Every other proposal still requires a barrier,

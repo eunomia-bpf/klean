@@ -858,6 +858,14 @@ accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
 
+The returning-call search also reads either field of a two-word call result,
+whose value the machine leaves arbitrary. A field read of any other aggregate,
+including one that reaches it through a phi or select, is replayed as an
+unmodelled member, whose value is likewise arbitrary.
+Replayed over the emitted functions of the minimal build, this adds **63** step
+bound, **10** write exclusion and **11** access order certificates, all
+accepted by the kernel. These too are outside the tables above.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

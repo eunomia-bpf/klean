@@ -1,11 +1,16 @@
 """Replay the guarded baseline, then search only entries without a receipt.
 
-Use the same extracted .ll directory and fixed-address image for both passes.
-The additional search uses triton-library 1.0.0rc4. Only the original Flow
-and machine proofs count. A failed search does not disprove a return.
+Use the same extracted .ll directory and fixed-address image throughout.
+The additional search uses triton-library 1.0.0rc4. Every proposal needs
+the original Flow certificate and a fetched machine execution. A failed
+search does not disprove a return.
 
 python3 scripts/preempt_sweep.py /path/to/vmlinux --ir /path/to/ir \
     --pack tests/extractor/preempt.toml --work /tmp/replay --output /tmp/replay.json
+
+Pass --prior with the previous full sweep to compare every retained receipt.
+Use --ledger to write the compact identity list. Scheduled.lean in the work
+directory contains the additional ELF replay proofs.
 """
 import argparse
 from collections import Counter
@@ -51,10 +56,11 @@ def inventory(ir, pack):
 
 
 def breakdown(receipts, rows):
-    counts = Counter(dict.fromkeys(("direct_calls", "calls_while_held", "balanced_nested",
+    counts = Counter(dict.fromkeys(("direct_calls", "tail_transfers", "calls_while_held", "balanced_nested",
                                     "locked", "switch", "repeated_condition", "over_two_blocks"), 0))
     for r in receipts:
-        calls = r.get("calls", [])
+        calls = [call for call in r.get("calls", []) if not call.get("tail")]
+        counts["tail_transfers"] += len(calls) < len(r.get("calls", []))
         counts["direct_calls"] += bool(calls)
         counts["calls_while_held"] += any(c["held"] for c in calls)
         counts["balanced_nested"] += bool(r.get("nested_updates"))
@@ -74,13 +80,14 @@ def breakdown(receipts, rows):
     return dict(counts)
 
 
-def proposals(elf, image, rows, covered):
+def proposals(elf, image, rows, covered, *, scheduled=False):
     table = linked.instructions(elf)
     _, loads, _ = linked.translated.layout(image.data)
     wanted = {n: 2 for n in rows}
     wanted.update({obj: 1 for _, (obj, _, _) in rows.values()})
     for _, words in table.values():
-        if words[0] == "call" and len(words) > 2 and words[2].startswith("<"):
+        transfer = words[0] == "call" or (scheduled and words[0] == "jmp")
+        if transfer and len(words) > 2 and words[2].startswith("<"):
             wanted.setdefault(words[2][1:-1], 2)
     symbols = linked.linked_array.symbols(image, wanted, strict=False)
     by_addr = {s["addr"]: s for n, s in symbols.items() if wanted[n] == 2}
@@ -91,14 +98,23 @@ def proposals(elf, image, rows, covered):
             continue
         addr = slot["addr"]
         if addr not in walkers:
-            walkers[addr] = preempt_paths.walker(table, by_addr, addr)
+            walkers[addr] = preempt_paths.walker(table, by_addr, addr, scheduled=scheduled)
         view = linked.boolean_branches(source)
-        for pcs, seed in walkers[addr](fn["addr"]):
-            match = preempt_paths.caller_events(table, pcs, fn, by_addr, addr)
-            if not match:
-                continue
-            cuts, events, stores, callees, spills, zeros = match
-            path = preempt_paths.match_route(view, row, obj, key, events, stores, spills, zeros)
+        if scheduled:
+            view = preempt_paths.interrupt_view(view)
+        for pcs, seed in walkers[addr](fn["addr"], depth=7 if scheduled else 5):
+            if scheduled:
+                match = preempt_paths.scheduled_events(table, pcs, fn, by_addr, addr)
+                if not match:
+                    continue
+                cuts, callees, calls, nested, args = match
+            else:
+                match = preempt_paths.caller_events(table, pcs, fn, by_addr, addr)
+                if not match:
+                    continue
+                cuts, events, stores, callees, spills, zeros = match
+                args = events, stores, spills, zeros
+            path = preempt_paths.match_route(view, row, obj, key, *args)
             if not path:
                 continue
             lo = min(pcs)
@@ -108,12 +124,13 @@ def proposals(elf, image, rows, covered):
                 continue
             chunks = [table[p][0] for p in pcs]
             literal = linked.plan_literal(table, pcs, cuts, callees)
-            calls = [dict(pc=hex(pcs[k]), callee=c["name"], entry=hex(c["addr"]),
-                          held=cuts[0] < k < cuts[1])
-                     for k, c in zip((k for k, pc in enumerate(pcs) if table[pc][1][0] == "call"),
-                                     callees, strict=True)]
-            nested = [hex(p) for k, p in enumerate(pcs)
-                      if k not in cuts and linked.counter_op(table[p][0], p, addr)]
+            if not scheduled:
+                calls = [dict(pc=hex(pcs[k]), callee=c["name"], entry=hex(c["addr"]),
+                              held=cuts[0] < k < cuts[1])
+                         for k, c in zip((k for k, pc in enumerate(pcs) if table[pc][1][0] == "call"),
+                                         callees, strict=True)]
+                nested = [hex(p) for k, p in enumerate(pcs)
+                          if k not in cuts and linked.counter_op(table[p][0], p, addr)]
             receipt = dict(symbol=name, ir_hash=row["ir_hash"], resource=key,
                            pc=hex(fn["addr"]), size=fn["size"], counter=obj, slot=hex(addr),
                            bytes=b"".join(chunks).hex(), pcs=list(map(hex, pcs)),
@@ -132,18 +149,61 @@ def lean(path, work):
     return result.stdout
 
 
-def replay_extra(attempts, offset, work):
-    probe = work / "Inputs.lean"
+def scheduled_certificate(i, row, key, fn, slot, j, literal, route, seed):
+    args, data = seed
+    before, after = route
+    return linked.summary.render(i, row["proof"]) + f"""
+def plan{i} : CounterSchedule.Plan := {literal}
+theorem counter{i} : CounterSchedule.Receipt binary {linked.linked_array.literal(fn)}
+    {linked.linked_array.literal(slot)} CounterReplay.checked plan{i}
+    cfg_f{i} ⟨{before}, {after}⟩ {json.dumps(key)} :=
+  CounterSchedule.replay virtParsed virt{j}Valid virt{j}Mem
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (EnvSpec.Flow.check_sound cert_{i}).1 (by decide +kernel)
+    (sample {fn['addr']} {slot['addr']} {args} {data}) (by decide +kernel)
+
+run_cmd do
+  let env ← Lean.getEnv
+  unless Klean.constantOk env ``counter{i} do throwError "counter audit failed"
+  for (src, target) in [
+      (``counter{i}, ``CounterSchedule.replay),
+      (``CounterSchedule.replay, ``CounterSchedule.interleaved),
+      (``CounterSchedule.interleaved, ``CounterTransfer.Route.sound),
+      (``CounterSchedule.interleaved, ``CounterTransfer.transfer),
+      (``CounterTransfer.transfer, ``Solver.Resource.Shared.stateInterp_update),
+      (``CounterTransfer.transfer, ``CounterTransfer.moves),
+      (``CounterTransfer.transfer, ``CounterTransfer.reducible),
+      (``CounterTransfer.moves, ``MoverLogic.right_commute_state),
+      (``CounterTransfer.reducible, ``MoverLogic.thread_effect_reducible)] do
+    let some (.thmInfo th) := env.find? src | throwError "missing theorem {{src}}"
+    unless th.value.getUsedConstants.contains target do
+      throwError "missing proof dependency {{src}} -> {{target}}"
+"""
+
+
+def replay_extra(attempts, offset, work, *, scheduled=False):
+    if scheduled:
+        source = ROOT / "tests/resource/CounterReplay.lean"
+        subprocess.run(["lake", "env", "lean", "-j1", "-M4096", "-DwarningAsError=true",
+                        f"--root={source.parent}", "-o", work / "CounterReplay.olean", source],
+                       cwd=ROOT, check=True)
+    probe = work / ("Schedules.lean" if scheduled else "Inputs.lean")
+    module = "CounterReplay" if scheduled else "Solver.EndToEnd.LinkedCounter"
+    plan = "Solver.Certificate.CounterSchedule.Plan" if scheduled else "Plan"
+    domain = "Solver.Certificate.CounterSchedule.domain CounterReplay.checked" if scheduled else "domain"
     with probe.open("w") as out:
-        out.write("import Solver.EndToEnd.LinkedCounter\n" + SAMPLE)
+        out.write(f"import {module}\n" + SAMPLE)
         for i, ((_, _, fn, slot, _, literal, _, (args, data)), _) in enumerate(attempts):
             pc, addr = fn["addr"], slot["addr"]
-            out.write(f"def q{i} : Plan := {literal}\n"
-                      f"#eval domain q{i} {pc} {addr} (sample {pc} {addr} {args} {data})\n")
+            out.write(f"def q{i} : {plan} := {literal}\n"
+                      f"#eval {domain} q{i} {pc} {addr} (sample {pc} {addr} {args} {data})\n")
     answers = lean(probe, work).splitlines()
     extra = []
-    proof = work / "Extended.lean"
+    proof = work / ("Scheduled.lean" if scheduled else "Extended.lean")
+    emit = scheduled_certificate if scheduled else linked.fast_certificate
     with proof.open("w") as out:
+        if scheduled:
+            out.write("import CounterReplay\n")
         out.write(linked.HEADER + SAMPLE)
         for (proposal, receipt), answer in zip(attempts, answers, strict=True):
             if answer == "false":
@@ -151,13 +211,63 @@ def replay_extra(attempts, offset, work):
             if answer != "true":
                 raise ValueError(answer)
             i = offset + len(extra)
-            out.write(linked.fast_certificate(i, *proposal))
-            extra.append(dict(receipt, theorem=f"counter{i}", domain=f"Fast.domain plan{i}"))
+            out.write(emit(i, *proposal))
+            if scheduled:
+                extra.append(dict(receipt, theorem=f"counter{i}", contract="interleaved",
+                                  domain=f"CounterSchedule.domain CounterReplay.checked plan{i}"))
+            else:
+                extra.append(dict(receipt, theorem=f"counter{i}", contract="sequential",
+                                  domain=f"Fast.domain plan{i}"))
     lean(proof, work)
     return extra, sha256(proof.read_bytes()).hexdigest()
 
 
-def sweep(elf, ir, pack, work):
+def compare_prior(previous, receipts):
+    """Require exact receipt equality, including witnesses, walks and names."""
+    # In-memory tuples become arrays in a saved receipt.
+    actual = {r["pc"]: r for r in json.loads(json.dumps(receipts))}
+    # Older reports predate the explicit contract field (#1728).
+    # The fast receipts have a domain. Only the original straight-line
+    # proof lacks one and supplies the preemption adequacy theorem.
+    for saved in previous:
+        live = actual.get(saved["pc"])
+        if live and "contract" not in saved:
+            expected = "sequential" if "domain" in saved else "preempted"
+            if live.get("contract") == expected:
+                del live["contract"]
+    if (len(actual) != len(receipts) or len(previous) != len(actual)
+            or len({r["pc"] for r in previous}) != len(previous)
+            or any(actual.get(r["pc"]) != r for r in previous)):
+        raise ValueError("guarded receipt regression")
+
+
+def ledger(report):
+    receipts = report["receipts"]
+    rows = [[r["symbol"], r["pc"], r["ir_hash"], r["theorem"]] for r in receipts]
+    cut = report["retained"]
+    return dict(elf_sha256=report["elf_sha256"], pack_sha256=report["pack_sha256"],
+                extracted=report["extracted"], active_functions=report["active_functions"],
+                active_certificates=report["active_certificates"], closed=report["closed"],
+                fields=["symbol", "pc", "ir_hash", "theorem"],
+                retained=rows[:cut], added=rows[cut:], interleaved=report["interleaved"])
+
+
+def write_ledger(path, report):
+    # Keep one identity per line for review.
+    with path.open("w") as out:
+        print("{", file=out)
+        for i, (key, value) in enumerate(ledger(report).items()):
+            if i:
+                print(",", file=out)
+            out.write(f'  "{key}": ')
+            if key in ("retained", "added", "interleaved"):
+                out.write("[\n    " + ",\n    ".join(map(json.dumps, value)) + "\n  ]")
+            else:
+                out.write(json.dumps(value))
+        print("\n}", file=out)
+
+
+def sweep(elf, ir, pack, work, previous=None):
     image = linked.linked_array.Elf(elf)
     pack_data = pack.read_bytes()
     baseline = linked.replay(elf, ir, pack, work, examples=guarded_replay.entry_examples)
@@ -172,7 +282,14 @@ def sweep(elf, ir, pack, work):
     attempts = list(proposals(elf, image, rows, covered))
     print(f"Replaying {len(attempts)} additional proposals", file=sys.stderr, flush=True)
     extra, proof = replay_extra(attempts, len(prior), work)
-    receipts = prior + extra
+    retained = prior + extra
+    if previous is not None:
+        compare_prior(previous["receipts"], retained)
+    covered = {r["pc"] for r in retained}
+    attempts = list(proposals(elf, image, rows, covered, scheduled=True))
+    print(f"Replaying {len(attempts)} scheduled proposals", file=sys.stderr, flush=True)
+    added, scheduled_proof = replay_extra(attempts, len(retained), work, scheduled=True)
+    receipts = retained + added
     if len({r["pc"] for r in receipts}) != len(receipts):
         raise ValueError("duplicate guarded entry")
     if elf.read_bytes() != image.data or pack.read_bytes() != pack_data:
@@ -181,9 +298,12 @@ def sweep(elf, ir, pack, work):
                 pack_sha256=baseline["pack_sha256"], baseline_proof=baseline["proof_sha256"],
                 extension_proof=proof, statuses=statuses, extracted=sum(statuses.values()),
                 active_functions=sum(statuses.values()) - statuses["inactive"],
-                active_certificates=statuses["candidate"], baseline=len(prior), added=len(extra),
-                retained=len(prior), closed=len(receipts), classes=breakdown(receipts, rows),
-                baseline_classes=breakdown(prior, rows), additional_classes=breakdown(extra, rows),
+                active_certificates=statuses["candidate"], baseline=len(retained), added=len(added),
+                scheduled_proof=scheduled_proof,
+                interleaved=[r["symbol"] for r in receipts
+                             if r.get("contract") in ("preempted", "interleaved")],
+                retained=len(retained), closed=len(receipts), classes=breakdown(receipts, rows),
+                baseline_classes=breakdown(retained, rows), additional_classes=breakdown(added, rows),
                 receipts=receipts)
 
 
@@ -192,7 +312,12 @@ if __name__ == "__main__":
     parser.add_argument("elf", type=Path)
     for name in ("ir", "pack", "work", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--prior", type=Path)
+    parser.add_argument("--ledger", type=Path)
     args = parser.parse_args()
-    result = sweep(args.elf, args.ir, args.pack, args.work.resolve())
+    previous = json.loads(args.prior.read_text()) if args.prior else None
+    result = sweep(args.elf, args.ir, args.pack, args.work.resolve(), previous)
     args.output.write_text(json.dumps(result, indent=2) + "\n")
+    if args.ledger:
+        write_ledger(args.ledger, result)
     print(json.dumps({k: v for k, v in result.items() if k != "receipts"}))

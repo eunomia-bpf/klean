@@ -126,7 +126,7 @@ kernel_hardcode = re.compile(
     r'pvscsi|e1000|8139cp|0x3f[89a-f]|0x2f[89a-f]|0xffffffff8[0-9a-f]{7})\b|hello\s+world',
     re.IGNORECASE,
 )
-for top in ("extractor", "solver"):
+for top in ("extractor", "solver", "EnvSpec"):
     base = ROOT / top
     if not base.exists():
         continue

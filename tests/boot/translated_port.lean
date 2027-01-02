@@ -1,4 +1,4 @@
-import Solver.EndToEnd.TranslatedPort
+import Solver.EndToEnd.TranslatedBlock
 
 namespace TranslatedPortCheck
 open Solver.Core Solver.Machine Solver.Certificate Solver.EndToEnd.TranslatedPort

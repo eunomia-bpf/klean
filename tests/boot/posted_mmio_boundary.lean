@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedSplit
+import Solver.EndToEnd.PolledRoundtrip
 
 namespace PostedMmioBoundaryTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

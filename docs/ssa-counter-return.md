@@ -118,23 +118,33 @@ nonzero walk, including modular cancellation at the outer wrap boundary.
 `Transfer.flags` gives preservation of high bits at the interior cut
 when the low field has room. The full calling convention remains open.
 
-`CounterTransfer.routed` proves a walk from the original CFG entry,
-exclusion safety and empty exit holdings using the original invariant.
-It concatenates the selected block actions on each side of the DEC
-branch. The resulting two-block projection must pass its own Flow
-check. Concrete execution supplies its observations at entry, after
-the branch and after RET, with an interior ownership cut after INC.
-All equal-length paths on the selected CPU agree at the three cuts.
+`Fast.closed` proves a walk from the original CFG entry, exclusion
+safety and empty exit holdings using the original invariant, and
+applies `CounterTransfer.transfer` directly to the certificate and
+actions from `Route.sound`. It concatenates the selected block actions
+on each side of the DEC branch. The resulting two-block projection
+must pass its own Flow check. Concrete execution supplies its
+observations at entry, after the branch and after RET, with an
+interior ownership cut after INC. All equal-length paths on the
+selected CPU agree at the three cuts.
 
 ## Inspect the proof dependencies
 
 `tests/resource/preempt_deps.lean` breadth-first searches theorem bodies
 with `Expr.getUsedConstants`. It fails if any requested endpoint is
-unreachable. The checked paths from `LinkedCounter.closed` and
-`LinkedCounter.Fast.replay` reach both `Iris.BI.sep_mono_left` and
-`UPred.bupd_ownM_update`, as well as `MoverLogic.thread_effect_reducible`
-and `MoverLogic.right_commute_state`. Run the command below for each
-intermediate constant and the other machine and resource roots.
+unreachable. The following lines are its output for the two production
+roots. Each arrow denotes a direct constant reference in the proof term.
+
+```text
+Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left
+Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update
+Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible
+Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state
+Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left
+Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update
+Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible
+Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state
+```
 
 The Iris path frames ownership updates. The authoritative view also uses
 `Shared.stateInterp_update` and `Shared.view_update`. For the observed

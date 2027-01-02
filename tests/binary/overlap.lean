@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedCopy
+import Solver.Certificate.LinkedImage
 
 open Solver.Binary Solver.Binary.Artifact Solver.Binary.Transfer.Overlap
 open Solver.Machine.Image Solver.Machine.Arch.X86 X86

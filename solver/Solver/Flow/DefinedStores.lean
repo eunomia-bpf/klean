@@ -38,7 +38,7 @@ def checkStmt (ns : Sources) (st : Stmt) : Bool :=
   (!(st.result.any ns.keys.contains) || produces ns st.body) &&
   match st.body with
   | .store _ _ v _ => source ns v
-  | .call a => external a || (scalarCall a).isSome
+  | .call a => external a || (scalarCall a).isSome || (lifetimeMarker a).isSome
   | .extram .. => false
   | _ => true
 
@@ -64,7 +64,7 @@ def checkBody (fn : Fn) (ns : Sources) : Bool :=
 def check (fn : Fn) (ns : Sources) : Bool :=
   checkBody fn ns && fn.blocks.all fun b => b.body.all fun st =>
     match st.body with
-    | .call a => (scalarCall a).isSome
+    | .call a => (scalarCall a).isSome || (lifetimeMarker a).isSome
     | _ => true
 
 /-- Return steps preserve visible bindings, not shadowed entries of the list. -/

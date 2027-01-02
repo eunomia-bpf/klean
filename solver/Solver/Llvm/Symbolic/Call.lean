@@ -35,8 +35,8 @@ def Calls.Mono (calls : Calls) : Prop :=
 place. -/
 def site : Instr → Option (String × Call)
   | .call c =>
-    match c.callee, scalarCall c with
-    | .fn n, none => some (n, c)
+    match c.callee, localCall c with
+    | .fn n, false => some (n, c)
     | _, _ => none
   | _ => none
 
@@ -131,9 +131,8 @@ theorem Body.of_run {body : List Stmt} :
       cases e : st.body with
       | call c =>
         rw [e] at priv
-        simp only [internal, Option.isSome_iff_exists] at priv
-        obtain ⟨op, known⟩ := priv
-        cases target : c.callee <;> simp [site, target, known]
+        simp only [internal] at priv
+        cases target : c.callee <;> simp [site, target, priv]
       | _ => rfl
     simp only [Body, direct]
     exact ⟨priv, u, step, ih tail h⟩
@@ -384,10 +383,10 @@ def answer (p : Platform) (prog : String → Option Fn) (calls : Calls) : Handle
       res = response call.ret v
 
 theorem site_some {i : Instr} {n : String} {c : Call} (h : site i = some (n, c)) :
-    i = .call c ∧ c.callee = .fn n ∧ scalarCall c = none := by
+    i = .call c ∧ c.callee = .fn n ∧ localCall c = false := by
   cases i with
   | call c' =>
-    cases target : c'.callee <;> cases plain : scalarCall c' <;> simp [site, target, plain] at h
+    cases target : c'.callee <;> cases plain : localCall c' <;> simp [site, target, plain] at h
     obtain ⟨rfl, rfl⟩ := h
     exact ⟨rfl, target, plain⟩
   | _ => simp [site] at h

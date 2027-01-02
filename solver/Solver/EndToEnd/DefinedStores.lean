@@ -1,4 +1,4 @@
-import Solver.Core.Contract
+import Solver.EndToEnd.Dispatch
 import Solver.EndToEnd.SSA
 
 /-! Defined payloads at shared stores, including across loop back edges.
@@ -24,6 +24,7 @@ def totalOp : BinOp → Bool
 def produces (ns : Sources) : Instr → Bool
   | .load .. => ns.loads
   | .freeze .. => true
+  | .phi _ inc => inc.all fun e => Dispatch.known [] e.1
   | .binop op fl _ a b =>
     totalOp op && !fl.nsw && !fl.nuw && !fl.disjoint && source ns a && source ns b
   | .icmp _ _ a b => source ns a && source ns b
@@ -37,30 +38,52 @@ def checkStmt (ns : Sources) (st : Stmt) : Bool :=
   (!(st.result.any ns.keys.contains) || produces ns st.body) &&
   match st.body with
   | .store _ _ v _ => source ns v
-  | .call .. | .extram .. => false
+  | .call a => external a || (scalarCall a).isSome
+  | .extram .. => false
   | _ => true
 
-def check (fn : Fn) (ns : Sources) : Bool :=
-  fn.blocks.any (fun b => b.label == "entry") &&
-  fn.blocks.all fun b => localTerm b.term && b.body.all (checkStmt ns)
+private def usesReg (n : String) : Val → Bool
+  | .reg m => m == n
+  | _ => false
 
+/-- If the loaded value is poison, a final comparison propagates it to
+the branch and no successor can execute. No store may intervene. -/
+def guarded : Stmt → List Stmt → Term → Bool
+  | ⟨some n, .load ..⟩, [⟨some k, .icmp _ _ x y⟩], .cbr (.reg flag) _ _ =>
+    k == flag && (usesReg n x || usesReg n y)
+  | _, _, _ => false
+
+def checkSeq (ns : Sources) (term : Term) : List Stmt → Bool
+  | [] => true
+  | st :: rest => (checkStmt ns st || guarded st rest term) && checkSeq ns term rest
+
+def checkBody (fn : Fn) (ns : Sources) : Bool :=
+  fn.blocks.any (fun b => b.label == "entry") &&
+  fn.blocks.all fun b => localTerm b.term && checkSeq ns b.term b.body
+
+def check (fn : Fn) (ns : Sources) : Bool :=
+  checkBody fn ns && fn.blocks.all fun b => b.body.all fun st =>
+    match st.body with
+    | .call a => (scalarCall a).isSome
+    | _ => true
+
+/-- Return steps preserve visible bindings, not shadowed entries of the list. -/
 def Clean (ns : Sources) (r : Rt) : Prop :=
-  ∀ x ∈ r.regs, x.1 ∈ ns.keys → x.2 ≠ .poison
+  ∀ n ∈ ns.keys, r.get n ≠ some .poison
 
 variable {ns : Sources} {r t : Rt}
 
 theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : Nat) :
     evalScalar r w v ≠ some .poison := by
   cases v <;> simp [evalScalar, source] at *
-  · rename_i n
-    unfold Rt.get
-    intro bad
-    obtain ⟨x, found, eq⟩ := Option.map_eq_some_iff.mp bad
-    exact h x (List.mem_of_find?_eq_some found)
-      (by
-        have e := List.find?_some found
-        simp at e
-        exact e.symm ▸ ok) eq
+  exact h _ ok
+
+private theorem preserved {name : Option String} (h : Clean ns r)
+    (fresh : name.any ns.keys.contains = false)
+    (keeps : ∀ m, name ≠ some m → t.get m = r.get m) : Clean ns t := by
+  intro m key
+  rw [keeps m (by rintro rfl; simp [key] at fresh)]
+  exact h m key
 
 theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
     (ok : name.any ns.keys.contains = true → v ≠ .poison) :
@@ -68,27 +91,20 @@ theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
   cases name with
   | none => exact h
   | some n =>
-    intro x mem key
-    simp only [Rt.bindResult, Rt.set, List.mem_cons, List.mem_filter] at mem
-    rcases mem with rfl | mem
-    · exact ok (by simpa using key)
-    exact h _ mem.1 key
+    intro m key
+    by_cases eq : m = n
+    · subst m
+      simpa [Rt.bindResult, Rt.set, Rt.get] using ok (by simp [key])
+    · exact (Dispatch.other v eq).symm ▸ h m key
 
 private theorem unchanged {name : Option String} {i : Instr}
     (h : Clean ns r) (fresh : name.any ns.keys.contains = false)
     (allowed : checkStmt ns ⟨name, i⟩ = true)
     (step : applyInstr r name i = some t) : Clean ns t := by
-  have keep (x : Scalar) := bindClean (name := name) (v := x) h (by simp [fresh])
-  cases i with
-  | call => simp [checkStmt] at allowed
-  | _ =>
-    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-      Option.some.injEq] at step
-    repeat' first
-      | (subst t; first | exact h | apply keep)
-      | (obtain ⟨x, hx, step⟩ := step)
-      | (cases step; apply keep)
-      | (split at step; all_goals try simp only [Option.bind_eq_some_iff, Option.some.injEq] at step)
+  apply preserved h fresh
+  intro m ne
+  apply Dispatch.keep _ step ne
+  cases i <;> first | rfl | simp [checkStmt] at allowed
 
 private theorem concrete {a : Val} {w : Nat} {x : Scalar} (h : Clean ns r)
     (ok : source ns a = true) (hx : evalScalar r w a = some x) : ∃ n, x = .word n := by
@@ -152,6 +168,12 @@ theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
   | true =>
     have good : produces ns i = true := by simpa [key] using (Bool.and_eq_true_iff.mp ok).1
     cases i <;> simp [produces] at good
+    case phi =>
+      obtain ⟨v, regs⟩ := Dispatch.literalPhi (List.all_eq_true.mpr fun e => good e.1 e.2) step
+      intro m mem
+      unfold Rt.get
+      rw [regs]
+      exact bindClean h (by simp) m mem
     all_goals
       simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
         Option.some.injEq] at step
@@ -215,10 +237,48 @@ theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
       cases x <;> simp [Scalar.map]
       exact (ne _ hx).elim
 
+/-- The only alternatives to a clean register file are one comparison
+followed by a failing branch, or the failing branch itself. -/
+private inductive Blocked (f : Frame) : Prop where
+  | branch (k yes no)
+      (body : f.block.body = []) (term : f.block.term = .cbr (.reg k) yes no)
+      (bad : f.rt.get k = some .poison)
+  | test (k yes no pred ty x y)
+      (body : f.block.body = [⟨some k, .icmp pred ty x y⟩])
+      (term : f.block.term = .cbr (.reg k) yes no)
+      (bad : ∀ w, evalScalar f.rt w x = some .poison ∨ evalScalar f.rt w y = some .poison)
+
 private def Inv (ns : Sources) : Control → Prop
-  | .running f => Clean ns f.rt ∧ f.block.body.all (checkStmt ns) = true ∧
-      check f.fn ns = true
+  | .running f => (Clean ns f.rt ∧ checkSeq ns f.block.term f.block.body = true ∧
+      checkBody f.fn ns = true) ∨ Blocked f
   | _ => True
+
+private theorem guardedLoad {f : Frame} {name ty ptr align rest} {v : Scalar}
+    (h : Clean ns f.rt)
+    (guardedRead : guarded ⟨name, .load ty ptr align⟩ rest f.block.term = true)
+    (tailOK : checkSeq ns f.block.term rest = true) (checked : checkBody f.fn ns = true) :
+    Inv ns (resume f rest (f.rt.bindResult name v)) := by
+  cases v with
+  | word => exact .inl ⟨bindClean h (by simp), tailOK, checked⟩
+  | poison =>
+    unfold guarded at guardedRead
+    split at guardedRead
+    · rename_i _ k pred cmp x y flag yes no stmt term
+      cases stmt
+      simp only [Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true] at guardedRead
+      obtain ⟨rfl, operands⟩ := guardedRead
+      right
+      refine .test k yes no pred cmp x y rfl ?_ ?_
+      · exact term
+      · intro w
+        rcases operands with same | same
+        · cases x <;> simp [usesReg] at same
+          subst_vars
+          simp [evalScalar, Rt.get, Rt.bindResult, Rt.set]
+        · cases y <;> simp [usesReg] at same
+          subst_vars
+          simp [evalScalar, Rt.get, Rt.bindResult, Rt.set]
+    · contradiction
 
 private def Safe (ns : Sources) (f : Frame) : Outcome → Prop
   | .ret _ => True
@@ -228,9 +288,31 @@ private def Safe (ns : Sources) (f : Frame) : Outcome → Prop
 private theorem safeFault {f : Frame} (why : String) : Safe ns f (fault why) := by
   simp [fault, Safe, Inv]
 
+private theorem blockedNext {f : Frame} (blocked : Blocked f) (resolve : Resolve) :
+    Safe ns f (next resolve f) := by
+  cases blocked with
+  | branch k yes no body term bad =>
+    simp [next, body, term, localTerm, finish, evalVal, evalScalar, bad, Scalar.concrete,
+      fault, Safe, Inv]
+  | test k yes no pred ty x y body term bad =>
+    simp only [next, body, internal, ↓reduceIte]
+    split
+    · rename_i t step
+      intro _
+      right
+      refine .branch k yes no rfl term ?_
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at step
+      obtain ⟨a, ha, b, hb, bind⟩ := step
+      specialize bad (if ty == 0 then 32 else ty)
+      rw [ha, hb] at bad
+      cases a <;> cases b <;> simp [Rt.bindResult, Rt.set] at bad bind
+      all_goals subst t; simp [Rt.get]
+    · exact safeFault _
+
 private theorem safeNext {f : Frame} (inv : Inv ns (.running f)) (resolve : Resolve) :
     Safe ns f (next resolve f) := by
-  obtain ⟨h, all, checked⟩ := inv
+  rcases inv with ⟨h, all, checked⟩ | blocked
+  case inr => exact blockedNext blocked resolve
   unfold next
   cases body : f.block.body with
   | nil =>
@@ -244,22 +326,44 @@ private theorem safeNext {f : Frame} (inv : Inv ns (.running f)) (resolve : Reso
     · apply safeFault
     rename_i b found
     have blocks := List.all_eq_true.mp (Bool.and_eq_true_iff.mp checked).2
-    exact fun _ => ⟨h, (Bool.and_eq_true_iff.mp (blocks b (List.mem_of_find?_eq_some found))).2, checked⟩
+    exact fun _ => .inl ⟨h, (Bool.and_eq_true_iff.mp (blocks b (List.mem_of_find?_eq_some found))).2, checked⟩
   | cons st rest =>
-    rw [body, List.all_cons, Bool.and_eq_true] at all
+    rw [body, checkSeq, Bool.and_eq_true] at all
     have cont {u : Rt} (hu : Clean ns u) : Inv ns (resume f rest u) :=
-      ⟨hu, all.2, checked⟩
+      .inl ⟨hu, all.2, checked⟩
+    have ok := Bool.or_eq_true_iff.mp all.1
     simp only
     split
     · split
       · intro read
-        exact cont (internalClean h all.1 (by assumption) (by
-          simpa only [ReadStep, body, resume] using read))
+        rename_i t step
+        rcases ok with ordinary | guard
+        · exact cont (internalClean h ordinary step (by
+            simpa only [ReadStep, body, resume] using read))
+        obtain ⟨name, i⟩ := st
+        cases i <;> try simp [guarded] at guard
+        simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+          Option.pure_def, Option.some.injEq] at step
+        obtain ⟨_, _, _, _, rfl⟩ := step
+        exact guardedLoad h guard all.2 checked
       · apply safeFault
     obtain ⟨name, i⟩ := st
-    have ok := all.1
     cases i <;> try exact safeFault _
-    case call => simp [checkStmt] at ok
+    case call a =>
+      have ok := ok.resolve_right (by simp [guarded])
+      have fresh : name.any ns.keys.contains = false := by
+        simpa [produces] using (Bool.and_eq_true_iff.mp ok).1
+      simp only
+      split
+      · refine ⟨by simp, ?_⟩
+        intro res _
+        cases res <;> simp only
+        all_goals repeat' split
+        all_goals first
+          | trivial
+          | exact cont h
+          | exact cont (bindClean h (by simp [fresh]))
+      · apply safeFault
     case load =>
       simp only
       split
@@ -267,12 +371,15 @@ private theorem safeNext {f : Frame} (inv : Inv ns (.running f)) (resolve : Reso
         intro res read
         cases res <;> try trivial
         all_goals
+          rcases ok with ok | guard
+          case inr => exact guardedLoad h guard all.2 checked
           apply cont
           apply loaded h ok
           simpa [ReadStep, body, resume] using read
       · apply safeFault
     case store ty _ v _ _ =>
       simp only
+      have ok := ok.resolve_right (by simp [guarded])
       have ne := value h (v := v) (Bool.and_eq_true_iff.mp ok).2 ty.bits
       split
       · refine ⟨by simp, ?_⟩
@@ -335,17 +442,18 @@ def NoPoison : Control → Prop
 def Entry (fn : Fn) (x : Control) : Prop :=
   ∃ args r, enter fn args r = some x
 
-private theorem initial {x : Control} (ok : check fn ns = true)
+private theorem initial {x : Control} (ok : checkBody fn ns = true)
     (start : Entry fn x) : Inv ns x := by
   obtain ⟨args, r, start⟩ := start
   simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
     Option.some.injEq] at start
   obtain ⟨blk, found, rfl⟩ := start
   have blocks := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
-  refine ⟨?_, (Bool.and_eq_true_iff.mp (blocks blk (List.mem_of_find?_eq_some found))).2, ok⟩
-  intro x mem _
-  obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
-  simp
+  refine .inl ⟨?_, (Bool.and_eq_true_iff.mp (blocks blk (List.mem_of_find?_eq_some found))).2, ok⟩
+  intro n _ bad
+  obtain ⟨x, found, eq⟩ := Option.map_eq_some_iff.mp bad
+  obtain ⟨_, _, rfl⟩ := List.mem_map.mp (List.mem_of_find?_eq_some found)
+  contradiction
 
 /-- An LLVM step by this CPU can clear RAM marks but cannot set any.
 The guarantee is scoped to its transitions, even when the system also
@@ -418,7 +526,56 @@ theorem verified (ok : check fn ns = true) : Verified fn ns := by
     have inv := View.frameLift_sound (M := R)
       (fun u => (u.cpus c).control) (Advance ns)
       (fun _ _ _ step => advanceStep c (readGuarantee holds step.1 step.2) step.2)
-      (initial ok start) preserve t (runs t reach).2
+      (initial (Bool.and_eq_true_iff.mp ok).1 start) preserve t (runs t reach).2
+    cases pc : (t.cpus c).control <;> rw [pc] at inv
+    · intro resolve a w k bad
+      have safe := safeNext inv resolve
+      rw [bad] at safe
+      exact safe.1 a w rfl
+    · trivial
+    · trivial
+  exact ⟨start, fun u _ _ reach _ => marks (post u reach), post, fun _ _ _ => trivial⟩
+
+/-- A returning callee can replace all of memory and its own result. The
+empty-ledger proof covers the invoking CPU's stores only. -/
+def VerifiedReturning (fn : Fn) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (s : Hardware.System p d), Entry fn (s.cpus c).control →
+      ContractSatisfied (Dispatch.returning p d b c) s (contract p d b c fn)
+
+theorem verifiedReturning {keys : List String} (ok : checkBody fn ⟨keys, false⟩ = true) :
+    VerifiedReturning fn := by
+  intro p d b c s start
+  let ns : Sources := ⟨keys, false⟩
+  let M := Dispatch.returning p d b c
+  have post : ∀ t, Reachable M s t → NoPoison (t.cpus c).control := by
+    intro t reach
+    have inv : Inv ns (t.cpus c).control := by
+      refine Reachable.invariant_induction (M := M) (init := s)
+        (Inv := fun u => Inv ns (u.cpus c).control) (initial ok start) ?_ t reach
+      intro u l v h edge
+      rcases edge with hw | ret
+      · have read : (reads p d c ns).guarantee u v := by
+          intro _ f _
+          unfold ReadStep
+          split
+          · unfold LoadResult
+            split <;> simp [ns]
+          · trivial
+        rcases advanceStep c read hw with same | step
+        · exact same.symm ▸ h
+        exact preserve _ _ _ h step
+      · cases ret with
+        | resume w f name a rest rt pc body _ keeps =>
+          rw [pc] at h
+          rcases h with ⟨clean, here, checked⟩ | blocked
+          case inr => cases blocked <;> simp_all
+          rw [body, checkSeq, Bool.and_eq_true] at here
+          have ok := (Bool.or_eq_true_iff.mp here.1).resolve_right (by simp [guarded])
+          have fresh : name.any ns.keys.contains = false := by
+            simpa [produces] using (Bool.and_eq_true_iff.mp ok).1
+          simp only [setControl, ↓reduceIte]
+          exact .inl ⟨preserved clean fresh keeps, here.2, checked⟩
     cases pc : (t.cpus c).control <;> rw [pc] at inv
     · intro resolve a w k bad
       have safe := safeNext inv resolve

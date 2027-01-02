@@ -48,13 +48,28 @@ if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"
 bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
 
 
-def lean_code_lines(lines):
+# A closed Lean 4 char literal: one non-quote/non-backslash character, a
+# simple escape, a hex escape, or a unicode escape.  Used only when the
+# opening quote is not part of an identifier, so prime identifiers such
+# as `h'` or `x'` are never mistaken for a char literal.
+CHAR_LIT_RE = re.compile(
+    r"'(?:[^'\\\n]|\\.|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})'"
+)
+
+
+def _is_ident_char(ch):
+    return ch.isalnum() or ch in "_'?"
+
+
+def lean_code_lines(lines, *, keep_strings=False):
     """Yield `(lineno, code)` for Lean source outside comments and strings.
 
     Block comments nest in Lean 4, and comment delimiters inside string
     literals or line comments must not change the comment state.  Only the
-    code fragments of a line are returned, with strings blanked, so a
-    forbidden construct is reported exactly where it appears in real code.
+    code fragments of a line are returned, so a forbidden construct is
+    reported exactly where it appears in real code.  By default string
+    literals are blanked to `""`; with `keep_strings` they are returned
+    verbatim, for checks where a name inside a string is still a reference.
     """
     depth = 0
     for lineno, line in enumerate(lines, 1):
@@ -75,17 +90,37 @@ def lean_code_lines(lines):
                 i += 2
             elif line.startswith("--", i):
                 break
+            elif (line[i] == "'" and (i == 0 or not _is_ident_char(line[i - 1]))
+                    and (m := CHAR_LIT_RE.match(line, i)) is not None):
+                # Consume a genuine char literal (e.g. `'"'`, `'\\''`) so a
+                # quote or escape inside it is never treated as a string
+                # opener.  A prime ending an identifier (`h'`, `x'`) does
+                # not match here and falls through as an ordinary char.
+                if keep_strings:
+                    code_parts.append(m.group())
+                else:
+                    code_parts.append("''")
+                i = m.end()
             elif line[i] == '"':
+                if keep_strings:
+                    code_parts.append(line[i])
                 i += 1
                 while i < len(line):
-                    if line[i] == "\\":
+                    if line[i] == "\\" and i + 1 < len(line):
+                        if keep_strings:
+                            code_parts.append(line[i:i + 2])
                         i += 2
                     elif line[i] == '"':
+                        if keep_strings:
+                            code_parts.append(line[i])
                         i += 1
                         break
                     else:
+                        if keep_strings:
+                            code_parts.append(line[i])
                         i += 1
-                code_parts.append('""')
+                if not keep_strings:
+                    code_parts.append('""')
             else:
                 code_parts.append(line[i])
                 i += 1
@@ -115,7 +150,7 @@ kernel_hardcode = re.compile(
     r'pvscsi|e1000|8139cp|0x3f[89a-f]|0x2f[89a-f]|0xffffffff8[0-9a-f]{7})\b|hello\s+world',
     re.IGNORECASE,
 )
-for top in ("extractor", "solver"):
+for top in ("extractor", "solver", "EnvSpec"):
     base = ROOT / top
     if not base.exists():
         continue
@@ -125,47 +160,11 @@ for top in ("extractor", "solver"):
         rel = src_file.relative_to(ROOT).as_posix()
         source_lines = src_file.read_text(encoding="utf-8", errors="ignore").splitlines()
         if src_file.suffix == ".lean":
-            # Keep string contents visible here: a kernel name in a string
+            # Keep string contents visible: a kernel name in a string
             # literal is still a target-specific reference in the source.
-            depth = 0
-            for lineno, line in enumerate(source_lines, 1):
-                # Strip only the comment portion, preserving nesting depth
-                # across lines and ignoring delimiters in strings.
-                code = []
-                i = 0
-                while i < len(line):
-                    if depth > 0:
-                        if line.startswith("/-", i):
-                            depth += 1
-                            i += 2
-                        elif line.startswith("-/", i):
-                            depth -= 1
-                            i += 2
-                        else:
-                            i += 1
-                    elif line.startswith("/-", i):
-                        depth = 1
-                        i += 2
-                    elif line.startswith("--", i):
-                        break
-                    elif line[i] == '"':
-                        code.append(line[i])
-                        i += 1
-                        while i < len(line):
-                            code.append(line[i])
-                            if line[i] == "\\" and i + 1 < len(line):
-                                code.append(line[i + 1])
-                                i += 2
-                            elif line[i] == '"':
-                                i += 1
-                                break
-                            else:
-                                i += 1
-                    else:
-                        code.append(line[i])
-                        i += 1
-                if kernel_hardcode.search("".join(code)):
-                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
+            for lineno, code in lean_code_lines(source_lines, keep_strings=True):
+                if kernel_hardcode.search(code):
+                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
         else:
             comment = "#" if src_file.suffix == ".py" else "//"
             for lineno, line in enumerate(source_lines, 1):

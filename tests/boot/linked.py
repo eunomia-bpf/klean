@@ -192,6 +192,9 @@ def check_continuations(work):
         "split": "call callee; je callee; movb %al,(%rdi); ret",
         "indirect": "call *%rax; movl %eax,(%rdi); ret",
         "short_body": "call callee; movl %eax,(%rdi)",
+        "addr_call": ".byte 0x67; call callee; movl %eax,(%rdi); ret",
+        "bnd_call": ".byte 0xf2; call callee; movl %eax,(%rdi); ret",
+        "addr_indirect": ".byte 0x67; call *%rax; movl %eax,(%rdi); ret",
     }
     source.write_text(".text\n.globl writer\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -204,9 +207,10 @@ def check_continuations(work):
     full = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "all"],
                                    cwd=ROOT, text=True)
     assert json.loads(full)["continuation_writes"] == report
-    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+    assert report["tiers"] == dict(Extracted=7, LocallyCertified=2,
                                    ConditionallyMachineVerified=2, ClosedForProperty=2), report
-    assert report["missed"] == {"no_straight_exit": 2, "no_checked_store_plan": 1}
+    assert report["missed"] == {"no_straight_exit": 2, "no_checked_store_plan": 3}, report
+    assert report["tiers"]["ClosedForProperty"] + sum(report["missed"].values()) == 7
     writer, tail = map(json.loads, (out / "continuation-writes.jsonl").read_text().splitlines())
     assert writer["symbols"] == ["writer", "writer_alias"] and writer["stores"] == [4]
     assert tail["stores"] == [8] and tail["steps"] == 3

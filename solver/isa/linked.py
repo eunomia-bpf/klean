@@ -36,35 +36,104 @@ def inventory(elf):
     return ranges
 
 
+PREFIXES = frozenset((
+    "lock", "rep", "repz", "repnz", "repne", "bnd", "notrack", "addr32", "data16",
+    "data32", "cs", "ds", "es", "fs", "gs", "ss", "xacquire", "xrelease",
+))
+
+
+def split_mnemonic(words):
+    """Strip recognized instruction prefixes from one decoded mnemonic."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in PREFIXES or (word.startswith("rex") and
+                                set(word[3:]) <= set(".WRXB")):
+            i += 1
+        else:
+            break
+    return words[i:]
+
+
+def _is_prefix_only(words):
+    """True when a row decodes to a lone prefix (e.g. ``48`` printed as
+    ``rex.W``), with no opcode. GNU objdump 2.40 emits such rows; the
+    instruction continues on the next row."""
+    return len(words) == 1 and split_mnemonic(words) == []
+
+
 def disassemble(elf, *, entries_only=False):
     # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
+    # Prefix-only rows are merged into the following row so a span keeps its
+    # first byte. Classification uses the raw mnemonic for entry proposals:
+    # Lean's Binary.decode rejects prefixed PUSH/CALL encodings (e.g.
+    # ``67 50``, ``48 67 e8``), so stripped mnemonics must not admit them.
+    # Prefixed direct CALLs are still inventoried (as residuals) with the
+    # merged span. ``callw`` (``66 e8``) is likewise inventoried as a
+    # residual: GNU objdump's default prints it as a four-byte row while
+    # ``-M intel64`` consumes six bytes, and the checked decoder rejects
+    # ``66 e8`` outright, so it must not acquire a checked receipt.
+    # ``lock call`` (``f0 e8``) stays a residual, never a checked call.
     insns = {}
     calls, stops = set(), set()
     ports = {}
     jumps = {}
     branches = {}
+    pending = None  # [addr, bytearray, section] of an unmerged prefix-only run
+    section = None  # Current objdump section header; pending never crosses one.
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
+            if line.startswith("Disassembly of section"):
+                pending = None
+                section = line
+            if "\t" not in line and line.rstrip().endswith(":") and "<" in line:
+                pending = None  # Symbol header: independently decoded boundary.
+                continue
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
-                words = cols[2].split()
-                if words and words[0].startswith(("call", "ret", "j", "loop")):
-                    stops.add(addr)
-                    if len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
-                        calls.add(addr)
-                if entries_only:
-                    if words and words[0] in ("push", "sub", "endbr64"):
-                        insns[addr] = bytes.fromhex(cols[1]), words
+                raw = bytes.fromhex(cols[1])
+                raw_words = cols[2].split()
+                if _is_prefix_only(raw_words):
+                    if pending is None:
+                        pending = [addr, bytearray(raw), section]
+                    elif pending[2] == section and addr == pending[0] + len(pending[1]):
+                        pending[1] += raw
+                    else:
+                        pending = [addr, bytearray(raw), section]
                     continue
-                insns[addr] = bytes.fromhex(cols[1])
-                if len(words) > 1 and words[0].startswith("j"):
+                merged = False
+                if pending is not None and pending[2] == section and addr == pending[0] + len(pending[1]):
+                    addr, prefix_bytes = pending[0], pending[1]
+                    raw = bytes(prefix_bytes) + raw
+                    merged = True
+                pending = None
+                words = split_mnemonic(raw_words)
+                prefixed = merged or words != raw_words
+                if words and words[0].startswith(("call", "ret", "j", "loop")):
+                    # Discovery only: every normalized control transfer is a
+                    # continuation boundary, including prefixed ones such as
+                    # ``bnd call``. Admission to calls below is separate.
+                    stops.add(addr)
+                    if len(words) > 1 and words[0] in ("call", "callq", "callw") and not words[1].startswith("*"):
+                        if not prefixed or "lock" not in raw_words:
+                            # Unprefixed calls are candidates; prefixed direct
+                            # calls and callw are inventoried as residuals.
+                            # Lean rechecking rejects them. ``lock call`` is
+                            # invalid and never inventoried.
+                            calls.add(addr)
+                if entries_only:
+                    if raw_words and raw_words[0] in ("push", "sub", "endbr64"):
+                        insns[addr] = raw, raw_words
+                    continue
+                insns[addr] = raw
+                if not prefixed and len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
                         targets[addr] = int(words[1], 16)
                     except ValueError:
                         pass  # Indirect operand.
-                if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
+                if not prefixed and words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
                     ports[addr] = insns[addr]
         if proc.wait():
             raise ValueError("disassembly failed")

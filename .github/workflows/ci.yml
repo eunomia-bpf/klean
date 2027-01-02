@@ -201,6 +201,7 @@ jobs:
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_conversion_direction.py
           python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
           python3 tests/extractor/test_negative_step_bound_ranks.py
@@ -214,6 +215,9 @@ jobs:
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_mem_intrinsics.py
+          python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_cast_boundaries.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

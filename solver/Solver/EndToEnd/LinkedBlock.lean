@@ -26,21 +26,26 @@ theorem closed {pc : Nat} {xs : Block} (ok : accept pc xs = true) : Closed pc xs
   exact run
 
 open Solver.Machine.Image in
-/-- The contract is unconditional on the concrete slice. Its loader corollary
-also applies to every larger file with this window, for any prior memory. -/
-def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
-  xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧ Closed pc xs ∧
+/-- The entry and loader payload shared by every receipt over a block: the
+block is nonempty, its flattening is the raw window, and the concrete entry
+fetch agrees with the loaded image fetch for any prior memory. -/
+def Entry (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
+  xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧
   ∀ file img, parse file false = some img →
     window img (fun _ => true) pc raw.length = some raw →
     ∀ before, ∀ (p : Platform) (s : State p) (i : CpuId),
-      let c := cpu (entry s i pc xs) i
-      X64.fetch c raw.length = (Solver.Machine.Image.fetch
-        (load img before) pc raw.length).map UInt8.toBitVec
+      X64.fetch (cpu (entry s i pc xs) i) raw.length =
+        (Solver.Machine.Image.fetch (load img before) pc raw.length).map UInt8.toBitVec
 
-/-- The closed execution carried by a receipt, without its loader clause. -/
+/-- The contract is unconditional on the concrete slice. Its loader corollary
+also applies to every larger file with this window, for any prior memory. -/
+def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
+  Entry pc raw xs ∧ Closed pc xs
+
+/-- The closed execution carried by a receipt, without its entry clause. -/
 theorem Receipt.closed {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs) : Closed pc xs :=
-  receipt.2.2.1
+  receipt.2
 
 open Solver.Machine.Image in
 theorem entry_loaded {pc : Nat} {raw : List UInt8} {xs : Block}
@@ -58,7 +63,7 @@ open Solver.Machine.Image in
 theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by
-  refine ⟨?_, bytes, closed ok, ?_⟩ <;> simp only [accept, Bool.and_eq_true,
+  refine ⟨⟨?_, bytes, ?_⟩, closed ok⟩ <;> simp only [accept, Bool.and_eq_true,
     Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq] at ok
   · exact ok.1.1
   · exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before

@@ -74,6 +74,7 @@ import Solver.Machine.Device.PostedReplay
 import Solver.Machine.Device.PostedStream
 import Solver.Machine.Device.PostedPrefix
 import Solver.Llvm.Poison
+import Solver.Llvm.UpstreamBridge
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
@@ -1717,6 +1718,15 @@ run_meta do
     ``Solver.Machine.Memory.Lock.Inv.step,
     ``Solver.Machine.Memory.Lock.sound,
     ``Solver.Machine.Memory.Lock.satisfied,
+    ``Klean.Llvm.evalBinary_project,
+    ``Klean.Llvm.Poison.below_iff_concrete,
+    ``Klean.Llvm.Upstream.binary,
+    ``Klean.Llvm.Upstream.refinement,
+    ``Klean.Llvm.Upstream.compare,
+    ``Klean.Llvm.Upstream.select,
+    ``Klean.Llvm.Upstream.sext,
+    ``Klean.Llvm.Upstream.zext,
+    ``Klean.Llvm.Upstream.trunc,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
     ``Klean.Llvm.compareInt_signed_of_sameSign,
@@ -2026,6 +2036,8 @@ run_meta do
     ``Solver.Resource.andMask_preserves,
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
+    ``Solver.Resource.counterField_add,
+    ``Solver.Resource.Word.replay,
     ``Solver.Resource.counterProjection_and_flag,
     ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,

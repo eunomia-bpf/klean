@@ -2876,7 +2876,10 @@ elab "tv_call_result" : tactic => withMainContext do
   if (goal.find? fun e => e.isAppOfArity ``signedOf 2 && e.appFn!.appArg! == mkNatLit 32).isSome then
     evalTactic (← `(tactic| first | exact cdqe _ | exact signedRange _))
     return
-  unless (goal.find? (·.isAppOf ``X86.Mem.writeSize)).isSome do
+  -- The saved argument lies under the return-address write. A single
+  -- write followed by a pop only needs the ordinary read-back rule.
+  unless (goal.find? fun e => e.isAppOfArity ``X86.Mem.writeSize 4 &&
+      e.getAppArgs[0]!.isAppOf ``X86.Mem.writeSize).isSome do
     throwError "no saved argument"
   evalTactic (← `(tactic| (refine Eq.trans ?_ (stackArg _ _ _ _); tv_simp; done)))
 

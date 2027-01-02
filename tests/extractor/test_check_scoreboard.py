@@ -291,6 +291,24 @@ class ProvenanceEdges(CheckGit):
         self.assertTrue(any("strict ancestor" in e for e in report["errors"]),
                         report["errors"])
 
+    def test_self_edge_with_different_abbreviations_fails_naming_both(self):
+        repo, first, _ = self.make_two_commits()
+        report = self.check(repo, first, first,
+                            f"`{first[:7]}` → `{first[:8]}`")
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "failed")
+        self.assertTrue(
+            any(f"`{first[:7]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
+
+    def test_forward_edge_with_different_abbreviation_lengths_passes(self):
+        repo, first, second = self.make_two_commits()
+        report = self.check(repo, first, second,
+                            f"`{first[:7]}` → `{second[:8]}`")
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
     def test_prose_building_on_creates_no_edge(self):
         repo, first, second = self.make_two_commits()
         report = self.check(repo, first, second,

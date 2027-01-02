@@ -65,6 +65,20 @@ def self_call(name, callee):
     return callee is not None and extract.symbol_identity(callee) == extract.symbol_identity(name)
 
 
+def rank_eligible(rows, i):
+    """Rank only when every resolved site targeting `i` is a direct self-call.
+
+    Indirect resolution (or a direct alias) that finds another way back into
+    the implementation must decline the rank, on every rank-producing path."""
+    return all(s.get("alias_target") != i for s in rows[i]["sites"]) and all(
+        not s["indirect"] and self_call(rows[i]["name"], s["operand"][1:])
+        for s in rows[i]["sites"] if i in s["targets"])
+
+
+def filter_ranked(rows, ranked):
+    return {i: plan for i, plan in ranked.items() if rank_eligible(rows, i)}
+
+
 def ssa_body(fn, layout, edges):
     """Use the scalar emitter for all properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
@@ -339,6 +353,15 @@ def resolve(rows, rules, frames, *, symbols=None):
                     else:
                         unit, name = row["unit"], ref
                     alias_key = unit, extract.symbol_identity(name)
+                    if symbols and not site["indirect"] and alias_key in symbols.aliases:
+                        # Direct aliases stay open (callers cannot substitute
+                        # a different name), but record a local alias target
+                        # so rank eligibility sees the hidden self-edge.
+                        _, (ret, _), *args = sig[1]
+                        binding = symbols.alias_chain(unit, name, f"{ret} ({', '.join(ty for ty, _ in args)})")
+                        if binding and (unit, extract.symbol_identity(binding[0])) in local:
+                            site["alias_target"] = local[(unit, extract.symbol_identity(binding[0]))]
+                        break
                     if symbols and site["indirect"] and alias_key in symbols.aliases:
                         _, (ret, _), *args = sig[1]
                         types = f"{ret} ({', '.join(ty for ty, _ in args)})"
@@ -907,8 +930,12 @@ def recursion_plan(fn, cfg):
             labels, loop = order(), None
             if not labels:
                 labels, loop = counted()
-            return dict(arg=arg, measure=measure + (" " + k if measure == "distance" else ""),
+            plan = dict(arg=arg, measure=measure + (" " + k if measure == "distance" else ""),
                         positive=sorted(blocks.keys() - seen), order=labels, loop=loop)
+            if measure == "isNull":
+                # Premise of any execution-level reading; Lean re-derives the list.
+                plan["nonnull_globals"] = [v[1:] for v in values]
+            return plan
 
 
 def return_memory(data):
@@ -990,6 +1017,12 @@ def render_ranked(rows, ranked):
                       "  Solver.CallGraph.Ranked.verified (by decide +kernel)",
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
                       '  throwError "recursive proof failed"'])
+        if plan["measure"] == "isNull":
+            names = ", ".join(map(json.dumps, plan["nonnull_globals"]))
+            lines.extend([f"theorem resets{i} : Solver.CallGraph.Ranked.resetNames {name} {spec} = [{names}] :=",
+                          "  by decide +kernel",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``resets{i} do",
+                          '  throwError "binding premise replay failed"'])
     return "\n".join([*lines, "end Recursion"])
 
 
@@ -1885,7 +1918,8 @@ def structural_imports(units, rows, components, bodies, ranked):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition = out.getvalue().split("\ndef asmSites_")[0]
-            if not extract.has_extram(definition) and not extract.open_operand(definition):
+            if (not extract.has_extram(definition) and not extract.open_operand(definition)
+                    and rank_eligible(rows, names[fn["name"]])):
                 i = names[fn["name"]]
                 ranked[i] = plan
                 bodies[i] = (definition, [])
@@ -1899,7 +1933,7 @@ def snapshot_inputs(units, elf):
     rows, components, bodies, ranked = modules.propose(units, None)
     if not elf:
         structural_imports(units, rows, components, bodies, ranked)
-        return rows, components, bodies, ranked
+        return rows, components, bodies, filter_ranked(rows, ranked)
     closed = (set(read_only_plan(rows, components, bodies)),
               set(step_plan(rows, components, {i: b[1] for i, b in bodies.items()})))
     indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows),
@@ -1944,7 +1978,7 @@ def snapshot_inputs(units, elf):
                         cfg = [(label, len(block), [])]
                 bodies[i] = (definition, cfg)
                 rows[i]["binding_only"] = True
-    return rows, components, bodies, ranked
+    return rows, components, bodies, filter_ranked(rows, ranked)
 
 
 def own_properties(rows, bodies, inputs):
@@ -1987,6 +2021,7 @@ def identities(rows, ranked):
                                 implementation=rows[i]["implementation"], measure=p["measure"],
                                 fields=p.get("fields"), tail_fields=p.get("tail_fields"),
                                 block_bound=bool(p["order"]), return_witness=p.get("witness"),
+                                nonnull_globals=p.get("nonnull_globals"),
                                 theorem=("Solver.CallGraph.Structural.depthVerified"
                                          if p["measure"] == "structural" and not p["order"]
                                          else "Solver.CallGraph.Structural.verified" if p["measure"] == "structural"
@@ -2171,8 +2206,8 @@ def main():
             plans = step_plan(rows, components, cfgs)
             uses = discharged(rows, indices)
             bounded_uses = discharged(rows, plans)
-            ranked = {c["members"][0]: candidates[c["members"][0]] for c in components
-                      if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates}
+            ranked = filter_ranked(rows, {c["members"][0]: candidates[c["members"][0]] for c in components
+                      if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates})
             chosen = set(indices) | plans.keys() | ranked.keys()
             if args.slot_elf:
                 chosen |= set(slot_targets(rows, definitions))

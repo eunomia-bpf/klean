@@ -5,8 +5,27 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class RankEligibilityTest(unittest.TestCase):
+    def test_resolved_indirect_self_edge_declines_rank(self):
+        sys.path.insert(0, str(ROOT / "solver/flow"))
+        import scc_summary as scc
+        def row(sites): return {"name": "descend", "sites": sites}
+        direct = row([{"indirect": False, "operand": "@descend", "targets": [0]}])
+        self.assertTrue(scc.rank_eligible([direct], 0))
+        indirect = row([{"indirect": True, "operand": "%fp", "targets": [0]}])
+        self.assertFalse(scc.rank_eligible([indirect], 0))
+        alias = row([{"indirect": False, "operand": "@other", "targets": [0]}])
+        self.assertFalse(scc.rank_eligible([alias], 0))
+        self.assertEqual(scc.filter_ranked([indirect], {0: {"measure": "structural"}}), {})
+        # A direct alias to self stays open in resolve(), but records
+        # alias_target so rank_eligible declines the hidden self-edge.
+        aliased = row([{"indirect": False, "operand": "@other", "targets": [], "alias_target": 0}])
+        self.assertFalse(scc.rank_eligible([aliased], 0))
 
 
 class ContinuationDepthTest(unittest.TestCase):
@@ -382,6 +401,144 @@ done:
             self.assertTrue(scc.self_call("walk", spelling), spelling)
         for name, callee in (("walk", "work"), ("0", '"0"'), ('"0"', "0"), ("walk", None)):
             self.assertFalse(scc.self_call(name, callee), (name, callee))
+
+    def test_symbol_reset_needs_a_binding(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """@weak_obj = extern_weak global i8
+@other = global i8 0
+define void @walk(ptr %p) {
+entry:
+  %none = icmp eq ptr %p, null
+  br i1 %none, label %body, label %done
+body:
+  call void @walk(ptr @weak_obj)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"input.ll": ir}, None)
+        (i, plan), = ranked.items()
+        self.assertEqual(plan["nonnull_globals"], ["weak_obj"])
+        proof = replay.scc.render_ranked(rows, ranked)
+        # The snapshot view carries the premise, and no null-reset plan renders without it.
+        self.assertEqual(replay.scc.identities(rows, ranked)["recursive"][0]["nonnull_globals"], ["weak_obj"])
+        with self.assertRaises(KeyError):
+            replay.scc.render_ranked(rows, {i: {k: v for k, v in plan.items() if k != "nonnull_globals"}})
+        name = f'Input{i}.fn_walk'
+        spec = f"⟨{plan['arg']}, .isNull⟩"
+        bound = f"Solver.CallGraph.Ranked.Bound (fun n => if n = {{}} then 4096 else 0) {name} {spec}"
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        code = (head + f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}\n" + proof
+                # The projected depth stays; only an execution reading needs the symbol.
+                + f'\nexample : {bound.format(json.dumps("weak_obj"))} := by decide +kernel'
+                + f'\nexample : ¬ {bound.format(json.dumps("other"))} := by decide +kernel'
+                + f'\nexample : ¬ Solver.CallGraph.Ranked.Bound (fun _ => 0) {name} {spec} := by decide +kernel\n')
+
+        def check(source):
+            return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                                  cwd=ROOT, input=source, text=True, capture_output=True)
+
+        accepted = check(code)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        # Evidence for a different symbol does not discharge the premise.
+        substituted = check(code + f'example : {bound.format(json.dumps("other"))} := by decide +kernel\n')
+        self.assertNotEqual(substituted.returncode, 0)
+        # Neither does a receipt that drops the required name.
+        dropped = check(code.replace('= ["weak_obj"] :=', '= [] :='))
+        self.assertNotEqual(dropped.returncode, 0)
+
+    def test_self_calls_in_any_spelling_need_a_binding(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = r"""@weak_obj = extern_weak global i8
+@other = global i8 0
+define void @walk(ptr %p) {
+entry:
+  %none = icmp eq ptr %p, null
+  br i1 %none, label %body, label %done
+body:
+  call void @walk(ptr @other)
+  br label %next
+next:
+  call void @"\77alk"(ptr @weak_obj)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"input.ll": ir}, None)
+        (i, plan), = ranked.items()
+        self.assertEqual(plan["nonnull_globals"], ["other", "weak_obj"])
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        code = head + f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}\n" + proof
+        # A receipt over the literal spelling alone omits the second edge.
+        partial = code.replace('= ["other", "weak_obj"] :=', '= ["other"] :=')
+        self.assertNotEqual(code, partial)
+        for source, status in ((code, 0), (partial, 1)):
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                cwd=ROOT, input=source, text=True, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        # Two spellings in one block are two calls, which the projection cannot charge.
+        _, _, _, joined = replay.propose({"input.ll": ir.replace("  br label %next\nnext:\n", "")}, None)
+        self.assertFalse(joined)
+
+    def test_indirect_way_back_declines_the_rank(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @descend(ptr %root, i1 %c) {
+entry:
+  %empty = icmp eq ptr %root, null
+  br i1 %empty, label %done, label %visit
+visit:
+  %p = getelementptr i8, ptr %root, i64 8
+  %child = load ptr, ptr %p
+  call void @descend(ptr %child, i1 %c)
+  %again = select i1 %c, ptr @descend, ptr @descend
+  call void %again(ptr %root, i1 %c)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, _, ranked = replay.propose({"tree.ll": ir}, None)
+        self.assertEqual([site["targets"] for site in rows[0]["sites"]], [[0], [0]])
+        self.assertFalse(ranked)
+
+        import scc_summary as scc
+        # Straight-line assembly sends the function to the atomic-import fallback.
+        opaque = ir.replace("visit:\n", 'visit:\n  call void asm sideeffect "", ""()\n')
+        # Without the second call both variants are ranked: the controls.
+        again = "  call void %again(ptr %root, i1 %c)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            source, code = Path(tmp) / "tree.ll", Path(tmp) / "Proposal.lean"
+            for text, count in ((ir, 0), (ir.replace(again, ""), 1),
+                                (opaque, 0), (opaque.replace(again, ""), 1)):
+                self.assertEqual(len(scc.snapshot_inputs({"tree.ll": text}, None)[3]), count, text)
+                if "asm sideeffect" in text:
+                    continue
+                source.write_text(text)
+                subprocess.run([sys.executable, "solver/flow/scc_summary.py", "--ir", source,
+                                "--out-lean", code, "--propose-only"],
+                               cwd=ROOT, check=True, stdout=subprocess.PIPE)
+                self.assertEqual("theorem ranked0 " in code.read_text(), bool(count), text)
+
+        # ELF refinement can add a self target to a site which had none.
+        def refine(obj, image, rows, *rest):
+            site, = (s for s in rows[0]["sites"] if s["indirect"])
+            site["targets"] = [0]
+
+        unknown = ir.replace("select i1 %c, ptr @descend, ptr @descend", "load ptr, ptr %p")
+        for text in (unknown, unknown.replace('visit:\n', 'visit:\n  call void asm sideeffect "", ""()\n')):
+            self.assertEqual(len(scc.snapshot_inputs({"tree.ll": text}, None)[3]), 1)
+            with mock.patch.object(scc.indirect, "relocation_slots", refine):
+                self.assertFalse(scc.snapshot_inputs({"tree.ll": text}, (None, None))[3])
 
     def test_saved_continuations(self):
         with tempfile.TemporaryDirectory() as tmp:

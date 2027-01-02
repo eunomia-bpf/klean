@@ -606,6 +606,46 @@ theorem verified {f s l} (ok : ((project f s l).any fun q => check q c steps) = 
     simp only [h, Option.any_some] at ok
     exact ⟨q, h, wellFounded ok, depth ok, fun hs => bound (hs ▸ ok)⟩
 
+/-! Binding premise for execution. The projection treats every `@symbol`
+argument as non-null. A real resolver may send an unresolved weak symbol to
+zero, so the `isNull` rank applies to an execution only under `Bound`. -/
+
+/-- The symbols passed to self calls in the ranked position. The `isNull`
+measure is the only one whose reset depends on a symbol address. -/
+def resetNames (f : Fn) (s : Spec) : List String :=
+  if s.measure == .isNull then
+    f.blocks.flatMap fun b => b.body.filterMap fun st => do
+      let .call c := st.body | none
+      guard (selfCall f c.callee)
+      let .glob name ← c.args[s.arg]? | none
+      some name
+  else []
+
+/-- Every required symbol is non-null under the resolver used by `evalVal`. -/
+def Bound (globalAddr : String → Word) (f : Fn) (s : Spec) : Prop :=
+  ∀ name ∈ resetNames f s, globalAddr name ≠ 0
+
+instance (globalAddr f s) : Decidable (Bound globalAddr f s) :=
+  inferInstanceAs (Decidable (∀ name ∈ resetNames f s, globalAddr name ≠ 0))
+
+theorem symbolic_bound (f : Fn) (s : Spec) : Bound symbolicGlobal f s :=
+  fun name _ => symbolicGlobal_ne_null name
+
+/-- Under `Bound`, a self call that resets on a symbol passes a non-null word. -/
+theorem reset_ne_null {f : Fn} {s : Spec} {b : Block} {st : Stmt} {c : Call} {name : String}
+    (measure : s.measure = .isNull) (hb : b ∈ f.blocks) (hst : st ∈ b.body)
+    (call : st.body = .call c) (self : selfCall f c.callee = true)
+    (arg : c.args[s.arg]? = some (.glob name))
+    {r : Rt} (bound : Bound r.globalAddr f s) {bits : Nat} {w : Word}
+    (value : evalVal r bits (.glob name) = some w) : w ≠ 0 := by
+  have mem : name ∈ resetNames f s := by
+    have isNull : (s.measure == .isNull) = true := by rw [measure]; rfl
+    simp only [resetNames, isNull, ite_true, List.mem_flatMap, List.mem_filterMap]
+    exact ⟨b, hb, st, hst, by simp [call, self, arg, guard]⟩
+  have same : r.globalAddr name = w := by
+    simpa [evalVal, evalScalar, Scalar.concrete] using value
+  exact same ▸ bound name mem
+
 end Ranked
 
 /-! Structural descent on a finite field graph. The graph is input data,

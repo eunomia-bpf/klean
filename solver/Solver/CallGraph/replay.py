@@ -236,7 +236,9 @@ def propose(units, elf):
     for c in components:
         if c["recursive"] and len(c["members"]) == 1:
             i, = c["members"]
-            if i in bodies:
+            # A rank follows only direct self calls. Decline when resolution
+            # finds another way back into the implementation.
+            if i in bodies and scc.rank_eligible(rows, i):
                 pending[rows[i]["unit"]][rows[i]["name"]] = i
     ranked = {}
     for unit, names in pending.items():

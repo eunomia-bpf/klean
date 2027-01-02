@@ -132,6 +132,15 @@ theorem other {n m : String} (v : Scalar) (ne : m ≠ n) :
     by_cases e : a.1 = m <;> simp [e, ne]
   rw [eq]
 
+/-- Insertion writes only the pair table, so every register keeps its value. -/
+private theorem insertvalue_get {r t : Rt} {name : Option String} {src ins : Val}
+    {idx : Nat} {m : String}
+    (step : applyInstr r name (.insertvalue src ins idx) = some t) : t.get m = r.get m := by
+  simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at step
+  obtain ⟨x, hx, ht⟩ := step
+  simp only [Rt.get]
+  rw [Rt.insertPair_regs ht]
+
 theorem keep {name : Option String} {i : Instr} {m : String}
     (ok : supported i = true) (step : applyInstr r name i = some t)
     (ne : name ≠ some m) : t.get m = r.get m := by
@@ -140,6 +149,9 @@ theorem keep {name : Option String} {i : Instr} {m : String}
     | none => rfl
     | some n => exact other v (Ne.symm (fun e => ne (congrArg some e)))
   cases i <;> simp only [supported, Bool.false_eq_true] at ok
+  all_goals first
+    | exact insertvalue_get step
+    | skip
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at step

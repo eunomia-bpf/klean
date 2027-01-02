@@ -1,3 +1,4 @@
+import Solver.Certificate.PatchEquiv
 import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
@@ -48,6 +49,7 @@ import Solver.EndToEnd.Boot
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedRoundTrip
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
@@ -73,6 +75,7 @@ import Solver.Machine.Device.PostedReplay
 import Solver.Machine.Device.PostedStream
 import Solver.Machine.Device.PostedPrefix
 import Solver.Llvm.Poison
+import Solver.Llvm.UpstreamBridge
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
@@ -165,6 +168,7 @@ import Solver.Resource.ConcurrentPublication
 import Solver.Certificate.ModuleCert
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
+import Solver.Machine.Alternative
 open Lean
 
 -- Audit whole proof modules, including private helpers. Shared proofs keep
@@ -214,6 +218,8 @@ run_meta do
     ``Solver.Certificate.heap_invariant_reachable,
     ``Solver.Certificate.heap_invariant_machine,
     ``Solver.Certificate.list_walk_total,
+    ``Solver.Certificate.segment_walk,
+    ``Solver.Certificate.Segment.length_unique,
     ``Solver.Certificate.worklist_total,
     ``Solver.Certificate.tree_dfs_total,
     ``Solver.Machine.Arch.X86.Halt.waiting,
@@ -329,6 +335,9 @@ run_meta do
     ``Solver.Certificate.Path.Returns.unique,
     ``Solver.Certificate.Path.Emits.unique,
     ``Solver.Certificate.Path.Realizes.unique,
+    ``Solver.Machine.Alternative.install_admissible,
+    ``Solver.Machine.Alternative.touched_frame,
+    ``Solver.Machine.Alternative.holds_loaded,
     ``Solver.Machine.Image.load_loaded,
     ``Solver.Machine.Image.Loaded.sealed,
     ``Solver.Machine.Image.fetch_range,
@@ -589,6 +598,9 @@ run_meta do
     ``Solver.Isa.ScalarTemplate.Part.checked,
     ``Solver.Isa.ScalarTemplate.checked,
     ``Solver.Isa.ScalarTemplate.compare_checked,
+    ``Solver.Isa.ScalarTemplate.compare_zero,
+    ``Solver.Isa.ScalarTemplate.compare_mismatch,
+    ``Solver.Isa.ScalarTemplate.compare_match,
     ``Solver.Isa.ScalarTemplate.compare_finishes,
     ``Solver.Isa.ScalarTemplate.short_checked,
     ``Solver.Isa.ScalarTemplate.aligned,
@@ -1702,6 +1714,15 @@ run_meta do
     ``Solver.Machine.Memory.Lock.Inv.step,
     ``Solver.Machine.Memory.Lock.sound,
     ``Solver.Machine.Memory.Lock.satisfied,
+    ``Klean.Llvm.evalBinary_project,
+    ``Klean.Llvm.Poison.below_iff_concrete,
+    ``Klean.Llvm.Upstream.binary,
+    ``Klean.Llvm.Upstream.refinement,
+    ``Klean.Llvm.Upstream.compare,
+    ``Klean.Llvm.Upstream.select,
+    ``Klean.Llvm.Upstream.sext,
+    ``Klean.Llvm.Upstream.zext,
+    ``Klean.Llvm.Upstream.trunc,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
     ``Klean.Llvm.compareInt_signed_of_sameSign,
@@ -1881,6 +1902,9 @@ run_meta do
     ``Solver.CallGraph.Relocation.Footprint.confined,
     ``Solver.CallGraph.Relocation.Footprint.closed,
     ``Solver.Binary.Artifact.linked,
+    ``Solver.EndToEnd.LinkedRoundTrip.walk,
+    ``Solver.EndToEnd.LinkedRoundTrip.roundTrip,
+    ``Solver.EndToEnd.LinkedRoundTrip.replay,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,
     ``Solver.Certificate.LinkedFlow.advance,
@@ -2008,6 +2032,8 @@ run_meta do
     ``Solver.Resource.andMask_preserves,
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
+    ``Solver.Resource.counterField_add,
+    ``Solver.Resource.Word.replay,
     ``Solver.Resource.counterProjection_and_flag,
     ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,
@@ -2037,6 +2063,8 @@ run_meta do
     ``Solver.Resource.Shared.Split.safe,
     ``Solver.Resource.Shared.Split.step,
     ``Solver.Resource.Shared.reachable_split,
+    ``Solver.Resource.Shared.Local.whole,
+    ``Solver.Resource.Shared.Local.ofSet,
     ``Solver.Resource.Shared.sound_shared,
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
@@ -2292,3 +2320,27 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} symbolic translation statements)"
+
+
+run_cmd do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Certificate.PatchEquiv.RangeGuard.c_le,
+    ``Solver.Certificate.PatchEquiv.RangeGuard.d_bound,
+    ``Solver.Certificate.PatchEquiv.RangeGuard.c_lt_hiBad_or,
+    ``Solver.Certificate.PatchEquiv.cntLe_le_length,
+    ``Solver.Certificate.PatchEquiv.cntLe_mono,
+    ``Solver.Certificate.PatchEquiv.shift_upper_bound,
+    ``Solver.Certificate.PatchEquiv.shift_mono,
+    ``Solver.Certificate.PatchEquiv.shift_of_guard,
+    ``Solver.Certificate.PatchEquiv.out_le_out_add,
+    ``Solver.Certificate.PatchEquiv.out_add_le_out_add_outb,
+    ``Solver.Certificate.PatchEquiv.out_add_le_out_add_maxStep,
+    ``Solver.Certificate.PatchEquiv.outb_sub_lt,
+    ``Solver.Certificate.PatchEquiv.outb_sub_le,
+    ``Solver.Certificate.PatchEquiv.capacity_preserved,
+    ``Solver.Certificate.PatchEquiv.pre_fix_underflow_witness,
+    ``Solver.Certificate.PatchEquiv.stream_advance_total]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} generic patch equivalence statements)"

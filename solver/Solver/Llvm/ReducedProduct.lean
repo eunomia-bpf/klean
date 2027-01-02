@@ -1059,7 +1059,7 @@ theorem truncateValue_sound {s : Span} {fw tw : Nat} (fl : Flags)
     exact clip_sound (x := u) (b := none) trivial tw
 
 /-- Transfer a nonnegative signed interval through sign extension. Wider
-runtime words are deliberately left unbounded, since sext reads them raw. -/
+intervals may cross the source sign bit and are left unbounded. -/
 def signExtend (fw tw : Nat) : Bound → Bound
   | none => none
   | some s =>
@@ -1082,6 +1082,20 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
     apply ((reduce_exact _ _).mpr ?_).1
     refine ⟨⟨Nat.zero_le _, Nat.le_sub_one_of_lt lt⟩, ?_⟩
     simp [Constraint.has, lt, signedOf, dst, h.1, h.2]
+
+private theorem signExtend_masked {b : Bound} (h : fit x b) (fw tw : Nat) :
+    fit (mask tw (signedOf fw (maskU fw x))) (signExtend fw tw b) := by
+  by_cases small : x < 2^fw
+  · rw [show maskU fw x = x from Nat.mod_eq_of_lt small]
+    exact signExtend_sound h fw tw
+  cases b with
+  | none => trivial
+  | some s =>
+    have high : ¬s.hi < 2^(fw-1) :=
+      fun lt => small (Nat.lt_of_lt_of_le (Nat.lt_of_le_of_lt h.2 lt)
+        (Nat.pow_le_pow_right (by decide) (by omega)))
+    simp only [signExtend, high, false_and, ↓reduceIte]
+    trivial
 
 abbrev totalScalar := ScalarOp.preservesWords
 
@@ -1877,7 +1891,7 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       obtain ⟨_, hx, fx⟩ := operand h.1 hu
       simp [applyInstr, hx, Scalar.map] at run
       subst t
-      exact bind _ (signExtend_sound fx _ _)
+      exact bind _ (signExtend_masked fx _ _)
     case trunc fw tw v fl =>
       obtain ⟨u, hu, eq⟩ := fact
       obtain ⟨x, hx, fx⟩ := operand h.1 hu

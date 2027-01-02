@@ -77,6 +77,7 @@ jobs:
           command -v gcc >/dev/null 2>&1 || NEED+=(gcc g++)
           command -v python3 >/dev/null 2>&1 || NEED+=(python3)
           command -v curl >/dev/null 2>&1 || NEED+=(curl ca-certificates)
+          command -v ccache >/dev/null 2>&1 || NEED+=(ccache)
           command -v zstd >/dev/null 2>&1 || NEED+=(zstd)
           if [ "${#NEED[@]}" -gt 0 ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
@@ -85,6 +86,7 @@ jobs:
             curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - run: sudo apt-get update -qq && sudo apt-get install -y python3-pyelftools python3-z3
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
@@ -106,6 +108,10 @@ jobs:
             .lake/packages
             .lake/build
           key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+      - name: Install Python ISA dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-capstone python3-pyelftools
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
@@ -199,6 +205,8 @@ jobs:
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 -m unittest tests/summary/test_production_replay.py
+          python3 tests/summary/production/replay.py --shared
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_load_whitespace.py
@@ -244,6 +252,11 @@ jobs:
           python3 tests/extractor/test_negative_select.py
           python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
+          python3 tests/extractor/test_replay.py
+          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
           python3 tests/extractor/test_negative_ptrtoint.py
           python3 tests/extractor/test_negative_ptr_compare.py
           python3 tests/extractor/test_negative_gep.py
@@ -283,7 +296,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
-          python3 tests/extractor/test_linked_sites.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
@@ -311,6 +324,7 @@ jobs:
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
+          lake env lean -DwarningAsError=true tests/boot/alternative.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
           lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean

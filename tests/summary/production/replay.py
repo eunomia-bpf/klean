@@ -1,40 +1,79 @@
 """Audit the published Lean terms and rerun inference without an IR tree."""
+from hashlib import sha1, sha256
+import sys
 from report import HERE, cross_tab, cycles, executions, key, lines, read, table
 import reuse
+
+CONSUMERS = {"dispatch.selectors", "ssa.stores", "ssa.steps"}
 
 
 def replay(source, count):
     cycles.rp.cache.run_lean(source, count, 4096)
 
 
-def shared(row):
+def check_evidence(row):
+    """Require the archived subject to equal what its definition generates.
+
+    Archived Lean text is never parsed: comments, extra declarations and
+    altered propositions all differ from the generator's output.
+    """
     fn = row["function"]
     assert row["name"] == fn["name"]
-    count, cuts, step = reuse.project(fn, row["unit"])
-    assert count == row["inferences"] == 1 and row["sameProduct"] and row["sameCutMap"]
-    assert step["rows"] == row["step"]["rows"] and step["limit"] == row["step"]["limit"]
-    assert len(cuts) == len(row["cuts"]) > 1
+    assert row["ir_hash"] == sha1(reuse.rp.extract.canon_fn(fn).encode()).hexdigest()[:16]
+    assert set(row["consumers"]) == CONSUMERS
+    expected = reuse.evidence(row["unit"], fn)
+    assert row["replay"] == expected["replay"], "archived certificates differ from the generator"
+    assert row["mutation"] == expected["mutation"], "archived mutation differs from the generator"
+    cuts, step = expected["cuts"], expected["step"]
+    assert row["inferences"] == expected["inferences"] == 1
+    assert row["sameProduct"] and row["sameCutMap"]
+    # A loop receipt also carries its unit and residual columns.
+    assert all(row["step"][k] == v for k, v in step.items())
+    assert row["invariant"] == sha256(reuse.rp.certificate(cuts).encode()).hexdigest()
+    assert len(row["cuts"]) == len(cuts) > 1
     for item, ((pred, label), env) in zip(row["cuts"], sorted(cuts.items())):
         assert (item["pred"], item["label"]) == (pred, label)
         assert item["intervals"] == {k: vars(v) for k, v in env.items()}
         assert item["cut"] == reuse.rp.cutpoint(pred, label, env)
-    expected = {"dispatch.selectors", "ssa.stores", "ssa.steps"}
-    assert set(row["consumers"]) == set(row["mutation"]["rejected"]) == expected
-    if step["ranking"] == "ascending":
-        assert all(row["sweep"][k]["tiers"]["ClosedForProperty"] == 1 for k in expected)
-    declaration = reuse.rp.declaration(fn).strip()
-    positive = "".join(batch["lean"] for batch in row["replay"])
-    assert positive.count(reuse.rp.certificate(cuts)) >= 2 and step["rows"] in positive
-    for batch in row["replay"]:
-        assert declaration in batch["lean"]
+    return expected
+
+
+def validate(stats, rows):
+    """Bind the reuse archive to the producer fixture identities and summary."""
+    expected = [(item["unit"], item["name"]) for item in reuse.fixtures()]
+    keys = [key(row) for row in rows]
+    assert len(keys) == len(set(keys)) == len(expected)
+    assert keys == expected
+    assert stats["reuse"] == len(rows)
+    assert stats["sharedStepRows"] == sum(bool(row["step"]["rows"]) for row in rows)
+    assert stats["sharedLoopRows"] == sum(row["step"]["ranking"] == "ascending" for row in rows)
+    for row in rows:
+        check_evidence(row)
+    return rows
+
+
+def shared(row):
+    expected = check_evidence(row)
+    if expected["step"]["ranking"] == "ascending":
+        assert all(row["sweep"][k]["tiers"]["ClosedForProperty"] == 1 for k in CONSUMERS)
+    # Check the regenerated text, which the archive was just required to equal.
+    for batch in expected["replay"]:
         replay(batch["lean"], batch["certificates"])
-    negative = row["mutation"]["lean"]
-    assert declaration in negative and negative.count(row["mutation"]["cut"]) >= 3
-    replay(negative, 1)
+    replay(expected["mutation"]["lean"], 1)
 
 
-def main():
+def reused(rows):
+    for row in rows:
+        shared(row)
+    print(f"Reuse: {len(rows)} functions, 1 inference each, {3 * len(rows)} mutation rejections")
+
+
+def main(argv):
+    assert argv in ([], ["--shared"]), "usage: replay.py [--shared]"
     stats = read(HERE / "summary.json")
+    rows = validate(stats, read(HERE / "reuse.json"))
+    if argv:
+        return reused(rows)
     inventory = list(lines(HERE / "cycles.jsonl"))
     assert len(set(map(key, inventory))) == len(inventory) == 5011
     assert table(inventory) == stats["bounds"] and stats["loopVisits"] == 0
@@ -102,12 +141,9 @@ def main():
           f"{counts['matchedArguments']} argument matches, {counts['completed']} caller returns "
           f"({counts['cyclicCompleted']} cyclic sites)", flush=True)
     print(f"Repeated call: {counts['repeatedVisits']} visits in one completed caller execution", flush=True)
-    rows = read(HERE / "reuse.json")
-    assert len(set(map(key, rows))) == len(rows) == stats["sharedStepRows"] >= 10
-    for row in rows:
-        shared(row)
-    print(f"Reuse: {len(rows)} functions, 1 inference each, {3 * len(rows)} mutation rejections")
+    assert len(rows) == stats["sharedStepRows"] >= 10
+    reused(rows)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

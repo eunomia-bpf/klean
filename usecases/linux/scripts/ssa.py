@@ -885,7 +885,8 @@ def private_certificate(i, name, key, plan):
             f"(m := {json.dumps(plan['marked'])}) (by decide +kernel)\n")
 
 
-def check(batch, guard=None):
+def batch_source(batch):
+    """The Lean text, certificate count and extra libraries for one batch."""
     code = [f"import Solver.Flow.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
@@ -903,7 +904,12 @@ def check(batch, guard=None):
             code.append(certificate(count, name, key, plan))
             count += 1
     libs = TEMPLATE_LIBS if templates else ()
-    return cache.run_locked("".join(code), count, cache.MEMORY_MIB, guard, libs)
+    return "".join(code), count, libs
+
+
+def check(batch, guard=None):
+    code, count, libs = batch_source(batch)
+    return cache.run_locked(code, count, cache.MEMORY_MIB, guard, libs)
 
 
 tiers = rp.tiers

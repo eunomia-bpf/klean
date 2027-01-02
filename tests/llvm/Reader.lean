@@ -137,6 +137,19 @@ private def maybeWrite (other : List Stmt) : Fn :=
 example : check [] layout (maybeWrite []) = true := by decide +kernel
 example : checkWhole [] layout (maybeWrite []) = false := by decide +kernel
 example : checkWhole [] layout (maybeWrite [write 2]) = true := by decide +kernel
+example : checkWhole [] layout good = true := by decide +kernel
+
+/- Dropping the pointer parameter leaves the abstract walk seeded from
+   `Layout.roots` able to establish writes on both paths, while
+   `checkEntry` cannot bind the root to a concrete argument. The whole
+   check rejects on the second conjunct alone. -/
+private def noParamGood : Fn :=
+  ⟨"update", [], .i 16, (update [write 3]).blocks, false⟩
+
+example : Reader.Fields.checkWith (Reader.Fields.writesOutput layout) [] layout
+    noParamGood = true := by decide +kernel
+example : Reader.Fields.checkEntry layout noParamGood = false := by decide +kernel
+example : checkWhole [] layout noParamGood = false := by decide +kernel
 example : checkWhole [] { layout with inputs := [src, dst] } good = false := by decide +kernel
 example : checkWhole [] layout (update [write 3, write (-1)]) = false := by decide +kernel
 example : checkWhole [] { layout with writes := [dst, ⟨⟨root, 3⟩, 16⟩] } good = false := by

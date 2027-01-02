@@ -22,6 +22,82 @@ UNITS = {
 }
 
 
+def loop_mutation(fn, cuts, step):
+    """The narrowed environment that every checker must reject on a loop."""
+    encoded = rp.certificate(cuts)
+    # Retain only the first back-edge value while retaining the same CFG.
+    # Each checker must independently reject the narrowed environment.
+    bad = dict(cuts)
+    edge, = [k for k in bad if k[0] == k[1]]
+    key, = bad[edge]
+    span = bad[edge][key]
+    bad[edge] = {key: rp.Span(span.lo, span.lo)}
+    before, after = (rp.cutpoint(*edge, env[edge]) for env in (cuts, bad))
+    invalid = rp.certificate(bad)
+    assert invalid == encoded.replace(before, after) and invalid != encoded
+    f = "fn_" + rp.extract.lean_symbol(fn["name"])
+    negative = ssa.forward.HEADER + rp.declaration(fn) + "open Klean.Llvm.Reduced\n"
+    negative += (f"theorem cert_0 : check {f} {invalid} = false ∧ "
+                 f"checkPlan {f} (storePlan {invalid}) = false")
+    rows = step["rows"].replace(before, after)
+    assert rows != step["rows"]
+    negative += f" ∧ Solver.Certificate.InductiveBound.check {f} {rows} {step['limit']} = false"
+    negative += " := by decide +kernel\n"
+    return negative, after, ["dispatch.selectors", "ssa.stores", "ssa.steps"]
+
+
+def branch_sources(fn, cuts, step):
+    """The positive batch and rejected mutation of one acyclic subject."""
+    encoded = rp.certificate(cuts)
+    f = "fn_" + rp.extract.lean_symbol(fn["name"])
+    ns = "Solver.Certificate.InductiveBound"
+    source = ssa.forward.HEADER + rp.declaration(fn)
+    positive = (source + ssa.forward.statement(0, f, "Dispatch", dict(cuts=encoded))
+                + rp.store_theorem(1, f, dict(cuts=encoded))
+                + f"theorem cert_2 : ∀ x, Dispatch.entry {f} x → "
+                  f"Solver.Certificate.LoopBound.Within {step['limit']} x := "
+                  f"{ns}.atArity (rows := {step['rows']}) (by decide +kernel)\n")
+    # Prefer a finite range to a defined but otherwise unrestricted word.
+    choices = [(span.hi is None, edge, key) for edge, env in cuts.items() if edge[0]
+               for key, span in env.items() if span.hi != span.lo]
+    _, edge, key = min(choices)
+    env = cuts[edge]
+    lo = env[key].lo
+    altered = {**env, key: rp.Span(lo, lo)}
+    before, after = (rp.cutpoint(*edge, values) for values in (env, altered))
+    invalid = rp.certificate({**cuts, edge: altered})
+    rows = step["rows"].replace(before, after)
+    assert encoded != invalid and rows != step["rows"]
+    negative = (source + "open Klean.Llvm.Reduced\n"
+                + f"theorem cert_0 : check {f} {invalid} = false ∧ "
+                  f"checkPlan {f} (storePlan {invalid}) = false ∧ "
+                  f"{ns}.checkAtArity {f} {rows} {step['limit']} = false := by decide +kernel\n")
+    return positive, negative, after
+
+
+def evidence(unit, fn):
+    """Rebuild every Lean text of one subject from its definition, without Lean.
+
+    The archive must equal this output, so the propositions the kernel checks
+    are the generator's and never those read back from archived text.
+    """
+    count, cuts, step, product = project(fn, unit)
+    consumers = ["dispatch.selectors", "ssa.stores", "ssa.steps"]
+    if step["ranking"] == "acyclic":
+        positive, negative, after = branch_sources(fn, cuts, step)
+        batches = [(positive, 3)]
+    else:
+        plans = {ssa.LOOPS: step, "reduced_stores": rp.store_plan(fn, product)}
+        code, total, _ = ssa.batch_source([(dict(name=fn["name"]), rp.emit(fn)[0], plans)])
+        selected = dispatch.candidate(unit, fn, False, product)
+        batches = [(code, total), (dispatch.certificates([selected]), 1)]
+        negative, after, consumers = loop_mutation(fn, cuts, step)
+    return dict(inferences=count, cuts=cuts, step=step,
+                replay=[dict(lean=code, certificates=total, result="passed")
+                        for code, total in batches],
+                mutation=dict(cut=after, rejected=consumers, lean=negative, replay="passed"))
+
+
 def check_unit(path, name):
     text = path.read_text()
     fn = next(fn for fn in rp.extract.iter_functions(text) if fn["name"] == name)
@@ -83,6 +159,8 @@ def check_unit(path, name):
             assert json.loads((work / (receipt + ".jsonl")).read_text())["cuts"] == rp.certificate(computed[0])
 
     assert len(computed) == 1 and len(replays) == 2
+    # What the production entry point checked is what the validator rebuilds.
+    assert replays == evidence("linux/" + unit, fn)["replay"]
     product, cuts, encoded = consumers["dispatch.selectors"]
     assert consumers["ssa.stores"][2] is encoded
     assert cuts is computed[0] and cuts is product.step_cuts
@@ -97,26 +175,7 @@ def check_unit(path, name):
                           id=sha256(cut.encode()).hexdigest(),
                           intervals={k: vars(v) for k, v in sorted(env.items())}))
     assert any(c["intervals"] for c in table)
-    # Retain only the first back-edge value while retaining the same CFG.
-    # Each checker must independently reject the narrowed environment.
-    bad = dict(cuts)
-    edge, = [k for k in bad if k[0] == k[1]]
-    key, = bad[edge]
-    span = bad[edge][key]
-    bad[edge] = {key: rp.Span(span.lo, span.lo)}
-    before, after = (rp.cutpoint(*edge, env[edge]) for env in (cuts, bad))
-    invalid = rp.certificate(bad)
-    assert invalid == encoded.replace(before, after) and invalid != encoded
-    f = "fn_" + rp.extract.lean_symbol(name)
-    negative = ssa.forward.HEADER + rp.declaration(fn) + "open Klean.Llvm.Reduced\n"
-    negative += (f"theorem cert_0 : check {f} {invalid} = false ∧ "
-                 f"checkPlan {f} (storePlan {invalid}) = false")
-    rejected = ["dispatch.selectors", "ssa.stores"]
-    rows = step["rows"].replace(before, after)
-    assert rows != step["rows"]
-    negative += f" ∧ Solver.Certificate.InductiveBound.check {f} {rows} {step['limit']} = false"
-    rejected.append("ssa.steps")
-    negative += " := by decide +kernel\n"
+    negative, after, rejected = loop_mutation(fn, computed[0], step)
     check(negative, 1, 4096)
     return dict(unit="linux/" + unit, name=name, ir_hash=digest, function=fn, inferences=len(computed),
                 sameProduct=True, sameCutMap=True, identicalSelectorStoreEncoding=True,
@@ -140,6 +199,12 @@ BRANCHES = {
     "linux/kernel_time_timer.c.ll": "calc_wheel_index",
     "musl/src_thread_pthread_attr_setstack.c.ll": "pthread_attr_setstack",
 }
+
+
+def fixtures():
+    """The (unit, symbol) subjects published in reuse.json, in order."""
+    return ([dict(unit="linux/" + unit, name=name) for unit, name in UNITS.items()]
+            + [dict(unit=unit, name=name) for unit, name in BRANCHES.items()])
 
 
 def priced(product):
@@ -178,38 +243,16 @@ def project(fn, unit):
             assert product.step_cuts is cuts
         for edge, env in cuts.items():
             assert rp.cutpoint(*edge, env) in step["rows"]
-        return calls.call_count, cuts, step
+        return calls.call_count, cuts, step, product
 
 
 def branch(unit, fn):
     name = fn["name"]
-    count, cuts, step = project(fn, unit)
+    count, cuts, step, _ = project(fn, unit)
     assert step["ranking"] == "acyclic"
     encoded = rp.certificate(cuts)
-    f = "fn_" + rp.extract.lean_symbol(name)
-    ns = "Solver.Certificate.InductiveBound"
-    source = ssa.forward.HEADER + rp.declaration(fn)
-    positive = (source + ssa.forward.statement(0, f, "Dispatch", dict(cuts=encoded))
-                + rp.store_theorem(1, f, dict(cuts=encoded))
-                + f"theorem cert_2 : ∀ x, Dispatch.entry {f} x → "
-                  f"Solver.Certificate.LoopBound.Within {step['limit']} x := "
-                  f"{ns}.atArity (rows := {step['rows']}) (by decide +kernel)\n")
+    positive, negative, after = branch_sources(fn, cuts, step)
     rp.cache.run_lean(positive, 3, 4096)
-    # Prefer a finite range to a defined but otherwise unrestricted word.
-    choices = [(span.hi is None, edge, key) for edge, env in cuts.items() if edge[0]
-               for key, span in env.items() if span.hi != span.lo]
-    _, edge, key = min(choices)
-    env = cuts[edge]
-    lo = env[key].lo
-    altered = {**env, key: rp.Span(lo, lo)}
-    before, after = (rp.cutpoint(*edge, values) for values in (env, altered))
-    invalid = rp.certificate({**cuts, edge: altered})
-    rows = step["rows"].replace(before, after)
-    assert encoded != invalid and rows != step["rows"]
-    negative = (source + "open Klean.Llvm.Reduced\n"
-                + f"theorem cert_0 : check {f} {invalid} = false ∧ "
-                  f"checkPlan {f} (storePlan {invalid}) = false ∧ "
-                  f"{ns}.checkAtArity {f} {rows} {step['limit']} = false := by decide +kernel\n")
     rp.cache.run_lean(negative, 1, 4096)
     consumers = ["dispatch.selectors", "ssa.stores", "ssa.steps"]
     return dict(unit=unit, name=name, ir_hash=sha1(rp.extract.canon_fn(fn).encode()).hexdigest()[:16],
@@ -233,4 +276,6 @@ if __name__ == "__main__":
         text = (Path(sys.argv[1]) / unit).read_text()
         fn = next(fn for fn in rp.extract.iter_functions(text) if fn["name"] == name)
         rows.append(branch(unit, fn))
+    assert [(r["unit"], r["name"]) for r in rows] == [
+        (f["unit"], f["name"]) for f in fixtures()]
     (HERE / "reuse.json").write_text(json.dumps(rows, indent=2) + "\n")

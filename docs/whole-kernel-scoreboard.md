@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `5f942f10`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `882d508f`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
+| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `7ddec28d` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -80,7 +81,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `5f942f10`.
+This refresh consolidates `origin/main` at revision `882d508f`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh, except for
@@ -102,7 +103,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
 | [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
 | [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
-| Current `origin/main` HEAD | `5f942f10` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `882d508f` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -448,19 +449,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `5f942f10` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 5f942f10`.
+at `882d508f` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 882d508f`.
 
-| Scope at `5f942f10` | Files | Physical lines | Delta | Reduction |
+| Scope at `882d508f` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,068 | +2,911 | −35.68714% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,523 | +3,594 | −36.196999% |
+| Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
+| Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |
+| Linked with ISA bridge and Python | 42 → 30 | 9,929 → 14,013 | +4,084 | −41.132037% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
-| Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
-| Solver Lean | 417 → 294 | 94,199 → 94,164 | −35 | 0.037155% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 4,361 | +996 | −29.598811% |
+| Solver Lean | 417 → 299 | 94,199 → 98,445 | +4,246 | −4.507479% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 294 | 70,651 → 94,164 | +23,513 | −33.280491% |
+| Solver Lean excluding eDieSeL | 295 → 299 | 70,651 → 98,445 | +27,794 | −39.339854% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals
@@ -643,6 +644,43 @@ property in a fresh output directory, run
 
 The SHA-256 of `continuation-writes.jsonl` is
 `48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
+
+### Direct CALL round trips through scalar leaves
+
+Of 48,056 direct CALL addresses (opcode `E8`) proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**2,455** closed, reaching 492 distinct callees. Of these, 767 sites reach 162
+callees that contain a branch or jump. The proposed callee instructions total
+23,988 summed over sites, at most 168 per site.
+
+[LinkedRoundTrip.replay](../solver/Solver/EndToEnd/LinkedRoundTrip.lean)
+binds the computed target to a sized ELF64 function symbol and reads the
+call, the callee instructions and the resumed window from one executable
+segment. The callee is register-only scalar code that leaves RSP alone.
+Conditional branches and direct jumps must lead to a checked instruction at a
+higher address inside the symbol, so loops are refused. From any live state at
+the site, the sequential linked machine has a run of CALL, callee path and RET,
+at most one step longer than the symbol size in bytes, and every run of the
+same length ends in the same state. It ends at the address after the CALL with
+RSP restored, the pushed word still in its slot, CALL's push as the only data
+write and a decodable instruction at the resumed address. The resumed
+instruction is not executed. The result does not establish that the site is
+reachable, that loads in the callee do not fault, or anything under
+interrupts or other processors, and it does not constrain the values the
+callee computes.
+
+Of the other sites, 43,085 have a callee that the proposer cannot keep inside
+this fragment, 279 have no single executable segment for both ends, 70 have no
+unique sized entry and 2,167 proposals fail the Lean predicate. To replay only
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --round-trips --work-dir "$WORK/round-trips"
+```
+
+The SHA-256 of `round-trips.jsonl` is
+`7fb127549637b9eaec74e7399720c3e3d60f3646400bcfc4c36de6886fe13c25`.
 
 ### Write exclusion through external conditional transfers
 

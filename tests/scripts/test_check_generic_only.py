@@ -265,5 +265,103 @@ class KeepStringsTest(unittest.TestCase):
         self.assertEqual(self.hardcode(["have h' := /- vmlinux -/ 1"]), [])
 
 
+class EdslClosureTest(unittest.TestCase):
+    """Issue #1301: the proof-policy scan covers the pinned EDSL import
+    closure, not just repository source."""
+
+    def fixture(self, modules, pin="abc123", extra=None):
+        import json
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "solver").mkdir()
+        (root / "solver" / "Entry.lean").write_text(
+            "import EDSL.Top\n", encoding="utf-8")
+        (root / "lake-manifest.json").write_text(json.dumps({
+            "packagesDir": "packages",
+            "packages": [{"name": "edsl", "rev": pin}],
+        }), encoding="utf-8")
+        for rel, text in modules.items():
+            target = root / "packages" / "edsl" / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        for rel, text in (extra or {}).items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        return root
+
+    def check(self, root):
+        import unittest.mock
+        with unittest.mock.patch.object(
+                check_generic_only, "_git_head", return_value=None):
+            return check_generic_only.edsl_closure_errors(root)
+
+    def test_transitively_imported_sorry_fails(self):
+        root = self.fixture({
+            "EDSL/Top.lean": "import EDSL.Leaf\n",
+            "EDSL/Leaf.lean": "theorem unused : True := by\n  sorry\n",
+        })
+        errors = self.check(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("EDSL/Leaf.lean:2", errors[0])
+
+    def test_axiom_and_partial_def_in_closure_fail(self):
+        root = self.fixture({
+            "EDSL/Top.lean": "import EDSL.Leaf\n",
+            "EDSL/Leaf.lean": "private axiom f : True\npartial def g : Nat := 0\n",
+        })
+        errors = self.check(root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("EDSL/Leaf.lean:1" in e for e in errors))
+        self.assertTrue(any("EDSL/Leaf.lean:2" in e for e in errors))
+
+    def test_comment_and_unimported_fixture_pass(self):
+        root = self.fixture({
+            "EDSL/Top.lean": "import EDSL.Leaf\n",
+            "EDSL/Leaf.lean": "/- sorry axiom f -/\n-- native_decide\ntheorem ok : True := trivial\n",
+            "EDSL/CleanedUp.lean": "theorem leaf : True := by\n  sorry\n",
+        }, extra={"tests/Fixture.lean": "theorem t : True := by\n  sorry\n",
+                  "EDSL/UnusedTest.lean": "theorem t : True := by\n  sorry\n"})
+        self.assertEqual(self.check(root), [])
+
+    def test_missing_imported_source_fails(self):
+        root = self.fixture({
+            "EDSL/Top.lean": "import EDSL.Gone\n",
+        })
+        errors = self.check(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("EDSL.Gone", errors[0])
+        self.assertIn("EDSL/Gone.lean", errors[0])
+
+    def test_pin_mismatch_fails(self):
+        import unittest.mock
+        root = self.fixture({
+            "EDSL/Top.lean": "theorem ok : True := trivial\n",
+        })
+        with unittest.mock.patch.object(
+                check_generic_only, "_git_head", return_value="other"):
+            errors = check_generic_only.edsl_closure_errors(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("pin mismatch", errors[0])
+
+    def test_missing_manifest_package_fails(self):
+        import json
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "lake-manifest.json").write_text(
+            json.dumps({"packagesDir": "packages", "packages": []}),
+            encoding="utf-8")
+        errors = check_generic_only.edsl_closure_errors(root)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no edsl package pin", errors[0])
+
+    def test_repository_closure_is_clean(self):
+        self.assertEqual(check_generic_only.edsl_closure_errors(ROOT), [])
+
+
 if __name__ == "__main__":
     unittest.main()

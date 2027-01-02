@@ -1,4 +1,5 @@
 import Solver.Llvm.Semantics
+import Solver.Llvm.SymbolName
 import Solver.CallGraph.Match
 import Solver.CallGraph.IndirectTarget
 
@@ -216,6 +217,13 @@ theorem verified (ok : check g = true) : Verified g := by
   exact ⟨hr.step edge, (same s l u hr edge).trans ih⟩
 
 
+/-- A direct call naming its enclosing function, in any spelling of the symbol.
+Calls reaching it indirectly are outside this test; the proposer declines them. -/
+def selfCall (f : Klean.Llvm.Fn) (c : Klean.Llvm.Call) : Bool :=
+  match c.callee with
+  | .fn name => Klean.Llvm.SymbolName.same name f.name
+  | _ => false
+
 /-! Recursive control projection of a well-formed SSA definition. Other
 functions are atomic imports. Unknown branches are nondeterministic. A block
 has at most one self call and a continuation, both charged in the bound. -/
@@ -399,7 +407,7 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
       if let .call c := st.body then
         if !(c.callee matches .fn _) then
           guard (s.measure == .guardedGap && (c.callee matches .indirect _))
-        if c.callee == .fn f.name then
+        if selfCall f c then
           guard call.isNone
           let arg ← c.args[s.arg]?
           if let some (_, dst, val, target) := reset then
@@ -610,7 +618,7 @@ def resetNames (f : Fn) (s : Spec) : List String :=
   if s.measure == .isNull then
     f.blocks.flatMap fun b => b.body.filterMap fun st => do
       let .call c := st.body | none
-      guard (c.callee == .fn f.name)
+      guard (selfCall f c)
       let .glob name ← c.args[s.arg]? | none
       some name
   else []
@@ -628,7 +636,7 @@ theorem symbolic_bound (f : Fn) (s : Spec) : Bound symbolicGlobal f s :=
 /-- Under `Bound`, a self call that resets on a symbol passes a non-null word. -/
 theorem reset_ne_null {f : Fn} {s : Spec} {b : Block} {st : Stmt} {c : Call} {name : String}
     (measure : s.measure = .isNull) (hb : b ∈ f.blocks) (hst : st ∈ b.body)
-    (call : st.body = .call c) (self : (c.callee == .fn f.name) = true)
+    (call : st.body = .call c) (self : selfCall f c = true)
     (arg : c.args[s.arg]? = some (.glob name))
     {r : Rt} (bound : Bound r.globalAddr f s) {bits : Nat} {w : Word}
     (value : evalVal r bits (.glob name) = some w) : w ≠ 0 := by
@@ -682,7 +690,7 @@ def project (f : Fn) (arg : Nat) : Option (List Node) := do
     for st in b.body do
       match st.body with
       | .call a =>
-        if a.callee == .fn f.name then
+        if selfCall f a then
           fields := (← field f base (← a.args[arg]?)) :: fields
       | .store .. | .extram .. => none
       | _ => pure ()

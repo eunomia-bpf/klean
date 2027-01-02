@@ -258,6 +258,104 @@ done:
         dropped = check(code.replace('= ["weak_obj"] :=', '= [] :='))
         self.assertNotEqual(dropped.returncode, 0)
 
+    def test_self_calls_in_any_spelling_need_a_binding(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = r"""@weak_obj = extern_weak global i8
+@other = global i8 0
+define void @walk(ptr %p) {
+entry:
+  %none = icmp eq ptr %p, null
+  br i1 %none, label %body, label %done
+body:
+  call void @walk(ptr @other)
+  br label %next
+next:
+  call void @"\77alk"(ptr @weak_obj)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"input.ll": ir}, None)
+        (i, plan), = ranked.items()
+        self.assertEqual(plan["nonnull_globals"], ["other", "weak_obj"])
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        code = head + f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}\n" + proof
+        # A receipt over the literal spelling alone omits the second edge.
+        partial = code.replace('= ["other", "weak_obj"] :=', '= ["other"] :=')
+        self.assertNotEqual(code, partial)
+        for source, status in ((code, 0), (partial, 1)):
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                cwd=ROOT, input=source, text=True, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        # Two spellings in one block are two calls, which the projection cannot charge.
+        _, _, _, joined = replay.propose({"input.ll": ir.replace("  br label %next\nnext:\n", "")}, None)
+        self.assertFalse(joined)
+
+    def test_indirect_way_back_declines_the_rank(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @descend(ptr %root, i1 %c) {
+entry:
+  %empty = icmp eq ptr %root, null
+  br i1 %empty, label %done, label %visit
+visit:
+  %p = getelementptr i8, ptr %root, i64 8
+  %child = load ptr, ptr %p
+  call void @descend(ptr %child, i1 %c)
+  %again = select i1 %c, ptr @descend, ptr @descend
+  call void %again(ptr %root, i1 %c)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, _, ranked = replay.propose({"tree.ll": ir}, None)
+        self.assertEqual([site["targets"] for site in rows[0]["sites"]], [[0], [0]])
+        self.assertFalse(ranked)
+
+    def test_structural_descent_reads_every_spelling(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @descend(ptr %root) {
+entry:
+  %empty = icmp eq ptr %root, null
+  br i1 %empty, label %done, label %visit
+visit:
+  %p = getelementptr i8, ptr %root, i64 8
+  %left = load ptr, ptr %p
+  call void @descend(ptr %left)
+  br label %next
+next:
+  %q = getelementptr i8, ptr %root, i64 16
+  %right = load ptr, ptr %q
+  call void @"descend"(ptr %right)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"tree.ll": ir}, None)
+        self.assertEqual(ranked[0]["fields"], [8, 16])
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        body = bodies[0][0]
+        # The quoted call must descend too.
+        forged = body.replace('args := [(Val.reg "right")]', 'args := [(Val.reg "root")]')
+        self.assertNotEqual(body, forged)
+        for source, status in ((body, 0), (forged, 1)):
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                input=head + f"namespace Input0\n{source}\nend Input0\n" + proof,
+                text=True, capture_output=True, cwd=ROOT)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
     def test_saved_continuations(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "report.json"

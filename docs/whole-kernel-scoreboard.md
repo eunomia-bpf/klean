@@ -721,6 +721,19 @@ range and says nothing about successful return. Loops in functions that
 make calls are excluded. The replay did not repeat the inventory identity
 check of the full sweep, so the table above keeps its earlier measurement.
 
+### Step bounds across asm goto
+
+`StepBound.VerifiedReturning` is stated on
+[Dispatch.branching](../solver/Solver/Flow/Dispatch.lean), the returning-call
+machine with one more step: an output-free `asm goto` may continue at any
+listed label with arbitrary memory and unchanged registers. The branch counts
+as one step of the invocation; the assembly itself is excluded. An `asm goto`
+with outputs is not resumed and is not proposed. Of 286 emitted functions of
+the minimal build with such a terminator, the kernel accepted 58 step-bound
+certificates and rejected none of the proposals. The others have further
+inline assembly, a cycle or an unmodelled operation. The replay skipped the
+inventory identity check, so these are not part of the tables above.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)

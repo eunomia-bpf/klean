@@ -30,7 +30,7 @@ LOOPS = "loop_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
-    "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
+    "step_bounds": ("upper bound on own steps; each returning call or asm goto counts once, callee and assembly steps excluded",
                     "StepBound"),
     "defined_stores": ("no poison shared stores by own steps; callee stores excluded",
                        "DefinedStores"),
@@ -133,6 +133,15 @@ def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
+def resumable(ins):
+    """Mirror Dispatch.AsmGoto: an inline-assembly `callbr` without outputs."""
+    return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
+
+
+def jumps_out(fn):
+    return any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins)
+
+
 def step_plan(fn, *, calls=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
     body = SCALAR | {"store"} | ({"call"} if calls else set())
@@ -144,11 +153,15 @@ def step_plan(fn, *, calls=False):
             return None
         last = ins[-1]
         op = last["op"]
-        if op not in ("br", "cbr", "switch", "ret", "unreachable"):
+        if calls and resumable(last):
+            targets = [t.lstrip("%") for t in (last["t"], *last["other"])]
+        elif op in ("br", "cbr", "switch", "ret", "unreachable"):
+            targets = rp.successors(last)
+        else:
             return None
         # emit_block inserts a truncation before narrow register switches.
         narrow = op == "switch" and int(last["ty"][1:]) < 64 and last["v"].startswith("%")
-        cfg.append((label, len(ins) + int(narrow), rp.successors(last)))
+        cfg.append((label, len(ins) + int(narrow), targets))
     if not any(b == "entry" for b, _, _ in cfg):
         return None
     if bound := scc_summary.rank_blocks(cfg, [], {}):
@@ -158,7 +171,7 @@ def step_plan(fn, *, calls=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if calls_out(fn):
+    if calls_out(fn) or jumps_out(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -293,16 +306,17 @@ def plans(fn):
 
 
 def returning_plans(fn):
-    """Functions with an external call, so no row overlaps its call-free one."""
+    """Functions with an external call, so no row overlaps its call-free one.
+    `asm goto` needs the branching machine, which only step bounds use."""
     result = {}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
-    if bound := returning_step_plan(fn):
-        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
     # Only propose an empty ledger across returns. A callee may leave both
     # memory and its own result arbitrary, even for a previously read address.
     if (sources := store_sources(fn, calls=True)) and not sources[1]:
@@ -339,9 +353,10 @@ def candidates(work, build, pack, inventory):
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
             # Only the reduced store proof excludes effects inside arbitrary
             # assembly calls. Every other proposal still requires a barrier,
-            # except read templates of a proposal that checks them.
+            # except `asm goto` terminators and read templates of a proposal
+            # that checks them.
             if not marker or (proposed.keys() - {"reduced_stores"} and any(
-                    "site" in i and not barrier(i)
+                    "site" in i and not barrier(i) and not resumable(i)
                     and not (TEMPLATES in proposed and read_template(i))
                     for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
@@ -451,7 +466,8 @@ def replay(work, build, pack, lock, inventory, units):
         title, module = RETURNING_CLAIMS[base]
         result[base]["returning_calls"] = dict(
             property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
-            machine="Solver.EndToEnd.Dispatch.returning",
+            machine="Solver.EndToEnd.Dispatch."
+                    + ("branching" if base == "step_bounds" else "returning"),
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
     result["step_bounds"]["loops"] = dict(

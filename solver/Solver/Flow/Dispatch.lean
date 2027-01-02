@@ -808,7 +808,29 @@ def returning (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     MachineSemantics (Target p d) :=
   ⟨fun s l u => (Hardware.machine p d b).step s l u ∨ CallReturn c s l u⟩
 
-/-- Invocation semantics shared by the order and step-count contracts. -/
+/-- An output-free `asm goto` resumes at one of its labels. The assembly may
+change memory, but it cannot rebind SSA registers. An `asm goto` with outputs
+has no step here, because the syntax does not record where they are bound. -/
+inductive AsmGoto (c : CpuId) :
+    Hardware.System p d → Label → Hardware.System p d → Prop where
+  | resume (s u : Hardware.System p d) (f : Frame) (a : Call) (text : String)
+      (effect : Bool) (t : String) (others : List String) (dest : String) (b : Block) (r : Rt)
+      (pc : (s.cpus c).control = .running f)
+      (empty : f.block.body = [])
+      (term : f.block.term = .callbr a t others)
+      (assembly : a.callee = .asm text effect)
+      (outputFree : a.ret = none)
+      (listed : dest ∈ t :: others)
+      (found : f.fn.blocks.find? (fun x => x.label == dest) = some b)
+      (keeps : ∀ m, r.get m = f.rt.get m) :
+      AsmGoto c s .tau (setControl u c (.running ⟨f.fn, b, r.arrive f.block.label⟩))
+
+/-- `returning` together with the labels reached by `asm goto`. -/
+def branching (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :
+    MachineSemantics (Target p d) :=
+  ⟨fun s l u => (returning p d b c).step s l u ∨ AsmGoto c s l u⟩
+
+/-- Invocation semantics of the order contracts. -/
 def invocation (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :=
   if returns then returning p d b c else Hardware.machine p d b
 

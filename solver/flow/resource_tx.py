@@ -20,6 +20,12 @@ of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
+A second pass (`resource_returns.py`) pairs each net change with the returned
+zero/nonzero class, so that a caller which releases only after a successful
+try-acquisition is balanced. Functions it tightens, with their callees, go to
+`ResourceReturns.lean` and the `paired` list of the report. `functions` keeps
+the unpaired summaries.
+
   python3 solver/flow/resource_tx.py --work-dir ir --pack pack.toml \\
       --out-dir out --json report.json
 """
@@ -31,6 +37,7 @@ import re
 import subprocess
 import sys
 
+import resource_returns
 import summary
 from summary import extract, flow
 from scc_summary import tarjan
@@ -137,7 +144,8 @@ def scan(unit, path, rules, resource, flags=0):
             yield row
             continue
         blocks = []
-        for _, block in fn["blocks"]:
+        paired, _ = resource_returns.values(fn["blocks"], labels)
+        for n, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
             op = term.get("op")
             targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
@@ -149,8 +157,9 @@ def scan(unit, path, rules, resource, flags=0):
                     or any(i["op"] in ("extram", "invoke") for i in block)):
                 row["reason"] = "unsupported control flow"
                 break
-            acts = []
-            for ins in block:
+            acts, dests = [], []
+            for position, ins in enumerate(block):
+                dest = paired[n]["dests"][position] if paired else None
                 if "site" in ins:
                     selector = extract.asm_selector(ins["site"])
                 elif ins["op"] in ("call", "callbr"):
@@ -171,6 +180,7 @@ def scan(unit, path, rules, resource, flags=0):
                         row["reason"] = "rule is not a counter action"
                         break
                     acts += [(a, 1) for a in found]
+                    dests += [None] * len(found)
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
                         found = update(ins["site"], selector, bound, flags)
@@ -178,14 +188,19 @@ def scan(unit, path, rules, resource, flags=0):
                             row["reason"] = "unmodeled counter update"
                             break
                         acts += found
+                        dests += [None] * len(found)
                     else:
                         row["assumptions"].add("assembly")
                         row["open"] = True
                 else:
                     acts.append(("call", ins["callee"]))
+                    dests.append(dest)
             if row["reason"]:
                 break
-            blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
+            block_ = dict(acts=acts, succ=[], ret=op == "ret")
+            if paired:
+                block_["paired"] = dict(paired[n], dests=dests)
+            blocks.append(block_)
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
@@ -258,10 +273,13 @@ def resolve(rows, aliases=None):
     for i, row in enumerate(rows[:]):
         edges = set()
         for block in row["blocks"] or []:
-            acts = []
-            for kind, callee in block["acts"]:
+            acts, dests = [], []
+            values = block.get("paired")
+            for position, (kind, callee) in enumerate(block["acts"]):
+                dest = values["dests"][position] if values else None
                 if kind != "call":
                     acts.append((kind, callee))
+                    dests.append(None)
                     continue
                 found = resolve_call(row["unit"], callee)
                 if not found:
@@ -277,16 +295,27 @@ def resolve(rows, aliases=None):
                         graph[choices[callee]] = sorted(found)
                     j = choices[callee]
                 acts.append(("call", j))
+                dests.append(dest)
                 edges.add(j)
             block["acts"] = acts
+            if values:
+                # A call which stays assumed defines its result like any instruction.
+                kept = {d for d in dests if d is not None}
+                values["dests"] = dests
+                values["defs"] = [v for v in values["defs"] if v not in kept]
         graph[i] = sorted(edges)
     return graph
 
 
 def choice(name, found):
     """A function which calls any one of several definitions and returns."""
-    arms = [dict(acts=[("call", j)], succ=[], ret=True) for j in found]
-    entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False)
+    def paired(dests, succ, ret):
+        return dict(dests=dests, defs=[], succ=[(j, None, []) for j in succ], ret=ret)
+
+    arms = [dict(acts=[("call", j)], succ=[], ret=True, paired=paired([0], [], ("val", 0)))
+            for j in found]
+    succ = list(range(1, len(found) + 1))
+    entry = dict(acts=[], succ=succ, ret=False, paired=paired([], succ, None))
     return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False,
                 assumptions=set(), local=False)
 
@@ -380,6 +409,19 @@ def integer(n):
 
 def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
+
+
+def pair_returns(rows, limit):
+    """Check-ready paired summaries, and the functions they tighten."""
+    blocks = {}
+    for i, row in enumerate(rows):
+        if row["blocks"] and all("paired" in b for b in row["blocks"]):
+            blocks[i] = [dict(b["paired"], acts=[(*a, d) for a, d in zip(b["acts"], b["paired"]["dests"])])
+                         for b in row["blocks"]]
+    solved, graph = resource_returns.infer(blocks, limit)
+    better = [i for i in sorted(solved) if "summary" not in rows[i]
+              or resource_returns.tighter(solved[i][0], rows[i]["summary"])]
+    return blocks, solved, resource_returns.closure(better, graph), better
 
 
 def render_fn(row, keys):
@@ -506,6 +548,14 @@ def main():
     if not args.propose_only:
         subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         str(source.resolve())], cwd=ROOT, check=True)
+    blocks, solved, members, better = pair_returns(rows, args.limit)
+    paired_source = args.out_dir / "ResourceReturns.lean"
+    paired_source.unlink(missing_ok=True)
+    if members:
+        paired_source.write_text(resource_returns.render(blocks, solved, members))
+        if not args.propose_only:
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
+                            str(paired_source.resolve())], cwd=ROOT, check=True)
     certified = [rows[i] for i in keys if rows[i]["unit"] != "*"]
     defined = [r for r in rows if r["unit"] != "*"]
     active = [r for r in certified if r["active"]]
@@ -526,6 +576,9 @@ def main():
             ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
             default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
+        paired_tightened=sum("summary" in rows[i] for i in better),
+        paired_newly_summarized=sum("summary" not in rows[i] for i in better),
+        paired_emitted_functions=len(members),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
@@ -534,7 +587,10 @@ def main():
                         assumed_callees=rows[i]["open"],
                         assumptions=sorted(rows[i]["assumptions"]))
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
-        args.json.write_text(json.dumps(dict(stats=stats, functions=listing), indent=1))
+        paired = [dict(unit=rows[i]["unit"], name=rows[i]["name"], req=solved[i][0][0],
+                       peak=solved[i][0][1], outs=solved[i][0][2]) for i in better]
+        args.json.write_text(json.dumps(dict(stats=stats, functions=listing, paired=paired),
+                                        indent=1))
     print(json.dumps(stats))
     return 1 if rejected else 0
 

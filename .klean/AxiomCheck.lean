@@ -314,6 +314,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handler.entered,
     ``Solver.EndToEnd.FullWrite.Handled.feasible,
     ``Solver.EndToEnd.UserSegment.Physical.sound,
+    ``Solver.EndToEnd.UserSegment.Physical.scalar_preserves_text,
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,

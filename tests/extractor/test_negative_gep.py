@@ -17,10 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extractor" / "llvm
 import extract as K
 
 
-def emit(gep, layout="e-p:64:64-i64:64"):
+def emit(gep, layout="e-p:64:64-i64:64", param="ptr %p", ret_ty="ptr"):
     fn, = K.parse_ll(f'target datalayout = "{layout}"\n'
-                     f'define void @run(ptr %p) {{\nentry:\n'
-                     f'  %v = {gep}\n  ret void\n}}\n')
+                     f'define {ret_ty} @run({param}) {{\nentry:\n'
+                     f'  %v = {gep}\n  ret {ret_ty} %v\n}}\n')
     return K.emit_insn(fn["blocks"][0][1][0])
 
 
@@ -58,6 +58,43 @@ class NegativeGep(unittest.TestCase):
         self.assertNotIn('(Val.reg "p")', out)
         # The default-address-space neighbour keeps the real base.
         self.assertIn('(Val.reg "p")', emit("getelementptr i32, ptr %p, i64 1"))
+
+    def test_non_integral_addrspace_gep_is_extram_not_a_gep(self):
+        # A 64-bit `addrspace(1)` with `ni:1` has no byte-offset word
+        # model, so a scalar GEP through it degrades to `extram` instead
+        # of reusing the address-space-0 form. The default layout and the
+        # `p1:64:64` control both keep the real `Instr.gep`.
+        out = emit("getelementptr i32, ptr addrspace(1) %p, i64 1",
+                   "e-p:64:64-p1:64:64-ni:1",
+                   param="ptr addrspace(1) %p", ret_ty="ptr addrspace(1)")
+        self.assertIn('Instr.extram "unsupported address space"', out)
+        self.assertNotIn("Instr.gep", out)
+        self.assertIn('Instr.gep (Ty.i 32) (Val.reg "p")',
+                      emit("getelementptr i32, ptr addrspace(1) %p, i64 1",
+                           "e-p:64:64-p1:64:64",
+                           param="ptr addrspace(1) %p", ret_ty="ptr addrspace(1)"))
+        self.assertIn('Instr.gep (Ty.i 32) (Val.reg "p")',
+                      emit("getelementptr i32, ptr %p, i64 1"))
+
+    def test_aggregate_addrspace_gep_is_extram_not_a_gep(self):
+        # The aggregate path must refuse a non-integral address space
+        # too: a struct field index is a byte offset only when the
+        # pointer model is established for that space.
+        out = emit("getelementptr %pair, ptr addrspace(1) %p, i64 0, i32 1",
+                   "e-p:64:64-p1:64:64-ni:1",
+                   param="ptr addrspace(1) %p", ret_ty="ptr addrspace(1)")
+        self.assertIn('Instr.extram "unsupported address space"', out)
+        self.assertNotIn("Instr.gep", out)
+
+    def test_narrow_index_addrspace_gep_is_extram_not_a_gep(self):
+        # A 32-bit index in `addrspace(1)` wraps inside the low bits of
+        # the address, so the width refusal applies regardless of the
+        # address space.
+        out = emit("getelementptr i32, ptr addrspace(1) %p, i64 1",
+                   "e-p:64:64-p1:64:64:64:32",
+                   param="ptr addrspace(1) %p", ret_ty="ptr addrspace(1)")
+        self.assertIn('Instr.extram "unsupported index width"', out)
+        self.assertNotIn("Instr.gep", out)
 
     def test_register_index_keeps_its_operand(self):
         # A register index is not a tampered constant: it stays a `gep`

@@ -52,8 +52,10 @@ private def callback : FieldContract fid Nat Unit where
   footprint _ := False
   balance _ _ := True
 
+deriving instance DecidableEq for Solver.CallGraph.Field.Write
+
 private theorem valid : WorldInv callback table := by
-  refine ⟨by decide +kernel, rfl, ?_⟩
+  refine ⟨by decide +kernel, by decide +kernel, ?_⟩
   intro w hw
   have eq : w = writer := List.mem_singleton.mp hw
   subst w

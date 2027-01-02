@@ -36,6 +36,7 @@ inline assembly inventories.
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
+| [Register bit guarding STI](../solver/Solver/Machine/Interrupt/Guard.lean), linked BT addresses | 240 | 184 | 184 | 184 |
 | [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
@@ -512,6 +513,25 @@ sequence of controller steps leaves that CPU unchanged and keeps a pending
 request routed only to it. This sequence does not include memory events.
 The receipt covers no handler, eventual delivery, reachability from boot,
 NMI or virtualization.
+
+#### Register bit guarding STI
+
+Of 240 register BT sites immediately followed by JAE and STI, **184**
+have a checked common successor. Each overlaps a checked STI window
+above. Eight windows lacked an executable mapping, 38 branches did not
+skip exactly STI and ten successors were unsupported. LLVM disassembly
+agreed on the proposed addresses and on all four instruction slices,
+registers, immediates and branch destinations in the closed set.
+
+Starting at BT with IF clear, the byte machine and lifted graph take the
+same two steps. If the tested bit is clear, JAE skips STI and IF stays
+clear. Otherwise STI sets IF and creates an interrupt shadow. Both paths
+reach the same RIP with maskable delivery blocked. From there the
+interference contract above applies until the next ordinary step, after
+which the tested bit controls admission together with controller state.
+The bit may come from any register value. The proof does not establish
+its origin in a previous flags save or allow interference within the
+initial instruction sequence.
 
 ### Defined branch and switch selectors
 
@@ -1171,7 +1191,11 @@ flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --wor
 Its SHA-256 is
 `e61d1001e9ef960cc263cb6745f9823d4e9b0ee427fd256f1419abd780bc412f`.
 The shadow summary also records the digests of the input image,
-`spans.txt` and `ShadowReplay.lean`.
+`spans.txt` and `ShadowReplay.lean`. The same command reports register
+guards under `linked_shadow.guards` in the sweep. Its `guards.txt` gives
+the proposed partitions. The checked `guards.jsonl` records addresses,
+bytes, widths, registers and immediates with SHA-256
+`f8729e4b640925669f4aa6f4ab884c989b00ec874c11bcc13a4d753435b00388`.
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is

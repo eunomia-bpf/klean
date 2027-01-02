@@ -2,20 +2,24 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `31be82b9`. Two connected BusyBox
+This scoreboard is consolidated at `3e78ab08`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The nine commits after `3d5ac6a1` are a scoreboard reconciliation
-(`4452e348`, #1831), tests and fixes that move no count cited here
-(`8ff5d597`, `ba565195`, `9459220b`, `6e3f624b`, `cc31d105`,
-`fc5808f8`), `d5bea3ef` (#1810), which adds ten lines to
-`StraightTemplate.lean` and moves only the two Solver-Lean line
-counts in the [#1015 audit table](#comparable-source-lines-for-1015),
-and `31be82b9` (#1818), which wires unwired Negative LLVM/resource
-soundness suites into CI and moves no cited count.
+The eleven commits after `e9e15772` are negative-soundness tests for
+vector lanes, terminator dispatch, pointer comparisons, aggregate
+arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
+`5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
+(`807b40e1`, merged by `c594de13`), validation of the #1015 audit
+table against its pinned snapshot (`c68ff8d8`, #1889), the
+`e9e15772` consolidation (`24e4d160`, #1885), a negative-soundness
+test for alloca countBits masking (`fd34f85e`, #1891), and
+`3e78ab08` (#1839), which verifies data writes from linked direct
+call continuations, adds the 48,056 / 1,300 row and moves the
+[#1015 audit table](#comparable-source-lines-for-1015). The other
+commits move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -41,6 +45,7 @@ inline assembly inventories.
 | [Canonical sequential effects](#linked-inline-assembly), inline assembly sites `aee449b2` | 22,069 | 21,820 | 17,086 | 14,278 |
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
+| [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -52,6 +57,7 @@ inline assembly inventories.
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses `a4f74ffa` | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation `b637a346` | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `7b51a9c4` | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Function address in a register and entry decode](#function-addresses-moved-into-registers), linked MOV sites | 10,595 | 845 | 845 | 845 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `bbd20f2e` | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots `b8a63fed` | 4,193 | 1,099 | 1,099 | 1,099 |
 | [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `dd9a8de7` | 16,435 | 2,812 | 2,812 | 2,812 |
@@ -84,26 +90,27 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `31be82b9`.
-The first six rows report merged proofs. The last row identifies the audit
+This refresh consolidates `origin/main` at revision `3e78ab08`.
+The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
-| [BusyBox writes and exit](#four-layer-busybox-replays) | `d270d80e` (#1797) | 1 → 2 closed executions, 1,052 and 1,494 steps |
+| [BusyBox writes and exit](#four-layer-busybox-replays) | `e9e15772` (#1620) | 1 → 2 closed executions, 1,053 and 1,494 steps |
+| [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs |
 | Inductive SSA loop bounds | `66962af2` (#1762) | 1,408 / 5,011 combined comparable; 2,347 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `31be82b9` | #1818 Negative-suite CI wiring, #1810 straight-template tightening, #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `3e78ab08` | #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
 | Whole-function mutable-memory certificates | `66f74569` (PR #1237) | 127 unmodified functions |
-| 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
+| 4-layer closed null-write and exit-group handoff | `e9e15772` (PR #1620) | 1 / 1 / 1 / 1 over 1,053 linked ELF instructions, final call executed |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
 | External `eDieSeL` Lake dependency | `523a60f0` (PR #1285) | Pinned external dependency |
@@ -295,16 +302,19 @@ ELF bytes under fixed initial conditions without interrupts.
 
 | Execution and producer | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| `/dev/null`, 1,052 steps `5602f72f` | 1 | 1 | 1 | 1 |
+| `/dev/null`, 1,053 steps `e9e15772` | 1 | 1 | 1 | 1 |
 | `/proc/self/comm`, 1,494 steps `d270d80e` | 1 | 1 | 1 | 1 |
 | Both synchronous writes `d270d80e` | 2 | 2 | 2 | 2 |
 | Separate asynchronous [TTY](../usecases/busybox/scripts/console.py) `7ae35b3e` | 1 | 1 | 1 | 0 |
 
-- **Null write.** At `5602f72f` (#1554), `LinkedWrite.closed` and
+- **Null write.** At `e9e15772` (#1620), `LinkedWrite.closed` and
   `LinkedWrite.nonempty` connect `echo_main`, allocation, musl `write`,
   Linux `vfs_write` and `null_fops.write` (`write_null`) through `SYSRET`,
-  status 0, `free` and `_Exit(0)`. Execution stops at
-  `__x64_sys_exit_group + 13` with `RDI = 0` before `call do_group_exit`.
+  status 0, `free` and `_Exit(0)`. `LinkedWrite.Handoff.Bound` checks
+  the `null_fops` slot and the `__x64_sys_exit_group` call against the
+  kernel ELF and initial RAM, and execution performs the five-byte
+  `call` to the entry of `do_group_exit` with `RDI = 0`, one step
+  past the 1,052-step stop at `5602f72f` (#1554).
 - **Task name and exit.** At `d270d80e`, `LinkedWrite.closedOutput`
   follows `comm_write` into `_copy_from_user REP MOVSB`, reading `[10]`
   from user RAM. `__set_task_comm` changes `current->comm` from `"echo"`
@@ -315,9 +325,12 @@ ELF bytes under fixed initial conditions without interrupts.
   Visibility ends in kernel RAM. A later proc read and teardown remain open.
 
 [Closed replay tests](../usecases/busybox/ci/test_closed_replay.py) at
-`d270d80e` passed **12/12**. Both positive executions passed, and the
-Lean kernel rejected **4/4** retained null-write mutations and **6/6**
-new task-name mutations without OOM. The separate [console tests](../usecases/busybox/ci/test_console.py)
+`e9e15772` pass **17/17**: the two positive executions plus 15
+mutations, of which the Lean kernel rejects 4 retained (null-write,
+restore, status, exit) and 6 task-name mutations, and `Handoff.Bound`
+rejects 5 named-target mutations (removed call, retargeted call,
+masked slot, moved slot mapping, symbol evidence), all without OOM.
+The separate [console tests](../usecases/busybox/ci/test_console.py)
 at `7ae35b3e` retain the 9/9 fixture result with asynchronous closure **0**.
 
 #### Comparable source lines for #1015
@@ -327,19 +340,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `31be82b9` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 31be82b9`.
+at `3e78ab08` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 3e78ab08`.
 
-| Scope at `31be82b9` | Files | Physical lines | Delta | Reduction |
+| Scope at `3e78ab08` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,538 | −38 | 0.260703% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,355 | +2,198 | −26.946181% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,420 | +2,491 | −25.088126% |
-| Original eight with hosts, Lean | 11 → 8 | 2,709 → 2,942 | +233 | −8.600960% |
-| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,589 | +224 | −6.656761% |
-| Solver Lean | 417 → 277 | 94,199 → 89,362 | −4,837 | 5.134874% |
+| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,733 | +157 | −1.077113% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,550 | +2,393 | −29.336766% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,736 | +2,807 | −28.270722% |
+| Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,819 | +454 | −13.491828% |
+| Solver Lean | 417 → 277 | 94,199 → 89,558 | −4,641 | 4.926804% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,362 | +18,711 | −26.483702% |
+| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,558 | +18,907 | −26.761122% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,122 lines. The totals
@@ -475,6 +488,44 @@ increment or decrement (a range may use more than one). All 3,142 first-transfer
 receipts passed the Lean kernel check and axiom audit. Memory destinations
 remain rejected. The other linked rows were not swept again and keep their
 recorded counts.
+
+### Writes from direct call continuations
+
+Of 48,056 distinct direct CALL addresses proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**1,300** closed across 1,175 enclosing function ranges (replayed with this
+property added to `8ff5d597`). The continuations
+contain 2,371 writes. They end at RET in 603 cases and direct JMP in 697,
+with at most 71 instructions from resumption through the transfer. Counts
+are by call site, including sites inside functions whose entry paths remain
+open. Aliases count once. An independent LLVM disassembly gives the same
+bytes for every call and continuation instruction of the closed sites.
+
+[Continuation.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
+the enclosing ELF symbol and fetches the call and continuation from the same
+executable mapping. A live CALL saves exactly the start address of the
+checked continuation. From any live state at that address, the selected
+processor has one execution for each prefix length up to the transfer.
+Bytes outside the dynamic footprint of each prefix keep their values at
+resumption. Instruction fetch uses immutable text and data accesses use the
+sequential virtual store. The result does not establish that the call is
+reachable, that its callee returns or preserves any state, or that the final
+transfer succeeds.
+
+The sweep found 163 sites outside sized functions, 33,805 without a
+straight path to a supported exit inside the symbol and 1,042 without a
+matching executable mapping or symbol binding. Of the 13,046 remaining
+proposals, 11,746 lacked an accepted plan with at least one write.
+The default linked sweep includes `continuation_writes`. To replay only this
+property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --continuation-writes --work-dir "$WORK/resumed"
+```
+
+The SHA-256 of `continuation-writes.jsonl` is
+`48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
 
 ### Write exclusion through external conditional transfers
 
@@ -736,6 +787,26 @@ that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
+
+### Function addresses moved into registers
+
+`linked.py --addresses` takes MOVABS and sign-extending MOV instructions
+whose immediate names executable file-backed bytes. It finds 10,595 sites
+in the minimal executable. Of these, 7,621 name an address that is not a
+sized function entry. Another 2,129 sit in `.init.text` or `.exit.text`,
+which this file maps without execute permission.
+
+For **845 sites naming 509 distinct entries**, Lean checks the function
+symbol, the instruction bytes and the first instruction at the entry against
+the same loaded image. The [MOV proof](../solver/Solver/Certificate/LinkedPointer.lean)
+shows that the only step from the site leaves the entry address in the
+register and preserves memory, and that fetching through the register yields
+bytes that decode. The counts are instruction sites. They are neither call
+sites nor whole functions.
+
+The claim assumes that execution is at the site. It does not show that the
+site is reached, that the register is later used as a call target, or that
+the entry instruction executes. Relocation and runtime patching are outside it.
 
 ### Instruction fetch from physical memory
 

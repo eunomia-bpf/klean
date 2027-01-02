@@ -115,7 +115,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Recursive SCC termination and Linux indirect calls | `021525bd` (PR #1409) | 12 recursive SCC proofs; 114 / 2,835 indirect calls |
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
-| 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
+| 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions; PR #1620 extends the run by the exit `call` to 1,053 |
 | Current `origin/main` HEAD (no count changed since `5602f72f`) | `8cc9409f` (PR #1631) | Bind indirectbr address and destinations in SSA inventory fingerprints; no scoreboard count re-measured |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
@@ -262,7 +262,7 @@ linked ELF instructions of unmodified BusyBox 1.37.0
 `fdget_pos`, `vfs_write`, arrival at `write_null`,
 `arch_exit_to_user_mode_prepare`, `SYSRET`, `echo_main`'s status check
 `0`, `free`, and musl `_Exit(0)` into `__x64_sys_exit_group`. The
-handoff certificate (issue #1577) extends it by one instruction, **1,053**
+handoff certificate (PR #1620, issue #1577) extends it by one instruction, **1,053**
 in total: the `call` in `__x64_sys_exit_group` executes and the run stops
 at the address of `do_group_exit` in kernel mode with `RDI = 0`. It uses
 `LinkedWrite.closed` plus the constructive non-vacuity

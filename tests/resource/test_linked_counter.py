@@ -199,6 +199,52 @@ class CounterTest(unittest.TestCase):
         body[1] = dict(body[0], site=site)
         self.assertIsNone(match(fn, events, 1))
 
+    def test_barrier_admission(self):
+        pack_text = (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+            "__preempt_count", "depth")
+        blank = "call void asm sideeffect \"\", \"~{memory}\"()"
+        source = IR.replace("invoke_pair()", "invoke_pair(i1 %p)").replace(
+            "entry:", "entry:\n  " + blank + "\n  br i1 %p, label %take, label %done\ntake:")
+
+        def route_with(line):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(source.replace(blank, line))
+                (root / "pair.toml").write_text(pack_text)
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+                return linked_counter.route(fn, row, obj, key, ["jne", "inc", "dec"], 0)
+
+        # Blank clobber-only calls, including literal whitespace, keep the route.
+        for line in (blank, 'call void asm sideeffect " \t", "~{memory}"()',
+                     'call void asm sideeffect "", "~{flags},~{memory}"()',
+                     'call void asm sideeffect "", "~{memory},~{flags}"()'):
+            with self.subTest(line=line):
+                self.assertEqual(route_with(line), ([0, 1], [3]))
+        # Result, output, input, non-sideeffect, escaped whitespace and a
+        # branching site tagged emptyMemoryClobber all fail the barrier arm.
+        noresult = 'call void asm sideeffect "\\0A\\09", "~{memory}"()'
+        for line in (
+                "%r = call i32 asm sideeffect \"\", \"=r,~{memory}\"()",
+                'call void asm sideeffect "", "=r,~{memory}"()',
+                'call void asm sideeffect "", "~{memory}"(i32 1)',
+                'call void asm "", "~{memory}"()',
+                noresult,
+                'callbr void asm sideeffect "", "~{memory}"() to label %take [label %done]'):
+            with self.subTest(line=line):
+                self.assertIsNone(route_with(line))
+        # A synthetic site keeps its emptyMemoryClobber tag with an arrow.
+        for field, value in (("result", "%r"), ("callbr", True),
+                             ("successors", ["%take"]), ("operands", ["i32 1"])):
+            site = dict(triple="x86_64-pc-linux-gnu", callbr=False, text="",
+                        flags=["sideeffect"], constraints="~{memory}",
+                        clobbers=["memory"], signature="void", operands=[],
+                        kind="emptyMemoryClobber")
+            site[field] = value
+            ins = dict(op="call_asm", result=None, site=site)
+            with self.subTest(field=field):
+                self.assertFalse(linked_counter.is_barrier(ins))
+
     def test_escaped_counter_store_is_the_counter(self):
         update = "  %z ="
         pack_text = (ROOT / "tests/extractor/preempt.toml").read_text().replace(

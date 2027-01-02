@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -257,14 +258,18 @@ class CorpusTest(unittest.TestCase):
     def test_installed_loops(self):
         ledger = json.loads((ROOT / "docs/cutpoint-tv-ledger.json").read_text())
         self.assertEqual(ledger["frame"], cp.LEAF_FRAME)
+        self.assertEqual(ledger["certificate"], "Solver.Certificate.CutpointTV.validate")
+        commands = [shlex.split(cmd) for cmd in ledger["replay"]
+                    if cmd.startswith("python3 solver/isa/cutpoint_tv.py ")]
+        self.assertEqual(len(commands), len(ledger["images"]))
         proved = set()
         for image in ledger["images"]:
             names = [row["symbol"] for row in image["functions"]]
             elf = Path(os.environ[image["elf"]]).resolve()
             ir = Path(os.environ[image["ir"]]).resolve()
-            notes = subprocess.check_output(["readelf", "-n", elf], text=True)
-            self.assertIn("Build ID: " + image["build_id"], notes)
-            actual = list(cp.replay(elf, ir, names))
+            command, = [cmd for cmd in commands if cmd[2] == "$" + image["elf"]]
+            self.assertEqual(command[3:], ["$" + image["ir"], *names])
+            actual = list(cp.replay(elf, ir, names, build_id=image["build_id"]))
             self.assertEqual(actual, image["functions"])
             proved.update((image["elf"], row["entry"]) for row in actual)
         self.assertEqual(len(proved), 30)

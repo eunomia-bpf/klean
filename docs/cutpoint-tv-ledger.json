@@ -55,7 +55,8 @@
           "pointers": "external",
           "table": 32,
           "slot": 56,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "unverified"
         },
         {
           "symbol": "is_prefixed_with",
@@ -70,7 +71,8 @@
           "pointers": "external",
           "table": 32,
           "slot": 373,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "unverified"
         },
         {
           "symbol": "last_char_is",
@@ -85,7 +87,8 @@
           "pointers": "external",
           "table": 32,
           "slot": 549,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "unverified"
         }
       ]
     },
@@ -109,7 +112,8 @@
           "pointers": "external",
           "table": 30,
           "slot": 2833,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "unverified"
         },
         {
           "symbol": "__memrchr",
@@ -131,7 +135,8 @@
           ],
           "table": 30,
           "slot": 1935,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "unverified"
         }
       ]
     },
@@ -156,7 +161,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 16037,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "strnchr",
@@ -173,7 +179,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 13017,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "strchrnul",
@@ -189,7 +196,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 20367,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_hlist_start",
@@ -204,7 +212,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20988,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_hlist_start_head",
@@ -219,7 +228,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20989,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "memscan",
@@ -237,7 +247,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 23000,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_hlist_start_rcu",
@@ -252,7 +263,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20991,
-          "reads": "volatileAsPlain"
+          "reads": "volatileAsPlain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_hlist_start_head_rcu",
@@ -267,7 +279,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20992,
-          "reads": "volatileAsPlain"
+          "reads": "volatileAsPlain",
+          "attribution": "matched"
         },
         {
           "symbol": "strnchrnul",
@@ -285,7 +298,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 21579,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_list_start",
@@ -301,7 +315,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20000,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_list_start_rcu",
@@ -317,7 +332,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20985,
-          "reads": "volatileAsPlain"
+          "reads": "volatileAsPlain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_list_start_head",
@@ -333,7 +349,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20984,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "seq_list_start_head_rcu",
@@ -349,7 +366,8 @@
           "pointers": "flat",
           "table": 57,
           "slot": 20986,
-          "reads": "volatileAsPlain"
+          "reads": "volatileAsPlain",
+          "attribution": "matched"
         },
         {
           "symbol": "d_ancestor",
@@ -364,7 +382,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 20825,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "irqd_cfg",
@@ -378,7 +397,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 15171,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "strrchr",
@@ -395,7 +415,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 18092,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "strchr",
@@ -412,7 +433,8 @@
           "pointers": "external",
           "table": 57,
           "slot": 13014,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "btf_nr_types",
@@ -427,7 +449,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 19165,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "bpf_pad_plan",
@@ -442,7 +465,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 18566,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "touch_overlay_mapped_touchscreen",
@@ -457,7 +481,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 22775,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "process_shares_mm",
@@ -473,7 +498,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 19543,
-          "reads": "volatileAsPlain"
+          "reads": "volatileAsPlain",
+          "attribution": "matched"
         },
         {
           "symbol": "strnlen",
@@ -490,7 +516,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 16372,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "btf_name_by_offset",
@@ -506,7 +533,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 18004,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "btf_str_by_offset",
@@ -522,7 +550,8 @@
           "pointers": "addressView",
           "table": 57,
           "slot": 19167,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         },
         {
           "symbol": "btf_type_by_id",
@@ -538,7 +567,8 @@
           "pointers": "scaledView",
           "table": 57,
           "slot": 18003,
-          "reads": "plain"
+          "reads": "plain",
+          "attribution": "matched"
         }
       ]
     }
@@ -548,5 +578,9 @@
   "reads": {
     "plain": "Ordinary sequential loads.",
     "volatileAsPlain": "Projection of volatile pointer reads to ordinary sequential reads of shared entry bytes. No volatile observations, ordering, RCU or concurrency guarantees."
+  },
+  "attribution": {
+    "matched": "Absolute source name matches both linked endpoints.",
+    "unverified": "Relative or unavailable source paths. Symbol and byte checks still apply, but compilation unit identity is unverified."
   }
 }

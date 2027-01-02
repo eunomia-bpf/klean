@@ -69,17 +69,20 @@ class Elf:
                 self.symbols[sym.raw_name].add(sym.value)
 
     def source_for_symbol(self, pc, size, name):
-        """Return the absolute source shared by both ends of a linked function."""
+        """Return endpoint source evidence, allowing exact ELF aliases."""
         first, last = json.loads(subprocess.check_output([
             "llvm-symbolizer", f"--obj={self.path}", "--output-style=JSON", "--verbose",
             "--no-inlines", hex(pc), hex(pc + size - 1)]))
         start, = first["Symbol"]
         end, = last["Symbol"]
-        source = start.get("StartFileName", "")
-        if (not Path(source).is_absolute() or any(
-                frame.get("FunctionName") != name or frame.get("StartFileName") != source
-                or int(frame.get("StartAddress") or "0", 16) != pc for frame in (start, end))):
-            raise ValueError(f"missing linked source for {name}")
+        aliases = {symbol.decode() for symbol, _, _ in self.functions[pc, size]}
+        for frame in (start, end):
+            if ((frame.get("FunctionName") and frame["FunctionName"] not in aliases)
+                    or (frame.get("StartAddress") and int(frame["StartAddress"], 16) != pc)):
+                raise ValueError(f"conflicting linked symbol for {name}")
+        source = start.get("StartFileName")
+        if source != end.get("StartFileName"):
+            raise ValueError(f"conflicting source endpoints for {name}")
         return source
 
     def section(self, index):

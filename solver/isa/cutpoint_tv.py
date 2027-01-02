@@ -30,15 +30,50 @@ def cycle(fn):
 
 
 def linked_definition(elf, pc, size, name, definitions):
+    source = elf.source_for_symbol(pc, size, name)
+    verified = source and Path(source).is_absolute()
     if len(definitions) > 1:
-        source = elf.source_for_symbol(pc, size, name)
-        definitions = [(unit, fn) for unit, fn in definitions if unit == source]
+        definitions = [(unit, fn) for unit, fn in definitions if verified and unit == source]
     if len(definitions) != 1:
         raise ValueError(f"expected one source definition for {name}")
-    _, fn = definitions[0]
+    unit, fn = definitions[0]
+    verified = verified and unit and Path(unit).is_absolute()
+    if source and unit and (Path(source).name != Path(unit).name or (verified and source != unit)):
+        raise ValueError(f"conflicting source for {name}")
     if not tv.positional_abi(fn):
         raise ValueError(f"unsupported argument placement for {name}")
-    return fn
+    scalars = {"ptr", "i1", "i8", "i16", "i32", "i64"}
+    if fn["ret"] not in scalars or not set(fn["ptypes"]) <= scalars:
+        raise ValueError(f"unsupported scalar signature for {name}")
+    return fn, "matched" if verified else "unverified"
+
+
+def check_pointer_comparisons(fn, body):
+    """In external mode both compared pointers must carry the same tag.
+    Follow phi and select inputs, including cycles. Returning null through
+    an exit phi remains valid because the ABI observes only the low bits.
+    """
+    args = {n for n, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
+    defs = {i["result"]: i for i in body if i["result"]}
+    for cmp in body:
+        if cmp["op"] != "icmp" or cmp["ty"] != "ptr":
+            continue
+        pending = [cmp["lhs"], cmp["rhs"]]
+        seen = set()
+        while pending:
+            v = pending.pop()
+            if v in seen or v in args:
+                continue
+            seen.add(v)
+            ins = defs.get(v, {})
+            if ins.get("op") == "gep":
+                pending.append(ins["base"])
+            elif ins.get("op") == "phi":
+                pending.extend(x for x, _ in ins["incoming"])
+            elif ins.get("op") == "select":
+                pending.extend([ins["t"], ins["f"]])
+            else:
+                raise ValueError("incompatible pointer representations")
 
 
 def read_profile(fn):
@@ -55,8 +90,9 @@ def read_profile(fn):
     return "volatileAsPlain"
 
 
-def extract_rows(path, ir, names):
-    elf = tv.Elf(path)
+def extract_rows(path, ir, names, *, elf=None):
+    if elf is None:
+        elf = tv.Elf(path)
     _, loads, _ = tv.translated.layout(elf.data)
     found = {name: {} for name in names}
     for (pc, size), syms in elf.functions.items():
@@ -70,7 +106,7 @@ def extract_rows(path, ir, names):
     rows = []
     for name in names:
         ((pc, size), (table, slot)), = found[name].items()
-        fn = linked_definition(elf, pc, size, name, sources[name])
+        fn, attribution = linked_definition(elf, pc, size, name, sources[name])
         reads = read_profile(fn)
         seg = tv.translated.executable(loads, pc, size)
         if seg is None:
@@ -100,7 +136,8 @@ def extract_rows(path, ir, names):
         if pos != pc + size:
             raise ValueError("incomplete symbol")
         rows.append(dict(pc=pc, slot=slot, table=table, segment=seg, chunks=chunks,
-                         ops=ops, fn=fn, body=body, reads=reads, name=name, header=header, cycle=cycle(fn)))
+                         ops=ops, fn=fn, body=body, reads=reads, attribution=attribution,
+                         name=name, header=header, cycle=cycle(fn)))
     discover = [tv.PRELUDE]
     for i, row in enumerate(rows):
         discover.append(f"""
@@ -272,6 +309,8 @@ def propose(row):
                           any(v == "null" for v, _ in i.get("incoming", [])) and
                           i.get("ty") == "ptr" and i in blocks[path[index]] for i in body)
     flat = not gep or address
+    if not flat:
+        check_pointer_comparisons(fn, body)
     row["view"] = "addressView" if address else ""
     if address and any(i["op"] == "gep" and i["elem"] != "i8" for i in body):
         if any(n.endswith(".stride") for n in fn["pnames"] + [i["result"] for i in body if i["result"]]):
@@ -344,12 +383,17 @@ def check_axioms(output, theorem):
         raise ValueError(output)
 
 
-def replay(path, ir, names):
-    rows = extract_rows(path, ir, names)
-    header, loads, _ = tv.translated.layout(path.read_bytes())
+def replay(path, ir, names, *, build_id=None):
+    elf = tv.Elf(path)
+    if build_id is not None and elf.elf.build_id != build_id:
+        raise ValueError("linked build ID mismatch")
+    rows = extract_rows(path, ir, names, elf=elf)
+    header, loads, _ = tv.translated.layout(elf.data)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         tv.prepare(path, work, header, loads)
+        if path.read_bytes() != elf.data:
+            raise ValueError("linked file changed during replay")
         for row in rows:
             hints, flat, frame = propose(row)
             output = tv.lean(source(row, hints, flat, frame), work)
@@ -358,6 +402,7 @@ def replay(path, ir, names):
             index, labels = row["cycle"]
             yield dict(symbol=row["name"], entry=hex(row["pc"]), header=hex(row["header"]),
                        block=labels[index], latch=labels[-1], registers=hints, reads=row["reads"],
+                       attribution=row["attribution"],
                        pointers=row["view"] or ("flat" if flat else "external"),
                        **({"mirror": list(row["mirror"])} if "mirror" in row else {}),
                        table=row["table"], slot=row["slot"])

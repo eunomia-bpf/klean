@@ -65,6 +65,51 @@ class SourceTest(unittest.TestCase):
             with self.subTest(op=op), self.assertRaisesRegex(ValueError, "unsupported memory access"):
                 profile(op)
 
+    def test_unlinked_singleton(self):
+        elf, work = self.pair("")
+        (work / "linked.ll").unlink()
+        with self.assertRaisesRegex(ValueError, "conflicting source"):
+            cp.extract_rows(elf, work, ["probe"])
+
+    def test_pointer_comparison(self):
+        # With both arguments zero the entry comparison must take the
+        # same branch for null and for the second pointer. An external
+        # tag on only one operand would change that observation.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ir, elf = work / "probe.ll", work / "image"
+            for rhs in ["null", "%other"]:
+                ir.write_text(f"""target triple = "x86_64-unknown-linux-gnu"
+define ptr @probe(ptr %p, ptr %other) {{
+entry:
+  %eq = icmp eq ptr %p, {rhs}
+  br i1 %eq, label %exit, label %loop
+loop:
+  %cur = phi ptr [ %p, %entry ], [ %next, %loop ]
+  %next = getelementptr i8, ptr %cur, i64 1
+  %v = load i8, ptr %cur
+  %done = icmp eq i8 %v, 0
+  br i1 %done, label %exit, label %loop
+exit:
+  ret ptr %p
+}}
+define i32 @main() {{
+  %v = call ptr @probe(ptr null, ptr null)
+  %fail = icmp ne ptr %v, null
+  %status = zext i1 %fail to i32
+  ret i32 %status
+}}
+""")
+                subprocess.run([shutil.which("clang-19") or "clang", "-target", "x86_64-linux-gnu",
+                                "-no-pie", ir, "-o", elf], check=True)
+                subprocess.run([elf], check=True)
+                row, = cp.extract_rows(elf, work, ["probe"])
+                if rhs == "null":
+                    with self.assertRaisesRegex(ValueError, "incompatible pointer"):
+                        cp.propose(row)
+                else:
+                    self.assertFalse(cp.propose(row)[1])
+
     def test_custom_abi_definition(self):
         elf, work = self.pair("__attribute__((ms_abi))")
         with self.assertRaisesRegex(ValueError, "unsupported argument placement"):

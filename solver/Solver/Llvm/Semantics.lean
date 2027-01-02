@@ -759,6 +759,17 @@ supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
   callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
 
+/-- The object named by an `llvm.lifetime.start` or `llvm.lifetime.end` marker.
+The pointer is the last argument, with or without the older size argument. The
+declared return type is ignored: extraction records one for void calls too. -/
+def lifetimeMarker (c : Call) : Option Val :=
+  match c.callee with
+  | .fn n =>
+    if "llvm.lifetime.start".toList.isPrefixOf n.toList ||
+      "llvm.lifetime.end".toList.isPrefixOf n.toList
+    then c.args.getLast? else none
+  | _ => none
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -822,6 +833,10 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         return bind (← op.eval w args)
       if let .fn n := c.callee then
         guard (!writesVarList n)
+      if let some ptr := lifetimeMarker c then
+        -- LLVM leaves the object's contents undefined at either marker.
+        let p ← evalVal r 64 ptr
+        return { r with mem := r.mem.forget (blockOf p) }
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
@@ -887,12 +902,19 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   match term with
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
-  | .br t | .callbr _ t _ => return .jump t
+  | .br t => return .jump t
   | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
   | .switch v d cases =>
       let w ← evalVal r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
+  -- The template chooses the destination and may have effects. Neither is
+  -- modeled here, so the fallthrough label is not a sound default.
+  | .callbr .. => failure
   | .unreachable => failure
+
+/-- An unmodeled assembly branch cannot produce a successor or a result. -/
+theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t f : String) :
+    finish r ret (.callbr c t f) = none := rfl
 
 def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with

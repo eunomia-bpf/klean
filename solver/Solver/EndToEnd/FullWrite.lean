@@ -187,7 +187,9 @@ def launch (s : LinkedBlock.State p) (i : CpuId) (l : Layout) (ram : PhysicalMem
   let c := { s.cpus i with arch, control := [[0xf3, 0x0f, 0x1e, 0xfa]], tlb := fun _ => none }
   { replaceCpu s i c with memory := ram }
 
-/-- The two remaining obligations on the handler register file. -/
+/-- The copy determines the byte count, not the register at SYSRET.
+The landing and return sites do not execute the intervening handler:
+it must restore the saved frame and put that count in the result register. -/
 def Ready (x : Context p c) (b : Arch.X86.State) : Prop :=
   (∀ r, r ≠ X86.GPR.rax → x.regs.get r = (Arch.X86.syscall b).isa.regs.get r) ∧
   x.regs.get .rax = BitVec.ofNat 64 (x.copied b).done

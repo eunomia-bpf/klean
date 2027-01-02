@@ -92,6 +92,29 @@ cell: .quad 0
                     dict(mov, signature="i32"), dict(mov, text="movq %gs:$2, $0")):
             self.assertIsNone(linked.discharge.segment_family(bad))
 
+    def test_linked_read_allocations(self):
+        scan = dict(self.site, text="tzcnt $1,$0", operands=["i64 %v"],
+                    constraints="=r,r,~{dirflag},~{fpsr},~{flags}")
+        bt = dict(self.site, text=" btq  $2,$1", index=1, result="%2", signature="i8",
+                  flags=["sideeffect"], clobbers=["memory", *scan["clobbers"]],
+                  operands=["ptr elementtype(i64) %addr", "i64 %bit"],
+                  constraints="={@ccc},*m,Ir,~{memory},~{dirflag},~{fpsr},~{flags}")
+        lea = dict(self.site, text="lea 0(%rip), $0", index=2, result="%3", operands=[],
+                   constraints="=r,~{dirflag},~{fpsr},~{flags}")
+        self.inventory([scan, bt, lea])
+        body = "  tzcntq %r9,%r11\n  btq %rcx,8(%rdi)\n  leaq 0(%rip),%rax\n"
+        binary = self.executable(0, body)
+        summary, closed = linked.replay(self.work, binary)
+        self.assertEqual(summary["sites"], 3)
+        self.assertEqual(closed, {json.dumps(s, sort_keys=True) for s in (scan, bt, lea)})
+        for bad in (dict(scan, constraints=scan["constraints"].replace("=r", "=m")),
+                    dict(scan, signature="i32"), dict(bt, text="btsq $2,$1"),
+                    dict(bt, callbr=True), dict(lea, text="lea 8(%rip), $0")):
+            self.assertIsNone(linked.read_family(bad))
+        wrong = self.executable(0, "  tzcntl %eax,%ecx\n  btsq %rcx,8(%rdi)\n  leaq 8(%rip),%rax\n")
+        self.assertFalse(list(linked.proposals(linked.linked_array.Elf(wrong),
+                                               dict(linked.candidates(self.work)))))
+
     def test_unique_fetch_and_exact_operands(self):
         elf = linked.linked_array.Elf(self.executable(2))
         self.assertFalse(list(linked.proposals(elf, dict(linked.candidates(self.work)))))

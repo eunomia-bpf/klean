@@ -244,6 +244,20 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 20, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1, "release below a constant": 1})
+        # Root-cause blockers, largest blast radius first. `opaque` leaves
+        # `above` behind and `quoted` leaves `indirectly`; the other
+        # root failures have no defined caller reaching them. Inference
+        # failures (`grows`, `deeper`) are not blockers.
+        self.assertEqual(report["stats"]["unsummarized_blockers"], [
+            {"unit": "a.ll", "name": "opaque", "reason": "unmodeled counter update", "affected": 1},
+            {"unit": "d.ll", "name": "quoted", "reason": "unmodeled counter update", "affected": 1},
+            *[{"unit": "d.ll", "name": n, "reason": "unmodeled counter update", "affected": 0}
+              for n in ("escaped", "escapes", "fills", "immediate", "named", "offset",
+                        "rmw", "segment", "shifted", "spelled", "stores", "swaps")],
+            # Constant writes that stay rejected.
+            *[{"unit": u, "name": n, "reason": "unmodeled counter update", "affected": 0}
+              for u, n in (("e.ll", "argument"), ("e.ll", "elsewhere"), ("e.ll", "keeps_flags"),
+                           ("e.ll", "later"), ("e.ll", "unchecked"), ("f.ll", "unknown"))]])
         # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
         by_name = {f["name"]: f for f in report["functions"]}
         self.assertEqual(by_name["via_indirect"]["assumptions"], ["indirect"])
@@ -298,6 +312,28 @@ class ResourceTest(unittest.TestCase):
         code, report = self.run_tool("--root", "unlock", "--propose-only")
         self.assertEqual(code, 1)
         self.assertEqual(report["stats"]["rejected_roots"], ["unlock"])
+
+    def test_root_emits_lean_theorem(self):
+        # `nested` is summarized and requires nothing, so the replay carries a
+        # theorem applying `sound` from counter zero, under the axiom audit.
+        code, report = self.run_tool("--root", "nested")
+        self.assertEqual(code, 0)
+        key = next(f["key"] for f in report["functions"] if f["name"] == "nested")
+        self.assertIn(f"theorem root{key}Req", self.source)
+        self.assertIn(f"theorem root{key} ", self.source)
+        self.assertIn(f"(run : Steps graph (initial {key} B 0) u) : Safe F.sum 0 u",
+                      self.source)
+        self.assertIn(f"``root{key}", self.source)
+        self.assertNotIn("sorry", self.source)
+
+    def test_root_ambiguous_or_unknown_rejected(self):
+        # Two defined summaries share the name `either`, and `missing` is not
+        # defined at all: neither can carry a single root theorem.
+        code, report = self.run_tool("--root", "either", "--root", "missing",
+                                     "--propose-only")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["stats"]["rejected_roots"], ["either", "missing"])
+        self.assertNotIn("theorem root", self.source)
 
 
 if __name__ == "__main__":

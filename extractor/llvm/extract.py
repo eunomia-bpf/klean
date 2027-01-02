@@ -176,6 +176,26 @@ def split_top(s, sep=","):
     return parts
 
 
+def split_words_top(s):
+    """Split on spaces or tabs outside quotes and brackets, preserving quoted bytes."""
+    parts, cur = [], []
+    d = 0
+    for c in (re.findall(rf'{QUOTED}|.', s) if '"' in s else s):
+        if c in ("(", "[", "{", "<"):
+            d += 1
+        elif c in (")", "]", "}", ">"):
+            d -= 1
+        if d == 0 and c in (" ", "\t"):
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(c)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
 # Quoted strings are consumed whole: an `@` inside one cannot start a name.
@@ -1122,7 +1142,9 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # The separator is the only `to` outside quotes and brackets; a
         # quoted name or a constant expression may spell another inside.
-        words = split_top(after.replace("\t", " "), " ")
+        # Tabs outside quotes delimit words, but a literal tab inside a
+        # quoted SSA name is part of the name and must stay intact.
+        words = split_words_top(after)
         if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
         at = words.index("to")

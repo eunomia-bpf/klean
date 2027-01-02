@@ -27,7 +27,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -161,6 +161,16 @@ those `k` instructions and, below the count, stops on the `k`-th recorded
 boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
+
+The shared decoder also reads the byte and one-bit or `CL` shift and rotate
+forms, byte `INC`/`DEC`, `POPCNT`, `TZCNT`, `LZCNT` and the `66`
+operand-size prefix into this fragment. On the same image the first-transfer
+check now accepts **3,142** ranges, 89 more than the sweep above: 37 use the
+operand-size prefix, 32 a bit count, 20 a byte shift or rotate and 6 a byte
+increment or decrement (a range may use more than one). All 3,142 first-transfer
+receipts passed the Lean kernel check and axiom audit. Memory destinations
+remain rejected. The other linked rows were not swept again and keep their
+recorded counts.
 
 ### Write exclusion through external conditional transfers
 

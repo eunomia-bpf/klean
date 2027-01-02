@@ -41,14 +41,37 @@ class AsmTest(unittest.TestCase):
             line = 'call void asm sideeffect "", "~{memory}"()'
             self.assertEqual(K.parse_one_insn(line, triple)["site"]["kind"], "emptyMemoryClobber")
             self.assertEqual(kind("", triple), "unknown")
+            # Byte escapes decoding to only whitespace are the same blank
+            # template, while a decoded literal backslash is not.
+            esc = r'call void asm sideeffect "\0A\09", "~{memory}"()'
+            self.assertEqual(K.parse_one_insn(esc, triple)["site"]["kind"], "emptyMemoryClobber")
+            lit = r'call void asm sideeffect "\\0A", "~{memory}"()'
+            self.assertEqual(K.parse_one_insn(lit, triple)["site"]["kind"], "unknown")
+            # Flag and clobber requirements are retained for escaped blanks.
+            self.assertEqual(K.parse_one_insn(
+                r'call void asm "\0A\09", "~{memory}"()', triple)["site"]["kind"], "unknown")
+            self.assertEqual(K.parse_one_insn(
+                r'call void asm sideeffect "\0A\09", ""()', triple)["site"]["kind"], "unknown")
 
     def test_arm(self):
         for template, expected in [
-            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
             ("casal $1, $2, $0", "armLse"), ("staddl $1, $0", "armLse"),
             ("dmb ish", "armDmb"), ("dsb sy", "armDsb"), ("isb", "armIsb"),
             ("msr daifset, #2", "armIrqMask"), ("msr daifclr, #2", "armIrqUnmask"),
             ("msr daifclr, #1", "unknown"), (r"dsb sy\0Aisb", "unknown"),
+            ("dmb\tish", "armDmb"), ("msr\tdaifset, #2", "armIrqMask"),
+            ("ldaddal\tw0, w1, [x2]", "armLse"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
+            # CR, LF and CRLF end an AArch64 statement; only the LSE
+            # directive may precede the single instruction.
+            (r"ldaddal w0, w1, [x2]\0Disb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0Aisb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0D\0Aisb", "unknown"),
+            (r"dmb\0Aish", "unknown"), (r"dmb\0Dish", "unknown"),
+            (r"dmb\0D\0Aish", "unknown"),
+            (r"msr\0Adaifset, #2", "unknown"),
+            (r"msr\0Ddaifset, #2", "unknown"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0\0A\09isb", "unknown"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template, ARM), expected)

@@ -207,14 +207,12 @@ class StepAdmission(unittest.TestCase):
         self.assertEqual(bounds["receipts_sha256"], sha256(stream).hexdigest())
         receipts = {r["name"]: (r.get("form"), r["residual"])
                     for r in map(json.loads, jumps.decode().splitlines())}
-        self.assertEqual(receipts, {"j": (None, []),
-                                    "j4": ("block_shape", ["sourceShape"])})
+        # The shape of `j4` would not say whether its `asm goto` can resume.
+        self.assertEqual(receipts, {"j": (None, [])})
         branching = bounds["asm_goto"]
         self.assertEqual(branching["theorem"], "Solver.EndToEnd.StepBound.verifiedBranching")
-        self.assertEqual(branching["block_shape"],
-                         dict(theorem="Solver.EndToEnd.StepBound.forShape",
-                              residual=["sourceShape"], checked=1))
-        self.assertEqual(branching["tiers"]["ConditionallyMachineVerified"], 2)
+        self.assertNotIn("block_shape", branching)
+        self.assertEqual(branching["tiers"]["ConditionallyMachineVerified"], 1)
         self.assertEqual(branching["tiers"]["ClosedForProperty"], 1)
         self.assertEqual(branching["receipts_sha256"], sha256(jumps).hexdigest())
 

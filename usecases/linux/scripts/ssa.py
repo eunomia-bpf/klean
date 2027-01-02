@@ -1,5 +1,5 @@
 """Share one identity check, SSA emission and audited replay across properties."""
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack
 from hashlib import sha1, sha256
 import json
@@ -37,11 +37,11 @@ RETURNING_LOOPS = "returning_loop_step_bounds"
 # Functions with `asm goto`, on the machine that also takes its branches.
 GOTOS = "goto_step_bounds"
 # Rank rows that read only the block shape, so they can be stated for every
-# function of that shape, and the machine theorem each one instantiates.
-SHAPED = {"step_bounds": "Verified", "returning_step_bounds": "VerifiedReturning",
-          GOTOS: "VerifiedBranching"}
+# function of that shape, and the machine theorem each one instantiates. A
+# shape does not say whether an `asm goto` can resume, so `GOTOS` is not one.
+SHAPED = {"step_bounds": "Verified", "returning_step_bounds": "VerifiedReturning"}
 # Every row that bounds steps. Only a shaped one survives an unread operand.
-STEP_BOUNDS = (*SHAPED, STEP_TEMPLATES, LOOPS, RETURNING_LOOPS)
+STEP_BOUNDS = (*SHAPED, STEP_TEMPLATES, LOOPS, RETURNING_LOOPS, GOTOS)
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
@@ -209,6 +209,9 @@ def straight_template(ins):
     # Other escapes, quotes and block comments could hide a line break or `#`.
     if any(mark in text for mark in ("\\", "/*", '"', "'")):
         return False
+    # LLVM dialect alternatives select one arm at lowering; both are present.
+    if any(mark in text for mark in ("$(", "$|", "$)")):
+        return False
     locked = False
     for line in text.split("\n"):
         for part in line.split("#", 1)[0].split(";"):
@@ -306,10 +309,215 @@ def goto_step_plan(fn):
     return None
 
 
+def ascending_plan(product):
+    """Use the fixed point itself for small increasing self loops.
+
+    An edge with a byte-sized range needs at most 256 singleton bands.
+    Wider ranges retain the symbolic linear proof. Recheck all cutpoints
+    in Lean, including the exit and the weaker step-entry environment.
+    """
+    cuts = product.step_cuts
+    if not cuts or product.cuts is not cuts:
+        return None
+    blocks = product.blocks
+    ranks = {}
+    for label, body in blocks.items():
+        if body[-1]["op"] == "switch":
+            return None
+        if label not in rp.successors(body[-1]):
+            continue
+        env = cuts.get((label, label), {})
+        for phi in body:
+            if phi["op"] != "phi":
+                return None
+            key = rp.incoming(phi, label, product.slot)
+            span = env.get(key)
+            if not span or span.hi is None or not span.lo < span.hi < 256:
+                continue
+            if not any(i["op"] == "add" and i["lhs"] == phi["result"] and
+                       i["rhs"] == "1" and i["result"] == key for i in body):
+                continue
+            top = {**env, key: rp.Span(span.hi, span.hi)}
+            if any(dst == label for dst, _ in rp.transfer(body, label, product.slot, top, {})):
+                continue
+            ranks[label] = key[1:], span.hi - span.lo
+            break
+        if label not in ranks:
+            return None
+    if not ranks:
+        return None
+
+    ids = {edge: i for i, edge in enumerate(sorted(cuts))}
+    cfg, costs, links = [], {}, {}
+    for edge in ids:
+        pred, label = edge
+        body = blocks[label]
+        targets = [(label, dst) for dst in rp.successors(body[-1])]
+        if any(t not in ids for t in targets):
+            return None
+        links[edge] = [ids[t] for t in targets]
+        bands = ranks[label][1] if pred == label else 0
+        costs[edge] = forward.block_cost(body) * (1 + bands)
+        cfg.append(("entry" if not pred else edge, costs[edge], set(targets) - {edge}))
+    result = scc_summary.rank_blocks(cfg, [], {})
+    if not result:
+        return None
+    credits, limit = result
+    credit = dict(credits)
+    rows, parts = [], []
+    for edge in ids:
+        pred, label = edge
+        cut = rp.cutpoint(pred, label, cuts[edge])
+        total = costs[edge] + credit.get("entry" if not pred else edge, 0)
+        yes, no = (links[edge] + [0, 0])[:2]
+        rank = "none"
+        if pred == label:
+            key, bands = ranks[label]
+            span = cuts[edge]["%" + key]
+            parts.append(dict(index=ids[edge], key=key, lo=span.lo, hi=span.hi,
+                              credit=total, cost=forward.block_cost(blocks[label])))
+            rank = f"some ({json.dumps(key)}, [0, {bands}])"
+        rows.append(f"⟨{cut}, {total}, {yes}, {no}, {rank}⟩")
+    return dict(limit=limit, rows="#[" + ", ".join(rows) + "]",
+                ranking="ascending", induction=len(ranks), bands=parts, points=len(rows))
+
+
+def ascending_certificate(i, name, plan):
+    """Split reductions on large bodies. Each segment rejoins the same table."""
+    ns = f"Ascending{i}"
+    limit = plan["limit"]
+    code = [f"namespace {ns}\nopen Solver.Certificate.InductiveBound\n",
+            f"private def table : Table := {plan['rows']}\n"]
+    ranked = {r["index"]: r for r in plan["bands"]}
+    for j in range(plan["points"]):
+        row = f"(table[{j}]'(by decide))"
+        claim = f"private theorem row{j} : checkRow {name} table {row} = true := "
+        if j not in ranked:
+            code.append(claim + "by decide +kernel\n")
+            continue
+        band = ranked[j]
+        lo, hi = band["lo"], band["hi"]
+        span = hi - lo
+        key = json.dumps(band["key"])
+        code.append(f"private def b{j} : Block := ({name}.blocks.find? "
+                    f"(·.label == {row}.cut.label)).get (by decide +kernel)\n")
+        args = f"table {row} b{j} {key} {hi}"
+        last = f"a{j}_{hi}"
+        credit = band["credit"] - band["cost"] * span
+        code.append(f"private theorem {last} : ascending {args} 0 {hi} {credit} = true := "
+                    "by decide +kernel\n")
+        for start in reversed(range(lo, hi, 32)):
+            size = min(32, hi - start)
+            credit = band["credit"] - band["cost"] * (start - lo)
+            part, whole = f"p{j}_{start}", f"a{j}_{start}"
+            code.append(f"private theorem {part} : segment {args} {size} {start} {credit} = true := "
+                        "by decide +kernel\n")
+            code.append(f"private theorem {whole} : ascending {args} {hi-start} {start} {credit} = true := "
+                        f"joinSegments (j := {hi-start-size}) {part} {last}\n")
+            last = whole
+        code.append(claim + f"ascendingRow (b := b{j}) (key := {key}) (lo := {lo}) (hi := {hi}) "
+                    f"(k := {span}) rfl (by decide +kernel) (by decide +kernel) {last}\n")
+    count = plan["points"]
+    code.append(f"private theorem allRows : table.all (checkRow {name} table) = true := by\n"
+                "  apply Array.all_eq_true.mpr\n  intro j h\n"
+                f"  change j < {count} at h\n  match j with\n")
+    code.extend(f"  | {j} => exact row{j}\n" for j in range(count))
+    code.append(f"  | n+{count} => omega\nend {ns}\n")
+    code.append(f"theorem cert_{i} : Solver.Certificate.LoopBound.Verified {name} {limit} := "
+                f"Solver.Certificate.InductiveBound.verified (rows := {ns}.table) "
+                "(Bool.and_eq_true_iff.mpr ⟨by decide +kernel, Bool.and_eq_true_iff.mpr "
+                f"⟨Bool.and_eq_true_iff.mpr ⟨{ns}.allRows, by decide +kernel⟩, by decide +kernel⟩⟩)\n")
+    return "".join(code)
+
+
+def offset_plan(fn):
+    """Induct over incoming edges, carrying block-zero facts from pointer loads.
+
+    Only the pricing graph can omit a transfer. Offset.check always receives
+    the original, complete definition and checks why a jump is impossible.
+    """
+    blocks = dict(fn["blocks"])
+    graph = {l: forward.edges(b[-1]) for l, b in blocks.items()}
+    if ("entry" not in blocks or any(b[-1]["op"] not in forward.TERMS or
+            not graph[l] <= blocks.keys() for l, b in blocks.items())):
+        return None
+    edges = {("", "entry"): set()}
+    todo = deque(edges)
+    stopped = {}
+    live = set()
+    while todo:
+        edge = pred, label = todo.popleft()
+        body = blocks[label]
+        words = edges[edge].copy()
+        demanded = forward.demanded_words(body)
+        for pos, ins in enumerate(body[:-1]):
+            op = ins["op"]
+            if op == "phi" and rp.incoming(ins, pred, fn.get("entry_slot")) in edges[edge]:
+                words.add(ins["result"])
+            elif op == "load" and re.match(r"load (?:atomic )?(?:volatile )?ptr,", ins["raw"]):
+                words.add(ins["result"])
+            elif (op == "gep" and ins["base"] in words and ins["result"] in demanded
+                  and ins["elem"] in ("i8", "i16", "i32", "i64", "ptr")
+                  and len(ins["steps"]) == 1 and ins["steps"][0][1].lstrip("-").isdigit()
+                  and int(ins["steps"][0][1])):
+                stopped[edge] = pos
+                break
+        else:
+            stopped.pop(edge, None)
+            live.add(label)
+            for target in graph[label]:
+                successor = label, target
+                if successor not in edges or not edges[successor] <= words:
+                    edges[successor] = words & edges.get(successor, words)
+                    todo.append(successor)
+    if not stopped:
+        return None
+
+    # Keep the block cost, including any implicit switch truncation.
+    pricing = {l: b if l in live else b[:-1] + [{"op": "unreachable"}] *
+               (1 + forward.block_cost(b) - len(b)) for l, b in blocks.items()}
+    residual = {l: graph[l] if l in live else set() for l in blocks}
+    plan = forward.linear_bound(fn, pricing, residual, acyclic=True)
+    if not plan:
+        return None
+
+    # Project away facts that no rejection or subsequent phi needs.
+    wanted = {blocks[l][i]["base"] for (_, l), i in stopped.items()}
+    while True:
+        size = len(wanted)
+        for body in blocks.values():
+            for ins in body:
+                if ins["op"] == "phi" and ins["result"] in wanted:
+                    wanted.update(v for v, _ in ins["incoming"])
+        if len(wanted) == size:
+            break
+    rows = []
+    for edge in sorted(edges):
+        keys = sorted(k[1:] for k in edges[edge] & wanted)
+        index = f"some {stopped[edge]}" if edge in stopped else "none"
+        if keys or edge in stopped:
+            rows.append(f"(({json.dumps(edge[0])}, {json.dumps(edge[1])}), {json.dumps(keys)}, {index})")
+    plan["flow"] = "[" + ", ".join(rows) + "]"
+    plan["blockedEdges"] = len(stopped)
+    return plan
+
+
+def offset_certificate(i, name, plan, *, caller=False):
+    goal, rule = (("VerifiedReturning", "returning") if plan.get("returning") else
+                  ("Responding", "responding") if caller else ("Verified", "verified"))
+    return (f"theorem cert_{i} : Solver.Certificate.LoopBound.{goal} {name} {plan['limit']} := "
+            f"Solver.Certificate.InductiveBound.Linear.Offset.{rule} "
+            f"(a := {plan['rows']}) (facts := {plan['flow']}) "
+            "(by decide +kernel) (by decide +kernel)\n")
+
+
 def _loop_step_plan(fn, product, calls):
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     plan = forward.solve(fn, calls=calls, product=product, step_only=True).get("StepBound")
-    return plan if isinstance(plan, dict) else None
+    if isinstance(plan, dict):
+        if product and not calls and plan.get("ranking") == "linear":
+            return ascending_plan(product) or plan
+        return plan
 
 
 def returning_loop_step_plan(fn, product=None):
@@ -651,7 +859,10 @@ def certificate(i, name, key, plan, unread=False):
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
                 f'[{ranks}] {plan["limit"]} :=\n'
-                f"  Solver.EndToEnd.StepBound.{shaped_theorem(key)} (by decide +kernel)\n")
+                "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
+    if key == LOOPS and plan.get("ranking") == "ascending" and any(
+            band["hi"] - band["lo"] > 32 for band in plan["bands"]):
+        return ascending_certificate(i, name, plan)
     if key in (LOOPS, RETURNING_LOOPS):
         return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
@@ -700,8 +911,6 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
-        code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     if any(PRIVATE.keys() & proposed.keys() for _, _, proposed in batch):
@@ -812,11 +1021,8 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
     result["step_bounds"]["asm_goto"] = row(
         "upper bound on own steps, functions with asm goto; each return and "
         "branch counts once, callee and assembly instructions excluded",
-        f"Solver.EndToEnd.StepBound.{shaped_theorem(GOTOS)}",
+        "Solver.EndToEnd.StepBound.verifiedBranching",
         "Solver.EndToEnd.StepBound.branching", GOTOS)
-    result["step_bounds"]["asm_goto"]["block_shape"] = dict(
-        theorem="Solver.EndToEnd.StepBound.forShape", residual=["sourceShape"],
-        checked=totals[GOTOS]["block_shape"])
     result["read_only"]["read_templates"] = row(
         "no RAM or MMIO writes by own steps and recognized read templates; "
         "callee writes excluded", "Solver.EndToEnd.ReadOnly.verifiedTemplates",

@@ -394,7 +394,7 @@ def snapshot(work):
 def check_snapshot(work, original, extract):
     hashes, counts = original
     current, current_counts = snapshot(work)
-    if len(hashes) != extract["tus_parsed"] or hashes.keys() != current.keys() or counts != current_counts:
+    if len(hashes) != extract["tus_parsed"] or hashes != current or counts != current_counts:
         raise ValueError("LLVM input set changed during replay")
     for op in ("atomicrmw", "cmpxchg", "fence"):
         if counts[op] != extract["op_counts"].get(op, 0):
@@ -404,6 +404,11 @@ def check_snapshot(work, original, extract):
     encoded = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
     return dict(units=len(hashes), sha256=sha256(encoded).hexdigest(),
                 atomic_loads=counts["load atomic"], atomic_stores=counts["store atomic"])
+
+
+def replay_ssa(work, build, pack, lock, extract, units):
+    """Keep the selector and SSA consumers on the same stream of products."""
+    return dispatch.replay(work, build, pack, lock, extract, units, with_ssa=True)
 
 
 def main():
@@ -449,7 +454,7 @@ def main():
     verified = machine_replay(work, build, pack, args.lock)
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
-    dispatch_report, properties = dispatch.replay(work, build, pack, args.lock, extract, units, with_ssa=True)
+    dispatch_report, properties = replay_ssa(work, build, pack, args.lock, extract, units)
     call_trees = callees.replay(work, build, pack, args.lock.resolve(), extract)
     bounded_trees = callees.replay_bounds(work, build, pack, args.lock.resolve(), extract)
     linked = shadow = None

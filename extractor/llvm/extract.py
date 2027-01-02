@@ -1038,15 +1038,19 @@ def parse_one_insn(text, triple="", *, abi=None):
         # Replay does not model `indirectbr`, so it stays unsupported; the
         # address and destination list still enter the fingerprint, or two
         # functions jumping to different blocks hash alike.
-        m = re.fullmatch(rf"indirectbr\s+ptr(?:\s+addrspace\(\d+\))?\s+(\S+)\s*,\s*\[(.*)\]", s)
-        if not m:
+        # The address may be a constant expression or a quoted name, both
+        # of which contain spaces and commas.
+        parts = split_top(s[len(kw):])
+        address = re.fullmatch(r"\s*ptr(?:\s+addrspace\(\d+\))?\s+(\S.*?)\s*", parts[0])
+        listed = len(parts) == 2 and re.fullmatch(r"\s*\[(.*)\]\s*", parts[1])
+        if not address or not listed:
             return {"result": result, "op": "extram", "raw": s[:200]}
         targets = []
-        for item in split_top(m.group(2)):
+        for item in split_top(listed[1]):
             if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
                 return {"result": result, "op": "extram", "raw": s[:200]}
             targets.append(item.strip()[len("label "):])
-        return {"result": result, "op": "extram", "addr": m.group(1),
+        return {"result": result, "op": "extram", "addr": address[1],
                 "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.

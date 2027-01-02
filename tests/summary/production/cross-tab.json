@@ -26,7 +26,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 1,
@@ -46,7 +49,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
     },
     {
       "pairIndex": 2,
@@ -66,7 +72,10 @@
         "historicalRoot": false,
         "historicalCallee": true
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 3,
@@ -86,7 +95,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 4,
@@ -106,7 +118,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 5,
@@ -126,7 +141,10 @@
         "historicalRoot": false,
         "historicalCallee": true
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 6,
@@ -146,7 +164,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 7,
@@ -166,7 +187,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 8,
@@ -186,7 +210,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 9,
@@ -206,7 +233,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 10,
@@ -226,7 +256,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 11,
@@ -246,7 +279,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 12,
@@ -266,7 +302,10 @@
         "historicalRoot": false,
         "historicalCallee": true
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 13,
@@ -286,7 +325,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 14,
@@ -306,7 +348,10 @@
         "historicalRoot": false,
         "historicalCallee": true
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 15,
@@ -326,7 +371,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 16,
@@ -346,7 +394,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": false
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 17,
@@ -366,7 +417,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
     },
     {
       "pairIndex": 18,
@@ -386,7 +440,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": false
     },
     {
       "pairIndex": 19,
@@ -406,7 +463,10 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     },
     {
       "pairIndex": 20,
@@ -426,7 +486,470 @@
         "historicalRoot": false,
         "historicalCallee": false
       },
-      "siteWitness": true
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 21,
+      "caller": [
+        "linux/arch_x86_kernel_cpu_microcode_amd.c.ll",
+        "find_equiv_id"
+      ],
+      "callee": [
+        "linux/arch_x86_lib_cpu.c.ll",
+        "x86_family"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": true
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
+    },
+    {
+      "pairIndex": 22,
+      "caller": [
+        "linux/drivers_base_cacheinfo.c.ll",
+        "get_cpu_cacheinfo_id"
+      ],
+      "callee": [
+        "linux/kernel_cpu.c.ll",
+        "lockdep_assert_cpus_held"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 23,
+      "caller": [
+        "linux/drivers_tty_vt_vt.c.ll",
+        "con_is_bound"
+      ],
+      "callee": [
+        "linux/kernel_printk_printk.c.ll",
+        "is_console_locked"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": true
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": false
+    },
+    {
+      "pairIndex": 24,
+      "caller": [
+        "linux/fs_proc_proc_sysctl.c.ll",
+        "erase_header"
+      ],
+      "callee": [
+        "linux/lib_rbtree.c.ll",
+        "rb_erase"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 25,
+      "caller": [
+        "linux/fs_xattr.c.ll",
+        "xattr_resolve_name"
+      ],
+      "callee": [
+        "linux/fs_bad_inode.c.ll",
+        "is_bad_inode"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
+    },
+    {
+      "pairIndex": 26,
+      "caller": [
+        "linux/kernel_bpf_bloom_filter.c.ll",
+        "hash"
+      ],
+      "callee": [
+        "linux/kernel_bpf_bloom_filter.c.ll",
+        "jhash"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
+    },
+    {
+      "pairIndex": 27,
+      "caller": [
+        "linux/kernel_bpf_verifier.c.ll",
+        "get_max_map_key"
+      ],
+      "callee": [
+        "linux/kernel_bpf_cnum.c.ll",
+        "cnum64_umax"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": true
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 28,
+      "caller": [
+        "linux/kernel_bpf_verifier.c.ll",
+        "check_cb_pad"
+      ],
+      "callee": [
+        "linux/arch_x86_net_bpf_jit_comp.c.ll",
+        "bpf_jit_supports_unwind"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": true
+    },
+    {
+      "pairIndex": 29,
+      "caller": [
+        "linux/kernel_bpf_verifier.c.ll",
+        "find_good_pkt_pointers"
+      ],
+      "callee": [
+        "linux/kernel_bpf_cnum.c.ll",
+        "cnum64_umax"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": true
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": true,
+      "completed": false
+    },
+    {
+      "pairIndex": 30,
+      "caller": [
+        "linux/mm_slub.c.ll",
+        "__kmem_obj_info"
+      ],
+      "callee": [
+        "linux/lib_stackdepot.c.ll",
+        "stack_depot_fetch"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": false,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 31,
+      "caller": [
+        "linux/kernel_bpf_btf.c.ll",
+        "btf_ctx_arg_offset"
+      ],
+      "callee": [
+        "linux/kernel_bpf_btf.c.ll",
+        "__btf_resolve_size"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 32,
+      "caller": [
+        "busybox/libbb_percent_decode.c.ll",
+        "percent_decode_in_place"
+      ],
+      "callee": [
+        "busybox/libbb_percent_decode.c.ll",
+        "hex_to_bin"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 33,
+      "caller": [
+        "linux/kernel_bpf_pads.c.ll",
+        "bpf_pad_insns_before"
+      ],
+      "callee": [
+        "linux/kernel_bpf_pads.c.ll",
+        "set_insns"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 34,
+      "caller": [
+        "linux/kernel_bpf_pads.c.ll",
+        "bpf_pad_insns_after"
+      ],
+      "callee": [
+        "linux/kernel_bpf_pads.c.ll",
+        "clear_insns"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 35,
+      "caller": [
+        "linux/kernel_bpf_verifier.c.ll",
+        "leave_loops"
+      ],
+      "callee": [
+        "linux/kernel_bpf_flow.c.ll",
+        "bpf_flow_put_header_state"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 36,
+      "caller": [
+        "linux/kernel_bpf_verifier.c.ll",
+        "leave_callback"
+      ],
+      "callee": [
+        "linux/kernel_bpf_flow.c.ll",
+        "bpf_flow_put_header_state"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 37,
+      "caller": [
+        "linux/kernel_events_core.c.ll",
+        "perf_event_set_state"
+      ],
+      "callee": [
+        "linux/kernel_events_core.c.ll",
+        "perf_event_update_time"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 38,
+      "caller": [
+        "linux/kernel_resource.c.ll",
+        "__insert_resource"
+      ],
+      "callee": [
+        "linux/kernel_resource.c.ll",
+        "__request_resource"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 39,
+      "caller": [
+        "linux/kernel_sched_build_policy.c.ll",
+        "pick_next_pushable_dl_task"
+      ],
+      "callee": [
+        "linux/lib_rbtree.c.ll",
+        "rb_next"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": false,
+      "fromEntry": false,
+      "completed": false
+    },
+    {
+      "pairIndex": 40,
+      "caller": [
+        "linux/mm_memblock.c.ll",
+        "__next_mem_range"
+      ],
+      "callee": [
+        "linux/mm_memblock.c.ll",
+        "should_skip_region"
+      ],
+      "callerRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "calleeRole": {
+        "historicalRoot": false,
+        "historicalCallee": false
+      },
+      "cyclicSite": true,
+      "siteWitness": true,
+      "fromEntry": false,
+      "completed": false
     }
   ],
   "historicalRows": [
@@ -634,7 +1157,9 @@
       "rootAsCaller": [],
       "rootAsCallee": [],
       "descendantsAsCaller": [],
-      "descendantsAsCallee": []
+      "descendantsAsCallee": [
+        21
+      ]
     },
     {
       "unit": "linux/arch_x86_kernel_cpu_topology_common.c.ll",
@@ -1332,7 +1857,9 @@
       "rootAsCaller": [],
       "rootAsCallee": [],
       "descendantsAsCaller": [],
-      "descendantsAsCallee": []
+      "descendantsAsCallee": [
+        23
+      ]
     },
     {
       "unit": "linux/drivers_tty_vt_vt.c.ll",
@@ -1974,7 +2501,10 @@
       "rootAsCaller": [],
       "rootAsCallee": [],
       "descendantsAsCaller": [],
-      "descendantsAsCallee": []
+      "descendantsAsCallee": [
+        27,
+        29
+      ]
     },
     {
       "unit": "linux/kernel_bpf_equation.c.ll",
@@ -2556,7 +3086,10 @@
       "rootAsCaller": [],
       "rootAsCallee": [],
       "descendantsAsCaller": [],
-      "descendantsAsCallee": []
+      "descendantsAsCallee": [
+        27,
+        29
+      ]
     },
     {
       "unit": "linux/kernel_bpf_verifier.c.ll",

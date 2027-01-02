@@ -61,7 +61,7 @@ def partition(src, build, manifest):
 def ledger(work, extract, asm, units, lock, replay=None):
     sites = work / "sites.jsonl"
     linked, pending = replay if replay else (None, set())
-    closed, transfers = Counter(), Counter()
+    closed, transfers, edges = Counter(), Counter(), Counter()
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
@@ -96,9 +96,10 @@ def ledger(work, extract, asm, units, lock, replay=None):
                         scope["locked_atomic"][site["kind"]] += 1
             if pending and (key := json.dumps(site, sort_keys=True)) in pending:
                 if not binding:
-                    # A linked E8 proof supplies the transfer step directly.
-                    if not linked_sites.call_family(site, row):
+                    edge = linked_sites.call_family(site, row) or linked_sites.fixed_family(site, row)
+                    if not edge:
                         raise ValueError("linked receipt without a machine proof")
+                    edges[edge[0]] += 1
                     transfers[part] += 1
                     scope["issued"][part] += 1
                 pending.remove(key)
@@ -153,7 +154,8 @@ def ledger(work, extract, asm, units, lock, replay=None):
             or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
     if pending or (linked and (linked["sites"] != closed.total() or
-                               linked["by_instruction"].get("call", 0) != transfers.total())):
+                               any(linked["by_instruction"].get(k, 0) != edges[k]
+                                   for k in ("call", "pause", "ud2")))):
         raise ValueError("inconsistent linked instruction inventory")
     issued.update(transfers)
     tiers = assembly_tiers(totals, issued.total(), closed.total())
@@ -394,7 +396,7 @@ def snapshot(work):
 def check_snapshot(work, original, extract):
     hashes, counts = original
     current, current_counts = snapshot(work)
-    if len(hashes) != extract["tus_parsed"] or hashes.keys() != current.keys() or counts != current_counts:
+    if len(hashes) != extract["tus_parsed"] or hashes != current or counts != current_counts:
         raise ValueError("LLVM input set changed during replay")
     for op in ("atomicrmw", "cmpxchg", "fence"):
         if counts[op] != extract["op_counts"].get(op, 0):

@@ -116,14 +116,45 @@ class AllocaTypeTest(unittest.TestCase):
                        f"source_filename = \"target datalayout = 'e-p:32:32'\""):
             with self.subTest(layout=layout):
                 self.assertIn("Instr.alloca", emitted(layout)[0])
-        # A declared layout that cannot be read gives no stride evidence.
+        # A declared layout that cannot be read gives no stride evidence,
+        # byte-sized elements included: `i8` is no more readable than `ptr`.
         for layout in ('target datalayout = "e-pbad"',
                        '  target datalayout = "e\\2Dp:32:32"',
                        "target datalayout"):
-            for ty in ("ptr", "i32", "[2 x ptr]"):
+            for ty in ("ptr", "i32", "[2 x ptr]", "i8", "[64 x i8]"):
                 with self.subTest(layout=layout, ty=ty):
                     self.assertIn("Instr.extram", emitted(layout, ty)[0])
-            self.assertIn("Instr.alloca", emitted(layout, "[64 x i8]")[0])
+
+    def test_byte_allocation_with_unreadable_layout_is_refused(self):
+        # A declared but unreadable layout admits no allocation, including
+        # the plain and array byte forms; their canonical and emitted
+        # results are identical and a readable layout stays ordinary.
+        def both(layout, ty, count=""):
+            fn = module(f"  %p = alloca {ty}{count}", layout)
+            ins = fn["blocks"][0][1][0]
+            return K.canon_insn(ins), K.emit_insn(ins)
+        plain = both('target datalayout = "e-A0-i8:8"', "i8")
+        arr = both('target datalayout = "e-A0-i8:8"', "[4 x i8]")
+        scoped = both('target datalayout = "e-A0-i8:8"', "i8", ", i64 4")
+        for readable, unreadable in ((plain, both('target datalayout = "e-pbad"', "i8")),
+                                     (arr, both('target datalayout = "e-pbad"', "[4 x i8]")),
+                                     (scoped, both('target datalayout = "e-pbad"', "i8", ", i64 4"))):
+            with self.subTest(ty=readable[0]):
+                self.assertIn("Instr.alloca", readable[1])
+                self.assertNotIn("unsupported layout", readable[0])
+                self.assertIn("Instr.extram", unreadable[1])
+                self.assertNotIn("Instr.alloca", unreadable[1])
+                self.assertIn("unsupported layout", unreadable[0])
+        # Both 16-bit spellings agree exactly across canonical and emitted forms:
+        # the escaped spelling is unreadable and the readable one has a stride
+        # that differs from the modelled 8-bit one, so both are refused.
+        for ty in ("i8", "[4 x i8]"):
+            dash = both('target datalayout = "e-A0-i8:16"', ty)
+            escaped = both('target datalayout = "e-A0\\2Di8:16"', ty)
+            with self.subTest(ty=ty):
+                self.assertEqual(dash, escaped)
+                self.assertIn("Instr.extram", dash[1])
+                self.assertIn("unsupported layout", dash[0])
 
     def test_comma_led_operands_join_the_alloca(self):
         # A newline before the first comma does not end the instruction:
@@ -189,13 +220,20 @@ class AllocaTypeTest(unittest.TestCase):
             self.assertIn("allocation space 1", under_a1[0])
             self.assertIn("allocation space 1",
                           parsed("e-p:64:64-p1:64:64-A1", forms[1])[0])
-        # An unreadable layout hides the allocation space too; an i8 element
-        # still needs no stride evidence.
+        # An unreadable layout hides the allocation space too, and a declared
+        # but unreadable one refuses even an i8 element.
         canon, emitted, ins = parsed("e-pbad-A1", forms[0])
         self.assertIn("Instr.extram", emitted)
         self.assertNotIn("Instr.alloca", emitted)
         canon, emitted, ins = parsed("e-p:64:64-A", forms[0])
-        self.assertIn("Instr.alloca (Ty.i 8)", emitted)
+        self.assertIn("Instr.extram", emitted)
+        self.assertNotIn("Instr.alloca", emitted)
+        # A lone `A` component is declared but unreadable: no stride and no
+        # allocation space, so even the i8 element is refused.
+        canon, emitted, ins = parsed("e-p:64:64-A", forms[0])
+        self.assertIn("Instr.extram", emitted)
+        self.assertNotIn("Instr.alloca", emitted)
+        self.assertIn("unsupported layout", canon)
 
     def test_unresolvable_types_have_no_result(self):
         # Opaque or forward-declared named types, vectors and floats must not

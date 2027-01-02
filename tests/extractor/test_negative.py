@@ -132,13 +132,11 @@ class NegativePlanProposals(unittest.TestCase):
                         '  call void asm sideeffect "mfence", "~{memory}"()\n'
                         '  %v = load i32, ptr %p\n  ret i32 %v\n}\n')[0]
         self.assertEqual(ssa.plans(fn), {})
- HEAD
         # A non-blank assembly statement is admitted only by the step bound,
         # which counts the statement and claims nothing about its effects.
         plans = ssa.returning_plans(fn)
         self.assertEqual(sorted(plans), ["returning_step_bounds"])
         self.assertTrue(plans["returning_step_bounds"]["assembly"])
- bcad62734fd77bb6a621682021382796f4862b5c
 
 
 class NegativeLeanChecks(unittest.TestCase):

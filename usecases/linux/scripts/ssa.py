@@ -441,9 +441,7 @@ def candidates(work, build, pack, inventory):
             # still requires a barrier, except read templates of a proposal
             # that checks them.
             strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
- HEAD
                                         RETURNING_LOOPS}
- bcad62734fd77bb6a621682021382796f4862b5c
             if not marker or (strict and any(
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
@@ -532,10 +530,8 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
- HEAD
              for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS,
                        RETURNING_LOOPS, GOTOS]}
- bcad62734fd77bb6a621682021382796f4862b5c
     totals = {k: Counter() for k in paths}
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
@@ -587,13 +583,11 @@ def replay(work, build, pack, lock, inventory, units):
         tiers=tiers(inventory["functions_extracted"], totals[RETURNING_LOOPS]),
         receipts_sha256=sha256(paths[RETURNING_LOOPS].read_bytes()).hexdigest())
     # Subsets of the two returning rows. Nothing inside a statement is claimed.
- HEAD
     for row, key in (("returning_calls", "returning_step_bounds"),
                      ("returning_loops", RETURNING_LOOPS)):
         result["step_bounds"][row]["inline_assembly"] = tiers(
             inventory["functions_extracted"],
             {c: assembly[key, c] for c in ("checked", "closed")})
- bcad62734fd77bb6a621682021382796f4862b5c
     result["step_bounds"]["asm_goto"] = dict(
         property="upper bound on own steps, functions with asm goto; each return and "
                  "branch counts once, callee and assembly instructions excluded",

@@ -89,4 +89,13 @@ theorem replay {e : Entry} (checked : Checked e) (matchesKey : Asm.Key → Bool)
   · exact Option.some.inj found ▸ checked
   · contradiction
 
+/-- Replace just this occurrence contract. The dispatch and byte binding
+remain a premise alongside the caller's other obligations. -/
+theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop}
+    (proof : Verified table)
+    (caller : AllAssumptionsHold (requiresContract M init name
+      (contract M init dispatch table) :: rest) → goal) :
+    AllAssumptionsHold (residual M dispatch table ++ rest) → goal :=
+  dischargeWith caller (proof M init dispatch)
+
 end Solver.EndToEnd.Instruction

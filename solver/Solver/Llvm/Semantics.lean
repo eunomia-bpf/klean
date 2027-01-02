@@ -852,7 +852,59 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
 /-- These intrinsics write a `va_list` object. No variadic argument model
 supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
-  callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
+  "llvm.va_start".toList.isPrefixOf callee.toList ||
+    "llvm.va_copy".toList.isPrefixOf callee.toList
+
+inductive MemIntrinsic where
+  | set | copy | move
+  deriving DecidableEq
+
+/-- Only default-address-space overloads have byte semantics. The second
+component is the width of the length operand. -/
+def MemIntrinsic.parse (name : String) : Option (MemIntrinsic × Nat) := do
+  let (op, ty) ← match (name.toList.splitOn '.').map String.ofList with
+    | ["llvm", "memset", "p0", ty] => some (MemIntrinsic.set, ty)
+    | ["llvm", "memset", "inline", "p0", ty] => some (.set, ty)
+    | ["llvm", "memcpy", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memmove", "p0", "p0", ty] => some (.move, ty)
+    | _ => none
+  match ty with
+  | "i32" => return (op, 32)
+  | "i64" => return (op, 64)
+  | _ => none
+
+/-- Every callee in the `llvm.mem` namespace writes memory or is unknown, so
+none may fall through to the void-call case. -/
+def isMemName (name : String) : Bool := "llvm.mem".toList.isPrefixOf name.toList
+
+def memCall (c : Call) : Option String :=
+  match c.callee with
+  | .fn n => if isMemName n then some n else none
+  | _ => none
+
+/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
+defined. A zero length accesses nothing. `memcpy` ranges must be equal or
+disjoint; `memmove` has no such condition. -/
+def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
+  let (op, w) ← MemIntrinsic.parse name
+  let [dst, src, len, volatile] := args | none
+  let d ← evalVal r 64 dst
+  let n ← evalVal r w len
+  let _ ← evalVal r 1 volatile
+  match op with
+  | .set =>
+    let v ← evalScalar r 8 src
+    if n = 0 then return r.mem
+    r.mem.fill (blockOf d) (ofsOf d) n <| match v with
+      | .word x => (UInt8.ofNat x, true, false)
+      | .poison => (0, true, true)
+  | .copy | .move =>
+    let s ← evalVal r 64 src
+    if n = 0 then return r.mem
+    guard (op = .move ∨ blockOf d ≠ blockOf s ∨ ofsOf d = ofsOf s ∨
+      ofsOf d + n ≤ ofsOf s ∨ ofsOf s + n ≤ ofsOf d)
+    r.mem.copy (blockOf d) (ofsOf d) (blockOf s) (ofsOf s) n
 
 /-- The object named by an `llvm.lifetime.start` or `llvm.lifetime.end` marker.
 The pointer is the last argument, with or without the older size argument. The
@@ -932,6 +984,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         -- LLVM leaves the object's contents undefined at either marker.
         let p ← evalVal r 64 ptr
         return { r with mem := r.mem.forget (blockOf p) }
+      if let some n := memCall c then
+        guard c.ret.isNone
+        return { r with mem := ← applyMem r n c.args }
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with

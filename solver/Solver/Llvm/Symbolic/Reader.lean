@@ -63,7 +63,8 @@ private theorem FrameAt.bindResult (fr : FrameAt p m ptr r) (fresh : p.fresh nam
 private def pureOp : Instr → Bool
   | .store .. | .alloca .. => false
   -- A lifetime marker forgets a block, which may be the one the frame holds.
-  | .call c => (lifetimeMarker c).isNone
+  -- A memory intrinsic may write it.
+  | .call c => (lifetimeMarker c).isNone && (memCall c).isNone
   | _ => true
 
 private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = true)
@@ -95,7 +96,7 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
     first
       | contradiction
       | (simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
-         try simp only [pureOp, Option.isNone_iff_eq_none] at ok
+         try simp only [pureOp, Bool.and_eq_true, Option.isNone_iff_eq_none] at ok
          try simp only [ok]
          repeat' first
            | refine lift fun _ => ?_
@@ -103,6 +104,7 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
            | exact none_
            | split
          all_goals first
+           | (simp_all; done)
            | exact fr.bindResult fresh _
            | exact fr
            | refine ⟨fr.mem, fr.privateBlock, fr.baseValue⟩

@@ -399,6 +399,75 @@ private theorem keeps_bind {α m} {o : Option α} {f : α → Option Rt} (h : �
   obtain ⟨a, -, e⟩ := Option.bind_eq_some_iff.mp e
   exact h a t e
 
+theorem Mem.splice_wf {m m' : Mem} {b ofs cells} (wf : m.Wf)
+    (run : m.splice b ofs cells = some m') : m'.Wf ∧ m'.next = m.next := by
+  obtain ⟨next, ⟨d, found⟩, tables⟩ := Mem.splice_tables run
+  have issued := (Mem.block?_wf wf found).2.2
+  refine ⟨fun x member => ?_, next⟩
+  rw [next]
+  rcases tables x member with old | ⟨key, initLen, poisonLen⟩
+  · exact wf x old
+  · exact ⟨initLen, poisonLen, key ▸ issued⟩
+
+theorem Mem.fill_wf {m m' : Mem} {b ofs n cell} (wf : m.Wf)
+    (run : m.fill b ofs n cell = some m') : m'.Wf ∧ m'.next = m.next := by
+  simp only [Mem.fill, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨_, -, _, -, run⟩ := run
+  exact Mem.splice_wf wf run
+
+theorem Mem.copy_wf {m m' : Mem} {db dofs sb sofs n} (wf : m.Wf)
+    (run : m.copy db dofs sb sofs n = some m') : m'.Wf ∧ m'.next = m.next := by
+  simp only [Mem.copy, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨_, -, _, -, _, -, run⟩ := run
+  exact Mem.splice_wf wf run
+
+theorem applyMem_wf {r : Rt} {name args mem} (wf : r.mem.Wf)
+    (run : applyMem r name args = some mem) : mem.Wf ∧ mem.next = r.mem.next := by
+  have same : some r.mem = some mem → mem.Wf ∧ mem.next = r.mem.next :=
+    fun h => Option.some.inj h ▸ ⟨wf, rfl⟩
+  simp only [applyMem, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨⟨op, w⟩, -, run⟩ := run
+  split at run
+  case h_2 => contradiction
+  simp only [Option.bind_eq_some_iff] at run
+  obtain ⟨d, -, n, -, _, -, run⟩ := run
+  cases op <;> dsimp only at run <;> simp only [Option.bind_eq_some_iff] at run
+  case set =>
+    obtain ⟨v, -, run⟩ := run
+    split at run
+    · exact same run
+    · exact Mem.fill_wf wf run
+  all_goals
+    obtain ⟨s, -, run⟩ := run
+    split at run
+    · exact same run
+    · simp only [Option.bind_eq_some_iff] at run
+      obtain ⟨_, -, run⟩ := run
+      exact Mem.copy_wf wf run
+
+/-- No memory intrinsic is also a lifetime marker. -/
+private theorem lifetimeMarker_of_memCall {c : Call} {n} (h : memCall c = some n) :
+    lifetimeMarker c = none := by
+  cases callee : c.callee with
+  | fn m =>
+    have mem : "llvm.mem".toList.isPrefixOf m.toList = true := by
+      cases test : isMemName m with
+      | false => simp [memCall, callee, test] at h
+      | true => exact test
+    have other : ∀ p : List Char, p.isPrefixOf m.toList = true → "llvm.mem".toList.length ≤ p.length →
+        "llvm.mem".toList.isPrefixOf p = true := fun p hp len =>
+      List.isPrefixOf_iff_prefix.mpr (List.prefix_of_prefix_length_le
+        (List.isPrefixOf_iff_prefix.mp mem) (List.isPrefixOf_iff_prefix.mp hp) len)
+    simp only [lifetimeMarker, callee]
+    split
+    case isFalse => rfl
+    case isTrue marker =>
+      rcases Bool.or_eq_true_iff.mp marker with start | stop
+      · exact absurd (other _ start (by decide)) (by decide)
+      · exact absurd (other _ stop (by decide)) (by decide)
+  | asm text args => simp [memCall, callee] at h
+  | indirect target => simp [memCall, callee] at h
+
 /-- Every instruction keeps memory well formed and never reissues a block. -/
 theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name i = some t) :
     t.mem.Wf ∧ r.mem.next ≤ t.mem.next := by
@@ -424,6 +493,37 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
     all_goals
       obtain ⟨n, -, rfl⟩ := h
       exact ⟨Mem.alloc_wf wf _, Nat.le_succ _⟩
+  | call c =>
+    cases intrinsic : memCall c with
+    | some n =>
+      simp only [applyInstr, intrinsic, lifetimeMarker_of_memCall intrinsic] at h
+      split at h
+      · simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+          Option.some.injEq] at h
+        obtain ⟨_, -, _, -, rfl⟩ := h
+        rw [bound]
+        exact ⟨wf, Nat.le_refl _⟩
+      · cases callee : c.callee with
+        | fn m =>
+          simp only [callee, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+            Option.some.injEq] at h
+          obtain ⟨_, -, _, -, mem, write, rfl⟩ := h
+          have spec := applyMem_wf wf write
+          exact ⟨spec.1, Nat.le_of_eq spec.2.symm⟩
+        | asm text args => simp [memCall, callee] at intrinsic
+        | indirect target => simp [memCall, callee] at intrinsic
+    | none =>
+      apply keep
+      simp only [applyInstr, intrinsic, Option.bind_eq_bind, Option.pure_def]
+      repeat' first
+        | refine keeps_bind fun _ => ?_
+        | refine keeps_some ?_
+        | exact keeps_none
+        | split
+      all_goals first
+        | exact Or.inl rfl
+        | exact Or.inr ⟨_, rfl⟩
+        | exact Or.inl (bound _ _)
   | insertvalue src insert idx =>
     apply keep
     intro u hu

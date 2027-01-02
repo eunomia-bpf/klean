@@ -194,7 +194,16 @@ example : ∃ depth, Call.Body link (Call.linked link (fun _ _ => seeded) (depth
         ∃ u, Call.receive { seeded with mem := t.mem } (some "v") actual.ret v = some u ∧
           u.mem.loadLE 1 3 2 = some 513) := by
   have use : FieldCall [] layout good (some "v") actual :=
-    fieldCall (by decide +kernel) rfl rfl rfl (by decide +kernel)
+    fieldCall (by decide +kernel) rfl rfl rfl rfl (by decide +kernel)
+  have bound : Bound layout bases good (entryState good [ptrOf 1 1] seeded) := by
+    refine ⟨?_, ?_⟩
+    · intro n w h
+      contradiction
+    · intro key hk
+      simp [layout] at hk
+      subst key
+      exact ⟨by decide +kernel, rfl, by decide +kernel, rfl⟩
+>>>>>>> 826da7e3 (Require memCall-free calls in fieldCall after site guard)
   obtain ⟨depth, run⟩ := use link (fun _ _ => seeded) seeded [ptrOf 1 1] bases
     (by intro n g h; contradiction) rfl rfl rfl input bound
   obtain ⟨saved, updated⟩ := run [] (fun t => t.mem.loadLE 1 3 2 = some 513)

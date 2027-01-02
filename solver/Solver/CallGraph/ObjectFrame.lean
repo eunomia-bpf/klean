@@ -428,7 +428,7 @@ def FieldCall (deps : List Fn) (l : Layout) := FieldCallWith (Preserved l) deps 
 
 theorem fieldCallWith {post deps l f dst} {c : Call}
     (runs : Symbolic.Reader.Fields.ReturnsWith post deps l f)
-    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
+    (direct : c.callee = .fn f.name) (plain : scalarCall c = none) (bytes : memCall c = none)
     (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
     FieldCallWith post deps l f dst c := by
   intro prog init caller args b extends_ target actual mem input bound
@@ -452,7 +452,7 @@ theorem fieldCallWith {post deps l f dst} {c : Call}
       exact ⟨_, by simp [receive, fits, width], k⟩
   constructor
   · intro k
-    simp only [Body, site, direct, plain, ret]
+    simp only [Body, site, direct, plain, bytes, ret]
     refine ⟨f, args, target, actual, rfl, f, f.blocks.length, target, ?_⟩
     refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
     rintro t _ ⟨_, x, rfl, fits⟩
@@ -464,10 +464,10 @@ theorem fieldCallWith {post deps l f dst} {c : Call}
     exact ⟨frame, bind _ x fits (k _ x frame fits)⟩
 
 theorem fieldCall {deps l f dst} {c : Call} (ok : Symbolic.Reader.Fields.check deps l f = true)
-    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
+    (direct : c.callee = .fn f.name) (plain : scalarCall c = none) (bytes : memCall c = none)
     (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
     FieldCall deps l f dst c :=
-  fieldCallWith (Symbolic.Reader.Fields.verified ok) direct plain ret width
+  fieldCallWith (Symbolic.Reader.Fields.verified ok) direct plain bytes ret width
 
 /-- At the return instruction a previously unreadable output can be loaded
 without poison. The halted control itself no longer contains a private frame. -/

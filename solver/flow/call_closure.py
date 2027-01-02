@@ -86,6 +86,14 @@ def supported(ins):
     return False
 
 
+def return_shape(fn):
+    """True when each `ret` terminator agrees with the declared return type:
+    a void function returns no operand, and a non-void function returns one."""
+    void = fn.get("ret") == "void"
+    return all((ins.get("v") is None) == void
+               for _, body in fn["blocks"] for ins in body if ins["op"] == "ret")
+
+
 def paths(fn):
     """Count paths from the entry, or None for cycles and unsupported exits."""
     edges = {}
@@ -129,15 +137,39 @@ def definitions(text):
                          local=bool(LOCAL.search(head)), calls=graph.call_info(fn, attrs))
 
 
+def total_ranges(ins):
+    """Accept an intrinsic result range only when every result satisfies it:
+    a bit count of width `w` lies in `[0, w + 1)`."""
+    count = re.fullmatch(r"llvm\.(?:ctlz|cttz|ctpop)\.i([1-9]\d*)", ins.get("callee") or "")
+    return all(count and found and found[0] == count[1] and found[1] == "0"
+               and int(found[2]) > int(count[1]) for found in ins.get("call_ranges", []))
+
+
 def screen(row, resolve):
     """Return the reason a definition cannot be offered, or its call sites.
     `resolve` maps a callee name to the identity and row of its definition."""
     fn, abi = row["fn"], row["abi"]
     if row["replaceable"]:
         return "replaceable-definition", None
+    if "ret_promises" in fn:
+        return "result-promise", None
     if abi is None or not all(word(t) or (i == 0 and t == "void")
                               for i, (t, _) in enumerate(abi[1:])):
         return "unsupported-signature", None
+    # A `ret` operand type is part of the definition, not the emitted word:
+    # `ret i8 1` under an `i32` declaration must not offer the same body as
+    # `ret i32 1`. The declared result type comes from the header only.
+    declared = abi[1][0]
+    for _, body in fn["blocks"]:
+        for ins in body:
+            if ins.get("op") != "ret":
+                continue
+            if (ins.get("v") is None and declared != "void") or \
+                    (ins.get("v") is not None and ins.get("ty") != declared):
+                return "return-type", None
+    if not return_shape(fn):
+        return "return-shape", None
+
     count = paths(fn)
     if count is None:
         return "control-flow", None
@@ -148,6 +180,8 @@ def screen(row, resolve):
         return "indirect-call", None
     if len(calls) != len(row["calls"]):
         return "call-shape", None
+    if any("ret_promises" in ins or not total_ranges(ins) for ins in calls):
+        return "result-promise", None
     sites = []
     for ins, (operand, signature, _) in zip(calls, row["calls"]):
         # The semantics evaluates these itself. There is no callee to bind.

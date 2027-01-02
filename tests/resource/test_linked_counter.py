@@ -72,11 +72,48 @@ class CounterTest(unittest.TestCase):
                                 env=dict(os.environ, LEAN_NUM_THREADS="1"), text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode, 0, result.stdout)
-        for root in ("LinkedCounter.closed", "LinkedCounter.Fast.replay"):
-            paths = [line for line in result.stdout.splitlines() if line.startswith("Solver.EndToEnd." + root)]
-            for target in ("Iris.BI.sep_mono_left", "UPred.bupd_ownM_update",
-                           "MoverLogic.thread_effect_reducible", "MoverLogic.right_commute_state"):
-                self.assertTrue(any(line.endswith(" -> " + target) for line in paths), result.stdout)
+        # Current fast paths apply CounterTransfer.transfer directly;
+        # CounterTransfer.routed is no longer on either root's path.
+        documented = {
+            ("Solver.EndToEnd.LinkedCounter.closed", "Iris.BI.sep_mono_left"):
+                "Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left",
+            ("Solver.EndToEnd.LinkedCounter.closed", "UPred.bupd_ownM_update"):
+                "Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update",
+            ("Solver.EndToEnd.LinkedCounter.closed", "MoverLogic.thread_effect_reducible"):
+                "Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible",
+            ("Solver.EndToEnd.LinkedCounter.closed", "MoverLogic.right_commute_state"):
+                "Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state",
+            ("Solver.EndToEnd.LinkedCounter.Fast.replay", "Iris.BI.sep_mono_left"):
+                "Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left",
+            ("Solver.EndToEnd.LinkedCounter.Fast.replay", "UPred.bupd_ownM_update"):
+                "Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update",
+            ("Solver.EndToEnd.LinkedCounter.Fast.replay", "MoverLogic.thread_effect_reducible"):
+                "Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible",
+            ("Solver.EndToEnd.LinkedCounter.Fast.replay", "MoverLogic.right_commute_state"):
+                "Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state",
+        }
+        endpoints = {key[1] for key in documented}
+        emitted = {}
+        for line in result.stdout.splitlines():
+            parts = line.split(" -> ")
+            if len(parts) >= 2 and parts[0] in {key[0] for key in documented} \
+                    and parts[-1] in endpoints:
+                key = (parts[0], parts[-1])
+                self.assertNotIn(key, emitted, f"duplicate emitted path for {key}: {result.stdout}")
+                emitted[key] = line
+        for key, want in documented.items():
+            self.assertIn(key, emitted, result.stdout)
+            self.assertEqual(emitted[key], want,
+                             f"{key}: documented {want!r} != emitted {emitted[key]!r}")
+        self.assertEqual(len(emitted), len(documented), result.stdout)
+        # Negative guard: re-inserting the removed routed hop must not
+        # match the emitted fast path (the stale spelling this test guards).
+        key = ("Solver.EndToEnd.LinkedCounter.Fast.replay", "Iris.BI.sep_mono_left")
+        stale = documented[key].replace(
+            "Fast.closed -> Solver.Certificate.CounterTransfer.transfer",
+            "Fast.closed -> Solver.Certificate.CounterTransfer.routed -> Solver.Certificate.CounterTransfer.transfer")
+        self.assertNotEqual(emitted[key], stale,
+                            "emitted fast path unexpectedly routes through CounterTransfer.routed")
 
     def test_boolean_walk(self):
         text = IR.replace("invoke_pair()", "invoke_pair(i1 %p)").replace(
@@ -125,6 +162,21 @@ class CounterTest(unittest.TestCase):
         site = dict(body[0]["site"], text="andq $$1, %gs:$0")
         body[1] = dict(body[0], site=site)
         self.assertIsNone(match(fn, events, 1))
+
+    def test_escaped_counter_store_is_the_counter(self):
+        update = "  %z ="
+        pack_text = (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+            "__preempt_count", "depth")
+        for symbol, same in (("@depth", True), (r'@"de\70th"', True), ("@other", False)):
+            with self.subTest(symbol=symbol), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(
+                    IR.replace(update, f"  store i64 0, ptr {symbol}\n{update}"))
+                (root / "pair.toml").write_text(pack_text)
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+                found = linked_counter.route(fn, row, obj, key, ["inc", "dec"], 1)
+                self.assertEqual(found, None if same else ([0], [2]))
 
     def test_pair(self):
         with tempfile.TemporaryDirectory() as tmp:

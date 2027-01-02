@@ -64,6 +64,7 @@ def produces (xs : Names) (reads : Bool) (i : Instr) (results : Bool := false) :
   | .select c _ a b => known xs c && known xs a && known xs b
   | .zext _ _ a nneg => !nneg && known xs a
   | .sext _ _ a => known xs a
+  | .ptrtoint _ a => known xs a
   | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known xs a
   | .freeze .. => true
   | .gep _ base steps => known xs base && steps.all fun s => known xs s.value
@@ -286,17 +287,17 @@ private theorem result {i : Instr} {n : String}
     · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
       obtain ⟨_, _, _, _, rfl⟩ := step
       exact bind _
-  case alloca elem count =>
+  case alloca elem count bits =>
     cases count with
     | none =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
-        Option.some.injEq] at step
-      subst t
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at step
+      obtain ⟨_, _, rfl⟩ := step
       exact bind _
     | some c =>
       simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
         Option.some.injEq] at step
-      obtain ⟨_, _, rfl⟩ := step
+      obtain ⟨_, _, _, _, rfl⟩ := step
       exact bind _
   case trunc fw tw a fl =>
     obtain ⟨x, hx⟩ := value h ok.2 fw
@@ -315,6 +316,13 @@ private theorem result {i : Instr} {n : String}
     obtain ⟨x, hx⟩ := value h ok.2 fw
     simp [applyInstr, hx, evalZext, ok.1, Scalar.map] at step
     subst t
+    exact bind _
+  case ptrtoint tw a =>
+    obtain ⟨x, hx⟩ := value h ok 64
+    simp only [applyInstr, hx, evalPtrtoint, Option.bind_eq_bind, Option.bind_some,
+      Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
+    obtain ⟨y, flat, rfl⟩ := step
+    split at flat <;> cases flat
     exact bind _
   case sext fw tw a =>
     obtain ⟨x, hx⟩ := value h ok fw

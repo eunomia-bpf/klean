@@ -143,7 +143,7 @@ def compile_image(elf, work, header, loads):
     source = work / "ElfData.lean"
     with source.open("w") as out:
         emit(out, header, loads)
-    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", f"--root={work}",
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", f"--root={work}",
                     "-o", source.with_suffix(".olean"), source],
                    cwd=ROOT, env=dict(os.environ, LEANCC_ELF=str(elf)), check=True)
     return source
@@ -152,7 +152,7 @@ def compile_image(elf, work, header, loads):
 def check_proof(work, proof):
     env = dict(os.environ)
     env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
-    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof],
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", proof],
                    cwd=ROOT, env=env, check=True)
 
 
@@ -168,7 +168,7 @@ def executable(loads, pc, n):
 
 
 def emit_ports(out, loads, ports, receipts):
-    print("import ElfData\nimport Solver.EndToEnd.TranslatedPort\nimport Solver.AxiomGate",
+    print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
           file=out)
     print("open Solver.EndToEnd.TranslatedPort", file=out)
     for row in ports:

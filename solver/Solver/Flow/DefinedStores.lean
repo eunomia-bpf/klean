@@ -29,7 +29,7 @@ def produces (ns : Sources) : Instr → Bool
     totalOp op && !fl.nsw && !fl.nuw && !fl.disjoint && source ns a && source ns b
   | .icmp _ _ a b => source ns a && source ns b
   | .select c _ a b => source ns c && source ns a && source ns b
-  | .zext _ _ v false | .sext _ _ v => source ns v
+  | .zext _ _ v false | .sext _ _ v | .ptrtoint _ v => source ns v
   | .trunc _ _ v fl => !fl.nsw && !fl.nuw && source ns v
   | .gep _ base steps => source ns base && steps.all fun s => source ns s.value
   | _ => false
@@ -220,6 +220,13 @@ theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
       · simp only [Option.bind_eq_some_iff, Option.some.injEq] at step
         obtain ⟨x, _, rfl⟩ := step
         apply bindClean h; cases x <;> simp [Scalar.freeze]
+    case ptrtoint tw v =>
+      obtain ⟨x, hx, y, cast, rfl⟩ := step
+      obtain ⟨_, rfl⟩ := concrete h good hx
+      simp only [evalPtrtoint] at cast
+      split at cast <;> cases cast
+      apply bindClean h
+      simp
     all_goals obtain ⟨x, hx, rfl⟩ := step
     case zext fw tw v neg =>
       cases neg <;> simp at good

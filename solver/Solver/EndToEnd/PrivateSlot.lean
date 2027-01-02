@@ -23,12 +23,13 @@ open Klean.Llvm.Effect.Hardware
 def operands : Instr → List Val
   | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b
   | .icmpSameSign _ _ a b => [a, b]
-  | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .extractvalue v _ | .freeze _ v => [v]
+  | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .extractvalue v _ | .freeze _ v
+  | .ptrtoint _ v => [v]
   | .select c _ t f => [c, t, f]
   | .gep _ base steps => base :: steps.map (·.value)
   | .load .. => []
   | .store _ _ value _ => [value]
-  | .alloca _ count => count.toList
+  | .alloca _ count _ => count.toList
   | .phi _ incoming => incoming.map Prod.fst
   | .call c =>
     match c.callee with

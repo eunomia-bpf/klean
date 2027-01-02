@@ -349,7 +349,7 @@ private theorem StateBelow.havoc {r t : Rt} (h : StateBelow r t) (name : Option 
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. | .ptrtoint .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -360,7 +360,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked | insertvalue => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked | insertvalue | ptrtoint => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -474,20 +474,21 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨p, hp, x, hx, rfl⟩ := run
     rw [mem]
     exact ⟨_, ⟨p, evalVal_below h hp, x, hx, rfl⟩, h.bind name (.refl _)⟩
-  | alloca elem count =>
+  | alloca elem count bits =>
     cases count with
     | none =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
-        Option.some.injEq] at run ⊢
-      subst run
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at run ⊢
+      obtain ⟨_, extent, rfl⟩ := run
       rw [mem]
-      exact ⟨_, rfl, (h.bind name (.refl _)).memory _⟩
+      exact ⟨_, ⟨_, extent, rfl⟩, (h.bind name (.refl _)).memory _⟩
     | some c =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-        Option.some.injEq] at run ⊢
-      obtain ⟨n, hn, rfl⟩ := run
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at run ⊢
+      obtain ⟨_, ⟨n, hn, rfl⟩, _, extent, rfl⟩ := run
       rw [mem]
-      exact ⟨_, ⟨n, evalVal_below h hn, rfl⟩, (h.bind name (.refl _)).memory _⟩
+      exact ⟨_, ⟨_, ⟨n, evalVal_below h hn, rfl⟩, _, extent, rfl⟩,
+        (h.bind name (.refl _)).memory _⟩
   | phi ty incoming =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢

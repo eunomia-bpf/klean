@@ -48,6 +48,51 @@ entry:
             self.assertFalse(site(reader.replace("store i32 1, ptr @ops", change))["targets"])
         self.assertFalse(site(reader.replace("call i32", "call i64"))["targets"])
 
+    def test_static_field_names_are_complete_global_identities(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        def site(name, change="", spelled=None, extra=""):
+            source = self._header + f"""
+{name} = dso_local global %record {{ %tag zeroinitializer, ptr @before }}
+define internal i32 @before() {{
+entry:
+  ret i32 0
+}}
+"""
+            reader = self._header + f"""
+{name} = external global %record
+@ops = external global %record
+{extra}
+define i32 @invoke() {{
+entry:
+  store i32 1, ptr {spelled or name}
+  {change}
+  %p = load ptr, ptr getelementptr inbounds (i8, ptr {name}, i64 8)
+  %v = call i32 %p()
+  ret i32 %v
+}}
+"""
+            rows, _, _, _ = replay.propose({"def.ll": source, "use.ll": reader}, None)
+            return rows[1]["sites"][0]
+
+        overlap = "store ptr null, ptr getelementptr (i8, ptr {}, i64 8)"
+        for name, respelled in (("@ops", '@"o\\70s"'), ("@ops-aux", '@"ops\\2Daux"'),
+                                ('@"ops aux"', '@"ops\\20aux"')):
+            with self.subTest(name=name):
+                self.assertEqual(site(name)["targets"], [0])
+                self.assertEqual(site(name, spelled=respelled)["targets"], [0])
+                for spelled in (name, respelled):
+                    self.assertFalse(site(name, overlap.format(spelled))["targets"])
+                    self.assertFalse(site(name, f"call void @escape(ptr {spelled})")["targets"])
+                    self.assertFalse(site(name, extra=f"@held = global ptr {spelled}")["targets"])
+        # A write to a different object sharing a prefix does not overlap.
+        self.assertEqual(site("@ops-aux", overlap.format("@ops"))["targets"], [0])
+        # Text inside a string constant neither names the object nor hides a later use.
+        self.assertEqual(site("@ops", extra='@text = constant [4 x i8] c"@ops"')["targets"], [0])
+        self.assertFalse(site(
+            "@ops", extra='@held = global { [2 x i8], ptr } { [2 x i8] c"a@", ptr @ops }')["targets"])
+
     def test_interposable_linkages_are_skipped(self):
         interposable = [
             "weak",
@@ -576,6 +621,40 @@ entry:
                     f"⟨{caller_index}, 2, [", f"⟨{caller_index}, 1, [")
                 replay.write_text("\n".join(lines))
                 self.assertNotEqual(check().returncode, 0)
+            # Object, image and column all agree on `right` for the first slot,
+            # while the graph still selects `left` there.
+            with self.subTest("evidence for another function"):
+                second = caller["sites"][0]["relocations"][1]
+                moved = bytearray(original)
+                other = start + 24 * second["index"]
+                moved[record+8:record+24] = original[other+8:other+24]
+                obj.write_bytes(moved)
+                linked = image.read_bytes()
+                rebound = bytearray(linked)
+                rebound[first["file_offset"]:first["file_offset"]+8] = (
+                    linked[second["file_offset"]:second["file_offset"]+8])
+                image.write_bytes(rebound)
+                column = next(line for line in code.splitlines() if line.startswith(
+                    f"def column{report['rows'].index(caller)}_0 : Column"))
+                changed = column.replace(str(list(b"left")), str(list(b"right")), 1)
+                for symbol in ("input_function", "function"):
+                    old, new = ("⟨" + ", ".join(map(str, r[symbol])) + "⟩" for r in (first, second))
+                    self.assertIn(old, changed)
+                    changed = changed.replace(old, new, 1)
+                replay.write_text(code.replace(column, changed))
+                failed = check()
+                self.assertNotEqual(failed.returncode, 0)
+                proof_line = next(n for n, line in enumerate(code.splitlines(), 1) if "Column.bound (" in line)
+                self.assertIn(f"Replay.lean:{proof_line}:", failed.stdout)
+                # The two file checks alone accept this evidence.
+                probe = replay.read_text().split(f"theorem bound")[0] + (
+                    f"example : column{report['rows'].index(caller)}_0.entries.all"
+                    " (Entry.check obj linked) = true := by decide +kernel\nend SlotReplay\n")
+                replay.write_text(probe)
+                alone = check()
+                self.assertEqual(alone.returncode, 0, alone.stdout)
+                obj.write_bytes(original)
+                image.write_bytes(linked)
             key = f": Column := ⟨{report['rows'].index(caller)}, 0, ["
             self.assertIn(key, code)
             replay.write_text(code.replace(key, key.replace(", 0, [", ", 1, [")))

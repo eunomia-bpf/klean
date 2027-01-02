@@ -26,6 +26,8 @@ jobs:
           fetch-depth: 0
       - name: Scoreboard provenance check (full git history)
         run: python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger
+      - name: Scoreboard checker unit tests
+        run: python3 -m unittest tests.extractor.test_check_scoreboard
 
   build:
     if: github.event.action != 'closed'
@@ -86,7 +88,7 @@ jobs:
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
-          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests
+          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests tests.scripts.test_python_suite_entrypoints
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -145,6 +147,7 @@ jobs:
           python3 usecases/linux/ci/smoke.py --lean
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/busybox/ci/smoke.py
+          python3 usecases/busybox/ci/test_console.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
@@ -172,6 +175,7 @@ jobs:
           python3 tests/summary/check.py
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
+          python3 tests/extractor/test_load_whitespace.py
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
@@ -183,6 +187,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/StraightTemplates.lean
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
+          python3 tests/extractor/test_step_admission.py
           python3 tests/extractor/test_private_slot_sweep.py
           python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
@@ -190,13 +195,32 @@ jobs:
           python3 tests/extractor/test_entry_label.py
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
+          python3 tests/extractor/test_ir_hash.py
           python3 tests/extractor/test_negative.py
+          python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
+          python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_conversion_direction.py
+          python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
-          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
+          python3 tests/extractor/test_negative_step_bound_ranks.py
+          python3 tests/extractor/test_negative_calls.py
+          python3 tests/extractor/test_negative_conversions.py
+          python3 tests/extractor/test_negative_void.py
+          python3 tests/extractor/test_negative_select.py
+          python3 tests/extractor/test_negative_freeze_switch.py
+          python3 tests/extractor/test_forward.py
+          python3 tests/extractor/test_negative_ptrtoint.py
+          python3 tests/extractor/test_negative_gep.py
+          python3 tests/extractor/test_negative_samesign.py
+          python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_mem_intrinsics.py
+          python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_cast_boundaries.py
+          python3 tests/extractor/test_negative_intrinsics.py
+          python3 tests/extractor/test_negative_checked.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -207,6 +231,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
+          python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition

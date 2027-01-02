@@ -186,6 +186,85 @@ class CheckGit(unittest.TestCase):
         self.assertEqual(cs.check_git(self.root / "docs.md", []), ("ok", []))
 
 
+class FindEdges(unittest.TestCase):
+    def test_only_arrow_notation_creates_edges(self):
+        text = ("`c6ff1a34` → `d116b91b` and `aaaa111` -> `bbbb222`;\n"
+                "building on `c6ff1a34`, superseding `bbbb222`, later fix "
+                "`aaaa111`.\n"
+                "`aaaa111` → `bbbb222` again.\n")
+        self.assertEqual(cs.find_edges(text),
+                         [("c6ff1a34", "d116b91b"), ("aaaa111", "bbbb222")])
+
+    def test_edges_inside_fences_ignored(self):
+        self.assertEqual(
+            cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
+
+
+class ProvenanceEdges(CheckGit):
+    """Explicit `prereq` → `producer` edges must be strict ancestry."""
+
+    def make_two_commits(self):
+        repo, first = self.make_repo()
+        (repo / "f.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "second"], check=True)
+        second = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+        return repo, first, second
+
+    def check(self, repo, first, second, edge):
+        path = repo / "scoreboard.md"
+        path.write_text("# T\n\n" + edge + "\n", encoding="utf-8")
+        return cs.check_scoreboard(
+            path, check_git_flag=True, require_git_ok=True)
+
+    def test_prerequisite_ancestor_passes(self):
+        repo, first, second = self.make_two_commits()
+        report = self.check(repo, first, second,
+                            f"`{first[:8]}` → `{second[:8]}`")
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
+    def test_later_fix_as_prerequisite_fails_naming_both(self):
+        repo, first, second = self.make_two_commits()
+        report = self.check(repo, first, second,
+                            f"`{second[:8]}` → `{first[:8]}`")
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "failed")
+        self.assertTrue(
+            any(f"`{second[:8]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
+
+    def test_self_edge_fails(self):
+        repo, first, _ = self.make_two_commits()
+        report = self.check(repo, first, first,
+                            f"`{first[:8]}` → `{first[:8]}`")
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("strict ancestor" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_prose_building_on_creates_no_edge(self):
+        repo, first, second = self.make_two_commits()
+        report = self.check(repo, first, second,
+                            f"`{second[:8]}` (later fix) building on "
+                            f"`{first[:8]}`.")
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_edge_to_missing_commit_fails_on_existence_only(self):
+        repo, first, _ = self.make_two_commits()
+        report = self.check(repo, first, first,
+                            f"`0000000` → `{first[:8]}`")
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("commit not in git history: 0000000" in e
+                            for e in report["errors"]), report["errors"])
+        self.assertFalse(any("strict ancestor" in e
+                             for e in report["errors"]), report["errors"])
+
+
 class RequireGitOk(CheckGit):
     """--require-git-ok: a skipped or failed git check must not pass."""
 
@@ -230,6 +309,209 @@ class RequireGitOk(CheckGit):
         outside = self.root / "scoreboard.md"
         outside.write_text("# T\n\nCited `abc1234`.\n", encoding="utf-8")
         self.assertEqual(cs.main([str(outside), "--require-git-ok"]), 1)
+
+
+class LoopBoundSeries(unittest.TestCase):
+    """Comparable and expanded loop-bound totals must stay on their series."""
+
+    ANCHOR = ("| Inductive SSA loop bounds | `65fcca87` (PR #1489) | "
+              "871 / 5,011 combined comparable; 1,219 expanded |\n")
+    SECTION = "#### Inductive SSA loop bounds (`--loop-visits 0`)\n"
+
+    def check(self, body):
+        return cs.check_loop_bound_series(self.ANCHOR + self.SECTION + body)
+
+    def test_correct_series_passes(self):
+        self.assertEqual(self.check(
+            "**871 (17.38%)** comparable combined and "
+            "**1,219 (24.33%)** expanded combined.\n"), [])
+
+    def test_expanded_total_labeled_comparable_fails(self):
+        errors = self.check("**1,219 (24.33%)** comparable combined.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+        self.assertIn("1,219", errors[0])
+
+    def test_comparable_total_labeled_expanded_fails(self):
+        errors = self.check("**871 (17.38%)** expanded combined.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+
+    def test_label_first_mixup_fails(self):
+        errors = self.check("The comparable 1,219 functions.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+
+    def test_wrapped_number_and_label_fails(self):
+        errors = self.check("**1,219\ncomparable** combined.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+
+    def test_mixup_in_fenced_code_is_not_prose(self):
+        self.assertEqual(self.check("```\n**1,219** comparable\n```\n"), [])
+
+    def test_mixup_outside_section_is_not_checked(self):
+        text = self.ANCHOR + "Intro: **1,219** comparable.\n" + self.SECTION
+        self.assertEqual(cs.check_loop_bound_series(text), [])
+
+    def test_unanchored_fixture_passes(self):
+        self.assertEqual(
+            cs.check_loop_bound_series("**1,219** comparable.\n"), [])
+
+    def test_wrapped_anchor_still_anchors(self):
+        text = ("| Inductive SSA loop bounds | `65fcca87` (PR #1489) |\n"
+                "871 / 5,011 combined comparable;\n1,219 expanded |\n"
+                + self.SECTION + "**1,219** comparable.\n")
+        self.assertEqual(len(cs.check_loop_bound_series(text)), 1)
+
+    def test_real_scoreboard_passes(self):
+        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(cs.check_loop_bound_series(text), [])
+
+
+class LoopBoundAnchor(unittest.TestCase):
+    """Canonical ledgers require exactly one loop-bound provenance anchor."""
+
+    ANCHOR = LoopBoundSeries.ANCHOR
+
+    def test_missing_anchor_fails(self):
+        errors = cs.check_loop_bound_anchor("# T\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("exactly one", errors[0])
+
+    def test_single_anchor_passes(self):
+        self.assertEqual(cs.check_loop_bound_anchor(self.ANCHOR), [])
+
+    def test_duplicate_anchor_fails(self):
+        errors = cs.check_loop_bound_anchor(self.ANCHOR + self.ANCHOR)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("exactly one", errors[0])
+
+    def test_real_scoreboard_has_one_anchor(self):
+        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(cs.check_loop_bound_anchor(text), [])
+
+
+class SubsystemConsistency(unittest.TestCase):
+    """SUBSYSTEM_REPORT.md must mark superseded totals against the ledger."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "docs").mkdir()
+        (self.root / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.root / "docs" / "whole-kernel-scoreboard.md"
+        self.report = self.root / "usecases" / "linux" / "SUBSYSTEM_REPORT.md"
+        self.path.write_text(
+            "# T\n\n"
+            + table("| Canonical sequential effects, inline assembly sites "
+                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n"), encoding="utf-8")
+
+    def check(self, report_text):
+        self.report.write_text(report_text, encoding="utf-8")
+        return cs.check_subsystem_consistency(self.path)
+
+    def test_unmarked_superseded_totals_fail(self):
+        errors = self.check("**Total** | 22,069 | 334 | 15,818 | 10,732 |\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("superseded", errors[0])
+
+    def test_missing_historical_priv_asm_count_fails(self):
+        errors = self.check("10,732 closed, superseded by 300 / 12,427.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("334", errors[0])
+
+    def test_unrelated_superseded_wording_fails(self):
+        errors = self.check(
+            "334 PrivAsmTCB, 10,732 closed. An old note was superseded.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("current 300", errors[0])
+
+    def test_wrong_current_totals_fail(self):
+        errors = self.check(
+            "334 PrivAsmTCB, 10,732 closed, superseded by 301 / 12,426.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("current 300", errors[0])
+
+    def test_correct_notice_passes(self):
+        self.assertEqual(self.check(
+            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+            "PrivAsmTCB and 12,427 closed.\n"), [])
+
+    def test_retired_totals_and_missing_report_pass(self):
+        self.assertEqual(self.check("Current: 300 PrivAsmTCB, 12,427 closed.\n"), [])
+        self.report.unlink()
+        self.assertEqual(cs.check_subsystem_consistency(self.path), [])
+
+    def test_non_canonical_layout_is_exempt(self):
+        plain = self.root / "scoreboard.md"
+        plain.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")
+        self.report.write_text("334 PrivAsmTCB, 10,732 closed.\n", encoding="utf-8")
+        self.assertEqual(cs.check_subsystem_consistency(plain), [])
+
+    def test_tracked_report_is_marked(self):
+        self.assertEqual(
+            cs.check_subsystem_consistency(
+                ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
+
+class RequireLedgerCanonical(unittest.TestCase):
+    """End-to-end require_ledger on a canonical-layout fixture tree."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "docs").mkdir()
+        (self.root / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.root / "docs" / "whole-kernel-scoreboard.md"
+        self.report = self.root / "usecases" / "linux" / "SUBSYSTEM_REPORT.md"
+        self.report.write_text(
+            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+            "PrivAsmTCB and 12,427 closed.\n", encoding="utf-8")
+
+    def write_ledger(self, body):
+        self.path.write_text(
+            "# T\n\n"
+            + table("| Canonical sequential effects, inline assembly sites "
+                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n")
+            + "\nCited `abc1234`.\n" + body, encoding="utf-8")
+        return self.path
+
+    def test_complete_canonical_ledger_passes(self):
+        report = cs.check_scoreboard(self.write_ledger(
+            LoopBoundSeries.ANCHOR), require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_missing_anchor_fails_end_to_end(self):
+        report = cs.check_scoreboard(self.write_ledger(""), require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("exactly one" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_missing_supersession_notice_fails_end_to_end(self):
+        self.report.write_text("334 PrivAsmTCB, 10,732 closed.\n", encoding="utf-8")
+        report = cs.check_scoreboard(self.write_ledger(
+            LoopBoundSeries.ANCHOR), require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("superseded" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_series_mixup_fails_end_to_end(self):
+        report = cs.check_scoreboard(self.write_ledger(
+            LoopBoundSeries.ANCHOR + LoopBoundSeries.SECTION
+            + "**1,219** comparable combined.\n"), require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("series mixup" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_tracked_canonical_ledger_passes(self):
+        report = cs.check_scoreboard(
+            ROOT / "docs" / "whole-kernel-scoreboard.md", require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
 
 
 class RequireLedger(unittest.TestCase):

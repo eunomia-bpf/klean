@@ -809,6 +809,20 @@ theorem nneg_result {w : Nat} (x : BitVec w) (tw : Bits) :
       if x.msb then .poison else .word (x.setWidth tw).toNat := by
   simp [evalZext, maskU, BitVec.msb_eq_decide, ← Nat.not_lt, BitVec.toNat_setWidth]
 
+/-- A packed word has an integer address only when it carries no block tag.
+Allocations and symbolic globals have no modeled address, so there is no
+result rather than a truncated offset. -/
+def evalPtrtoint (tw : Bits) : Scalar → Option Scalar
+  | .poison => some .poison
+  | .word x => if x < 2 ^ 64 then some (.word (maskU tw x)) else none
+
+theorem ptrtoint_tagged (tw : Bits) {b : Nat} (ofs : Nat) (tagged : b ≠ 0) :
+    evalPtrtoint tw (.word (ptrOf b ofs)) = none := by
+  have large : ¬ ptrOf b ofs < 2 ^ 64 := by
+    have := Nat.le_mul_of_pos_left (2 ^ 64) (Nat.pos_of_ne_zero tagged)
+    exact Nat.not_lt.mpr (Nat.le_trans this (Nat.le_add_right ..))
+  simp [evalPtrtoint, large]
+
 /-- Unsigned truncation may discard only zeros. Signed truncation must
 preserve the signed value, including the sign bit of the narrow result. -/
 def evalTrunc (fw tw : Bits) (fl : Flags) : Scalar → Scalar
@@ -944,12 +958,30 @@ def memCall (c : Call) : Option String :=
   | .fn n => if isMemName n then some n else none
   | _ => none
 
-/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
+/-- A literal operand records its declared width. Other operands do not, so
+the extractor checks their types. -/
+def Val.literalFits (width : Nat) : Val → Bool
+  | .int bits _ => bits == width
+  | _ => true
+
+/-- An integer literal is never a pointer operand. -/
+def Val.literalPointer : Val → Bool
+  | .int .. => false
+  | _ => true
+
+/-- The literal operands of a memory intrinsic agree with its overload. -/
+def MemIntrinsic.literalsFit (op : MemIntrinsic) (w : Nat) (dst src len volatile : Val) : Bool :=
+  dst.literalPointer && (if op = .set then src.literalFits 8 else src.literalPointer) &&
+    len.literalFits w && volatile.literalFits 1
+
+/-- Memory after a memory intrinsic. Literal operands must have the overload's
+types. Pointers, length and volatile flag must be
 defined. A zero length accesses nothing. `memcpy` ranges must be equal or
 disjoint; `memmove` has no such condition. -/
 def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let (op, w) ← MemIntrinsic.parse name
   let [dst, src, len, volatile] := args | none
+  guard (op.literalsFit w dst src len volatile)
   let d ← evalVal r 64 dst
   let n ← evalVal r w len
   let _ ← evalVal r 1 volatile
@@ -1032,6 +1064,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | a, b => return bind (← if cv != 0 then a else b)
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
+  | .ptrtoint tw v => return bind (← evalPtrtoint tw (← evalScalar r 64 v))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>
       let b ← evalScalar r 64 base
@@ -1051,10 +1084,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
-  | .alloca elem count =>
+  | .alloca elem count bits =>
       let n ← match count with
-        | some c => evalVal r 64 c
+        | some c => (evalVal r bits c).map (maskU bits)
         | none => some 1
+      -- A block offset has 64 bits: a larger extent has no pointer encoding.
+      guard (allocSize elem * n < 2 ^ 64)
       let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>

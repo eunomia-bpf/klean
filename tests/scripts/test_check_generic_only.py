@@ -23,14 +23,14 @@ _spec = importlib.util.spec_from_file_location(
 check_generic_only = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_generic_only)
 
-BAD_KW = re.compile(
-    r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
-    r'unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
-
-
 def flagged(lines):
-    return [lineno for lineno, code in check_generic_only.lean_code_lines(lines)
-            if BAD_KW.search(code)]
+    # Exercise the production detectors themselves, not copies of their
+    # patterns: single-line constructs via `bad_kw`, and `axiom`/`opaque`
+    # declarations via `find_decl_keywords`.
+    return sorted(
+        [lineno for lineno, code in check_generic_only.lean_code_lines(lines)
+         if check_generic_only.bad_kw.search(code)]
+        + [lineno for lineno, _ in check_generic_only.find_decl_keywords(lines)])
 
 
 class LayerTest(unittest.TestCase):
@@ -142,6 +142,86 @@ class LeanCodeLinesTest(unittest.TestCase):
     def test_forbidden_words_in_strings_and_comments_are_not_code(self):
         self.assertEqual(flagged(['def s := "sorry"', "def ok := 1"]), [])
         self.assertEqual(flagged(["partial def f := 1"]), [1])
+
+    def test_axiom_and_opaque_after_declaration_modifiers(self):
+        # A declaration keyword following Lean modifiers (`private`,
+        # `protected`, `noncomputable`, ...) is still a declaration.
+        self.assertEqual(flagged(["axiom f : True"]), [1])
+        self.assertEqual(flagged(["opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["private axiom f : True"]), [1])
+        self.assertEqual(flagged(["private opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["protected axiom f : True"]), [1])
+        self.assertEqual(flagged(["noncomputable opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["private noncomputable opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["  private axiom f : True"]), [1])
+
+    def test_axiom_and_opaque_after_attribute_lists(self):
+        # Attribute lists may precede the keyword, follow a modifier, or
+        # span lines; the keyword is reported at its physical line.
+        self.assertEqual(flagged(['@[simp] axiom fixture (n : Nat) : n + 0 = n']), [1])
+        self.assertEqual(flagged(['@[inline] opaque fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['@[simp] private axiom fixture : True']), [1])
+        self.assertEqual(flagged(['@[simp] private opaque fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['@[simp, inline] opaque fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['private @[simp] axiom fixture : True']), [1])
+        self.assertEqual(flagged(['  @[simp] axiom fixture : True']), [1])
+        self.assertEqual(flagged(['@[simp]', 'axiom fixture : True']), [2])
+        self.assertEqual(flagged(['@[simp]', '  axiom fixture : True']), [2])
+        self.assertEqual(flagged(['@[' , '  simp', ']', 'axiom fixture : True']), [4])
+        self.assertEqual(flagged(['@[simp]', 'private axiom fixture : True']), [2])
+        self.assertEqual(flagged(['@[simp]', 'def ok := 1', 'axiom fixture : True']), [3])
+        # Attributes on other declarations are not declarations of these kinds.
+        self.assertEqual(flagged(['@[simp] def fixture : Nat := 0']), [])
+        self.assertEqual(flagged(['@[simp]', 'def fixture : Nat := 0']), [])
+
+    def test_axiom_and_opaque_keyword_must_be_the_declaration(self):
+        # Only the declaration keyword itself counts: longer identifiers,
+        # uses in term position, and a bare `axiom` inside an attribute
+        # list are not declarations.
+        self.assertEqual(flagged(['def axiomX : Nat := 0']), [])
+        self.assertEqual(flagged(['def myaxiom : Nat := 0']), [])
+        self.assertEqual(flagged(['def opaqueX : Nat := 0']), [])
+        self.assertEqual(flagged(['def f := axiom']), [])
+        self.assertEqual(flagged(['def axiom : Nat := 0']), [])
+
+    def test_axiom_and_opaque_after_attribute_lists_in_comments_and_strings(self):
+        self.assertEqual(flagged(['-- @[simp] axiom fixture : True']), [])
+        self.assertEqual(flagged(['/- @[simp] opaque fixture : Nat := 0 -/']), [])
+        self.assertEqual(flagged(['def s := "@[simp] axiom fixture : True"']), [])
+        # A genuine declaration after the comment/string line is reported
+        # at its own line number.
+        self.assertEqual(flagged(['-- @[simp] axiom fixture : True',
+                                  '@[simp] axiom fixture : True']), [2])
+        self.assertEqual(flagged(['def s := "@[simp] opaque fixture : Nat := 0"',
+                                  '@[inline] opaque fixture : Nat := 0']), [2])
+
+    def test_extern_attribute_at_line_start_and_indented(self):
+        # `@` has no word boundary before it at line start or after
+        # indentation, so the attribute needs its own token boundary.
+        self.assertEqual(flagged(['@[extern "fixture"] def fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['  @[extern "fixture"] def fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['@[extern] def fixture : Nat := 0']), [1])
+        # A genuine attribute on a later line reports its own line number.
+        self.assertEqual(flagged(["def ok := 1", '@[extern "fixture"] def fixture : Nat := 0']), [2])
+
+    def test_extern_attribute_in_comments_and_strings_is_not_code(self):
+        self.assertEqual(flagged(['-- @[extern "fixture"] def fixture : Nat := 0']), [])
+        self.assertEqual(flagged(['/- @[extern "fixture"] def fixture : Nat := 0 -/']), [])
+        self.assertEqual(flagged(['def s := "@[extern \\"fixture\\"]"']), [])
+        # Longer attribute names are not the extern attribute.
+        self.assertEqual(flagged(['@[external "fixture"] def fixture : Nat := 0']), [])
+        self.assertEqual(flagged(['@[externFoo "fixture"] def fixture : Nat := 0']), [])
+
+    def test_axiom_and_opaque_in_comments_and_strings_are_not_code(self):
+        self.assertEqual(flagged(["-- private axiom f : True"]), [])
+        self.assertEqual(flagged(["/- private opaque f : Nat := 0 -/"]), [])
+        self.assertEqual(flagged(['def s := "private axiom f : True"']), [])
+        self.assertEqual(flagged(['def s := "private opaque f : Nat := 0"']), [])
+        # Genuine declarations on later lines are still reported, at their
+        # own line numbers.
+        self.assertEqual(flagged(["-- private axiom f : True",
+                                  "private axiom g : True"]), [2])
+        self.assertEqual(flagged(['def s := "opaque"', "private opaque g : Nat := 0"]), [2])
 
 
 class KeepStringsTest(unittest.TestCase):

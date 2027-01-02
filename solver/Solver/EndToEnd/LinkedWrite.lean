@@ -7,7 +7,8 @@ and two translated system calls. User stores reach RAM through the user view.
 The kernel handler runs its decoded save, dispatch, exit work and restore; only
 the system call service is assumed to follow the calling convention.
 The client and library replays and the application path before them remain
-explicit hypotheses. Termination after the second trap is outside the
+explicit hypotheses. The caller's comparison of the returned count is replayed
+from its own bytes; the paths into and out of it are still hypotheses. Termination after the second trap is outside the
 statement. -/
 namespace Solver.EndToEnd.LinkedWrite
 open Solver.Core Solver.Machine Solver.Machine.Privilege
@@ -274,14 +275,90 @@ def ReturnRoute.Checked (q : ReturnRoute) (v : Invocation) (bias : Nat) : Prop :
     ∀ a : _root_.X86.Cpu, (_root_.X86.step op a).mem = a.mem) ∧
   UserSegment.Lands q.transfer [] (bias + v.finish.pc)
 
-/-- The runtime still owes a replayable intervening path and its status
-calculation. Neither the destination PC nor final liveness is an input. -/
-def Continuation (x : Context p c) (q : ReturnRoute) (v : Invocation) (keep : Region)
-    (u : LinkedBlock.State p) : Prop :=
-  ∃ middle y, UserSegment.Frozen keep x.space (tlb u x.i) u.memory middle ∧
-    UserSegment.follow x.space keep x.i (q.resume :: middle ++ [q.transfer]) u = some y ∧
-    (cpu y x.i).regs.get .rdi =
-      (if ((cpu u x.i).regs.get .rax).toNat = v.payload.length then 0 else 1)
+/-! ### The caller's comparison of the returned count, from its bytes -/
+
+/-- Registers at the caller's comparison: the returned count and the requested
+count are one value, and every other register is arbitrary. -/
+def statusStart (pc : Nat) : Dispatch.Sym :=
+  { pc := BitVec.ofNat 64 pc, regs := [(.rax, some .count), (.r15, some .count)], cells := [] }
+
+/-- A finite check of the fetched instructions: replay from equal counts takes
+every branch along the proposed cuts and leaves zero in the status register. -/
+def StatusChecked : List Binary.Slice → Prop
+  | [] => False
+  | q :: qs => (∀ x ∈ q :: qs, Dispatch.masked x = false) ∧
+    (Dispatch.symRun ⟨[], [], [], 0⟩ (q :: qs) (statusStart q.pc)).bind (·.get .rbp) =
+      some (.lit 0)
+
+instance : ∀ cuts, Decidable (StatusChecked cuts)
+  | [] => isFalse id
+  | _ :: _ => inferInstanceAs (Decidable (_ ∧ _))
+
+private theorem exec_run {cuts : List Binary.Slice} (plain : ∀ x ∈ cuts, Dispatch.masked x = false)
+    (a : _root_.X86.Cpu) : Dispatch.exec cuts a = UserSegment.run cuts a := by
+  induction cuts generalizing a with
+  | nil => rfl
+  | cons q qs ih =>
+    have rest := ih (fun x hx => plain x (.tail _ hx))
+    simp only [Dispatch.exec, Dispatch.kstep, UserSegment.run, plain q (.head _),
+      Bool.false_eq_true, ↓reduceIte]
+    split <;> try rfl
+    cases Binary.decode q.bytes with
+    | none => rfl
+    | some i => cases i <;> first | exact rest _ | rfl
+
+/-- The decoded comparison runs from any live CPU at its first instruction
+whose result and requested count agree, and it computes status zero. -/
+theorem StatusChecked.zero {q : Binary.Slice} {qs : List Binary.Slice}
+    (checked : StatusChecked (q :: qs)) (a : _root_.X86.Cpu) (live : a.stopped = false)
+    (at_ : a.rip.toNat = q.pc) {count : X86.Val} (result : a.regs.get .rax = count)
+    (requested : a.regs.get .r15 = count) :
+    ∃ b, UserSegment.run (q :: qs) a = some b ∧ b.regs.get .rbp = 0 := by
+  obtain ⟨plain, replayed⟩ := checked
+  rw [Option.bind_eq_some_iff] at replayed
+  obtain ⟨last, path, status⟩ := replayed
+  let e : Dispatch.Env := ⟨a.regs, a.mem, a.gsBase, 0, count⟩
+  have sound : Dispatch.Sound e ⟨[], [], [], 0⟩ :=
+    ⟨fun _ h => (by cases h), fun _ h => (by cases h), fun _ h => (by cases h),
+      fun _ h => (by cases h), Nat.zero_le _⟩
+  have models : Dispatch.Models e ⟨[], [], [], 0⟩ (statusStart q.pc) a := by
+    refine ⟨?_, live, rfl, fun r t h => ?_, fun _ _ h => (by cases h), fun _ h => (by cases h),
+      fun _ h => (by cases h), fun _ h => (by cases h), fun _ h => (by cases h),
+      fun _ h => (by cases h)⟩
+    · change a.rip = BitVec.ofNat 64 q.pc
+      rw [← at_, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    · have unfolded : (statusStart q.pc).get r =
+          if r = .rax then some .count else if r = .r15 then some .count else some (.reg r) := by
+        cases r <;> rfl
+      rw [unfolded] at h
+      split at h
+      · rename_i eq
+        subst r
+        cases h
+        exact result
+      · split at h
+        · rename_i eq
+          subst r
+          cases h
+          exact requested
+        · cases h
+          rfl
+  obtain ⟨b, ran, final⟩ := Dispatch.symRun_sound models sound path
+  exact ⟨b, (exec_run plain a).symm.trans ran, final.regs _ _ status⟩
+
+/-- What the runtime still owes around the decoded comparison: a replayable
+return path which preserves the result and the requested count, and a cleanup
+and exit path which carries the computed status into the first argument. The
+status itself is not an input. -/
+def Continuation (x : Context p c) (q : ReturnRoute) (v : Invocation)
+    (status : List Binary.Slice) (keep : Region) (u : LinkedBlock.State p) : Prop :=
+  ∃ before after y w z, UserSegment.Frozen keep x.space (tlb u x.i) u.memory (before ++ after) ∧
+    UserSegment.follow x.space keep x.i (q.resume :: before) u = some y ∧
+    (cpu y x.i).regs.get .rax = (cpu u x.i).regs.get .rax ∧
+    (cpu y x.i).regs.get .r15 = BitVec.ofNat 64 v.payload.length ∧
+    UserSegment.follow x.space keep x.i status y = some w ∧
+    UserSegment.follow x.space keep x.i (after ++ [q.transfer]) w = some z ∧
+    (cpu z x.i).regs.get .rdi = (cpu w x.i).regs.get .rbp
 
 /-- SYSRET supplies the running CPU. Fetch and execute the first instruction
 even without a witness for the caller's stack or subsequent branches. -/
@@ -325,7 +402,7 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     (rows : List Binary.Import.Row) (row : Binary.Import.Row)
     (site : UserCopy.Site) (bias : Nat) (r : Inputs) (v : Invocation) (device : Config)
     (l : Layout) (setup route : List Binary.Slice) (src : Payload) (q : ReturnRoute)
-    (h : Handler) (k : Dispatch.Code) : Prop :=
+    (h : Handler) (k : Dispatch.Code) (status : List Binary.Slice) : Prop :=
   UserCopy.Receipt kernel site ∧
   h.Checked ∧ h.Placed l ∧ k.Checked h v.number ∧ k.Placed l ∧
   _root_.X86.canonical (v.output.resume bias) = true ∧
@@ -341,6 +418,9 @@ def Certificate (client lib kernel : File) (img : Image.Image)
   (code.ok client ∧ code.segment client ∈ img.segments ∧
     clientCuts l pi client code text bias rows setup) ∧
   installedCuts l pi lib text bias [q.resume, q.transfer] ∧ q.Checked v bias ∧
+  StatusChecked status ∧ clientCuts l pi client code text bias rows status ∧
+  (∀ s ∈ status, targets[idx].addr ≤ s.pc ∧
+    s.pc + s.bytes.length ≤ targets[idx].addr + targets[idx].size) ∧
   ∀ (prior : X86.Mem) (order : List Binary.Import.Row), rows.Perm order →
     let m := install (LinkedPointer.store img prior) (BitVec.ofNat 64 bias) order
     let app := (layout array.addr targets.length).load (mirror m) idx.val
@@ -369,7 +449,7 @@ def Certificate (client lib kernel : File) (img : Image.Image)
       ∃ u, Completed x v.output.chunks (v.output.moves bias) v.number v.fd v.payload v.samples u ∧
         (cpu u x.i).rip = v.output.resume bias ∧
         (∃ t, Steps (UserSegment.machine p x.space x.i [q.resume] keep) u [.tau] t) ∧
-        (Continuation x q v keep u → ExitRequest x q v bias keep u)
+        (Continuation x q v status keep u → ExitRequest x q v bias keep u)
 
 theorem linked {client lib kernel : File} {img : Image.Image}
     {array : Symbol} {targets : List Symbol} (idx : Fin targets.length)
@@ -402,9 +482,13 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     (checked : q.Checked v bias) {h : Handler} (frame : h.Checked) (placed : h.Placed l)
     (handlerText : ∀ before, h.Text l (Image.load pi before)) {k : Dispatch.Code}
     (body : k.Checked h v.number) (bodyPlaced : k.Placed l)
-    (bodyText : ∀ before, k.Text l (Image.load pi before)) :
+    (bodyText : ∀ before, k.Text l (Image.load pi before))
+    {status : List Binary.Slice} (compared : StatusChecked status)
+    (statusText : clientCuts l pi client code text bias rows status)
+    (inside : ∀ s ∈ status, targets[idx].addr ≤ s.pc ∧
+      s.pc + s.bytes.length ≤ targets[idx].addr + targets[idx].size) :
     Certificate client lib kernel img array targets idx rows row site bias r v c l
-      setup route src q h k := by
+      setup route src q h k status := by
   refine ⟨copy, frame, placed, body, bodyPlaced, canonical, abi,
     fun i d => complete c i d _ _ enough, ?_⟩
   have copy' := copy
@@ -413,7 +497,8 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   subst img'
   refine ⟨pi, text, code, parsed,
     fun before => ⟨sites before, handlerText before, bodyText before⟩, layout, writeText, exitText,
-    routeText, forward, head, supplies, ⟨codeOk, codeMem, setupText⟩, returnText, checked, ?_⟩
+    routeText, forward, head, supplies, ⟨codeOk, codeMem, setupText⟩, returnText, checked,
+    compared, statusText, inside, ?_⟩
   intro prior order perm m app fn
   have dispatchPC : app = targets[idx].addr := by
     apply dispatch.2.2 (LinkedPointer.store img prior) (dispatch.1.2.2.2.1 prior) _ _ idx.val idx.isLt
@@ -505,18 +590,46 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   refine ⟨resumed.trans resume, resume_step checked ret (resumed.trans resume)
     (fun _ h => edges.bound _ (List.mem_append_left [q.transfer] h)) keep, ?_⟩
   intro cont
-  obtain ⟨middle, y, boundMiddle, result, status⟩ := cont
+  obtain ⟨early, late, ret', w, y, boundMiddle, back, result, requested, compare, out, carried⟩ := cont
+  have statusBound := imageU status (bindClient codeOk codeMem loaded perm statusText lib codeFrames)
+  have zero : (cpu w x.i).regs.get .rbp = 0 := by
+    cases status with
+    | nil => exact compared.elim
+    | cons s ss =>
+      have ran := UserSegment.follow_run compare
+      have start : (cpu ret' x.i).rip.toNat = s.pc ∧ (cpu ret' x.i).stopped = false := by
+        apply Classical.byContradiction
+        intro h
+        simp only [UserSegment.run, ite_eq_right h] at ran
+        cases ran
+      have full : (cpu u x.i).regs.get .rax = BitVec.ofNat 64 v.payload.length := by
+        rw [← amount, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+      obtain ⟨b, computed, status0⟩ := StatusChecked.zero compared _ start.2 start.1
+        (result.trans full) requested
+      exact Option.some.inj (ran.symm.trans computed) ▸ status0
+  let middle := early ++ status ++ late
+  have whole : UserSegment.follow x.space keep x.i (q.resume :: middle ++ [q.transfer]) u =
+      some y := by
+    have split : q.resume :: middle ++ [q.transfer] =
+        (q.resume :: early) ++ status ++ (late ++ [q.transfer]) := by
+      simp only [middle, List.cons_append, List.append_assoc]
+    rw [split, UserSegment.follow_append, UserSegment.follow_append, back]
+    simp only [Option.bind_some, compare]
+    exact out
   have textPath : UserSegment.Frozen keep x.space (tlb u x.i) u.memory
       (q.resume :: middle ++ [q.transfer]) := by
     intro cut h
-    rw [List.mem_append, List.mem_cons, List.mem_singleton] at h
-    rcases h with (rfl | h) | rfl
+    simp only [middle, List.cons_append, List.mem_cons, List.mem_append,
+      List.not_mem_nil, or_false] at h
+    rcases h with rfl | ((h | h) | h) | rfl
     · exact edges _ (.head _)
-    · exact boundMiddle _ h
+    · exact boundMiddle _ (List.mem_append_left _ h)
+    · exact statusBound _ h
+    · exact boundMiddle _ (List.mem_append_right _ h)
     · exact edges _ (.tail _ (.head _))
-  obtain ⟨rip, live⟩ := checked.2.2.result (UserSegment.follow_run result)
+  obtain ⟨rip, live⟩ := checked.2.2.result (UserSegment.follow_run whole)
   have continuation := (UserSegment.follow_sound (cuts := q.resume :: middle ++ [q.transfer])
-    result textPath (List.Subset.refl _)).1
+    whole textPath (List.Subset.refl _)).1
   obtain ⟨cacheY, mode, sce, ramY⟩ := UserSegment.replay continuation
   have coldY := cacheY.trans coldU
   have bound : SyscallEntry.BoundText x.space (tlb y x.i) y.memory
@@ -525,7 +638,7 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     rw [cacheY]
     exact (atU.agree ramY).bound
   obtain ⟨user, enabled⟩ := UserSegment.returned ret
-  rw [amount, ite_eq_left rfl] at status
+  rw [zero] at carried
   let a : Arch.X86.State := (y.cpus x.i).arch
   let ms := v.finish.moves bias
   have lifted := (Binary.summarize_sound last.decoded).2
@@ -543,6 +656,157 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     rfl
   · unfold cpu
     rw [arch]
-    exact frame'.trans (code'.trans status)
+    exact frame'.trans (code'.trans carried)
+
+/-! ### Concrete invocation from an initialized address space
+
+The loader uses random access to the file trees, including non-executable
+data. Segment lists must be exactly those parsed from the input files.
+Dynamic state is supplied once, before the first instruction. -/
+structure Object where
+  file : File
+  entry : Nat
+  loads : List (Binary.Artifact.Mapping × Bool)
+
+def Object.valid (o : Object) (physical : Bool) : Prop :=
+  Image.parse o.file.bytes physical = some ⟨o.entry, o.loads.map
+    (fun r => r.1.segment o.file r.2)⟩ ∧ ∀ r ∈ o.loads, r.1.ok o.file
+
+def Object.read (o : Object) (a : Nat) : Option UInt8 := do
+  let (r, _) ← o.loads.find? fun (r, _) => r.base ≤ a && a < r.base + r.size
+  return if a < r.base + r.len then o.file.data.read (r.off + (a - r.base)) else 0
+
+def closedPlatform : Platform :=
+  ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+
+abbrev Snapshot := LinkedBlock.State closedPlatform
+
+structure Boot where
+  client : Object
+  library : Object
+  kernel : Object
+  layout : Layout
+  bias : Nat
+  rows : List Binary.Import.Row
+  words : List (Nat × Nat)
+  frozen : Region
+  start : Nat
+  regs : X86.Regs
+  tls : X86.Val
+
+def Boot.load (b : Boot) (pa : PhysAddr) : UInt8 :=
+  let a := pa.toNat
+  (b.kernel.read a <|> (if b.bias ≤ a then b.library.read (a - b.bias) else none)
+    <|> b.client.read a).getD 0
+
+/-- Physical addresses and little-endian words, including the resolved
+import slots. Frozen bytes are always taken from the file maps. -/
+def Boot.ram (b : Boot) : PhysicalMemory := fun pa =>
+  if b.frozen pa then b.load pa else
+    let ws := b.rows.map (fun r => (r.site, b.bias + r.pc)) ++ b.words
+    match ws.find? (fun w => w.1 ≤ pa.toNat && pa.toNat < w.1 + 8) with
+    | some w => UInt8.ofNat (w.2 >>> (8 * (pa.toNat - w.1)))
+    | none => b.load pa
+
+def Boot.map (b : Boot) : UserSegment.Physical.Map := ⟨b.layout.space, b.frozen, b.ram, false⟩
+
+def Boot.initial (b : Boot) : Snapshot where
+  cpus := fun _ =>
+    ⟨⟨{ rip := BitVec.ofNat 64 b.start, regs := b.regs, fsBase := b.tls }, .user,
+      (fun | .cr0 => 0x80050033 | .cr4 => 0x620 | _ => 0),
+      (fun | .lstar => BitVec.ofNat 64 b.layout.entry | .efer => 0xd01
+           | .fmask => 0x47700 | _ => 0), 0x202, false, []⟩, [], fun _ => none, ()⟩
+  memory := b.ram
+  memorySys := ()
+  devices := fun _ => ()
+  irq := ()
+  iommu := ()
+  bus := ()
+
+def Boot.valid (b : Boot) : Prop :=
+  b.client.valid false ∧ b.library.valid false ∧ b.kernel.valid true ∧
+  Imports b.client.file b.library.file b.rows ∧ b.start < 2^64 ∧ b.layout.entry < 2^64
+
+def InitialEnv (b : Boot) (s : Snapshot) : Prop :=
+  b.valid ∧ s = b.initial ∧ (s.cpus 0).arch.mode = .user ∧
+  Separate b.layout.space (TranslatedBlock.tlb s 0) b.layout.priv
+
+theorem nonempty {b : Boot} (h : b.valid) : ∃ s, InitialEnv b s :=
+  ⟨b.initial, h, rfl, rfl, b.layout.separate⟩
+
+/-- The witness contains instruction lengths, never branch targets to
+install into RIP. The addresses below are observations. -/
+structure Route where
+  dispatch : List Nat
+  app : Nat
+  request : List Nat
+  number : X86.Val
+  fd : X86.Val
+  payload : List UInt8
+  service : ServicePath
+  compare : List Nat
+  statusPC : Nat
+  statusReg : X86.GPR
+  finish : List Nat
+  exitNumber : X86.Val
+  terminate : List Nat
+  destination : Nat
+
+def Route.exitTrace (q : Route) : Trace :=
+  .vis (.syscallEnter 0 q.exitNumber.toNat) :: List.replicate (q.terminate.length - 1) .tau
+
+def Route.check (q : Route) (b : Boot) : Option Snapshot := do
+  let m := b.map
+  let a ← leg m 0 q.dispatch (silent q.dispatch) b.initial
+  guard ((cpu a 0).rip.toNat = q.app)
+  let s ← leg m 0 q.request (silent q.request) a
+  guard ((cpu s 0).regs.get .rax = q.number ∧ (cpu s 0).regs.get .rdi = q.fd ∧
+    (cpu s 0).regs.get .rdx = BitVec.ofNat 64 q.payload.length ∧
+    WritePath.buffer b.layout.space (TranslatedBlock.tlb s 0) s.memory (s.cpus 0).arch =
+      some q.payload)
+  let u ← q.service.check m 0 q.number (BitVec.ofNat 64 q.payload.length) s
+  let v ← leg m 0 q.compare (silent q.compare) u
+  guard ((cpu v 0).rip.toNat = q.statusPC ∧ (cpu v 0).regs.get q.statusReg = 0)
+  let y ← leg m 0 q.finish (silent q.finish) v
+  guard ((cpu y 0).regs.get .rax = q.exitNumber ∧ (cpu y 0).regs.get .rdi = 0)
+  let z ← leg m 0 q.terminate q.exitTrace y
+  guard ((z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.destination ∧
+    (cpu z 0).regs.get .rdi = 0)
+  return z
+
+/-- One connected execution. Its final observation is the supervisor
+handoff of the exit status, before task teardown. -/
+def Closed (b : Boot) (q : Route) : Prop :=
+  let machine := UserSegment.Physical.machine closedPlatform b.map 0
+  ∃ s₀ a s u v y z : Snapshot,
+    InitialEnv b s₀ ∧ Steps machine s₀ (silent q.dispatch) a ∧ (cpu a 0).rip.toNat = q.app ∧
+    Steps machine a (silent q.request) s ∧
+    Call b.layout.space (TranslatedBlock.tlb s 0) s.memory (s.cpus 0).arch
+      q.number q.fd q.payload ∧
+    (cpu s 0).regs.get .rdx = BitVec.ofNat 64 q.payload.length ∧
+    q.service.Handled b.map 0 q.number (BitVec.ofNat 64 q.payload.length) s u ∧
+    Steps machine u (silent q.compare) v ∧ (cpu v 0).rip.toNat = q.statusPC ∧
+    (cpu v 0).regs.get q.statusReg = 0 ∧
+    Steps machine v (silent q.finish) y ∧ (cpu y 0).regs.get .rax = q.exitNumber ∧
+    (cpu y 0).regs.get .rdi = 0 ∧ Steps machine y q.exitTrace z ∧
+    (z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.destination ∧
+    (cpu z 0).regs.get .rdi = 0
+
+theorem closed {b : Boot} {q : Route} (valid : b.valid) (ok : (q.check b).isSome = true) :
+    Closed b q := by
+  obtain ⟨z, done⟩ := Option.isSome_iff_exists.mp ok
+  simp only [Route.check, Option.bind_eq_bind, Option.bind_eq_some_iff, guard, pure,
+    Option.some.injEq] at done
+  obtain ⟨a, h₁, _, ha, s, h₂, _, hs, u, h₃, v, h₄, _, hv, y, h₅, _, hy, t, h₆, _, ht, rfl⟩ := done
+  split at ha <;> try contradiction
+  split at hs <;> try contradiction
+  split at hv <;> try contradiction
+  split at hy <;> try contradiction
+  split at ht <;> try contradiction
+  rename_i app args status request exit
+  exact ⟨b.initial, a, s, u, v, y, t, ⟨valid, rfl, rfl, b.layout.separate⟩,
+    leg_sound h₁, app, leg_sound h₂, ⟨args.1, args.2.1, args.2.2.2⟩, args.2.2.1,
+    ServicePath.sound h₃, leg_sound h₄, status.1, status.2, leg_sound h₅, request.1, request.2,
+    leg_sound h₆, exit⟩
 
 end Solver.EndToEnd.LinkedWrite

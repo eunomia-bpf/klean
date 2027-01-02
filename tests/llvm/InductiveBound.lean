@@ -51,12 +51,12 @@ private def counter (op : BinOp) (fl : Flags) (step : Int) (q : IcmpPred)
     ⟨"exit", [], .ret (some (.reg "next"))⟩] }
 
 private def plan (k : Direction) : Plan := #[
-  ⟨"", "entry", 1292, 0, "", 0, 0, 0, 1, 0, none⟩,
-  ⟨"entry", "head", 1291, 0, "", 0, 0, 0, 2, 0, none⟩,
-  ⟨"head", "body", 1289, 0, "", 0, 0, 0, 3, 4, none⟩,
-  ⟨"body", "head", 6, 5, "next", 8, k, 0, 5, 0, none⟩,
-  ⟨"body", "exit", 1, 0, "", 0, 0, 0, 0, 0, none⟩,
-  ⟨"head", "body", 4, 5, "i", 8, k, 0, 3, 4, none⟩]
+  ⟨"", "entry", 1292, 0, "", 0, 0, 0, 1, 0, []⟩,
+  ⟨"entry", "head", 1291, 0, "", 0, 0, 0, 2, 0, []⟩,
+  ⟨"head", "body", 1289, 0, "", 0, 0, 0, 3, 4, []⟩,
+  ⟨"body", "head", 6, 5, "next", 8, k, 0, 5, 0, []⟩,
+  ⟨"body", "exit", 1, 0, "", 0, 0, 0, 0, 0, []⟩,
+  ⟨"head", "body", 4, 5, "i", 8, k, 0, 3, 4, []⟩]
 
 example : LoopBound.Verified (counter .add {nuw := true} 1 .ult 20) 1292 :=
   verified (a := plan 0) (by decide +kernel)
@@ -107,16 +107,16 @@ private def nested (outer inner : String) (stride : Int := 1) : Fn :=
     ⟨"exit", [], .ret none⟩] }
 
 private def pairPlan (scale : Nat) : Plan := #[
-  ⟨"", "entry", 267548, 0, "", 0, 0, 0, 1, 0, none⟩,
-  ⟨"entry", "outer", 267547, 0, "", 0, 0, 0, 2, 0, none⟩,
-  ⟨"outer", "inner", 267545, 0, "", 0, 0, 0, 3, 4, none⟩,
-  ⟨"inner", "inner", 266517, 4, "dec", 8, 1, 1, 3, 4, none⟩,
-  ⟨"inner", "latch", 266513, 0, "", 0, 0, 0, 5, 6, none⟩,
-  ⟨"latch", "outer", 1038, 0, "", 0, 0, 0, 7, 0, some ⟨scale, "inc", 8, 0, 0⟩⟩,
-  ⟨"latch", "exit", 1, 0, "", 0, 0, 0, 0, 0, none⟩,
-  ⟨"outer", "inner", 1036, 0, "", 0, 0, 0, 8, 9, some ⟨scale, "i", 8, 0, 0⟩⟩,
-  ⟨"inner", "inner", 8, 4, "dec", 8, 1, 1, 8, 9, some ⟨scale, "i", 8, 0, 0⟩⟩,
-  ⟨"inner", "latch", 4, 0, "", 0, 0, 0, 5, 6, some ⟨scale, "i", 8, 0, 0⟩⟩]
+  ⟨"", "entry", 267548, 0, "", 0, 0, 0, 1, 0, []⟩,
+  ⟨"entry", "outer", 267547, 0, "", 0, 0, 0, 2, 0, []⟩,
+  ⟨"outer", "inner", 267545, 0, "", 0, 0, 0, 3, 4, []⟩,
+  ⟨"inner", "inner", 266517, 4, "dec", 8, 1, 1, 3, 4, []⟩,
+  ⟨"inner", "latch", 266513, 0, "", 0, 0, 0, 5, 6, []⟩,
+  ⟨"latch", "outer", 1038, 0, "", 0, 0, 0, 7, 0, [⟨scale, "inc", 8, 0, 0⟩]⟩,
+  ⟨"latch", "exit", 1, 0, "", 0, 0, 0, 0, 0, []⟩,
+  ⟨"outer", "inner", 1036, 0, "", 0, 0, 0, 8, 9, [⟨scale, "i", 8, 0, 0⟩]⟩,
+  ⟨"inner", "inner", 8, 4, "dec", 8, 1, 1, 8, 9, [⟨scale, "i", 8, 0, 0⟩]⟩,
+  ⟨"inner", "latch", 4, 0, "", 0, 0, 0, 5, 6, [⟨scale, "i", 8, 0, 0⟩]⟩]
 
 example : LoopBound.Verified (nested "inc" "dec") 267548 :=
   verified (a := pairPlan 1037) (by decide +kernel)
@@ -134,14 +134,14 @@ private def single (ty : Ty) (first second : Stmt) (guard : Instr) : Fn :=
 
 private def limit : Nat := 5 * 2^64 + 12
 private def one (k : Direction) : Plan := #[
-  ⟨"", "entry", limit, 0, "", 0, 0, 0, 1, 0, none⟩,
-  ⟨"entry", "loop", limit-1, 0, "", 0, 0, 0, 2, 3, none⟩,
-  ⟨"loop", "loop", 6, 5, "next", 64, k, 1, 2, 3, none⟩,
-  ⟨"loop", "exit", 1, 0, "", 0, 0, 0, 0, 0, none⟩]
+  ⟨"", "entry", limit, 0, "", 0, 0, 0, 1, 0, []⟩,
+  ⟨"entry", "loop", limit-1, 0, "", 0, 0, 0, 2, 3, []⟩,
+  ⟨"loop", "loop", 6, 5, "next", 64, k, 1, 2, 3, []⟩,
+  ⟨"loop", "exit", 1, 0, "", 0, 0, 0, 0, 0, []⟩]
 
 private def walk (stride : Int) (src : String) (stop : Val) :=
   single .ptr ⟨some "next", .gep (.i 8) (.reg "x") [⟨.i 64, .int 64 stride⟩]⟩
-    ⟨some "off", .zext 64 64 (.reg src) false⟩ (.icmp .ult 64 (.reg "off") stop)
+    ⟨some "off", .ptrtoint 64 (.reg src)⟩ (.icmp .ult 64 (.reg "off") stop)
 
 example : LoopBound.Verified (walk 1 "x" (.reg "n")) limit :=
   verified (a := one 0) (by decide +kernel)
@@ -150,6 +150,45 @@ example : LoopBound.Verified (walk 4 "x" (.int 64 1024)) limit :=
 -- A different address or a stride that could wrap invalidates the proof.
 example : check (walk 1 "p" (.reg "n")) (one 0) limit = false := by decide +kernel
 example : check (walk 2 "x" (.int 64 (-1))) (one 0) limit = false := by decide +kernel
+
+-- The address is consumed on each trip. Only the true arm returns
+-- the advanced pointer. Choosing the old word on wrap would let it spin.
+private def checkedWalk (pred : IcmpPred) (fallback : Val) (addr : String) : Fn :=
+  { name := "walk", params := [("p", .ptr)], ret := .void, blocks := [
+    ⟨"entry", [], .br "loop"⟩,
+    ⟨"loop", [
+      ⟨some "x", .phi .ptr [(.reg "p", "entry"), (.reg "next", "loop")]⟩,
+      ⟨some "byte", .load (.i 8) (.reg addr) 1⟩,
+      ⟨some "q", .gep (.i 8) (.reg "x") [⟨.i 64, .int 64 1⟩]⟩,
+      ⟨some "lo", .zext 64 64 (.reg "x") false⟩,
+      ⟨some "hi", .zext 64 64 (.reg "q") false⟩,
+      ⟨some "ok", .icmp pred 64 (.reg "lo") (.reg "hi")⟩,
+      ⟨some "next", .select (.reg "ok") .ptr (.reg "q") fallback⟩],
+      .cbr (.reg "byte") "loop" "exit"⟩,
+    ⟨"exit", [], .ret none⟩] }
+
+private def checkedLimit := 8 * 2^64 + 18
+private def checkedPlan : Plan := #[
+  ⟨"", "entry", checkedLimit, 0, "", 0, 0, 0, 1, 0, []⟩,
+  ⟨"entry", "loop", checkedLimit-1, 0, "", 0, 0, 0, 2, 3, []⟩,
+  ⟨"loop", "loop", 9, 8, "next", 64, 0, 3, 2, 3, []⟩,
+  ⟨"loop", "exit", 1, 0, "", 0, 0, 0, 0, 0, []⟩]
+
+example : LoopBound.Verified (checkedWalk .ult .poison "x") checkedLimit :=
+  verified (a := checkedPlan) (by decide +kernel)
+example : check (checkedWalk .ule .poison "x") checkedPlan checkedLimit = false := by decide +kernel
+example : check (checkedWalk .ult (.reg "x") "x") checkedPlan checkedLimit = false := by decide +kernel
+example : check (checkedWalk .ult .poison "p") checkedPlan checkedLimit = false := by decide +kernel
+
+-- A third axis must retain both enclosing registers across an inner step.
+private def deep (middle : String) : Point :=
+  ⟨"loop", "loop", 9, 8, "next", 64, 0, 3, 2, 3,
+    [⟨4096, "outer", 8, 0, 0⟩, ⟨64, middle, 8, 0, 0⟩]⟩
+
+example : lexPays (deep "mid") (deep "mid") (checkedWalk .ult .poison "x").blocks[1]!.body
+    (some (.reg "byte", true)) = true := by decide +kernel
+example : lexPays (deep "lo") (deep "lo") (checkedWalk .ult .poison "x").blocks[1]!.body
+    (some (.reg "byte", true)) = false := by decide +kernel
 
 private def clearBit (src : String) :=
   single (.i 64) ⟨some "dec", .binop .add {} 64 (.reg "x") (.int 64 (-1))⟩
@@ -211,20 +250,20 @@ private def diamond (right : String) (stride : Int) (fork : Term) : Fn :=
     ⟨"exit", [], .ret none⟩] }
 
 private def diamondPlan : Plan := #[
-  ⟨"", "entry", 2064, 0, "", 0, 0, 0, 1, 0, none⟩,
-  ⟨"entry", "head", 2063, 0, "", 0, 0, 0, 2, 3, none⟩,
-  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 4, 5, none⟩,
-  ⟨"head", "exit", 1, 0, "", 0, 0, 0, 0, 0, none⟩,
-  ⟨"fork", "left", 2059, 0, "", 0, 0, 0, 6, 0, none⟩,
-  ⟨"fork", "right", 2059, 0, "", 0, 0, 0, 7, 0, none⟩,
-  ⟨"left", "join", 2058, 0, "", 0, 0, 0, 8, 0, none⟩,
-  ⟨"right", "join", 2058, 0, "", 0, 0, 0, 8, 0, none⟩,
-  ⟨"join", "head", 8, 8, "next", 8, .down 0, 0, 9, 3, none⟩,
-  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 10, 11, none⟩,
-  ⟨"fork", "left", 4, 8, "i", 8, 1, 0, 12, 0, none⟩,
-  ⟨"fork", "right", 4, 8, "i", 8, 1, 0, 13, 0, none⟩,
-  ⟨"left", "join", 3, 8, "i", 8, 1, 0, 8, 0, none⟩,
-  ⟨"right", "join", 3, 8, "i", 8, 1, 0, 8, 0, none⟩]
+  ⟨"", "entry", 2064, 0, "", 0, 0, 0, 1, 0, []⟩,
+  ⟨"entry", "head", 2063, 0, "", 0, 0, 0, 2, 3, []⟩,
+  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 4, 5, []⟩,
+  ⟨"head", "exit", 1, 0, "", 0, 0, 0, 0, 0, []⟩,
+  ⟨"fork", "left", 2059, 0, "", 0, 0, 0, 6, 0, []⟩,
+  ⟨"fork", "right", 2059, 0, "", 0, 0, 0, 7, 0, []⟩,
+  ⟨"left", "join", 2058, 0, "", 0, 0, 0, 8, 0, []⟩,
+  ⟨"right", "join", 2058, 0, "", 0, 0, 0, 8, 0, []⟩,
+  ⟨"join", "head", 8, 8, "next", 8, .down 0, 0, 9, 3, []⟩,
+  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 10, 11, []⟩,
+  ⟨"fork", "left", 4, 8, "i", 8, 1, 0, 12, 0, []⟩,
+  ⟨"fork", "right", 4, 8, "i", 8, 1, 0, 13, 0, []⟩,
+  ⟨"left", "join", 3, 8, "i", 8, 1, 0, 8, 0, []⟩,
+  ⟨"right", "join", 3, 8, "i", 8, 1, 0, 8, 0, []⟩]
 
 private def forkTerm := Term.cbr (.reg "cond") "left" "right"
 example : LoopBound.Verified (diamond "join" 1 forkTerm) 2064 :=
@@ -232,8 +271,8 @@ example : LoopBound.Verified (diamond "join" 1 forkTerm) 2064 :=
 example : check (diamond "head" 1 forkTerm) diamondPlan 2064 = false := by decide +kernel
 example : check (diamond "join" 2 forkTerm) diamondPlan 2064 = false := by decide +kernel
 private def switchPlan := (diamondPlan.set! 2
-  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 5 + 14 * 4, 0, none⟩).set! 9
-  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 11 + 14 * 10, 0, none⟩
+  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 5 + 14 * 4, 0, []⟩).set! 9
+  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 11 + 14 * 10, 0, []⟩
 example : check (diamond "join" 1 (.switch (.reg "i") "right" [⟨1, "left"⟩]))
     switchPlan 2064 = true := by decide +kernel
 example : check (diamond "join" 1 (.switch (.reg "i") "fork" [⟨1, "left"⟩]))
@@ -250,6 +289,28 @@ example : guarded (diamondPlan[9]'(by decide)) (combined .and) (some (.reg "ok",
   by decide +kernel
 example : guarded (diamondPlan[9]'(by decide)) (combined .or) (some (.reg "ok", true)) = false :=
   by decide +kernel
+
+-- Shared operands are expanded once per prefix. A search that follows
+-- every path needs at least 2^64 visits on either rejected block below.
+private def shared (key : String) (links : List Stmt) : List Stmt :=
+  ⟨some "a", .icmp .ne 8 (.reg key) (.int 8 0)⟩ :: (List.replicate 64 links).flatten
+
+private def both (dst lhs rhs : String) : Stmt := ⟨some dst, .binop .and {} 1 (.reg lhs) (.reg rhs)⟩
+private def chain := [both "b" "a" "a", both "a" "b" "b"]
+private def diamonds := [both "b" "a" "a", both "c" "a" "a", both "a" "b" "c"]
+
+example : guarded (diamondPlan[9]'(by decide)) (shared "j" chain) (some (.reg "a", true)) = false :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "j" diamonds) (some (.reg "a", true)) = false :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "i" chain) (some (.reg "a", true)) = true :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "i" diamonds) (some (.reg "a", true)) = true :=
+  by decide +kernel
+-- A later write to the ranked register invalidates the shared comparison.
+example : guarded (diamondPlan[9]'(by decide))
+    (shared "i" diamonds ++ [⟨some "i", .binop .add {} 8 (.reg "i") (.int 8 1)⟩])
+    (some (.reg "a", true)) = false := by decide +kernel
 
 -- A prefix call does not make a cycle external, and it still prevents
 -- the stronger whole-function internal classification.
@@ -290,7 +351,7 @@ example : check (counter .udiv {} 1 .ne 0) (plan 1) 1292 = false := by decide +k
 private def leaf (term : Term) : Fn :=
   { name := "f", params := [], ret := .i 64, blocks := [⟨"entry", [], term⟩] }
 
-private def leafPlan : Plan := #[⟨"", "entry", 1, 0, "", 0, 0, 0, 0, 0, none⟩]
+private def leafPlan : Plan := #[⟨"", "entry", 1, 0, "", 0, 0, 0, 0, 0, []⟩]
 
 example : LoopBound.Direct.Verified (withCall (.fn "f") "v")
     (leaf (.ret (some (.int 64 3)))) (limit * 3) :=
@@ -302,6 +363,57 @@ example : LoopBound.Direct.Verified (withCall (.fn "f") "v")
 example : tableOK (leaf (.br "entry")) leafPlan 1 = false := by decide +kernel
 example : LoopBound.Direct.boundTo (withCall (.fn "other") "v") (leaf (.ret none)) = false :=
   by decide +kernel
+
+-- A transitive receipt needs the caller to receive the callee's exact value.
+private def returning (ret : Ty) (call : Ty) : Fn × Fn :=
+  ({ name := "observe", params := [], ret := .i 64, blocks := [
+      ⟨"entry", [⟨some "v", .call ⟨.fn "f", [], some call, false⟩⟩,
+        ⟨some "t", .icmp .eq 64 (.reg "v") (.int 64 3)⟩], .cbr (.reg "t") "yes" "no"⟩,
+      ⟨"yes", [], .ret (some (.reg "v"))⟩,
+      ⟨"no", [], .ret (some (.int 64 0))⟩] },
+   { name := "f", params := [], ret := ret, blocks := [⟨"entry", [], .ret (some (.int 64 3))⟩] })
+
+private def bound (pair : Fn × Fn) : Bool := LoopBound.Direct.boundTo pair.1 pair.2
+
+example : bound (returning (.i 64) (.i 64)) = true := by decide +kernel
+example : bound (returning (.i 128) (.i 64)) = false := by decide +kernel
+example : bound (returning (.i 128) (.i 128)) = false := by decide +kernel
+example : bound (returning (.i 32) (.i 64)) = false := by decide +kernel
+example : bound (returning .ptr (.i 64)) = false := by decide +kernel
+example : bound (returning .void (.i 64)) = false := by decide +kernel
+
+-- One prefix stops inside the callee. Another pops, takes the branch that
+-- reads the returned word, and returns it after three counted steps.
+example (rt : Rt) : ∃ f k,
+    Effect.enter (returning (.i 64) (.i 64)).1 [] rt = some (.running f) ∧
+    Effect.next (fun _ _ _ => none) f = .vis (.call "f") k ∧
+    LoopBound.Direct.Prefix (returning (.i 64) (.i 64)).2 (.running f) 1 ∧
+    LoopBound.Direct.Prefix (returning (.i 64) (.i 64)).2 (.running f) 6 ∧
+    LoopBound.Direct.Steps (k (.word 3)) 3 (.halted (.word 3)) := by
+  let leaf := (returning (.i 64) (.i 64)).2
+  let caller := (returning (.i 64) (.i 64)).1
+  let frame : Effect.Frame :=
+    ⟨caller, caller.blocks.head (by decide), Klean.Llvm.entryState caller [] rt⟩
+  obtain ⟨k, call, resumed⟩ := LoopBound.Direct.resume_word (leaf := leaf) (f := frame)
+    (fun _ _ _ => none) (w := 3) (b := 64) rfl rfl rfl rfl rfl (by decide)
+  refine ⟨frame, ?_⟩
+  have entry : Effect.enter leaf [] rt = some (.running
+    ⟨leaf, ⟨"entry", [], .ret (some (.int 64 3))⟩, Klean.Llvm.entryState leaf [] rt⟩) := rfl
+  have ret : LoopBound.Direct.Steps (.running
+      ⟨leaf, ⟨"entry", [], .ret (some (.int 64 3))⟩, Klean.Llvm.entryState leaf [] rt⟩)
+      1 (.halted (.word 3)) := .step (.ret (fun _ _ _ => none) rfl) (.stop _)
+  have branch : LoopBound.Direct.Steps (k (.word 3)) 3 (.halted (.word 3)) := by
+    have word : Nat.toUInt64 3 = (3 : UInt64) := rfl
+    rw [← word, resumed]
+    exact .step (.tau (fun _ _ _ => none) rfl)
+      (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
+  have after : LoopBound.Direct.Prefix leaf (k (.word 3)) 3 := by
+    have word : Nat.toUInt64 3 = (3 : UInt64) := rfl
+    rw [← word, resumed]
+    exact .step (.tau (fun _ _ _ => none) rfl)
+      (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
+  exact ⟨k, rfl, call, .push _ call entry (.stop _),
+    .pop _ call entry ret (.inr rfl) after, branch⟩
 
 open InductiveBound.Sentinel
 

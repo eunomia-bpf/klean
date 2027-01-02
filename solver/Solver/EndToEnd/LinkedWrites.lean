@@ -125,11 +125,38 @@ def checkPlan : Plan → Bool
   | [] => true
   | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
 
-def plan (g : Graph) : Option Plan := do
-  let xs ← g.mapM fun (_, op) => do
+/-- A plan may transfer only at its end, and need not transfer at all. -/
+def checkBlock : Plan → Bool
+  | [] => true
+  | (a, _) :: xs => a.valid && !a.op.lockIllegal && (!a.last || xs.isEmpty) && checkBlock xs
+
+theorem checkPlan_block {xs : Plan} (ok : checkPlan xs = true) : checkBlock xs = true := by
+  induction xs with
+  | nil => rfl
+  | cons head xs ih =>
+    obtain ⟨a, n⟩ := head
+    simp only [checkPlan, Bool.and_eq_true, beq_iff_eq] at ok
+    obtain ⟨⟨first, last⟩, tail⟩ := ok
+    simp only [checkBlock, Bool.and_eq_true]
+    exact ⟨⟨first, by rw [last]; cases xs <;> rfl⟩, ih tail⟩
+
+/-- No instruction of the plan transfers control. -/
+def straight (xs : Plan) : Bool := xs.all fun (a, _) => !a.last
+
+def actions (g : Graph) : Option Plan :=
+  g.mapM fun (_, op) => do
     let .user u := op | none
     return (← classifyOp u.op, u.len)
+
+def plan (g : Graph) : Option Plan := do
+  let xs ← actions g
   guard (checkPlan xs && !(widths xs).isEmpty)
+  return xs
+
+/-- A data-writing plan which falls through to the next instruction. -/
+def block (g : Graph) : Option Plan := do
+  let xs ← actions g
+  guard (checkBlock xs && straight xs && !(widths xs).isEmpty)
   return xs
 
 def propose (pc : Nat) (body : Control.Body) := (lift (layout pc body)).bind plan
@@ -212,7 +239,7 @@ def after : Plan → State → State
 
 /-- Every prefix of the decoded plan has an execution, a frame and,
 unless complete, a live successor at its next recorded boundary. -/
-theorem prefix_run {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
+theorem prefix_run {xs : Plan} {g : Graph} (ok : checkBlock xs = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) (k : Nat) (le : k ≤ xs.length) :
     let b := after (xs.take k) a
@@ -227,13 +254,13 @@ theorem prefix_run {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
   | succ k ih =>
     obtain _ | ⟨⟨x, n⟩, xs⟩ := xs
     · simp at le
-    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
+    simp only [checkBlock, Bool.and_eq_true, Bool.not_eq_true'] at ok
     obtain ⟨⟨⟨valid, legal⟩, last⟩, tail⟩ := ok
     have alive := live (by simp)
     obtain ⟨frame, next⟩ := x.frame n _ alive valid legal
     let b := retire a (x.run n a.isa)
     have more (ne : xs ≠ []) : b.isa.rip = a.isa.rip + BitVec.ofNat 64 n ∧ b.isa.stopped = false :=
-      next (last.trans (List.isEmpty_eq_false_iff.mpr ne))
+      next (by simpa [List.isEmpty_eq_false_iff.mpr ne] using last)
     simp only [graph, instructions, List.map_cons, chain, List.forall_mem_cons] at sub
     have suffix : ∀ y ∈ graph b.isa.rip xs, y ∈ g := by
       by_cases ne : xs = []
@@ -251,7 +278,7 @@ theorem prefix_run {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
       rw [(more (List.length_pos_iff.mp (Nat.zero_lt_of_lt lt))).1] at addr
       exact ⟨running, addr⟩
 
-theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
+theorem execution {xs : Plan} {g : Graph} (ok : checkBlock xs = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) :
     ∃ b, Path g i a (List.replicate xs.length .tau) b ∧
@@ -269,14 +296,14 @@ def contract (p : Platform) (g : Graph) : Contract (platform p) where
     (a.isa.rip.toNat, Insn.user ⟨Action.op x, n⟩) ∈ g ∧ x.Frame n a.isa (t.cpus i).arch.isa
   traceSafe _ := True
 
-theorem checked {pc : Val} {xs : Plan} (ok : checkPlan xs = true)
+theorem checked {pc : Val} {xs : Plan} (ok : checkBlock xs = true)
     {addr : Nat} {op : Insn} (mem : (addr, op) ∈ graph pc xs) :
     ∃ x n, op = .user ⟨Action.op x, n⟩ ∧ x.valid = true ∧ x.op.lockIllegal = false := by
   induction xs generalizing pc with
   | nil => simp [graph, instructions, chain] at mem
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
-    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    simp only [checkBlock, Bool.and_eq_true, Bool.not_eq_true'] at ok
     simp only [graph, instructions, List.map_cons, chain, List.mem_cons] at mem
     rcases mem with eq | tail
     · cases eq
@@ -284,7 +311,7 @@ theorem checked {pc : Val} {xs : Plan} (ok : checkPlan xs = true)
     · exact ih ok.2 tail
 
 theorem verified {pc : Val} {xs : Plan} {code : List Slice}
-    (ok : checkPlan xs = true) (lifted : lift code = some (graph pc xs))
+    (ok : checkBlock xs = true) (lifted : lift code = some (graph pc xs))
     (p : Platform) (s : MachineState (platform p)) (bound : Bound code s.memory) :
     ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) := by
   have rule : LinkedCfg.Rule (machine p (fromBytes code)) (machine p (fromGraph (graph pc xs)))
@@ -298,6 +325,25 @@ theorem verified {pc : Val} {xs : Plan} {code : List Slice}
     simp only [replaceCpu, ↓reduceIte]
     exact (x.frame n _ live.1 valid legal).1
   exact rule.verified bound trivial (fun _ _ => trivial) (fun _ _ _ => trivial)
+
+/-- A straight plan leaves the processor live just past its last instruction. -/
+theorem straight_end {xs : Plan} (ok : checkBlock xs = true) (through : straight xs = true)
+    (a : State) (live : a.isa.stopped = false) :
+    (after xs a).isa.stopped = false ∧
+      (after xs a).isa.rip = a.isa.rip + BitVec.ofNat 64 (xs.map Prod.snd).sum := by
+  induction xs generalizing a with
+  | nil => exact ⟨live, by simp [after]⟩
+  | cons head xs ih =>
+    obtain ⟨x, n⟩ := head
+    simp only [checkBlock, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    obtain ⟨⟨⟨valid, legal⟩, _⟩, tail⟩ := ok
+    simp only [straight, List.all_cons, Bool.and_eq_true, Bool.not_eq_true'] at through
+    obtain ⟨rip, alive⟩ := (x.frame n _ live valid legal).2 through.1
+    obtain ⟨running, last⟩ := ih tail through.2 (retire a (x.run n a.isa)) alive
+    refine ⟨running, ?_⟩
+    rw [after, last]
+    change (x.run n a.isa).rip + _ = _
+    rw [rip, List.map_cons, List.sum_cons, BitVec.ofNat_add, BitVec.add_assoc]
 
 structure Row where
   table : Nat
@@ -382,10 +428,10 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
   refine ⟨parsed, sym, size, xs, ck, eq, writes, lifted, ?_⟩
   intro before p s loaded
   have bound := loaded.symm ▸ textBound before
-  refine ⟨verified ck lifted p s bound, ?_⟩
+  refine ⟨verified (checkPlan_block ck) lifted p s bound, ?_⟩
   intro i a rip live
   obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
-    ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
+    (checkPlan_block ck) i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
   obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
   exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩
 
@@ -442,7 +488,7 @@ def Forced (g : Graph) (i : CpuId) (xs : Plan) (a : State) (k : Nat) : Prop :=
   (k < xs.length → b.isa.stopped = false ∧
     (graph a.isa.rip xs)[k]?.map Prod.fst = some b.isa.rip.toNat)
 
-theorem forced {xs : Plan} {g : Graph} (ok : checkPlan xs = true) (order : ascending g = true)
+theorem forced {xs : Plan} {g : Graph} (ok : checkBlock xs = true) (order : ascending g = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) (k : Nat) (le : k ≤ xs.length) :
     Forced g i xs a k := by
@@ -503,6 +549,9 @@ theorem path_selected {p : Platform} {code : List Slice} {g : Graph} (ok : lift 
     refine .step ⟨op, ⟨x, hx, by rw [pc, start], by rw [bound x hx]; exact dec⟩, ?_⟩ tail
     simp [start, eq, u, live]
 
+private theorem chain_length (pc : Val) (ops : List Insn) : (chain pc ops).length = ops.length := by
+  induction ops generalizing pc <;> simp [chain, *]
+
 /-- The replayed graph keeps the recorded boundaries in increasing order. -/
 def boundaries (r : Row) : Bool :=
   (lift (layout r.pc r.body)).any fun g =>
@@ -540,10 +589,10 @@ theorem boundedBody {f : File} {img : Image} {text : Mapping} {r : Row}
   refine ⟨xs, ck, eq, writes, lifted, count, ?_⟩
   intro before p s loaded
   have bound := loaded.symm ▸ textBound before
-  refine ⟨verified ck lifted p s bound, ?_⟩
+  refine ⟨verified (checkPlan_block ck) lifted p s bound, ?_⟩
   intro i a rip live k le
   obtain ⟨path, only, outside, boundary⟩ :=
-    forced (g := graph (BitVec.ofNat 64 r.pc) xs) ck sorted i a (fun _ => live)
+    forced (g := graph (BitVec.ofNat 64 r.pc) xs) (checkPlan_block ck) sorted i a (fun _ => live)
       (by rw [show a.isa.rip = _ from rip]; exact fun _ h => h) k (count ▸ le)
   refine ⟨fun tr t len => ⟨fun run => ?_, ?_⟩, outside, fun short => ?_⟩
   · obtain ⟨walk, last⟩ := selected_path lifted run bound
@@ -554,9 +603,6 @@ theorem boundedBody {f : File} {img : Image} {text : Mapping} {r : Row}
   · obtain ⟨running, address⟩ := boundary (count ▸ short)
     rw [show a.isa.rip = _ from rip, ← List.getElem?_map, addresses] at address
     exact ⟨running, address⟩
-where
-  chain_length (pc : Val) (ops : List Insn) : (chain pc ops).length = ops.length := by
-    induction ops generalizing pc <;> simp [chain, *]
 
 theorem bounded {f : File} {img : Image} {text : Mapping} {r : Row}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
@@ -572,6 +618,46 @@ structure Continuation where
   body : Row
 
 namespace Continuation
+
+/-- The checked CALL saves the PC of the caller's next instruction. -/
+private theorem call_saves {f : File} {img : Image} {text : Mapping} {c : Continuation} {d : Val}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments)
+    (range : text.base ≤ c.site ∧ c.site + c.callBytes.length ≤ text.base + text.len)
+    (bytes : f.slice (text.off + (c.site - text.base)) c.callBytes.length = c.callBytes)
+    (call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d))
+    (target : canonical (BitVec.ofNat 64 c.body.pc + d) = true)
+    (follows : c.site + c.callBytes.length = c.body.pc)
+    (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p))
+    (loaded : s.memory = load img before) (i : CpuId)
+    (rip : (s.cpus i).arch.isa.rip.toNat = c.site)
+    (live : (s.cpus i).arch.isa.stopped = false) :
+    ∃ t, (selected p (fromBytes [⟨c.site, c.callBytes⟩]) i).step s .tau t ∧
+      (t.cpus i).arch.isa.rip = BitVec.ofNat 64 c.body.pc + d ∧
+      (t.cpus i).arch.isa.stopped = false ∧
+      Solver.Certificate.LinkedFlow.saved (t.cpus i).arch.isa = BitVec.ofNat 64 c.body.pc := by
+  have dec := (decodeAs_exact call).1
+  let a : State := (s.cpus i).arch
+  have rip : a.isa.rip.toNat = c.site := rip
+  have live : a.isa.stopped = false := live
+  have fetchEq : fetch s.memory c.site c.callBytes.length = c.callBytes := by
+    rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) range.1 range.2,
+      bytes]
+  let op : Insn := .user ⟨.call (.rel d), c.callBytes.length⟩
+  let b := (effect op i a).2
+  refine ⟨replaceCpu s i { s.cpus i with arch := b },
+    ⟨op, ⟨⟨c.site, c.callBytes⟩, List.mem_cons_self .., rip.symm, ?_⟩,
+      ⟨live, by simp [op]⟩, rfl, rfl⟩, ?_⟩
+  · rw [fetchEq]
+    exact dec
+  · have next : a.isa.rip + BitVec.ofNat 64 c.callBytes.length = BitVec.ofNat 64 c.body.pc := by
+      rw [← follows, ← rip, BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    simp only [replaceCpu, ↓reduceIte]
+    change b.isa.rip = _ ∧ b.isa.stopped = false ∧ Solver.Certificate.LinkedFlow.saved b.isa = _
+    simp only [b, effect, op, retire, X86.step, live, next, target, ↓reduceIte]
+    refine ⟨rfl, live, ?_⟩
+    simp [Solver.Certificate.LinkedFlow.saved, Cpu.push, Cpu.setRip, Cpu.readMem, Cpu.writeMem,
+      Cpu.setReg, Value.writeView, Solver.Machine.Arch.X86.readBack]
 
 def displacement (bs : List UInt8) : Option Val := do
   let .call d ← Solver.Certificate.LinkedFlow.decode bs | none
@@ -620,23 +706,135 @@ theorem replay {f : File} {img : Image} {text : Mapping} {c : Continuation}
   have dec := (decodeAs_exact call).1
   refine ⟨parsed, sym, extent, fits, boundedBody parsed valid mem body order, canon, d, dec, ?_⟩
   intro before p s loaded i a rip live
-  have fetchEq : fetch s.memory c.site c.callBytes.length = c.callBytes := by
-    rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) lo hi, bytes]
-  let op : Insn := .user ⟨.call (.rel d), c.callBytes.length⟩
-  let b := (effect op i a).2
-  refine ⟨replaceCpu s i { s.cpus i with arch := b },
-    ⟨op, ⟨⟨c.site, c.callBytes⟩, List.mem_cons_self .., rip.symm, ?_⟩,
-      ⟨live, by simp [op]⟩, rfl, rfl⟩, ?_⟩
-  · rw [fetchEq]
-    exact dec
-  · have next : a.isa.rip + BitVec.ofNat 64 c.callBytes.length = BitVec.ofNat 64 c.body.pc := by
-      rw [← extent.2.1, ← rip, BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
-    simp only [replaceCpu, ↓reduceIte]
-    change b.isa.rip = _ ∧ b.isa.stopped = false ∧ Solver.Certificate.LinkedFlow.saved b.isa = _
-    simp only [b, effect, op, retire, X86.step, live, next, target, ↓reduceIte]
-    refine ⟨rfl, live, ?_⟩
-    simp [Solver.Certificate.LinkedFlow.saved, Cpu.push, Cpu.setRip, Cpu.readMem, Cpu.writeMem,
-      Cpu.setReg, Value.writeView, Solver.Machine.Arch.X86.readBack]
+  exact call_saves parsed valid mem ⟨lo, hi⟩ bytes call target extent.2.1 before p s loaded i rip live
+
+/-- The next instruction is a CALL or a conditional branch. -/
+def transfers (bs : List UInt8) : Bool :=
+  match Binary.decode bs with
+  | some (.user ⟨.jcc .., _⟩) => true
+  | some (.user ⟨.call _, _⟩) => true
+  | _ => false
+
+def acceptStraight (r : Row) (g : Graph) : Bool :=
+  (block g).any fun xs =>
+    widths xs == r.stores && (xs.map Prod.snd).sum == r.body.flatten.length &&
+      decide (g = graph (BitVec.ofNat 64 r.pc) xs)
+
+/-- The caller's body stops before a further CALL or conditional branch.
+`next` is the bytes of that instruction, which the body does not execute. -/
+def checkBefore (f : File) (text : Mapping) (c : Continuation) (next : List UInt8) : Bool :=
+  let r := c.body
+  let n := c.callBytes.length
+  let stop := r.pc + r.body.flatten.length
+  f.function r.table r.symbol c.entry r.extent &&
+    decide (c.entry ≤ c.site ∧ c.site + n = r.pc ∧ stop + next.length ≤ c.entry + r.extent) &&
+    decide (text.base ≤ c.site ∧ c.site + n ≤ text.base + text.len ∧
+      r.pc < 2^64 ∧ stop < 2^64) &&
+    f.slice (text.off + (c.site - text.base)) n == c.callBytes &&
+    ((displacement c.callBytes).any fun d =>
+      canonical (BitVec.ofNat 64 r.pc) && canonical (BitVec.ofNat 64 r.pc + d)) &&
+    inspectWindow f text r.pc r.body (acceptStraight r) && boundaries r &&
+    decide (text.base ≤ stop ∧ stop + next.length ≤ text.base + text.len) &&
+    f.slice (text.off + (stop - text.base)) next.length == next && transfers next
+
+/-- From the saved return PC, the selected processor has one execution of
+each length up to the body's instruction count. It stays within the data
+footprint and ends live at the next CALL or conditional branch. -/
+def Reaches (img : Image) (r : Row) (next : List UInt8) : Prop :=
+  let code := layout r.pc r.body
+  let stop := r.pc + r.body.flatten.length
+  ∃ xs : Plan, checkBlock xs = true ∧ straight xs = true ∧ widths xs = r.stores ∧
+    widths xs ≠ [] ∧ lift code = some (graph (BitVec.ofNat 64 r.pc) xs) ∧
+    xs.length = code.length ∧ transfers next = true ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before →
+      fetch s.memory stop next.length = next ∧
+      ContractSatisfied (machine p (fromBytes code)) s (contract p (graph (BitVec.ofNat 64 r.pc) xs)) ∧
+      ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip = BitVec.ofNat 64 r.pc → a.isa.stopped = false →
+        (∀ k, k ≤ code.length →
+          let b := after (xs.take k) a
+          (∀ tr t, tr.length = k →
+            (Steps (selected p (fromBytes code) i) s tr t ↔
+              tr = List.replicate k .tau ∧ t = replaceCpu s i { s.cpus i with arch := b })) ∧
+          (∀ q, q ∉ footprint (xs.take k) a.isa → b.isa.mem.read q = a.isa.mem.read q)) ∧
+        (after xs a).isa.stopped = false ∧ (after xs a).isa.rip.toNat = stop
+
+def BeforeReceipt (f : File) (img : Image) (c : Continuation) (next : List UInt8) : Prop :=
+  let r := c.body
+  let pc := BitVec.ofNat 64 r.pc
+  parse f.bytes false = some img ∧ f.function r.table r.symbol c.entry r.extent = true ∧
+  (c.entry ≤ c.site ∧ c.site + c.callBytes.length = r.pc ∧
+    r.pc + r.body.flatten.length + next.length ≤ c.entry + r.extent) ∧
+  r.pc < 2^64 ∧ Reaches img r next ∧ canonical pc = true ∧
+  ∃ d, Binary.decode c.callBytes = some (.user ⟨.call (.rel d), c.callBytes.length⟩) ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before → ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip.toNat = c.site → a.isa.stopped = false →
+        ∃ t, (selected p (fromBytes [⟨c.site, c.callBytes⟩]) i).step s .tau t ∧
+          (t.cpus i).arch.isa.rip = pc + d ∧ (t.cpus i).arch.isa.stopped = false ∧
+          Solver.Certificate.LinkedFlow.saved (t.cpus i).arch.isa = pc
+
+theorem replayBefore {f : File} {img : Image} {text : Mapping} {c : Continuation}
+    {next : List UInt8} (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : checkBefore f text c next = true) :
+    BeforeReceipt f img c next := by
+  simp only [checkBefore, inspectWindow, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+    Option.any_eq_true] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, short⟩⟩, bytes⟩, d, disp, canon, target⟩,
+    ⟨⟨⟨bodyLo, bodyHi⟩, bodyBytes⟩, g, lifted, accepted⟩⟩, order⟩, ⟨nextLo, nextHi⟩⟩,
+    nextBytes⟩, moves⟩ := ok
+  simp only [acceptStraight, Option.any_eq_true, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at accepted
+  obtain ⟨xs, found, ⟨writes, total⟩, rfl⟩ := accepted
+  unfold block at found
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, guard, Bool.and_eq_true,
+    Bool.not_eq_true', List.isEmpty_eq_false_iff] at found
+  obtain ⟨ys, _, found⟩ := found
+  split at found <;> simp [failure] at found
+  next good =>
+  subst ys
+  obtain ⟨⟨ck, through⟩, nonempty⟩ := good
+  simp only [boundaries, lifted, Option.any_some, Bool.and_eq_true, beq_iff_eq] at order
+  obtain ⟨sorted, addresses⟩ := order
+  have count : xs.length = (layout c.body.pc c.body.body).length := by
+    simpa [graph, instructions, chain_length] using congrArg List.length addresses
+  have call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d) := by
+    unfold displacement at disp
+    cases h : Solver.Certificate.LinkedFlow.decode c.callBytes with
+    | none => simp [h] at disp
+    | some op => cases op <;> simp [h] at disp <;> rw [disp]
+  have dec := (decodeAs_exact call).1
+  have reaches : Reaches img c.body next := by
+    refine ⟨xs, ck, through, writes, nonempty, lifted, count, moves, ?_⟩
+    intro before p s loaded
+    have bound : Bound (layout c.body.pc c.body.body) s.memory := loaded.symm ▸
+      Control.bound_chunks ((fetch_slice valid mem (load_loaded (parse_check parsed) before)
+        bodyLo bodyHi).trans bodyBytes)
+    have after_text : fetch s.memory (c.body.pc + c.body.body.flatten.length) next.length = next := by
+      rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) nextLo nextHi,
+        nextBytes]
+    refine ⟨after_text, verified ck lifted p s bound, ?_⟩
+    intro i a rip live
+    have entry : ∀ x ∈ graph a.isa.rip xs, x ∈ graph (BitVec.ofNat 64 c.body.pc) xs := by
+      rw [show a.isa.rip = _ from rip]; exact fun _ h => h
+    refine ⟨fun k le => ?_, ?_⟩
+    · obtain ⟨path, only, outside, _⟩ :=
+        forced (g := graph (BitVec.ofNat 64 c.body.pc) xs) ck sorted i a (fun _ => live) entry k
+          (count ▸ le)
+      refine ⟨fun tr t len => ⟨fun run => ?_, ?_⟩, outside⟩
+      · obtain ⟨walk, last⟩ := selected_path lifted run bound
+        obtain ⟨trace, state⟩ := only _ _ walk len
+        exact ⟨trace, state ▸ last⟩
+      · rintro ⟨rfl, rfl⟩
+        exact path_selected lifted path s bound rfl
+    · obtain ⟨running, last⟩ := straight_end ck through a live
+      refine ⟨running, ?_⟩
+      rw [last, show a.isa.rip = _ from rip, total, ← BitVec.ofNat_add, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt short]
+  refine ⟨parsed, sym, extent, _root_.id fits, reaches, canon, d, dec, ?_⟩
+  intro before p s loaded i a rip live
+  exact call_saves parsed valid mem ⟨lo, hi⟩ bytes call target extent.2.1 before p s loaded i rip live
 
 end Continuation
 

@@ -192,6 +192,8 @@ def check_continuations(work):
         "split": "call callee; je callee; movb %al,(%rdi); ret",
         "indirect": "call *%rax; movl %eax,(%rdi); ret",
         "short_body": "call callee; movl %eax,(%rdi)",
+        "branched": "call callee; movl %eax,(%rsi); nop; je callee; ret",
+        "indirect_next": "call callee; movq %rax,(%rdi); call *%rax; ret",
     }
     source.write_text(".text\n.globl writer\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -200,13 +202,15 @@ def check_continuations(work):
                    check=True)
     result = subprocess.check_output([SOLVE, "linked", elf, "--continuation-writes",
                                       "--work-dir", out], cwd=ROOT, text=True)
-    report = json.loads(result)["continuation_writes"]
+    result = json.loads(result)
+    report, stopped = result["continuation_writes"], result["continuation_blocks"]
     full = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "all"],
                                    cwd=ROOT, text=True)
-    assert json.loads(full)["continuation_writes"] == report
-    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+    full = json.loads(full)
+    assert full["continuation_writes"] == report and full["continuation_blocks"] == stopped
+    assert report["tiers"] == dict(Extracted=7, LocallyCertified=2,
                                    ConditionallyMachineVerified=2, ClosedForProperty=2), report
-    assert report["missed"] == {"no_straight_exit": 2, "no_checked_store_plan": 1}
+    assert report["missed"] == {"no_straight_exit": 4, "no_checked_store_plan": 1}
     writer, tail = map(json.loads, (out / "continuation-writes.jsonl").read_text().splitlines())
     assert writer["symbols"] == ["writer", "writer_alias"] and writer["stores"] == [4]
     assert tail["stores"] == [8] and tail["steps"] == 3
@@ -224,6 +228,32 @@ def check_continuations(work):
         rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    assert stopped["tiers"] == dict(Extracted=7, LocallyCertified=2,
+                                    ConditionallyMachineVerified=2, ClosedForProperty=2), stopped
+    assert stopped["missed"] == {"no_straight_code_before_transfer": 5, "no_checked_store_plan": 0}
+    branched, indirect = map(json.loads,
+                             (out / "continuation-blocks.jsonl").read_text().splitlines())
+    assert branched["stores"] == [4] and branched["steps"] == 2 and branched["next"][:2] == "74"
+    assert indirect["stores"] == [8] and indirect["next"] == "ffd0"
+    proof = (out / "ContinuationBlocks.lean").read_text()
+    store, nop = (str(list(bytes.fromhex(x))) for x in ("8906", "90"))
+    jcc = str(list(bytes.fromhex(branched["next"])))
+    changed = list(bytes.fromhex(branched["next"]))
+    changed[-1] ^= 1
+    size = branched["extent"]
+    # Another branch displacement is not the loaded instruction. Stopping before
+    # the NOP is not stopping before a transfer. A body cannot include the branch.
+    for old, new in [(f"⟩⟩ {jcc} ", f"⟩⟩ {changed} "),
+                     (f"[{store}, {nop}], [4], {size}⟩⟩ {jcc}", f"[{store}], [4], {size}⟩⟩ {nop}"),
+                     (f"[{store}, {nop}]", f"[{store}, {nop}, {jcc}]")]:
+        assert proof.count(old) == 1, old
+        bad = work / "StaleBlock.lean"
+        bad.write_text(proof.replace(old, new))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def check_addresses(work):
     source, elf, out = work / "addresses.S", work / "addresses", work / "moves"
     source.write_text(""".text

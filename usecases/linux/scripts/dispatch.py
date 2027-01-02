@@ -196,7 +196,7 @@ def candidate(unit, fn, returns_twice):
 
 def certificates(batch):
     llvm = flow_summary.extract
-    chunks = ["import Solver.EndToEnd.Dispatch\n"
+    chunks = ["import Solver.Flow.Dispatch\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
     def table(rows):
         return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)

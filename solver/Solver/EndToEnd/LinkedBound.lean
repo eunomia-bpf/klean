@@ -1,51 +1,8 @@
 import Solver.EndToEnd.LinkedGraph
 
-/-! Step bound for a closed linked range. Each retirement consumes one
-recorded instruction, so no execution from the entry is longer than the
-partition, and a state with instructions left can always step. The bound
-covers the selected processor without interference. A conditional graph has
-the same bound when every successor lies at a higher address. -/
+/-! Entry bounds follow from the remaining budget of each checked state. -/
 namespace Solver.EndToEnd.LinkedBlock
 open Solver.Core
-
-variable {p : Platform}
-
-/-- A trace from a good state accounts for every recorded instruction. -/
-theorem Good.steps {s t : State p} {i : CpuId} {tr : Trace} (ok : Good s i)
-    (path : Steps (machine p i true) s tr t) :
-    Good t i ∧ tr.length + (code t i).length = (code s i).length ∧
-      (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory := by
-  induction path with
-  | refl => exact ⟨ok, by simp, rfl, rfl⟩
-  | step first _ ih =>
-    obtain ⟨next, ⟨mem, ram⟩, _, cost⟩ := consumption ok first
-    obtain ⟨good, count, mem', ram'⟩ := ih next
-    exact ⟨good, by rw [List.length_cons, Nat.succ_add, count]; exact cost, mem'.trans mem, ram'.trans ram⟩
-
-/-- Exact remaining count gives both progress and absence of extra steps. -/
-theorem Good.finish {t : State p} {i : CpuId} {n total : Nat} (ok : Good t i)
-    (count : n + (code t i).length = total) :
-    n ≤ total ∧ (n < total → ∃ u, (machine p i true).step t .tau u) ∧
-    (n = total → ∀ l u, ¬ (machine p i true).step t l u) := by
-  refine ⟨by omega, fun short => ?_, fun full l u step => ?_⟩
-  · obtain ⟨u, det, _⟩ := advance ok (fun h => by simp [h] at count; omega)
-    exact ⟨u, (det _ _).mpr ⟨rfl, rfl⟩⟩
-  · have done : code t i = [] := List.length_eq_zero_iff.mp (by omega)
-    simp [machine, done] at step
-
-/-- Bound the concrete execution from the supplied state, keeping its memory intact. -/
-def BoundedFrom (s : State p) (i : CpuId) (n : Nat) : Prop :=
-  ∀ (tr : Trace) (t : State p), Steps (machine p i true) s tr t →
-    tr.length ≤ n ∧ t.memory = s.memory ∧
-    (tr.length < n → ∃ l u, (machine p i true).step t l u) ∧
-    (tr.length = n → ∀ l u, ¬ (machine p i true).step t l u)
-
-theorem Good.bounded {s : State p} {i : CpuId} (ok : Good s i) :
-    BoundedFrom s i (code s i).length := by
-  intro tr t path
-  obtain ⟨good, count, _, ram⟩ := ok.steps path
-  obtain ⟨le, more, done⟩ := good.finish count
-  exact ⟨le, ram, fun lt => ⟨.tau, more lt⟩, done⟩
 
 /-- Every execution from the entry stops after exactly the recorded instruction count. -/
 def Bounded (pc : Nat) (xs : Block) : Prop :=
@@ -65,81 +22,6 @@ end Solver.EndToEnd.LinkedBlock
 namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 
-/-- Every successor of the node at `pc` lies strictly above it. -/
-def Node.forward (pc next : Val) : Node → Bool :=
-  Node.successors (fun dst => decide (pc.toNat < dst.toNat)) next
-
-def forwardTable (g : Table) : Bool := allNodes g Node.forward
-
-theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
-    (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
-    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
-    pc.toNat < (a.run n c).rip.toNat := by
-  exact of_decide_eq_true (((Node.retire live ok (fun dst => decide (pc.toNat < dst.toNat))
-    up).2 more).2)
-
-private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
-    (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
-    xs.countP Q < xs.countP P := by
-  obtain ⟨l, r, rfl⟩ := List.append_of_mem mem
-  have mono (ys : List α) : ys.countP Q ≤ ys.countP P := List.countP_mono_left fun y _ => imp y
-  simp only [List.countP_append, List.countP_cons, hit, miss, Bool.false_eq_true, ite_true, ite_false]
-  have left := mono l
-  have right := mono r
-  omega
-
-variable {p : Platform} {i : CpuId} {g : Table}
-
-/-- Nodes at or above RIP, or none once the range has exited. -/
-def remaining (g : Table) (s : State p) (i : CpuId) : Nat :=
-  if code s i = [] then 0 else g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat
-
-theorem remaining_step {s t : State p} {l : Label} (ok : Good g s i)
-    (up : forwardTable g = true) (step : (machine p i g true).step s l t) :
-    remaining g t i < remaining g s i := by
-  obtain ⟨_, more, b, a, mem, dec, here, rfl⟩ := checked_step ok step
-  have rises := List.all_eq_true.mp up _ mem
-  simp only [dec] at rises
-  have positive : 0 < g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat :=
-    List.countP_pos_iff.mpr ⟨_, mem, by simp⟩
-  simp only [remaining, code_install, cpu_install, ite_eq_right more]
-  cases hd : a.done
-  · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
-    have above := Node.ascends (ok.2.2.2 more).1 here rises hd
-    refine countP_lt mem (fun node le => ?_) (by simp) (by simpa using above)
-    simp only [decide_eq_true_eq] at le ⊢
-    omega
-  · simpa only [ite_true] using positive
-
-theorem Good.forward_steps {s t : State p} {tr : Trace} (ok : Good g s i)
-    (up : forwardTable g = true) (path : Steps (machine p i g true) s tr t) :
-    Good g t i ∧ tr.length + remaining g t i ≤ remaining g s i ∧ t.memory = s.memory := by
-  have bound := (rule p i g).ranked (fun u => remaining g u i)
-    (fun _ _ _ good step => remaining_step good up step) ok path
-  refine ⟨((rule p i g).replay ok path).2, bound, ?_⟩
-  exact (Steps.invariant_induction (Inv := fun u => Good g u i ∧ u.memory = s.memory)
-    (fun _ _ _ h step => ⟨(advance h.1 step).1, (advance h.1 step).2.2.1.trans h.2⟩)
-    path ⟨ok, rfl⟩).2
-
-/-- Upper bound and progress from any state with the checked instruction windows. -/
-def BoundedFrom (g : Table) (s : State p) (i : CpuId) : Prop :=
-  ∀ (tr : Trace) (t : State p), Steps (machine p i g true) s tr t →
-    tr.length ≤ g.length ∧ t.memory = s.memory ∧
-    (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
-
-theorem Good.bounded {s : State p} (ok : Good g s i) (up : forwardTable g = true) :
-    BoundedFrom g s i := by
-  intro tr t path
-  obtain ⟨good, count, ram⟩ := ok.forward_steps up path
-  have start : remaining g s i ≤ g.length := by
-    unfold remaining
-    split
-    · exact Nat.zero_le _
-    · exact List.countP_le_length
-  refine ⟨by omega, ram, fun more => ?_⟩
-  obtain ⟨u, step⟩ := progress good more
-  exact ⟨.tau, u, step⟩
-
 /-- Every execution from the entry retires at most `xs.length` instructions,
 preserves memory, and can step while the range has not exited. -/
 def Bounded (pc : Nat) (xs : Block) : Prop :=
@@ -148,9 +30,6 @@ def Bounded (pc : Nat) (xs : Block) : Prop :=
     Steps (machine p i g true) (entry s i pc xs) tr t →
     tr.length ≤ xs.length ∧ t.memory = (entry s i pc xs).memory ∧
     (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
-
-theorem layout_length (pc : Val) (xs : Block) : (layout pc xs).length = xs.length := by
-  induction xs generalizing pc <;> simp [layout, *]
 
 theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs)

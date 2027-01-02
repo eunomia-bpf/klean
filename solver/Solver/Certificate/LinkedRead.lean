@@ -1,5 +1,5 @@
 import Solver.Certificate.LinkedFlow
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.ReadOnly
 
 /-! Compare the memory effect of a selected SSA step with a linked
 instruction. No matching of registers, outputs or elapsed steps is needed

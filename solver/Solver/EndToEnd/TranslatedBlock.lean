@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 import Solver.Machine.MMU
 import Solver.Binary.Artifact
 import Solver.Machine.Relocation

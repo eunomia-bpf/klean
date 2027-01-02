@@ -456,8 +456,9 @@ def replay(image, libc, kernel, ir, work):
                       "Runtime dispatch and installation, application, client and library control "
                       "paths, initial payload and runtime branch choices",
                       "Launch configuration and direct map, virtual/physical data coherence",
-                      "Handler body between the register save and restore: it preserves the "
-                      "saved slots and stores the byte count in the result slot; GS exchanges",
+                      "Handler body between the register save and restore, and GS exchanges; "
+                      "the body premise names an existential frame state and is equivalent "
+                      "to assuming the register file at SYSRETQ",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
                       "Intervening caller path, status comparison and process termination"])

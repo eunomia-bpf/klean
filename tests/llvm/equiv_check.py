@@ -177,6 +177,24 @@ def check_pattern_widths():
     assert rendered == '("put", [(Val.glob "byte"), (Val.int 8 (255))])', rendered
     assert K.lean_call(call).find(rendered[len('("put", '):-1]) >= 0
 
+    def sink(ty, value):
+        return dict(call, callee="sink", args=[value], arg_tys=[ty])
+
+    # Another call with the same callee and arity cannot choose the width.
+    for calls in ([sink("i8", "1"), sink("i32", "7")], [sink("i32", "7"), sink("i8", "1")]):
+        fns = [{"blocks": [("entry", [ins])]} for ins in calls]
+        rendered = equiv.call_pattern(["sink", "7"], "reception", fns)
+        assert rendered == '("sink", [(Val.int 32 (7))])', rendered
+        absent = equiv.call_pattern(["sink", "9"], "handoff readback", fns)
+        assert absent == '("sink", [(Val.int 64 (9))])', absent
+    for calls in ([sink("i8", "7"), sink("i32", "7")], [sink("i32", "7"), sink("i8", "7")]):
+        try:
+            equiv.call_pattern(["sink", "7"], "reception", [{"blocks": [("entry", calls)]}])
+        except ValueError as err:
+            assert "ambiguous reception operand widths" in str(err), err
+        else:
+            raise AssertionError("an ambiguous literal width was accepted")
+
 
 def main():
     check_pattern_widths()

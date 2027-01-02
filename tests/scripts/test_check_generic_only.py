@@ -40,6 +40,43 @@ class LayerTest(unittest.TestCase):
                          "import all\n Solver.EndToEnd.LinkedPointer"):
                 self.assertTrue(list(check_generic_only.check_layer(f"{layer}/New", code)))
 
+    def test_layering_forbidden_pairs(self):
+        check = check_generic_only.check_layer
+        for top in ("Core", "Machine", "Isa"):
+            for target in ("Solver.Llvm", "Solver.Llvm.Memory",
+                           "Solver.Llvm.Symbolic.Reader", "Extractor.Core",
+                           "Extractor", "Solver.Extractor.Core"):
+                self.assertTrue(
+                    list(check(f"{top}/New", f"import {target}")),
+                    f"{top} -> {target}")
+        for target in ("Solver.Isa", "Solver.Isa.Jit.Elf",
+                       "Solver.Isa.X86", "Solver.Isa.Arm", "X86.Semantics", "Arm.Exec"):
+            self.assertTrue(list(check("Llvm/New", f"import {target}")), target)
+
+    def test_layering_modifiers_and_line_breaks(self):
+        check = check_generic_only.check_layer
+        for code in ("public import Solver.Llvm.Memory",
+                     "private import Solver.Llvm.Memory",
+                     "import all\n Solver.Llvm.Memory",
+                     "import all\n Solver.Isa.Jit.Elf",
+                     "import Solver.Llvm\n.Symbolic"):
+            self.assertTrue(list(check("Machine/New" if "Llvm" in code else "Llvm/New", code)), code)
+
+    def test_layering_allowed(self):
+        check = check_generic_only.check_layer
+        for module, code in (
+                ("Llvm/Effect", "import Solver.Core"),
+                ("Llvm/Effect", "import Solver.Core.State"),
+                ("Llvm/Effect", "import Solver.Machine.Image"),
+                ("Core/State", "import Solver.Machine.Image"),
+                ("Machine/Image", "import Solver.Isa.X86"),
+                ("Isa/X86", "import X86.Semantics"),
+                ("Isa/Arm", "import Arm.Exec"),
+                ("Core/State", "import Solver.Llvm2.Memory"),
+                ("Llvm/Effect", "import Solver.Isa2.Jit.Elf"),
+                ("Llvm/Effect", "import Solver.Llvm.Symbolic")):
+            self.assertFalse(list(check(module, code)), f"{module}: {code}")
+
     def test_no_endtoend_import_allowlist(self):
         check = check_generic_only.check_layer
         edge = "import Solver.EndToEnd.ReadOnly"

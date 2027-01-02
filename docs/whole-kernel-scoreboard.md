@@ -31,8 +31,8 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
+| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
+| [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -46,7 +46,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -158,7 +158,7 @@ requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
 with the disassembly. The kernel checks each literal address, byte list
 and partition with `LinkedBlock.replay` or
-[`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
+[`LinkedGraph.replay`](../solver/Solver/Certificate/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
@@ -239,7 +239,7 @@ with the 3,053 first-transfer receipts above.
 
 [`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
 the full function extent and bytes against an executable ELF mapping.
-The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
 taken target is canonical and uses the retired RIP to decide whether the
 branch left the symbol. Every live state can step and every step preserves
@@ -833,6 +833,24 @@ further assembly statements or loops; this search does not submit them. The
 replay did not repeat the inventory identity check of the full sweep, so the
 table above keeps its earlier measurement.
 
+### Step bounds for ranked loops in functions that make calls
+
+The same edge rows are checked on the returning-call machine
+(`LoopBound.VerifiedReturning`). A return from a call counts as one step of
+the caller and may leave any value in the result register, so a counter that
+depends on a call result stays unranked. Callee steps are excluded, and
+neither termination of a callee nor a return from it is claimed. The table
+below excludes functions with an assembly template that is not blank, which
+are [counted separately](#ranked-loops-with-inline-assembly).
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops and calls | 318 |
+
+These functions make external calls, and the rows above for ranked loops and
+for returning calls do not include them. The replay did not repeat the
+inventory identity check of the full sweep.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
@@ -859,9 +877,10 @@ access a port or hold more than one instruction remain rejected.
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
-evaluator are effects of the caller, so functions containing them are not
-proposed. The sweep reports these rows as `returning_calls`, apart from the
-call-free rows, and skips modules that mention `returns_twice`.
+evaluator are effects of the caller, so these two searches do not propose
+functions containing them, apart from the blank templates below. The sweep
+reports these rows as `returning_calls`, apart from the call-free rows, and
+skips modules that mention `returns_twice`.
 
 A blank assembly template is the exception: it executes no instruction, so
 the search proposes functions whose only assembly is such a barrier. Over the
@@ -873,6 +892,34 @@ A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
+
+### Step bounds across inline assembly
+
+[StepBound.verifiedReturning](../solver/Solver/Flow/StepBound.lean)
+applies to any call without a scalar evaluator, so the step bound search also
+submits functions that contain inline assembly. A statement counts once. The
+bound claims nothing about the instructions inside it, including whether they
+finish, and `callbr` stays excluded. No other claim of this search changes.
+
+A replay over the 16,979 emitted functions of the minimal build had the kernel
+accept **2,742** additional step bounds with no residual premise, and reject
+none. In 197 of them every assembly statement is a blank barrier. The replay
+skipped the inventory identity check of the full sweep, so these are not part
+of the tables above. The sweep reports them within the returning-call row and
+again as `step_bounds.returning_calls.inline_assembly`.
+
+### Ranked loops with inline assembly
+
+The two rules above compose. A ranked loop may contain assembly statements,
+each counting once on the returning-call machine, with or without other calls.
+A counter that depends on a statement's output stays unranked, and `callbr`
+stays excluded.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+**98** further step bounds in functions with a non-blank template, and reject
+none. These functions appear in neither table above. The replay skipped the
+inventory identity check. The sweep reports them within the returning-loop row
+and again as `step_bounds.returning_loops.inline_assembly`.
 
 The returning-call search also reads either field of a two-word call result,
 whose value the machine leaves arbitrary. A field read of any other aggregate,
@@ -1146,19 +1193,32 @@ The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
-proofs and two `cmpxchg16b` sites use the system interface. Concurrent
-atomicity and ordering remain open.
+proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
+also have atomicity receipts in the x86-TSO word model. Ordering between
+cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
 The same sites have different proof obligations in the two rows below.
 The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
-and 534 exchange-and-add sites. None establishes atomicity under interference.
-These counts are subsets of the 22,069 sites and do not increase that total.
+and 534 exchange-and-add sites. None of them alone establishes atomicity under
+interference. These counts are subsets of the 22,069 sites and do not increase that total.
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+
+`Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
+compare-exchange and 534 exchange-and-add sites through 30 instruction
+receipts. For every interleaving of other processors between LOCK and unlock,
+the value read is the one in shared memory when the lock was taken, and shared
+memory changes only by the store the decoded instruction computes from it.
+Peers may keep buffering stores while the lock is held. The status is
+conditional on two assumptions: processors implement LOCK as the
+[x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
+model does, and accesses to one cell all use its address and width. Accesses
+that overlap at other widths, page translation and device memory are outside
+the model. No source-level lock or ordering property follows.
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the
@@ -1231,6 +1291,34 @@ the load, including RIP advance and shadow retirement. Each receipt passes
 the axiom audit before counting. The join uses the extraction and symbol
 inventory as provenance. It does not establish compiler correctness,
 reachability, runtime text patching, address translation or fault behavior.
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost. The earlier column
+includes the [divider-clearing alternative](#divider-clearing-alternative).
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,735 | 21,753 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 334 | 316 |
+| IsaContractDebt | 202 | 184 |
+| Functions with every site discharged | 5,263 | 5,274 |
+
+The other tables in this section describe earlier revisions. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
 
 ### Register instructions
 

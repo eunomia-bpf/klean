@@ -82,6 +82,23 @@ def call(name):
     return f"  call void @{name}(i1 true, i64 0)\n"
 
 
+def raw_exchange(name, template, new, done="%ok, label %out, label %retry"):
+    """A cmpxchg retry block with a caller-chosen template and new value."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""  %first = {READ}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %pair = call {{ i8, i64 }} asm "{template}", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 {new}, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 {done}
+out:
+  ret void
+""")
+
+
 def flag_site(op, value):
     """An and/or on %gs:$1 whose constant operand names the other input."""
     ptr = "ptr elementtype(i64) @__preempt_count"
@@ -412,6 +429,40 @@ class ResourceTest(unittest.TestCase):
         found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
         self.assertEqual(found, {"lock": (0, 1, [1]), "flag_set": (0, 0, [0])})
         self.assertEqual(report["stats"]["flag_mask"], 9223372036854775808)
+
+    def test_cmpxchg_recognition(self):
+        # An unrecognized cmpxchg before a recognized one in the same block
+        # must not be silently skipped: the function gets no summary.
+        ptr = "ptr elementtype(i64) @__preempt_count"
+        bad_first = define("bad_first", f"""  %first = {READ}
+  %pair0 = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 7, i64 %first, {ptr})
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 2, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 %ok, label %out, label %retry
+out:
+  ret void
+""")
+        units = {"x.ll": bad_first
+                 + raw_exchange("swapped", "cmpxchgq $2, %gs:$3", 2)
+                 + raw_exchange("narrow", "cmpxchgl $3, %gs:$2", 2)
+                 # Pack flag bit 63 set: still a counter constant of 2.
+                 + raw_exchange("flagged", "cmpxchgq $3, %gs:$2",
+                                -9223372036854775806)}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        found = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(found["flagged"]["consts"], [2])
+        # Rejected functions leave the summary list; their root cause is a
+        # blocker in the statistics instead.
+        self.assertTrue({b["name"] for b in report["stats"]["unsummarized_blockers"]}
+                        >= {"bad_first", "swapped", "narrow"})
+        self.assertFalse({"bad_first", "swapped", "narrow"} & set(found))
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 3})
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

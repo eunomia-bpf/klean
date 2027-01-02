@@ -1,0 +1,902 @@
+{
+  "image": "Linux 7.4.0+ minimal vmlinux.o and vmlinux, x86-64",
+  "scope": "Non-null dispatch through the listed immutable receiver slots. W counts relocation sites, C counts SSA call ordinals. Bounds count selected CPU steps including nested calls. The empty write footprint is the SSA memory and label frame. Null means unproved.",
+  "residual": [
+    "Bind extracted type identities, offsets, SSA bodies, ABI and selected receivers to execution. Symbol presence does not prove translation equivalence.",
+    "Preserve the loaded code and the link-address protection of the checked slots, including aliases, raw stores, copies, assembly, external calls, devices and interference. All changes must be covered by the machine binding.",
+    "Other receivers and further modules must supply extension proofs. Resource balance is open for these SSA callbacks."
+  ],
+  "module": "usecases/linux/module/snapshot.c compiled with MODULE to a relocatable object. The extension covers snapshot_ops.proc_lseek only. Resolve the import as checked and protect the relocated constant table. Other module effects must respect the field frame. No loading, teardown or whole-module safety claim.",
+  "fields": [
+    {
+      "record": "bpf_map_ops",
+      "field": "map_fd_sys_lookup_elem",
+      "byte_offset": 192,
+      "W": 3,
+      "C": 1,
+      "writers": [
+        {
+          "table": "prog_array_map_ops",
+          "callback": "prog_fd_array_sys_lookup_elem",
+          "section": 23,
+          "relocation": 2102,
+          "file_offset": 6365056
+        },
+        {
+          "table": "array_of_maps_map_ops",
+          "callback": "bpf_map_fd_sys_lookup_elem",
+          "section": 23,
+          "relocation": 2133,
+          "file_offset": 6365792
+        },
+        {
+          "table": "htab_of_maps_map_ops",
+          "callback": "bpf_map_fd_sys_lookup_elem",
+          "section": 23,
+          "relocation": 2008,
+          "file_offset": 6363416
+        }
+      ],
+      "sites": [
+        {
+          "caller": "bpf_fd_htab_map_lookup_elem",
+          "ordinal": 1
+        }
+      ],
+      "step_bound": 5,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "bpf_verifier_ops",
+      "field": "is_valid_access",
+      "byte_offset": 8,
+      "W": 1,
+      "C": 3,
+      "writers": [
+        {
+          "table": "bpf_syscall_verifier_ops",
+          "callback": "syscall_prog_is_valid_access",
+          "section": 23,
+          "relocation": 1618,
+          "file_offset": 6343320
+        }
+      ],
+      "sites": [
+        {
+          "caller": "bpf_flow_prepare",
+          "ordinal": 17
+        },
+        {
+          "caller": "do_check_common",
+          "ordinal": 33
+        },
+        {
+          "caller": "check_ctx_access",
+          "ordinal": 3
+        }
+      ],
+      "step_bound": 2,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "bus_type",
+      "field": "dma_configure",
+      "byte_offset": 136,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "platform_bus_type",
+          "callback": "platform_dma_configure",
+          "section": 23,
+          "relocation": 4927,
+          "file_offset": 6477992
+        }
+      ],
+      "sites": [
+        {
+          "caller": "really_probe",
+          "ordinal": 2
+        }
+      ],
+      "step_bound": 8,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "bus_type",
+      "field": "dma_cleanup",
+      "byte_offset": 144,
+      "W": 1,
+      "C": 2,
+      "writers": [
+        {
+          "table": "platform_bus_type",
+          "callback": "platform_dma_cleanup",
+          "section": 23,
+          "relocation": 4928,
+          "file_offset": 6478000
+        }
+      ],
+      "sites": [
+        {
+          "caller": "device_release_driver_internal",
+          "ordinal": 8
+        },
+        {
+          "caller": "really_probe",
+          "ordinal": 17
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "consw",
+      "field": "con_clear",
+      "byte_offset": 32,
+      "W": 2,
+      "C": 1,
+      "writers": [
+        {
+          "table": "dummy_con",
+          "callback": "dummycon_clear",
+          "section": 23,
+          "relocation": 4536,
+          "file_offset": 6455272
+        },
+        {
+          "table": "vga_con",
+          "callback": "vgacon_clear",
+          "section": 23,
+          "relocation": 4547,
+          "file_offset": 6455448
+        }
+      ],
+      "sites": [
+        {
+          "caller": "csi_ECMA",
+          "ordinal": 35
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "consw",
+      "field": "con_putc",
+      "byte_offset": 40,
+      "W": 1,
+      "C": 4,
+      "writers": [
+        {
+          "table": "dummy_con",
+          "callback": "dummycon_putc",
+          "section": 23,
+          "relocation": 4537,
+          "file_offset": 6455280
+        }
+      ],
+      "sites": [
+        {
+          "caller": "hide_cursor",
+          "ordinal": 4
+        },
+        {
+          "caller": "complement_pos",
+          "ordinal": 2
+        },
+        {
+          "caller": "complement_pos",
+          "ordinal": 6
+        },
+        {
+          "caller": "add_softcursor",
+          "ordinal": 1
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "consw",
+      "field": "con_putcs",
+      "byte_offset": 48,
+      "W": 2,
+      "C": 13,
+      "writers": [
+        {
+          "table": "dummy_con",
+          "callback": "dummycon_putcs",
+          "section": 23,
+          "relocation": 4538,
+          "file_offset": 6455288
+        },
+        {
+          "table": "vga_con",
+          "callback": "vgacon_putcs",
+          "section": 23,
+          "relocation": 4548,
+          "file_offset": 6455464
+        }
+      ],
+      "sites": [
+        {
+          "caller": "hide_cursor",
+          "ordinal": 5
+        },
+        {
+          "caller": "do_update_region",
+          "ordinal": 0
+        },
+        {
+          "caller": "do_update_region",
+          "ordinal": 1
+        },
+        {
+          "caller": "complement_pos",
+          "ordinal": 3
+        },
+        {
+          "caller": "complement_pos",
+          "ordinal": 7
+        },
+        {
+          "caller": "add_softcursor",
+          "ordinal": 2
+        },
+        {
+          "caller": "vt_console_print",
+          "ordinal": 4
+        },
+        {
+          "caller": "vt_console_print",
+          "ordinal": 10
+        },
+        {
+          "caller": "do_con_write",
+          "ordinal": 5
+        },
+        {
+          "caller": "do_con_write",
+          "ordinal": 44
+        },
+        {
+          "caller": "do_con_write",
+          "ordinal": 45
+        },
+        {
+          "caller": "do_con_write",
+          "ordinal": 52
+        },
+        {
+          "caller": "do_con_write",
+          "ordinal": 54
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "consw",
+      "field": "con_build_attr",
+      "byte_offset": 160,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "vga_con",
+          "callback": "vgacon_build_attr",
+          "section": 23,
+          "relocation": 4561,
+          "file_offset": 6455576
+        }
+      ],
+      "sites": [
+        {
+          "caller": "build_attr",
+          "ordinal": 0
+        }
+      ],
+      "step_bound": 32,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "dentry_operations",
+      "field": "d_weak_revalidate",
+      "byte_offset": 8,
+      "W": 1,
+      "C": 2,
+      "writers": [
+        {
+          "table": "failfs_dentry_operations",
+          "callback": "failfs_d_weak_revalidate",
+          "section": 23,
+          "relocation": 3825,
+          "file_offset": 6412232
+        }
+      ],
+      "sites": [
+        {
+          "caller": "complete_walk",
+          "ordinal": 2
+        },
+        {
+          "caller": "task_path_open",
+          "ordinal": 0
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "dentry_operations",
+      "field": "d_delete",
+      "byte_offset": 32,
+      "W": 6,
+      "C": 2,
+      "writers": [
+        {
+          "table": "pid_dentry_operations",
+          "callback": "pid_delete_dentry",
+          "section": 23,
+          "relocation": 3988,
+          "file_offset": 6419936
+        },
+        {
+          "table": "tid_map_files_dentry_operations",
+          "callback": "pid_delete_dentry",
+          "section": 23,
+          "relocation": 4252,
+          "file_offset": 6428576
+        },
+        {
+          "table": "tid_fd_dentry_operations",
+          "callback": "pid_delete_dentry",
+          "section": 23,
+          "relocation": 4292,
+          "file_offset": 6431200
+        },
+        {
+          "table": "proc_net_dentry_ops",
+          "callback": "always_delete_dentry",
+          "section": 23,
+          "relocation": 4254,
+          "file_offset": 6428704
+        },
+        {
+          "table": "proc_misc_dentry_ops",
+          "callback": "proc_misc_d_delete",
+          "section": 23,
+          "relocation": 4256,
+          "file_offset": 6428832
+        },
+        {
+          "table": "proc_sys_dentry_operations",
+          "callback": "proc_sys_delete",
+          "section": 23,
+          "relocation": 4336,
+          "file_offset": 6434400
+        }
+      ],
+      "sites": [
+        {
+          "caller": "finish_dput",
+          "ordinal": 1
+        },
+        {
+          "caller": "fast_dput_slowpath",
+          "ordinal": 9
+        }
+      ],
+      "step_bound": 9,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "inode_operations",
+      "field": "fiemap",
+      "byte_offset": 128,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "bad_inode_ops",
+          "callback": "bad_inode_fiemap",
+          "section": 23,
+          "relocation": 3688,
+          "file_offset": 6404416
+        }
+      ],
+      "sites": [
+        {
+          "caller": "__x64_sys_ioctl",
+          "ordinal": 19
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "inode_operations",
+      "field": "update_time",
+      "byte_offset": 136,
+      "W": 1,
+      "C": 2,
+      "writers": [
+        {
+          "table": "bad_inode_ops",
+          "callback": "bad_inode_update_time",
+          "section": 23,
+          "relocation": 3689,
+          "file_offset": 6404424
+        }
+      ],
+      "sites": [
+        {
+          "caller": "touch_atime",
+          "ordinal": 5
+        },
+        {
+          "caller": "file_update_time_flags",
+          "ordinal": 2
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "inode_operations",
+      "field": "atomic_open",
+      "byte_offset": 152,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "bad_inode_ops",
+          "callback": "bad_inode_atomic_open",
+          "section": 23,
+          "relocation": 3690,
+          "file_offset": 6404440
+        }
+      ],
+      "sites": [
+        {
+          "caller": "atomic_open",
+          "ordinal": 0
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "inode_operations",
+      "field": "get_offset_ctx",
+      "byte_offset": 200,
+      "W": 1,
+      "C": 5,
+      "writers": [
+        {
+          "table": "shmem_dir_inode_operations",
+          "callback": "shmem_get_offset_ctx",
+          "section": 23,
+          "relocation": 3145,
+          "file_offset": 6386440
+        }
+      ],
+      "sites": [
+        {
+          "caller": "simple_offset_rename",
+          "ordinal": 0
+        },
+        {
+          "caller": "simple_offset_rename",
+          "ordinal": 1
+        },
+        {
+          "caller": "simple_offset_rename_exchange",
+          "ordinal": 0
+        },
+        {
+          "caller": "simple_offset_rename_exchange",
+          "ordinal": 1
+        },
+        {
+          "caller": "offset_readdir",
+          "ordinal": 3
+        }
+      ],
+      "step_bound": 2,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "kobj_type",
+      "field": "child_ns_type",
+      "byte_offset": 24,
+      "W": 2,
+      "C": 4,
+      "writers": [
+        {
+          "table": "class_ktype",
+          "callback": "class_child_ns_type",
+          "section": 23,
+          "relocation": 4917,
+          "file_offset": 6477816
+        },
+        {
+          "table": "class_dir_ktype",
+          "callback": "class_dir_child_ns_type",
+          "section": 23,
+          "relocation": 4899,
+          "file_offset": 6477456
+        }
+      ],
+      "sites": [
+        {
+          "caller": "kobject_namespace",
+          "ordinal": 0
+        },
+        {
+          "caller": "kobj_ns_ops",
+          "ordinal": 0
+        },
+        {
+          "caller": "kobject_add_internal",
+          "ordinal": 10
+        },
+        {
+          "caller": "kobj_child_ns_ops",
+          "ordinal": 0
+        }
+      ],
+      "step_bound": 5,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "kset_uevent_ops",
+      "field": "name",
+      "byte_offset": 8,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "device_uevent_ops",
+          "callback": "dev_uevent_name",
+          "section": 23,
+          "relocation": 4880,
+          "file_offset": 6477176
+        }
+      ],
+      "sites": [
+        {
+          "caller": "kobject_uevent_env",
+          "ordinal": 1
+        }
+      ],
+      "step_bound": 13,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "proc_ns_operations",
+      "field": "owner",
+      "byte_offset": 40,
+      "W": 1,
+      "C": 5,
+      "writers": [
+        {
+          "table": "mntns_operations",
+          "callback": "mntns_owner",
+          "section": 23,
+          "relocation": 3702,
+          "file_offset": 6404904
+        }
+      ],
+      "sites": [
+        {
+          "caller": "ns_owner",
+          "ordinal": 0
+        },
+        {
+          "caller": "__ns_ref_active_put",
+          "ordinal": 0
+        },
+        {
+          "caller": "__ns_ref_active_get",
+          "ordinal": 0
+        },
+        {
+          "caller": "__ns_tree_add",
+          "ordinal": 3
+        },
+        {
+          "caller": "__ns_tree_remove",
+          "ordinal": 3
+        }
+      ],
+      "step_bound": 3,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "super_operations",
+      "field": "drop_inode",
+      "byte_offset": 48,
+      "W": 7,
+      "C": 1,
+      "writers": [
+        {
+          "table": "kernfs_sops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 4366,
+          "file_offset": 6436032
+        },
+        {
+          "table": "nsfs_ops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 3753,
+          "file_offset": 6407952
+        },
+        {
+          "table": "pidfs_sops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 3786,
+          "file_offset": 6409648
+        },
+        {
+          "table": "proc_sops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 3943,
+          "file_offset": 6417712
+        },
+        {
+          "table": "ramfs_ops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 4495,
+          "file_offset": 6440736
+        },
+        {
+          "table": "bpf_super_ops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 1727,
+          "file_offset": 6347248
+        },
+        {
+          "table": "shmem_ops",
+          "callback": "inode_just_drop",
+          "section": 23,
+          "relocation": 3126,
+          "file_offset": 6385536
+        }
+      ],
+      "sites": [
+        {
+          "caller": "iput",
+          "ordinal": 4
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "tty_operations",
+      "field": "ldisc_ok",
+      "byte_offset": 176,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "con_ops",
+          "callback": "con_ldisc_ok",
+          "section": 23,
+          "relocation": 4722,
+          "file_offset": 6460576
+        }
+      ],
+      "sites": [
+        {
+          "caller": "tty_set_ldisc",
+          "ordinal": 3
+        }
+      ],
+      "step_bound": 3,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "uart_ops",
+      "field": "verify_port",
+      "byte_offset": 176,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "serial8250_pops",
+          "callback": "serial8250_verify_port",
+          "section": 23,
+          "relocation": 4824,
+          "file_offset": 6475552
+        }
+      ],
+      "sites": [
+        {
+          "caller": "uart_set_info_user",
+          "ordinal": 4
+        }
+      ],
+      "step_bound": 24,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "vm_operations_struct",
+      "field": "may_split",
+      "byte_offset": 24,
+      "W": 3,
+      "C": 4,
+      "writers": [
+        {
+          "table": "arena_vm_ops",
+          "callback": "arena_vm_may_split",
+          "section": 23,
+          "relocation": 2909,
+          "file_offset": 6379664
+        },
+        {
+          "table": "perf_mmap_vmops",
+          "callback": "perf_mmap_may_split",
+          "section": 23,
+          "relocation": 2997,
+          "file_offset": 6382984
+        },
+        {
+          "table": "special_mapping_vmops",
+          "callback": "special_mapping_split",
+          "section": 23,
+          "relocation": 3423,
+          "file_offset": 6397584
+        }
+      ],
+      "sites": [
+        {
+          "caller": "move_vma",
+          "ordinal": 0
+        },
+        {
+          "caller": "move_vma",
+          "ordinal": 1
+        },
+        {
+          "caller": "__split_vma",
+          "ordinal": 0
+        },
+        {
+          "caller": "vma_modify",
+          "ordinal": 5
+        }
+      ],
+      "step_bound": 1,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "vm_operations_struct",
+      "field": "pfn_mkwrite",
+      "byte_offset": 88,
+      "W": 1,
+      "C": 1,
+      "writers": [
+        {
+          "table": "perf_mmap_vmops",
+          "callback": "perf_mmap_pfn_mkwrite",
+          "section": 23,
+          "relocation": 2998,
+          "file_offset": 6383048
+        }
+      ],
+      "sites": [
+        {
+          "caller": "handle_mm_fault",
+          "ordinal": 93
+        }
+      ],
+      "step_bound": 5,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    },
+    {
+      "record": "vm_operations_struct",
+      "field": "name",
+      "byte_offset": 104,
+      "W": 2,
+      "C": 1,
+      "writers": [
+        {
+          "table": "gate_vma_ops",
+          "callback": "gate_vma_name",
+          "section": 23,
+          "relocation": 480,
+          "file_offset": 6296024
+        },
+        {
+          "table": "special_mapping_vmops",
+          "callback": "special_mapping_name",
+          "section": 23,
+          "relocation": 3426,
+          "file_offset": 6397664
+        }
+      ],
+      "sites": [
+        {
+          "caller": "get_vma_name",
+          "ordinal": 1
+        }
+      ],
+      "step_bound": 4,
+      "read_only": true,
+      "write_footprint": [],
+      "resource_balance": null
+    }
+  ],
+  "extension": {
+    "record": "proc_ops",
+    "byte_offset": 16,
+    "table": "snapshot_ops",
+    "callback": "noop_llseek",
+    "W": 1,
+    "C": 1,
+    "site": {
+      "caller": "proc_reg_llseek",
+      "ordinal": 1
+    },
+    "step_bound": 3,
+    "read_only": true,
+    "write_footprint": [],
+    "resource_balance": null,
+    "section": 19,
+    "relocation": 0,
+    "proof": "Addition.preserve"
+  }
+}

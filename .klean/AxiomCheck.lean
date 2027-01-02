@@ -141,6 +141,7 @@ import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.CallGraph.Relocation
+import Solver.CallGraph.FieldContract
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
@@ -1699,6 +1700,17 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Field.Satisfies.mono,
+    ``Solver.CallGraph.Field.WorldExtension.preserve,
+    ``Solver.CallGraph.Field.WorldInv.produced,
+    ``Solver.CallGraph.Field.writer_coverage,
+    ``Solver.CallGraph.Field.WorldExtension.dispatch,
+    ``Solver.CallGraph.Field.SSA.verified,
+    ``Solver.CallGraph.Field.SSA.disjoint,
+    ``Solver.CallGraph.Field.SSA.bound,
+    ``Solver.CallGraph.Field.SSA.Bound.binding,
+    ``Solver.CallGraph.Field.SSA.importExtension,
+    ``Solver.CallGraph.Field.SSA.siteSafe,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,

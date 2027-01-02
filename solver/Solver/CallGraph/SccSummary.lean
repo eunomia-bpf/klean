@@ -231,6 +231,8 @@ inductive Measure where
   | isNull
   | nonNull
   | fieldGap
+  | guardedGap
+  | fieldArgument (baseArg : Nat)
   deriving BEq
 
 structure Spec where
@@ -270,6 +272,22 @@ private def rhs (f : Fn) (v : Val) : Option Instr := do
   let .reg r := v | none
   f.blocks.findSome? fun b => (b.body.find? (·.result == some r)).map Stmt.body
 
+-- An entry guard can bypass the field comparison. In that case require
+-- a single predecessor for the comparison as well as the reset.
+private def resetGuard (f : Fn) (s : Spec) : Option (Block × Block) := do
+  let some entry := f.blocks.head? | none
+  guard (entry.label == "entry")
+  if s.measure == .guardedGap then
+    let .cbr _ skip label := entry.term | none
+    guard (skip != label && label != "entry")
+    let b ← f.blocks.find? (·.label == label)
+    return (entry, b)
+  return (entry, entry)
+
+private def resetting : Measure → Bool
+  | .fieldGap | .guardedGap | .fieldArgument _ => true
+  | _ => false
+
 -- A one-bit measure on two pointer fields of the same argument. On the
 -- unequal arm the caller copies the second field into the first, then
 -- immediately re-enters on the same base. As with a counted phi, this is
@@ -277,32 +295,39 @@ private def rhs (f : Fn) (v : Val) : Option Instr := do
 -- between the reads, the reset, and the child entry reads.
 private def fieldPair (f : Fn) (s : Spec) : Option (Val × Val × Val × String) := do
   let (base, .ptr) ← f.params[s.arg]? | none
-  let some b := f.blocks.head? | none
-  guard (b.label == "entry")
+  let (entry, b) ← resetGuard f s
   let .cbr cond equal different := b.term | none
   guard (equal != different && different != "entry")
   let .icmp .eq .ptr left right ← rhs f cond | none
   let .load .ptr dst _ ← rhs f left | none
-  let .load .ptr src _ ← rhs f right | none
+  let parent ← match s.measure with
+    | .fieldArgument j => do
+      let (p, .ptr) ← f.params[j]? | none
+      guard (right == .reg base)
+      pure p
+    | _ => pure base
   let offset := fun v => do
     let .gep (.i 8) (.reg x) [⟨.i 64, .int 64 k⟩] ← rhs f v | none
-    guard (x == base && 0 ≤ k && k < 2^63)
+    guard (x == parent && 0 ≤ k && k < 2^63)
     return k
   let i ← offset dst
-  let j ← offset src
-  guard (i + 8 ≤ j || j + 8 ≤ i)
-  for st in b.body do
+  unless s.measure matches .fieldArgument _ do
+    let .load .ptr src _ ← rhs f right | none
+    let j ← offset src
+    guard (i + 8 ≤ j || j + 8 ≤ i)
+  for st in entry.body ++ b.body do
     match st.body with
     | .call .. | .extram .. => none
     | .store _ ptr _ _ =>
       let .alloca .. ← rhs f ptr | none
     | _ => pure ()
+  if s.measure matches .fieldArgument _ then return (cond, dst, left, different)
   return (cond, dst, right, different)
 
 -- Match the branch and the actual argument against the same typed parameter.
 private def guardArm (f : Fn) (s : Spec) (v : Val) : Option Bool := do
   let (x, ty) ← f.params[s.arg]?
-  if s.measure == .fieldGap then
+  if resetting s.measure then
     let (cond, _, _, _) ← fieldPair f s
     guard (v == cond)
     return false
@@ -366,20 +391,26 @@ private def counted (f : Fn) (l : Loop) : Bool := Option.isSome do
 def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
   guard (f.blocks.any (·.label == "entry"))
   if let some l := loop then guard (counted f l)
-  let reset ← if s.measure == .fieldGap then (fieldPair f s).map some else some none
+  let reset ← if resetting s.measure then (fieldPair f s).map some else some none
   let nodes ← f.blocks.mapM fun b => do
     let mut call := none
     let mut prev := none
     for st in b.body do
       if let .call c := st.body then
-        let .fn name := c.callee | none
-        if name == f.name then
+        if !(c.callee matches .fn _) then
+          guard (s.measure == .guardedGap && (c.callee matches .indirect _))
+        if c.callee == .fn f.name then
           guard call.isNone
           let arg ← c.args[s.arg]?
           if let some (_, dst, val, target) := reset then
             let (base, _) ← f.params[s.arg]?
-            let some (.store .ptr ptr v _) := prev | none
-            guard (b.label == target && arg == .reg base && ptr == dst && v == val)
+            guard (b.label == target)
+            if let .fieldArgument j := s.measure then
+              let (p, _) ← f.params[j]?
+              guard (arg == val && c.args[j]? == some (.reg p))
+            else
+              let some (.store .ptr ptr v _) := prev | none
+              guard (arg == .reg base && ptr == dst && v == val)
             call := some .clear
           else
             call := some (← update f s arg)
@@ -387,7 +418,8 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
         if b.label == target && call.isNone then
           match st.body with
           | .call .. | .extram .. => none
-          | .store .ptr ptr v _ => guard (ptr == dst && v == val)
+          | .store .ptr ptr v _ =>
+            guard (!(s.measure matches .fieldArgument _) && ptr == dst && v == val)
           | .store .. => none
           | _ => pure ()
       prev := some st.body
@@ -401,7 +433,10 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
       | .ret _ | .unreachable => pure []
       | _ => none
     if let some (_, _, _, target) := reset then
-      guard (b.label == "entry" || edges.all (·.dst != target))
+      let (_, test) ← resetGuard f s
+      guard (edges.all (·.dst != "entry"))
+      guard (b.label == "entry" || edges.all (·.dst != test.label))
+      guard (b.label == test.label || edges.all (·.dst != target))
     return Node.mk b.label call edges
   return ⟨nodes, (loop.map (·.count - 1)).getD 0⟩
 
@@ -566,5 +601,156 @@ theorem verified {f s l} (ok : ((project f s l).any fun q => check q c steps) = 
     exact ⟨q, h, wellFounded ok, depth ok, fun hs => bound (hs ▸ ok)⟩
 
 end Ranked
+
+/-! Structural descent on a finite field graph. The graph is input data,
+not a claim that arbitrary memory is acyclic. Its edges must cover the
+loads at recursive arguments throughout execution, including across atomic
+imports. A topological numbering is checked independently of the CFG. -/
+namespace Structural
+open Klean.Llvm
+
+structure Node where
+  label : String
+  fields : List Nat
+  successors : List String
+
+abbrev Heap := List (Nat × Nat × Nat)
+
+def ordered (heap : Heap) (keys : List Nat) : Bool :=
+  heap.all fun (base, _, child) =>
+    keys.contains base && decide (keys.idxOf child < keys.idxOf base)
+
+-- Only direct loads at fixed byte offsets of the same formal parameter.
+-- Reject ambiguous register definitions and unrepresented transfers.
+private def field (f : Fn) (base : String) (arg : Val) : Option Nat := do
+  let lookup := fun v => do
+    let .reg r := v | none
+    let [st] := (f.blocks.flatMap Block.body).filter (·.result == some r) | none
+    return st.body
+  let .load .ptr ptr _ ← lookup arg | none
+  if ptr == .reg base then return 0
+  let .gep (.i 8) (.reg x) [⟨.i 64, .int 64 k⟩] ← lookup ptr | none
+  guard (x == base && 0 ≤ k && k < 2^63)
+  return k.toNat
+
+def project (f : Fn) (arg : Nat) : Option (List Node) := do
+  let (base, .ptr) ← f.params[arg]? | none
+  guard (f.blocks.any (·.label == "entry") &&
+    !(f.blocks.flatMap Block.body).any (·.result == some base))
+  f.blocks.mapM fun b => do
+    let mut fields := []
+    for st in b.body do
+      match st.body with
+      | .call a =>
+        if a.callee == .fn f.name then
+          fields := (← field f base (← a.args[arg]?)) :: fields
+      | .store .. | .extram .. => none
+      | _ => pure ()
+    let ds ← match b.term with
+      | .br d => pure [d]
+      | .cbr _ t e => pure [t, e]
+      | .switch _ d cs => pure (d :: cs.map Case.target)
+      | .ret _ | .unreachable => pure []
+      | _ => none
+    return Node.mk b.label fields.reverse ds
+
+def check (p : List Node) (order : List String) : Bool :=
+  p.any (!·.fields.isEmpty) && p.all fun b =>
+    decide (b.fields.length ≤ 2) &&
+    b.successors.all fun d => decide (order.idxOf d < order.idxOf b.label)
+
+abbrev Point := Nat × String
+
+def Nested (p : List Node) (heap : Heap) (child parent : Nat) : Prop :=
+  ∃ b ∈ p, ∃ k ∈ b.fields, (parent, k, child) ∈ heap
+
+inductive Edge (p : List Node) (heap : Heap) : Point → Point → Prop where
+  | cfg {a b d} : b ∈ p → d ∈ b.successors → Edge p heap (a, b.label) (a, d)
+  | call {a b k x} : b ∈ p → k ∈ b.fields → (a, k, x) ∈ heap →
+      Edge p heap (a, b.label) (x, "entry")
+
+-- At most two nested subtrees and one continuation. Allow arbitrary
+-- order and early cuts, overapproximating every such block execution.
+inductive Prefix (p : List Node) (h : Heap) : Point → Nat → Prop where
+  | cut {x} : Prefix p h x 0
+  | stop {x} : Prefix p h x 1
+  | one {x y a} : Edge p h x y → Prefix p h y a → Prefix p h x (a+1)
+  | two {x y z a b} : Edge p h x y → Prefix p h y a → Edge p h x z → Prefix p h z b →
+      Prefix p h x (a+b+1)
+  | three {x y z w a b c} : Edge p h x y → Prefix p h y a → Edge p h x z → Prefix p h z b →
+      Edge p h x w → Prefix p h w c → Prefix p h x (a+b+c+1)
+
+def rank (keys : List Nat) (order : List String) (x : Point) :=
+  keys.idxOf x.1 * (order.length + 1) + order.idxOf x.2
+
+variable {p : List Node} {h : Heap} {keys : List Nat} {order : List String}
+
+theorem wellFounded (ok : ordered h keys = true) : WellFounded (Nested p h) := by
+  apply Subrelation.wf _ (measure (fun a => keys.idxOf a)).wf
+  rintro x y ⟨_, _, _, _, edge⟩
+  change keys.idxOf x < keys.idxOf y
+  exact of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ edge)).2
+
+theorem decrease (ok : ordered h keys = true) (cfg : check p order = true)
+    {x y} (edge : Edge p h x y) : rank keys order y < rank keys order x := by
+  cases edge with
+  | cfg mem dst =>
+    have good := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp cfg).2 _ mem)).2
+    exact Nat.add_lt_add_left (of_decide_eq_true (List.all_eq_true.mp good _ dst)) _
+  | @call a b k x _ _ hit =>
+    have lt : keys.idxOf x < keys.idxOf a :=
+      of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ hit)).2
+    have le := Nat.mul_le_mul_right (order.length + 1) lt
+    rw [Nat.succ_mul] at le
+    have : order.idxOf "entry" ≤ order.length := List.idxOf_le_length
+    simp only [rank]
+    omega
+
+theorem bound (ok : ordered h keys = true) (cfg : check p order = true)
+    {x m} (run : Prefix p h x m) : m < 3 ^ (rank keys order x + 1) := by
+  have sub {a b n} (e : Edge p h a b) (ih : n < 3 ^ (rank keys order b + 1)) :
+      n < 3 ^ rank keys order a :=
+    Nat.lt_of_lt_of_le ih (Nat.pow_le_pow_right (by decide) (decrease ok cfg e))
+  induction run with
+  | cut => exact Nat.pow_pos (by decide)
+  | stop => exact Nat.one_lt_pow (Nat.succ_ne_zero _) (by decide)
+  | one e _ ih =>
+    have := sub e ih
+    rw [Nat.pow_succ]
+    omega
+  | two e _ f _ ih jh =>
+    have := sub e ih
+    have := sub f jh
+    rw [Nat.pow_succ]
+    omega
+  | three e _ f _ g _ ih jh kh =>
+    have := sub e ih
+    have := sub f jh
+    have := sub g kh
+    rw [Nat.pow_succ]
+    omega
+
+def Verified (f : Fn) (arg : Nat) (order : List String) : Prop :=
+  ∃ p, project f arg = some p ∧ check p order = true ∧
+    ∀ h keys, ordered h keys = true → WellFounded (Nested p h) ∧
+      ∀ x m, Prefix p h x m → m < 3 ^ (rank keys order x + 1)
+
+theorem verified {f arg} (ok : ((project f arg).any fun p => check p order) = true) :
+    Verified f arg order := by
+  obtain ⟨p, projected, cfg⟩ := (Option.any_eq_true _ _).mp ok
+  exact ⟨p, projected, cfg, fun _ _ ord => ⟨wellFounded ord, fun _ _ => bound ord cfg⟩⟩
+
+/-- Cyclic local control does not rule out a bound on nested calls. -/
+def DepthVerified (f : Fn) (arg : Nat) : Prop :=
+  ∃ p, project f arg = some p ∧ p.any (!·.fields.isEmpty) = true ∧
+    ∀ h keys, ordered h keys = true → WellFounded (Nested p h)
+
+theorem depthVerified {f arg}
+    (ok : ((project f arg).any fun p => p.any (!·.fields.isEmpty)) = true) :
+    DepthVerified f arg := by
+  obtain ⟨p, projected, calls⟩ := (Option.any_eq_true _ _).mp ok
+  exact ⟨p, projected, calls, fun _ _ => wellFounded⟩
+
+end Structural
 
 end Solver.CallGraph

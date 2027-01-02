@@ -81,8 +81,8 @@ private def empty : Rt := { mem := Mem.empty }
   | some st => st.get "v" == some (.word 7) | none => false)
 
 -- A `select` reads only the chosen arm: an unbound or poison unchosen arm
--- does not taint the result, and a non-zero word condition (not just 1)
--- selects the true arm.
+-- does not taint the result, and the condition is read at width one, so
+-- the literal `2` selects the false arm.
 #guard (match applyInstr empty (some "v") (.select (.int 1 0) (.i 32) (.reg "missing") (.int 32 9)) with
   | some st => st.get "v" == some (.word 9) | none => false)
 #guard (match applyInstr empty (some "v") (.select (.int 1 1) (.i 32) (.int 32 7) (.reg "missing")) with

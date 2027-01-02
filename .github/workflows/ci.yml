@@ -221,6 +221,7 @@ jobs:
           python3 tests/extractor/test_negative_cast_boundaries.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py
+          python3 tests/extractor/test_negative_countdown.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

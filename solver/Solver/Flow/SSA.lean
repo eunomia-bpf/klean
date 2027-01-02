@@ -20,10 +20,10 @@ theorem jump {rt : Rt} {ty : Ty} {term : Term} {dest : String}
     | none => simp [finish] at h
     | some v => cases value : evalScalar rt ty.bits v <;> simp [finish, value] at h
   | cbr cond t e =>
-    cases value : evalVal rt 1 cond <;> simp [finish, value] at h
+    cases value : controlWord rt 1 cond <;> simp [finish, value] at h
     split at h <;> simp [targets, ← h]
   | switch v d cs =>
-    cases value : evalVal rt 64 v with
+    cases value : controlWord rt 64 v with
     | none => simp [finish, value] at h
     | some w =>
       cases found : cs.find? (fun c => mask 64 c.value == w) with

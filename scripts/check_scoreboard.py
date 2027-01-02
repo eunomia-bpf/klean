@@ -321,14 +321,30 @@ def check_git(path, shas):
         text = path.read_text(encoding="utf-8")
     except OSError:
         return "ok", []  # existence-only callers may pass a bare path
+    # Resolve each abbreviation to its full commit id once: distinct
+    # spellings of one commit (e.g. 7- vs 8-character prefixes) are the
+    # same identity, and git treats a commit as its own ancestor, so
+    # the strict-ancestor test below must compare identities first.
+    resolved = {}
+    for sha in known:
+        full = run("rev-parse", f"{sha}^{{commit}}")
+        if full.returncode == 0 and full.stdout.strip():
+            resolved[sha] = full.stdout.strip()
     bad = []
     for prerequisite, producer in find_edges(text):
         if prerequisite not in known or producer not in known:
             continue
-        if prerequisite == producer:
-            bad.append((prerequisite, producer))
-            continue
-        ancestor = run("merge-base", "--is-ancestor", prerequisite, producer)
+        if prerequisite in resolved and producer in resolved:
+            if resolved[prerequisite] == resolved[producer]:
+                bad.append((prerequisite, producer))
+                continue
+            ancestor = run("merge-base", "--is-ancestor",
+                           resolved[prerequisite], resolved[producer])
+        else:
+            if prerequisite == producer:
+                bad.append((prerequisite, producer))
+                continue
+            ancestor = run("merge-base", "--is-ancestor", prerequisite, producer)
         if ancestor.returncode != 0:
             bad.append((prerequisite, producer))
     if bad:

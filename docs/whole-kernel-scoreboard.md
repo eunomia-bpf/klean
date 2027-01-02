@@ -2,27 +2,39 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `d970dd5b` (PR #1441, the current
-`origin/main` HEAD), superseding the `1b2e769d` (PR #1667)
+This scoreboard is consolidated at `7c025ad9` (PR #1688, the current
+`origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
 earlier property-specific measurements. The commits after
-`8f9856be` are a scoreboard-guard fail-closed repair (`8847aa14`,
-PR #1658), negative soundness pins for scalar intrinsic tampering
-(`eba00c23`, PR #1640), unsupported alloca modifiers
-(`d81d1b28`, PR #1642), scalar intrinsic signedness and overloads
-(`9136890c`, PR #1644), checked-overflow admission (`a0028bde`,
-PR #1662), unsigned alloca counts at their declared width
-(`23e2c4a3`, PR #1555), BusyBox console certificate fixtures in PR CI
-(`7ae35b3e`, PR #1445), empty call argument slots (`cc492072`,
-PR #1677), omitted LLVM parameter names (`bfcf99ac`, PR #1671),
-the straight-template receipt stream (`d2a3578e`, PR #1647),
-memory intrinsics with mistyped operands (`1b2e769d`, PR #1667)
-and a single-pass body-only partition in `tv.report`
-(`d970dd5b`, PR #1441), and change no count cited here. The header
-revision cited before the earlier refresh, bc8d092b, does not
-resolve in this repository's history and is not cited further.
+`d970dd5b` are a scoreboard provenance refresh (`bb92a3cc`,
+PR #1701), fence character and length tracking in the scoreboard
+prose scanner (`a47ecc13`, PR #1682), negative soundness pins for
+loop bounds and lock order (`8dbff021`, PR #1712), recursive field
+descent and signed callback installations (`846cd34c`, PR #1685),
+branch, switch and select selectors read at their width
+(`ad761d63`, PR #1643), negative soundness pins for
+checked-overflow widths and operand kinds (`5e62de36`, PR #1693),
+scoreboard self-edge rejection across abbreviation spellings
+(`78ff03b7`, PR #1703), instructions kept that share a line with
+their block label (`c206abdf`, PR #1457), LLVM comment text
+ignored when joining instruction lines (`14e07807`, PR #1698),
+opposite arms of a repeated condition rejected on the counter
+route walk (`edf3886f`, PR #1670), linked x86 calls, exchanges and
+locked arithmetic (`aee449b2`, PR #1705), negative soundness pins
+for dangling targets and successors (`74ee05f0`, PR #1664),
+competing ET_REL relocations checked by their write widths
+(`1c5082e5`, PR #1713), negative soundness pins for width-1 casts
+and special operands (`d4d40be9`, PR #1674), negative soundness
+pins for out-of-range args, globals and unit operands
+(`bebbd6e3`, PR #1680) and negative soundness pins for descending
+loops and height bounds (`7c025ad9`, PR #1688). Of these only
+`aee449b2` changes a count cited here: the inline-assembly
+inventory it moves (21,820 / 17,086 / 14,278, 249 remaining) is
+the row refreshed below. The header revision cited before the
+earlier refresh, bc8d092b, does not resolve in this repository's
+history and is not cited further.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -45,7 +57,7 @@ inline assembly inventories.
 | [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly | 16,979 | 1,788 | 1,788 | 0 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 254 | 254 | 112 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,769 | 15,818 | 12,427 |
+| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,820 | 17,086 | 14,278 |
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
@@ -102,9 +114,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `d970dd5b`
-(PR #1441) as the provenance index, superseding the `1b2e769d`
-(PR #1667) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `7c025ad9`
+(PR #1688) as the provenance index, superseding the `d970dd5b`
+(PR #1441) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -119,14 +131,14 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 
 | Consolidated area | Commit | Headline result |
 | --- | --- | --- |
-| Linked inline assembly | `512e2b74` (PR #1430) | 21,769 / 22,069 locally certified; 12,427 / 22,069 closed (56.31%) |
+| Linked inline assembly | `aee449b2` (PR #1705) | 21,820 / 22,069 locally certified; 17,086 / 22,069 machine-verified; 14,278 / 22,069 closed (64.70%) |
 | SSA preemption balance | `babcadca` (PR #1436) | 271 / 645 guarded returns (42.02%) |
 | Whole-function mutable-memory certificates | `66f74569` (PR #1237) | 127 unmodified functions |
 | Recursive SCC termination and Linux indirect calls | `021525bd` (PR #1409) | 12 recursive SCC proofs; 114 / 2,835 indirect calls |
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions; PR #1620 extends the run by the exit `call` to 1,053 |
-| Current `origin/main` HEAD (no count changed since `5602f72f`) | `d970dd5b` (PR #1441) | Single-pass body-only partition in `tv.report`; no scoreboard count re-measured since `8f9856be` (PR #1650) |
+| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `7c025ad9` (PR #1688) | Negative soundness pins for descending loops and height bounds; no scoreboard count re-measured since `aee449b2` (PR #1705) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -329,21 +341,21 @@ subclasses overlap). All **22** live witness paths in
 `tests/resource/preempt_deps.lean` are preserved from `810cda5f`
 (PR #1403).
 
-#### Local inline assembly and `PrivAsmTCB` (`512e2b74`, PR #1430)
+#### Local inline assembly and `PrivAsmTCB` (`aee449b2`, PR #1705)
 
-`512e2b74` (PR #1430) reconciles the 22,069-site inline-assembly
-inventory with **ZERO discrepancy**: **21,769 LocallyCertified** plus
-**300** remaining `PrivAsmTCB` sites, i.e. `21,769 + 300 = 22,069`.
-All 290 `Other` sites are reclassified by semantic responsibility and
-**0** remain unclassified. The closed count is **12,427 / 22,069
-(56.31%)**: **8,114** nonempty linked instruction effects (adding six
-`LOCK` atomic families: 244 `LOCK INC`, 318 `LOCK DEC`, 455
-`LOCK XADD`, 523 `LOCK CMPXCHG`, 117 `LOCK BTS`, 38 `LOCK BTR`) plus
-**4,313** empty compiler barriers, i.e. `8,114 + 4,313 = 12,427`.
+`aee449b2` (PR #1705) reconciles the 22,069-site inline-assembly
+inventory with **ZERO discrepancy**: **21,820 LocallyCertified** plus
+**249** remaining `PrivAsmTCB` sites, i.e. `21,820 + 249 = 22,069`.
+The closed count is **14,278 / 22,069 (64.70%)**: **9,965** nonempty
+linked instruction effects plus **4,313** empty compiler barriers,
+i.e. `9,965 + 4,313 = 14,278`. The machine tier is **17,086 /
+22,069**: 15,818 direct proofs plus 1,268 linked call transfers.
+The `512e2b74` (PR #1430) count of 21,769 locally certified, 300
+remaining and 12,427 closed (56.31%) is superseded, as is the
+`db1629b2` (PR #1266) count of 10,732 closed (48.63%).
 The #1237 count of 127 whole-function mutable-memory certificates is
 a separate whole-function property and is not added to this row or
-to the defined-shared-stores row. The `db1629b2` (PR #1266) count of
-10,732 closed (48.63%) is superseded.
+to the defined-shared-stores row.
 
 ### Linked executable memory preservation
 
@@ -1488,7 +1500,7 @@ The remaining local `PrivAsmTCB` inventory is 334, as recorded in
 That inventory is superseded by `512e2b74` (PR #1430): 21,769
 locally certified plus 300 remaining `PrivAsmTCB` sites
 (21,769 + 300 = 22,069), with 12,427 closed (56.31%); see
-[Local inline assembly and `PrivAsmTCB`](#local-inline-assembly-and-privasmtcb-512e2b74-pr-1430).
+[Local inline assembly and `PrivAsmTCB`](#local-inline-assembly-and-privasmtcb-aee449b2-pr-1705).
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately

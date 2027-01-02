@@ -17,6 +17,11 @@ check emitted SSA bodies with symbolic imports, including every member
 of each immutable dispatch table. Step replay also bounds saved SSA
 continuations at every reachable state. The separate --linked mode checks call
 sites in the loaded ELF at link addresses, without any SSA assumptions.
+Use --slot-elf OBJECT IMAGE to check ordered symbolic slots against both
+absolute ELF64 relocations and linked words. A mismatch leaves the symbolic
+result without a linked receipt. The ranked counts are separate from Budget:
+depth bounds self-call nesting, block_bound also charges local loops and
+continuations. Both use the SSA control projection with atomic imports.
 Cached proposals are checked again on every hit.
 """
 import argparse
@@ -205,6 +210,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                    callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
+        if body and not memory and any(s["operand"] == "@" + fn["name"] for s in imports):
+            row["recursion"] = recursion_plan(fn, body[1])
         if memory and body:
             # Imports use original instruction indices. A split table GEP
             # needs both bindings from the function given to the emitter.
@@ -225,7 +232,8 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
     module = digest(text)
     data_layout = extract.DataLayout(text, {"%" + n: ty for n, ty in extract.parse_types(text)})
     layout = indirect.target_layout(text)
-    tables = indirect.initializers(text, owned, ambiguous, table_imports)
+    nulls = set()
+    tables = indirect.initializers(text, owned, ambiguous, table_imports, nulls=nulls)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
     for fn in functions:
         name = fn["name"]
@@ -234,7 +242,7 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
         head, _, rest = fn["header"].partition("@" + name + "(")
         end = extract.closing_paren(rest, 0)
         abi = signature(head[7:].strip(), rest[:end]) if end is not None else None
-        points = indirect.points_to(fn, tables)
+        points = indirect.points_to(fn, tables, data_layout, nulls)
         sites, direct = [], set()
         info = call_info(fn, attrs)
         if rules:
@@ -259,6 +267,13 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
                           indirect.Targets.single(ins["callee"]))
                 sites.append(dict(block=b, index=i, operand=ins["operand"], indirect=ins["indirect"],
                                   args=ins["args"], target=target))
+                if ins["indirect"] and target and not target.needs_ownership:
+                    paths = sorted(path for path, _ in target.entries)
+                    if paths and all(paths):
+                        offsets = [indirect.slot_offset(data_layout, tables[0], path) for path in paths]
+                        if None not in offsets:
+                            sites[-1]["slots"] = [(path[0][1:], offset)
+                                                  for path, offset in zip(paths, offsets)]
         if len(info) != len(sites) or any(s["operand"] != c[0] for s, c in zip(sites, info)):
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
@@ -604,6 +619,129 @@ def read_only_plan(rows, components, definitions):
                for i in members for s in rows[i]["sites"]):
             closed.update(inside)
     return sorted(closed)
+
+
+def recursion_plan(fn, cfg):
+    """Find a parameter whose positive arm dominates every direct self call.
+    The kernel re-reads the argument, comparison, CFG and latch from the Fn.
+    """
+    blocks = dict(fn["blocks"])
+    calls, defs = {}, {}
+    for label, block in blocks.items():
+        for ins in block:
+            if ins.get("result"):
+                defs[ins["result"]] = ins
+            if ins.get("indirect"):
+                return None
+            if ins.get("callee") == fn["name"]:
+                if label in calls:
+                    return None
+                calls[label] = ins["args"]
+    if not calls:
+        return None
+    edges = {label: set(out) for label, _, out in cfg}
+
+    def order(skip=None):
+        graph = {b: [d for d in sorted(dst) if (b, d) != skip] for b, dst in edges.items()}
+        parts = list(tarjan(graph))
+        if all(len(c) == 1 and c[0] not in graph[c[0]] for c in parts):
+            return [c[0] for c in parts]
+        return []
+
+    def counted():
+        for latch, block in blocks.items():
+            term = block[-1]
+            if term["op"] != "cbr":
+                continue
+            cmp = defs.get(term["cond"], {})
+            if cmp.get("pred") != "eq" or not cmp["rhs"].isdigit() or int(cmp["rhs"]) == 0:
+                continue
+            inc = defs.get(cmp["lhs"], {})
+            if inc.get("op") != "add" or inc["rhs"] != "1" or inc not in block:
+                continue
+            header = term["f"].lstrip("%")
+            phi = defs.get(inc["lhs"], {})
+            if (phi.get("op") == "phi" and phi in blocks[header] and header != "entry"
+                    and term["t"] != term["f"] and len(phi["incoming"]) == 2
+                    and (cmp["lhs"], "%" + latch) in phi["incoming"]
+                    and any(v == "0" and p != "%" + latch for v, p in phi["incoming"])
+                    and (labels := order((latch, header)))):
+                return labels, (header, latch, int(cmp["rhs"]))
+        return [], None
+
+    for arg, (param, ty) in enumerate(zip(fn["pnames"], fn["ptypes"])):
+        if not param or not all(arg < len(args) for args in calls.values()):
+            continue
+        values = [args[arg] for args in calls.values()]
+        if ty == "ptr" and all(v.startswith("@") for v in values):
+            measure = "isNull"
+        elif re.fullmatch(r"i\d+", ty):
+            ops = [defs.get(v, {}) for v in values]
+            if not all(op.get("lhs") == param and op["ty"] == ty for op in ops):
+                continue
+            if all((op["op"], op["rhs"]) in {("add", "-1"), ("sub", "1")} or
+                   (op["op"] == "lshr" and op["rhs"].isdigit() and 0 < int(op["rhs"]) < int(ty[1:]))
+                   for op in ops):
+                measure = "unsigned"
+            elif all((op["op"], op["rhs"]) == ("add", "1") for op in ops):
+                measure = "distance"
+            else:
+                continue
+        else:
+            continue
+        for label, block in blocks.items():
+            term = block[-1]
+            if term["op"] != "cbr" or term["t"] == term["f"]:
+                continue
+            cmp = defs.get(term["cond"], {})
+            if cmp.get("op") != "icmp" or cmp["lhs"] != param or cmp["ty"] != ty:
+                continue
+            pred, k = cmp["pred"], cmp["rhs"]
+            if measure == "isNull" and (pred, k) == ("eq", "null"):
+                arm = "t"
+            elif measure == "unsigned" and pred in ("ne", "eq") and k == "0":
+                arm = "t" if pred == "ne" else "f"
+            elif measure == "unsigned" and pred == "ugt" and k.isdigit():
+                arm = "t"
+            elif (measure == "distance" and pred == "sgt" and k.isdigit()
+                  and int(k) + 1 < 2 ** (int(ty[1:]) - 1)):
+                arm = "f"
+            else:
+                continue
+            # Remove only the proving edge, not the entire branch block.
+            pending, seen = ["entry"], set()
+            while pending:
+                b = pending.pop()
+                if b not in seen:
+                    seen.add(b)
+                    pending.extend(d for d in edges[b] if b != label or d != term[arm].lstrip("%"))
+            if calls.keys() & seen:
+                continue
+            labels, loop = order(), None
+            if not labels:
+                labels, loop = counted()
+            return dict(arg=arg, measure=measure + (" " + k if measure == "distance" else ""),
+                        positive=sorted(blocks.keys() - seen), order=labels, loop=loop)
+
+
+def render_ranked(rows, ranked):
+    if not ranked:
+        return ""
+    lines = ["namespace Recursion", "open Ranked"]
+    for i, plan in ranked.items():
+        name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
+        loop = "none"
+        if plan["loop"]:
+            h, b, n = plan["loop"]
+            loop = f'(some ⟨{json.dumps(h)}, {json.dumps(b)}, {n}⟩)'
+        spec = f'⟨{plan["arg"]}, .{plan["measure"]}⟩'
+        cert = f'⟨{json.dumps(plan["positive"])}, {json.dumps(plan["order"])}⟩'
+        steps = str(bool(plan["order"])).lower()
+        lines.extend([f"theorem ranked{i} : Ranked.Verified {name} {spec} {loop} {cert} {steps} :=",
+                      "  Ranked.verified (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
+                      '  throwError "recursive proof failed"'])
+    return "\n".join([*lines, "end Recursion"])
 
 
 def rank_blocks(cfg, sites, plans):
@@ -966,7 +1104,7 @@ def replay_results(header, chunks, results):
         def check(name, code, export):
             path = directory / f"{name}.lean"
             path.write_text(code)
-            cmd = ["lake", "env", "lean", "-j2", "-DwarningAsError=true", "-R", temp]
+            cmd = ["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-R", temp]
             if export:
                 cmd.extend(["-o", str(path.with_suffix(".olean"))])
             subprocess.run([*cmd, str(path)], cwd=ROOT, env=env, check=True)
@@ -1016,7 +1154,7 @@ def replay(args, db, components, code, parts=None):
         if parts is not None:
             replay_results(*parts)
         else:
-            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+            subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
                            input=code, text=True, cwd=ROOT, check=True)
         with db:
             db.executemany("INSERT OR REPLACE INTO summaries VALUES (?, ?)",
@@ -1248,7 +1386,7 @@ def linked_main(ap, args):
     if args.out_lean:
         args.out_lean.write_text(code)
     if not args.propose_only:
-        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+        subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
                        input=code, text=True, cwd=ROOT, check=True)
     if raw != path.read_bytes():
         raise ValueError("ELF changed during replay")
@@ -1268,6 +1406,53 @@ def linked_main(ap, args):
     print(json.dumps(stats))
 
 
+def render_relocations(rows, paths):
+    """Replay the absolute relocation and the final pointer on file literals."""
+    obj, image = paths
+    lines = ["namespace SlotReplay", "open Solver.Binary.Artifact",
+             f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}",
+             f"noncomputable def linked : File := load_map% {json.dumps(str(image.resolve()))}"]
+    count = 0
+    for i, row in enumerate(rows):
+        for site in row["sites"]:
+            if not site.get("relocations"):
+                continue
+            table = f'table{count}'
+            lines.append(f'def {table} : Table := ⟨{site["initial"]}, [], {site["targets"]}⟩')
+            lines.append(f'example : ((graph.lookup {i}).any fun r => r.sites.any fun s => '
+                         f'ReadOnly.matchesSite {table}.initial s) = true := by decide +kernel')
+            slots = ", ".join(f'⟨{r["file_offset"]}, {r["pc"]}, {j}⟩'
+                              for r, j in zip(site["relocations"], site["initial"], strict=True))
+            lines.append(f'def slots{count} : List LinkedSlot := [{slots}]')
+            for k, r in enumerate(site["relocations"]):
+                name = rows[site["initial"][k]]["name"]
+                pos, sym, off = r["rela"], r["symbol"], r["file_offset"]
+                ph = r["ph"]
+                checks = [
+                    f'linked.field {ph} 4 == some 1',
+                    f'((linked.field {ph+8} 8).bind fun o => (linked.field {ph+16} 8).map fun va => '
+                    f'o + {r["slot"]} == va + {off} && o ≤ {off} && '
+                    f'(linked.field {ph+32} 8).any (fun n => {off+8} ≤ o + n)) == some true',
+                    f'obj.field {pos} 8 == some {r["relative"]}',
+                    f'obj.field {pos+8} 8 == some {r["info"]}',
+                    f'obj.field {pos+16} 8 == some {r["addend"]}',
+                    f'obj.field {sym+6} 2 == some {r["section"]}',
+                    f'(obj.field {sym+8} 8).map (· + {r["addend"]}) == some {r["target"]}']
+                for code, key, label in [(False, "object", site["slots"][k][0]), (True, "function", name)]:
+                    for file, field in [("obj", "input_" + key), ("linked", key)]:
+                        fields = " ".join(map(str, r[field]))
+                        checks.append(f'{file}.symbol {fields} {str(code).lower()} (some {list(label.encode())})')
+                lines.append(f'example : ({" && ".join(checks)}) = true := by decide +kernel')
+            lines.append(f'theorem column{count} (i : Nat) (s : LinkedSlot) (hit : slots{count}[i]? = some s) :\n'
+                         f'    linked.field s.offset 8 = some s.pc ∧ {table}.initial[i]? = some s.implementation ∧ '
+                         f's.implementation ∈ {table}.targets :=\n'
+                         f'  Table.boundSlot (read := fun o => linked.field o 8) (by decide +kernel) '
+                         '(by decide +kernel) i s hit')
+            count += 1
+    lines.append("end SlotReplay")
+    return "\n".join(lines) if count else ""
+
+
 def main():
     import forward
 
@@ -1277,6 +1462,8 @@ def main():
     ap.add_argument("--max-sites", type=int, help="limit linked replay, prioritizing indirect and nested calls")
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
     inputs.add_argument("--ir", type=Path, help="one .ll translation unit")
+    ap.add_argument("--slot-elf", type=Path, nargs=2, metavar=("OBJECT", "IMAGE"),
+                    help="also replay matched x86-64 ELF64 relocation and linked slot bytes")
     ap.add_argument("--pack", type=Path)
     ap.add_argument("--dispatch", action="store_true",
                     help="replay scalar return summaries and selector proofs on emitted SSA")
@@ -1294,6 +1481,8 @@ def main():
     ap.add_argument("--out-lean", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip replay and cache writes")
     args = ap.parse_args()
+    if args.slot_elf and (args.dispatch or args.linked or args.memory):
+        ap.error("--slot-elf requires the default SSA replay")
     if args.closed_dso and (args.dispatch or args.linked):
         ap.error("--closed-dso requires SSA summary replay")
     if args.max_sites is not None and (not args.linked or args.max_sites < 1):
@@ -1316,8 +1505,10 @@ def main():
     del loaded, imports
     if not rows:
         ap.error("no definitions in input")
-    definitions, cfgs = {}, {}
+    definitions, cfgs, candidates = {}, {}, {}
     for i, r in enumerate(rows):
+        if candidate := r.pop("recursion", None):
+            candidates[i] = candidate
         if body := r.pop("body"):
             definition, cfgs[i] = body
             definitions[i] = definition
@@ -1342,6 +1533,9 @@ def main():
                ROOT / "solver/Solver/Llvm/Semantics.lean",
                *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
                *sorted((ROOT / "solver/Solver/CallGraph").glob("*.lean"))]
+    if args.slot_elf:
+        sys.path.insert(0, str(ROOT))
+        indirect.relocation_slots(*args.slot_elf, rows)
     if args.memory:
         import reduced_product
         sources.append(reduced_product.__file__)
@@ -1367,11 +1561,16 @@ def main():
             plans = step_plan(rows, components, cfgs)
             uses = discharged(rows, indices)
             bounded_uses = discharged(rows, plans)
-            chosen = set(indices) | plans.keys()
+            ranked = {c["members"][0]: candidates[c["members"][0]] for c in components
+                      if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates}
+            chosen = set(indices) | plans.keys() | ranked.keys()
             header = render(rows)
-            proofs = [render_property(rows, indices, uses), render_property(rows, sorted(plans), bounded_uses, plans)]
+            proofs = [render_property(rows, indices, uses), render_property(rows, sorted(plans), bounded_uses, plans),
+                      render_ranked(rows, ranked)]
         inputs = [f"namespace Input{i}\n{definitions[i]}\nend Input{i}" for i in sorted(chosen)]
         code = "\n".join([header, "open Klean.Llvm", *inputs, *proofs])
+        if args.slot_elf:
+            code = "import Solver.Certificate.LoadMap\n" + code + "\n" + render_relocations(rows, args.slot_elf)
         if args.out_lean:
             args.out_lean.write_text(code)
         replay(args, db, components, code)
@@ -1384,6 +1583,9 @@ def main():
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},
                  replayed=not args.propose_only)
+    stats["indirect_sites"] = sum(s["indirect"] for r in rows for s in r["sites"])
+    if args.slot_elf and not args.propose_only:
+        stats["relocated_sites"] = sum("relocations" in s for r in rows for s in r["sites"])
     if args.closed_dso:
         stats["assumes_closed_dso"] = True
     if args.memory and not args.propose_only:
@@ -1391,6 +1593,12 @@ def main():
     elif not args.propose_only:
         stats["read_only"] = coverage(rows, components, indices, uses)
         stats["step_bound"] = coverage(rows, components, plans, bounded_uses, plans)
+        for i, plan in ranked.items():
+            rows[i]["ranked"] = plan
+        stats["ranked"] = dict(theorem="Solver.CallGraph.Ranked.verified",
+                               property="SSA control projection with atomic non-self imports",
+                               candidates=sum(len(c["members"]) for c in components if c["recursive"]),
+                               depth=len(ranked), block_bound=sum(bool(p["order"]) for p in ranked.values()))
         stats["step_bound"]["depth_theorem"] = "Solver.CallGraph.Budget.depthVerified"
     if args.json:
         write_report(args, stats, version, components, rows)

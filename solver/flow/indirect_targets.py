@@ -233,7 +233,7 @@ def table_imports(units):
     return ambiguous, imports, symbols
 
 
-def initializers(text, owned, ambiguous=frozenset(), imports=()):
+def initializers(text, owned, ambiguous=frozenset(), imports=(), *, nulls=None):
     """Index nested aggregates by typed field path, retaining unknown leaves.
 
     Rejects interposable linkages (weak, linkonce, common, extern_weak,
@@ -253,6 +253,8 @@ def initializers(text, owned, ambiguous=frozenset(), imports=()):
         if value.startswith(("[", "{")) and value.endswith(("]", "}")):
             for i, part in enumerate(extract.split_top(value[1:-1])):
                 visit(part.strip(), (*key, i), protected)
+        elif ty == "ptr" and value == "null" and not protected and nulls is not None:
+            nulls.add(key)
         elif ty == "ptr" and re.fullmatch(rf"@{extract.SYMBOL}", value):
             slots[key] = Targets.single(value[1:], key, needs_ownership=protected)
             if protected:
@@ -265,7 +267,7 @@ def initializers(text, owned, ambiguous=frozenset(), imports=()):
         if not m or m[3] not in ("constant", "global"):
             continue
         tokens = _prefix_tokens(m[2])
-        if tokens & INTERPOSABLE_LINKAGES:
+        if tokens & (INTERPOSABLE_LINKAGES | {"externally_initialized", "addrspace", "thread_local"}):
             continue
         is_local = bool(tokens & LOCAL_LINKAGES)
         if not is_local and m[1] in ambiguous:
@@ -278,7 +280,7 @@ def initializers(text, owned, ambiguous=frozenset(), imports=()):
     return roots, slots, mutable
 
 
-def addresses(ins, roots, slots):
+def addresses(ins, roots, slots, nulls=()):
     """A dynamic array index selects the same field in every record.
     Missing initializers are top, including holes in just one record."""
     base, ty = ins["base"], ins["elem"]
@@ -287,7 +289,7 @@ def addresses(ins, roots, slots):
         return None
     if len(steps) >= 2 and steps[1].startswith("%") and all(i.isdigit() for i in steps[2:]):
         array = re.fullmatch(r"\[(\d+) x (.+)\]", ty)
-        if array and int(array[1]) <= len(slots):
+        if array and int(array[1]) <= len(slots) + len(nulls):
             path = tuple(map(int, steps[2:]))
             return [(base, i, *path) for i in range(int(array[1]))]
     if all(i.isdigit() for i in steps[1:]):
@@ -295,7 +297,35 @@ def addresses(ins, roots, slots):
     return None
 
 
-def points_to(fn, tables):
+def slot_offset(layout, roots, key):
+    """Translate an initializer path using allocation strides and ABI padding."""
+    if not key or key[0] not in roots:
+        return None
+    return layout.fixed_gep(roots[key[0]], [("i64", "0"), *(("i32", str(i)) for i in key[1:])])
+
+
+def nonnull_edge(block, dst, defs):
+    """A true conjunction implies both operands. Never refine a shared edge."""
+    term = block[-1]
+    if term["op"] != "cbr" or term["t"] == term["f"]:
+        return set()
+    positive = term["t"] == "%" + dst
+    todo, seen, result = [term["cond"]], set(), set()
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in defs:
+            continue
+        seen.add(name)
+        ins = defs[name]
+        if positive and ins["op"] == "and" and ins["ty"] == "i1":
+            todo.extend((ins["lhs"], ins["rhs"]))
+        if (ins["op"] == "icmp" and ins["ty"] == "ptr" and ins["rhs"] == "null"
+                and ins["pred"] == ("ne" if positive else "eq")):
+            result.add(ins["lhs"])
+    return result
+
+
+def points_to(fn, tables, layout=None, nulls=frozenset()):
     """Forward worklist with simultaneous phi on incoming edges.
 
     A store to an owned slot extends the permitted replacements. Calls,
@@ -312,13 +342,42 @@ def points_to(fn, tables):
     successors = [[] for _ in blocks]
     for src, dst in flow.cfg_of_fn(fn)["edges"]:
         successors[src].append(dst)
-    pointers = {}
+    pointers, defs, offsets = {}, {}, {}
+
+    def project(ins):
+        direct = addresses(ins, roots, slots, nulls)
+        if direct is not None or layout is None or ins.get("addrspace") or ins.get("vector"):
+            return direct
+        # Clang can fold a typed path into a byte GEP, including a second
+        # GEP off a dynamically selected record. Do not cross a record edge.
+        if ins["elem"] != "i8" or len(ins["steps"]) != 1:
+            return None
+        delta = layout.fixed_gep("i8", ins["steps"])
+        base = ins["base"]
+        paths = [(base,)] if base in roots else pointers.get(base)
+        if delta is None or not paths:
+            return None
+        hits = []
+        for path in paths:
+            root = path[0]
+            if root not in offsets:
+                offsets[root] = {slot_offset(layout, roots, k): k
+                                 for k in slots.keys() | nulls if k[0] == root}
+            start = slot_offset(layout, roots, path)
+            key = offsets[root].get(start + delta) if start is not None else None
+            if not key or key[:len(path)] != path:
+                return None
+            hits.append(key)
+        return hits
+
     for _, block in blocks:
         if not block or block[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
             return {}
         for ins in block:
+            if ins.get("result"):
+                defs[ins["result"]] = ins
             if ins["op"] == "gep":
-                pointers[ins["result"]] = addresses(ins, roots, slots)
+                pointers[ins["result"]] = project(ins)
 
     # A pointer to an aggregate can be loaded directly at offset
     # zero. Only descend through field zero, never skip an unknown slot.
@@ -336,7 +395,7 @@ def points_to(fn, tables):
             m = re.fullmatch(r"getelementptr( inbounds)? \((.*)\)", addr)
             if m:
                 gep = extract.parse_one_insn("getelementptr " + m[2])
-                return addresses(gep, roots, slots)
+                return project(gep)
         return pointers.get(addr)
 
     def locate(addr):
@@ -346,6 +405,20 @@ def points_to(fn, tables):
         if re.fullmatch(rf"@{extract.SYMBOL}", operand):
             return Targets.single(operand[1:])
         return env.get(operand)
+
+    # Recover a sparse immutable column only on a non-null edge for the
+    # very register loaded. Missing, mutable and non-pointer leaves stay top.
+    guarded = {}
+    for reg, ins in defs.items():
+        if ins["op"] != "load" or not nulls:
+            continue
+        parts = extract.split_top(ins["raw"])
+        if len(parts) < 2 or parts[0] != "load ptr" or not parts[1].strip().startswith("ptr "):
+            continue
+        keys = locate(parts[1].strip()[4:])
+        if any(k in nulls for k in keys) and not mutable.intersection(keys):
+            if fact := join(slots.get(k) for k in keys if k not in nulls):
+                guarded[reg] = fact
 
     incoming = {0: {k: slots[k] for k in mutable}}
     pending = deque([0])
@@ -390,6 +463,9 @@ def points_to(fn, tables):
                     state.pop(dest, None)
         for dst in successors[b]:
             edge = state.copy()
+            if guarded:
+                for reg in nonnull_edge(block, blocks[dst][0], defs) & guarded.keys():
+                    edge[reg] = guarded[reg]
             for phi in blocks[dst][1]:
                 if phi["op"] != "phi":
                     break
@@ -535,6 +611,88 @@ def main (args : List String) : IO Unit := do
 """
 
 
+def relocation_slots(obj, image, rows):
+    """Match complete columns against ELF64 x86-64 absolute RELA records.
+
+    An ET_REL section symbol plus addend is common for local functions.
+    Check both section and offset, then re-read the linked virtual slot.
+    Symbol discovery never supplies a missing SSA edge or an ABI match.
+    """
+    import struct
+    from solver.isa import pointers
+
+    def index(raw, kinds):
+        if raw[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", raw, 16) not in kinds:
+            raise ValueError("expected little-endian x86-64 ELF")
+        start, = struct.unpack_from("<Q", raw, 40)
+        stride, count = struct.unpack_from("<HH", raw, 58)
+        if stride != 64 or start + count * stride > len(raw):
+            raise ValueError("invalid section table")
+        sections = [struct.unpack_from("<II4QIIQQ", raw, start + i * stride) for i in range(count)]
+        names = defaultdict(list)
+        for tab, (_, kind, _, _, off, size, link, _, _, width) in enumerate(sections):
+            if kind != 2 or width != 24:
+                continue
+            strings = sections[link][4]
+            for j in range(size // width):
+                pos, ty, _, sec, value, extent = struct.unpack_from("<IBBHQQ", raw, off + j * 24)
+                if ty & 15 not in (1, 2) or not 0 < sec < count or not extent:
+                    continue
+                name = raw[strings + pos:raw.index(0, strings + pos)].decode(errors="replace")
+                names[name].append((tab, j, sec, value, extent, ty & 15))
+        return sections, {n: xs[0] for n, xs in names.items() if len(xs) == 1}
+
+    raw, linked = obj.read_bytes(), image.read_bytes()
+    sections, before = index(raw, {(1, 62)})
+    _, after = index(linked, {(2, 62), (3, 62)})
+    loads, _ = pointers.load_map(linked, image)
+    relocs = defaultdict(list)
+    for _, kind, _, _, start, size, link, sec, _, width in sections:
+        if kind != 4 or width != 24 or not sections[sec][2] & 2:
+            continue
+        for pos in range(start, start + size, 24):
+            offset, info, addend = struct.unpack_from("<QQq", raw, pos)
+            if info & 0xffffffff == 1:
+                sym = sections[link][4] + (info >> 32) * 24
+                target, value = struct.unpack_from("<HQ", raw, sym + 6)
+                relocs[sec, offset].append((target, value + addend, pos, info, addend, sym))
+
+    def match(table, offset, name):
+        if any(n not in before or n not in after for n in (table, name)):
+            return None
+        tab0, index0, sec, base, size, ty = before[table]
+        code0, entry0, dest, value, extent0, kind = before[name]
+        if ty != 1 or kind != 2 or offset + 8 > size:
+            return None
+        hits = relocs[sec, base + offset]
+        if len(hits) != 1 or hits[0][:2] != (dest, value):
+            return None
+        _, _, pos, info, addend, sym = hits[0]
+        tab, slot, _, addr, length, _ = after[table]
+        code, entry, _, pc, extent, _ = after[name]
+        location = pointers.locate(loads, addr + offset, 8)
+        if not location or offset + 8 > length or addend < 0 or before[name][0] != tab0:
+            return None
+        seg, off, _ = location
+        if struct.unpack_from("<Q", linked, off)[0] != pc:
+            return None
+        phoff, = struct.unpack_from("<Q", linked, 32)
+        stride, = struct.unpack_from("<H", linked, 54)
+        return dict(slot=addr + offset, pc=pc, file_offset=off, ph=phoff + stride * seg,
+                    input_object=[tab0, index0, base, size], input_function=[code0, entry0, value, extent0],
+                    rela=pos, info=info, addend=addend, symbol=sym, section=dest,
+                    relative=base + offset, target=value, object=[tab, slot, addr, length],
+                    function=[code, entry, pc, extent])
+
+    for row in rows:
+        for site in row["sites"]:
+            if site["targets"] and site.get("slots"):
+                records = [match(table, off, rows[j]["name"])
+                           for (table, off), j in zip(site["slots"], site["initial"], strict=True)]
+                if all(records):
+                    site["relocations"] = records
+
+
 def linked_graph(path, raw, loads, root):
     """Propose edges and table reads at link addresses."""
     import subprocess
@@ -553,7 +711,7 @@ def linked_graph(path, raw, loads, root):
         driver, lengths = Path(tmp) / "Scan.lean", Path(tmp) / "widths"
         driver.write_text(LINKED_SCAN.replace("BASE", str(base)).replace("OFFSET", str(offset)))
         lengths.write_bytes(widths.encode("ascii"))
-        scan = subprocess.run(["lake", "env", "lean", "-j2", "--run", driver, path, lengths],
+        scan = subprocess.run(["lake", "env", "lean", "-j1", "--run", driver, path, lengths],
                               text=True, cwd=root, stdout=subprocess.PIPE)
     if scan.returncode:
         raise ValueError(scan.stdout[-2048:])

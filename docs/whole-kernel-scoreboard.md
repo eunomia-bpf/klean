@@ -23,6 +23,7 @@ inline assembly inventories.
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
+| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
@@ -681,6 +682,30 @@ To repeat the count, extract with `klean-extract llvm --pack
 tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
 `python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
 --inventory W/extract.json --lock W/lock`.
+
+### Step bounds through direct callees
+
+[CallGraph.Budget.verified](../solver/Solver/CallGraph/Budget.lean)
+bounds the steps of the selected CPU from function entry, including every
+step of every callee, the call and the pop. The bound holds on unfinished
+executions and under interference from other CPUs and devices. It does not
+say that the function returns. Symbol binding follows the write exclusion
+search above. The search keeps a function only if its whole call tree has
+no call cycle, no CFG cycle, no indirect call, no inline assembly, no
+unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
+may store.
+
+On `23835f86` with the minimal build IR, 201 functions with direct calls
+are closed, 157 of them through a callee in another unit. The median bound
+is 32 steps, the largest 156, and the largest tree has 7 callees. The step
+bound row counts functions without returning calls, so the two rows are
+disjoint. A function here can also occur in the
+[returning call](#write-exclusion-and-access-order-across-returning-calls)
+count, which bounds only its own steps.
+
+To repeat the count, extract as above and run
+`python3 usecases/linux/scripts/callees.py --step-bounds --build-dir B
+--work-dir W --inventory W/extract.json --lock W/lock`.
 
 ### Pointer casts and checked arithmetic
 

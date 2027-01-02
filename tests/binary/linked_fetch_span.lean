@@ -46,3 +46,19 @@ example : checked 0x7ffffffffffd [nop, nop] = some true := by decide +kernel
 example : checked 0x7ffffffffffd [nop, nop, nop] = some false := by decide +kernel
 -- The store crosses the boundary.
 example : checked 0x7fffffffffff [store, ret] = some false := by decide +kernel
+
+-- CALL span guard: a 5-byte CALL on the last low-canonical byte fetches
+-- cleanly; one byte later its fetch crosses into the hole, even though
+-- the return address (pc + 5) is canonical in both cases.
+private def call : List UInt8 := [0xe8, 0, 0, 0, 0]
+example : checked 0x7ffffffffffb [call] = some true := by decide +kernel
+example : checked 0x7ffffffffffc [call] = some false := by decide +kernel
+example : Solver.Isa.FetchSpan.occupied 0x7ffffffffffc 5 = false := by decide +kernel
+example : X86.canonical (BitVec.ofNat 64 (0x7ffffffffffc + 5)) = true := by decide +kernel
+-- Allocation prefix: a 4-byte `sub rsp, 8` ending on the last low-canonical
+-- byte, followed by RET, is fetchable; starting one byte later is not.
+private def sub : List UInt8 := [0x48, 0x83, 0xec, 0x08]
+example : checked 0x7ffffffffffc [sub, ret] = some true := by decide +kernel
+example : checked 0x7ffffffffffd [sub, ret] = some false := by decide +kernel
+-- Passing control on the first high-canonical byte.
+example : checked 0xffff800000000000 [sub, ret] = some true := by decide +kernel

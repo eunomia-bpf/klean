@@ -356,11 +356,12 @@ theorem body_sound {f : File} {img : Image} {text : Mapping} {r : Row}
     (mem : text.segment f ∈ img.segments) (ok : inspectBody f text r = true) :
     ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧
       lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs) ∧
+      fetchable (graph (BitVec.ofNat 64 r.pc) xs) = true ∧
       ∀ prior, Bound (layout r.pc r.body) (load img prior) := by
   simp only [inspectBody, inspectWindow, acceptRow, Bool.and_eq_true, decide_eq_true_eq,
     beq_iff_eq, Option.any_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨lo, hi⟩, bytes⟩, _, lifted, _, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, rfl⟩⟩ := ok
-  exact ⟨xs, ck, eq, writes, lifted, fun prior => Control.bound_chunks
+  obtain ⟨⟨⟨lo, hi⟩, bytes⟩, _, lifted, fetch, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, rfl⟩⟩ := ok
+  exact ⟨xs, ck, eq, writes, lifted, fetch, fun prior => Control.bound_chunks
     ((fetch_slice valid mem (load_loaded (parse_check parsed) prior) lo hi).trans bytes)⟩
 
 theorem inspect_sound {f : File} {img : Image} {text : Mapping} {r : Row}
@@ -369,6 +370,7 @@ theorem inspect_sound {f : File} {img : Image} {text : Mapping} {r : Row}
     f.function r.table r.symbol r.pc r.extent = true ∧ r.body.flatten.length ≤ r.extent ∧
     ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧
       lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs) ∧
+      fetchable (graph (BitVec.ofNat 64 r.pc) xs) = true ∧
       ∀ prior, Bound (layout r.pc r.body) (load img prior) := by
   simp only [inspect, inspectPrefix, Bool.and_eq_true, decide_eq_true_eq] at ok
   obtain ⟨⟨size, sym⟩, body⟩ := ok
@@ -380,6 +382,7 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
   r.body.flatten.length ≤ r.extent ∧
   ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
+    fetchable (graph pc xs) = true ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before →
       ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) ∧
@@ -393,8 +396,8 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
     (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true) :
     Receipt f img r := by
-  obtain ⟨sym, size, xs, ck, eq, writes, lifted, textBound⟩ := inspect_sound parsed valid mem ok
-  refine ⟨parsed, sym, size, xs, ck, eq, writes, lifted, ?_⟩
+  obtain ⟨sym, size, xs, ck, eq, writes, lifted, fetch, textBound⟩ := inspect_sound parsed valid mem ok
+  refine ⟨parsed, sym, size, xs, ck, eq, writes, lifted, fetch, ?_⟩
   intro before p s loaded
   have bound := loaded.symm ▸ textBound before
   refine ⟨verified ck lifted p s bound, ?_⟩
@@ -529,6 +532,7 @@ def Bounded (img : Image) (r : Row) : Prop :=
   let code := layout r.pc r.body
   ∃ xs : Plan, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧
     lift code = some (graph (BitVec.ofNat 64 r.pc) xs) ∧ xs.length = code.length ∧
+    fetchable (graph (BitVec.ofNat 64 r.pc) xs) = true ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before →
       ContractSatisfied (machine p (fromBytes code)) s (contract p (graph (BitVec.ofNat 64 r.pc) xs)) ∧
@@ -547,12 +551,12 @@ theorem boundedBody {f : File} {img : Image} {text : Mapping} {r : Row}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
     (mem : text.segment f ∈ img.segments) (ok : inspectBody f text r = true)
     (order : boundaries r = true) : Bounded img r := by
-  obtain ⟨xs, ck, eq, writes, lifted, textBound⟩ := body_sound parsed valid mem ok
+  obtain ⟨xs, ck, eq, writes, lifted, fetch, textBound⟩ := body_sound parsed valid mem ok
   simp only [boundaries, lifted, Option.any_some, Bool.and_eq_true, beq_iff_eq] at order
   obtain ⟨sorted, addresses⟩ := order
   have count : xs.length = (layout r.pc r.body).length := by
     simpa [graph, instructions, chain_length] using congrArg List.length addresses
-  refine ⟨xs, ck, eq, writes, lifted, count, ?_⟩
+  refine ⟨xs, ck, eq, writes, lifted, count, fetch, ?_⟩
   intro before p s loaded
   have bound := loaded.symm ▸ textBound before
   refine ⟨verified ck lifted p s bound, ?_⟩
@@ -894,6 +898,7 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   let code := layout r.pc r.body
   parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
   r.body.flatten.length ≤ r.extent ∧ r.valid ∧ lift code = some r.graph ∧
+  fetchable r.graph = true ∧
   ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
     s.memory = load img before →
     ContractSatisfied (machine p (fromBytes code)) s (contract p) ∧
@@ -911,8 +916,8 @@ theorem batch {f : File} {img : Image} {text : Mapping} {rows : List Row}
   have h := List.all_eq_true.mp ok r hr
   simp only [inspect, LinkedWrites.inspectPrefix, LinkedWrites.inspectWindow, Bool.and_eq_true,
     decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at h
-  obtain ⟨⟨size, sym⟩, ⟨⟨lo, hi⟩, bytes⟩, _, lifted, _, good, rfl⟩ := h
-  refine ⟨parsed, sym, size, good, lifted, ?_⟩
+  obtain ⟨⟨size, sym⟩, ⟨⟨lo, hi⟩, bytes⟩, _, lifted, fetch, good, rfl⟩ := h
+  refine ⟨parsed, sym, size, good, lifted, fetch, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by
     rw [loaded]

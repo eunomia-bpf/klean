@@ -1781,6 +1781,7 @@ run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
+    ``Solver.Resource.acquire_high,
     ``Solver.Resource.andMask_preserves,
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
@@ -1831,6 +1832,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.rise,
     ``Solver.EndToEnd.LinkedCounter.Fast.fall_word,
     ``Solver.EndToEnd.LinkedCounter.Fast.run_path,
+    ``Solver.EndToEnd.PreemptionClosure.Closed.balanceMask,
+    ``Solver.EndToEnd.LinkedCounter.Fast.restoreMask,
     ``Solver.EndToEnd.LinkedCounter.Fast.closed,
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterTransfer.moves,

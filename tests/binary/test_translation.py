@@ -342,6 +342,23 @@ def test_result_ranges():
     assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
         ("wrap", "universal_symbolic", (2**32 - 1, 2))]
 
+def test_report_partitions_body_only():
+    # One projection-only PC, one default PC, one PC in both scopes: the
+    # body-only receipt must not raise default transfers or sample counts.
+    receipts = [
+        {"pc": 0x1000, "kind": "universal_constant", "body_only": True},
+        {"pc": 0x2000, "kind": "universal_symbolic"},
+        {"pc": 0x3000, "kind": "universal_constant"},
+        {"pc": 0x3000, "kind": "universal_constant", "body_only": True},
+        {"pc": 0x4000, "kind": "specific_input", "body_only": True},
+        {"pc": 0x5000, "kind": "specific_input"},
+    ]
+    totals = tv.report(receipts)
+    assert totals["contract_transfers"] == 2
+    assert totals["universal_total"] == 2 and totals["sample_only"] == 1
+    assert totals["body_universal_total"] == 2 and totals["body_sample_only"] == 1
+    assert totals["body_universal_const"] == 2 and totals["body_receipts"] == 3
+
 
 if __name__ == "__main__":
     test_unique_pairs()
@@ -351,3 +368,4 @@ if __name__ == "__main__":
     test_read_paths()
     test_scalar_guards_and_frames()
     test_result_ranges()
+    test_report_partitions_body_only()

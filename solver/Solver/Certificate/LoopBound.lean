@@ -217,6 +217,14 @@ inductive Run : Rt → List Stmt → Rt → Prop where
   | nil (r) : Run r [] r
   | cons {r t u st rest} : Transfer st r t → Run t rest u → Run r (st :: rest) u
 
+/-- The suffix starting at the selected step includes that step. -/
+theorem Transfer.suffix {a b t : Rt} {xs : List Stmt} {st : Stmt} {i : Nat}
+    (step : Transfer st a b) (tail : Run b (xs.drop (i+1)) t)
+    (hit : xs[i]? = some st) : Run a (xs.drop i) t := by
+  obtain ⟨lt, eq⟩ := List.getElem?_eq_some_iff.mp hit
+  rw [List.drop_eq_getElem_cons lt, eq]
+  exact .cons step tail
+
 theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)

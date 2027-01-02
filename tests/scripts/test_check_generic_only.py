@@ -151,6 +151,23 @@ class LeanCodeLinesTest(unittest.TestCase):
         self.assertEqual(flagged(["private noncomputable opaque f : Nat := 0"]), [1])
         self.assertEqual(flagged(["  private axiom f : True"]), [1])
 
+    def test_extern_attribute_at_line_start_and_indented(self):
+        # `@` has no word boundary before it at line start or after
+        # indentation, so the attribute needs its own token boundary.
+        self.assertEqual(flagged(['@[extern "fixture"] def fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['  @[extern "fixture"] def fixture : Nat := 0']), [1])
+        self.assertEqual(flagged(['@[extern] def fixture : Nat := 0']), [1])
+        # A genuine attribute on a later line reports its own line number.
+        self.assertEqual(flagged(["def ok := 1", '@[extern "fixture"] def fixture : Nat := 0']), [2])
+
+    def test_extern_attribute_in_comments_and_strings_is_not_code(self):
+        self.assertEqual(flagged(['-- @[extern "fixture"] def fixture : Nat := 0']), [])
+        self.assertEqual(flagged(['/- @[extern "fixture"] def fixture : Nat := 0 -/']), [])
+        self.assertEqual(flagged(['def s := "@[extern \\"fixture\\"]"']), [])
+        # Longer attribute names are not the extern attribute.
+        self.assertEqual(flagged(['@[external "fixture"] def fixture : Nat := 0']), [])
+        self.assertEqual(flagged(['@[externFoo "fixture"] def fixture : Nat := 0']), [])
+
     def test_axiom_and_opaque_in_comments_and_strings_are_not_code(self):
         self.assertEqual(flagged(["-- private axiom f : True"]), [])
         self.assertEqual(flagged(["/- private opaque f : Nat := 0 -/"]), [])

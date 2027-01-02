@@ -274,6 +274,7 @@ jobs:
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
           python3 tests/resource/test_linked_resource.py
+          python3 tests/resource/test_preempt_paths.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

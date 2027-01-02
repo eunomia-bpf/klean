@@ -2,12 +2,20 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `3d5ac6a1`. Two connected BusyBox
+This scoreboard is consolidated at `31be82b9`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
+The nine commits after `3d5ac6a1` are a scoreboard reconciliation
+(`4452e348`, #1831), tests and fixes that move no count cited here
+(`8ff5d597`, `ba565195`, `9459220b`, `6e3f624b`, `cc31d105`,
+`fc5808f8`), `d5bea3ef` (#1810), which adds ten lines to
+`StraightTemplate.lean` and moves only the two Solver-Lean line
+counts in the [#1015 audit table](#comparable-source-lines-for-1015),
+and `31be82b9` (#1818), which wires unwired Negative LLVM/resource
+soundness suites into CI and moves no cited count.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -76,7 +84,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `3d5ac6a1`.
+This refresh consolidates `origin/main` at revision `31be82b9`.
 The first six rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -90,7 +98,7 @@ snapshot. Check citations, ancestry and coverage with
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `3d5ac6a1` | #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `31be82b9` | #1818 Negative-suite CI wiring, #1810 straight-template tightening, #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -312,19 +320,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `3d5ac6a1` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 3d5ac6a1`.
+at `31be82b9` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 31be82b9`.
 
-| Scope at `3d5ac6a1` | Files | Physical lines | Delta | Reduction |
+| Scope at `31be82b9` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,538 | −38 | 0.260703% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,355 | +2,198 | −26.946181% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,420 | +2,491 | −25.088126% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 2,942 | +233 | −8.600960% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 3,589 | +224 | −6.656761% |
-| Solver Lean | 417 → 277 | 94,199 → 89,352 | −4,847 | 5.145490% |
+| Solver Lean | 417 → 277 | 94,199 → 89,362 | −4,837 | 5.134874% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,352 | +18,701 | −26.469547% |
+| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,362 | +18,711 | −26.483702% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,122 lines. The totals
@@ -1124,7 +1132,10 @@ each assembly statement once, when every template passes
 [StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
 That check admits only listed mnemonics, optionally after `lock`, and so
 rejects jumps, calls, returns, `rep`, labels and assembler directives. It also
-rejects a trailing `lock`, quotes, block comments and unread escapes. The
+rejects a trailing `lock`, quotes, block comments and unread escapes. At
+`d5bea3ef` (#1810) it also rejects LLVM dialect alternatives
+(`$(`, `$|`, `$)`), whose discarded arm could hide a trap mnemonic from
+the comment-stripping tokenizer. The
 result is a text check paired with a bound on the abstract SSA machine. No
 theorem relates it to the linked image: that each statement executes just those
 instructions is the residual `binaryBinding` premise, so none of these

@@ -196,7 +196,7 @@ inductive Run : Rt → List Stmt → Rt → Prop where
   | nil (r) : Run r [] r
   | cons {r t u st rest} : Transfer st r t → Run t rest u → Run r (st :: rest) u
 
-theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
@@ -221,7 +221,8 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     have tail (t : Rt) (step : Transfer st r t) (ht : Valid t (advance a st))
         (test : Reduced.Implies t (Reduced.testOf a st)) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
-      ih ht test (fun u trace => go u (.cons step trace))
+      ih ht test
+        (fun u trace => go u (.cons step trace))
     have back (name : Option String) (c : Call) (eq : st = ⟨name, .call c⟩)
         (external : (scalarCall c).isSome = false) (t : Rt)
         (keeps : ∀ m, name ≠ some m → t.get m = r.get m) :
@@ -311,7 +312,7 @@ theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       fn.blocks.find? (·.label == l) = some b →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
     Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
-  exact block_run h hg (fun t _ => go t)
+  exact block_effects h hg (fun t _ => go t)
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
   ∀ b, fn.blocks.find? (·.label == v.label) = some b →
@@ -463,18 +464,33 @@ def contract (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId)
   guarantee s t := ∀ n, Within n (s.cpus c).control → ∃ m ≤ n, Within m (t.cpus c).control
   traceSafe _ := True
 
-def Verified (fn : Fn) (limit : Nat) : Prop :=
-  Cutpoint.internalBody fn = true ∧
+/-- The selected CPU budget counts the caller's instructions. The precondition
+quantifies over every continuation response, even when a direct call is visible. -/
+def CallerBound (fn : Fn) (limit : Nat) : Prop :=
   ∀ (args : List Word) (rt : Rt), ∃ u, enter fn args rt = some u ∧
     ∀ (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId) (s : System p d),
       (s.cpus c).control = u →
       ContractSatisfied (Hardware.machine p d bind) s (contract p d bind c limit)
 
-theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+def Verified (fn : Fn) (limit : Nat) : Prop :=
+  Cutpoint.internalBody fn = true ∧ CallerBound fn limit
+
+/-- Only named calls can actually resume in the effect semantics. -/
+def directBody (fn : Fn) : Bool :=
+  fn.blocks.all fun b => localTerm b.term && b.body.all fun st =>
+    match st.body with
+    | .call c => match c.callee with | .fn _ => true | _ => false
+    | .extram .. => false
+    | _ => true
+
+def Responding (fn : Fn) (limit : Nat) : Prop :=
+  directBody fn = true ∧ CallerBound fn limit ∧
+    ∀ args rt, ∃ u, enter fn args rt = some u ∧ Within limit u
+
+theorem caller_of_within {fn : Fn}
     {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
     (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
-    Verified fn limit := by
-  refine ⟨inside, ?_⟩
+    CallerBound fn limit := by
   intro args rt
   let u := Control.running ⟨fn, b, entryState fn args rt⟩
   refine ⟨u, by simp [u, enter, found], ?_⟩
@@ -570,6 +586,12 @@ theorem VerifiedReturning.bound {fn : Fn} {args : List Word} {rt : Rt} {tr : Tra
   obtain ⟨k, le, _, post⟩ := h.reachPost s (.refl s)
   obtain ⟨m, _, total⟩ := post tr t n path
   omega
+
+theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+    {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
+    (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
+    Verified fn limit :=
+  ⟨inside, caller_of_within found within⟩
 
 theorem verified {fn : Fn} {fuel : Nat} (ok : bound fn fuel = some limit) :
     Verified fn limit := by

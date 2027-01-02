@@ -335,6 +335,14 @@ namespace Linear
 positive floor denotes a countdown, zero an increasing unsigned counter.
 The first trip may enter with arbitrary registers. Only the guarded
 back edge establishes a countdown's lower bound. -/
+structure Axis where
+  scale : Nat
+  key : String
+  bits : Nat
+  floor : Nat
+  update : Nat
+  deriving DecidableEq
+
 structure Point where
   pred : String
   label : String
@@ -346,6 +354,7 @@ structure Point where
   update : Nat
   yes : Nat
   no : Nat
+  outer : Option Axis
 
 abbrev Plan := Array Point
 
@@ -464,7 +473,10 @@ def lower (w k : Nat) (side : Bool) (pred : IcmpPred) (rhs : Val) : Bool :=
     | .uge => side && decide (k ≤ v)
     | .ult => !side && decide (k ≤ v)
     | .ule => !side && decide (k ≤ v + 1)
-    | _ => false
+    | .sgt => side && decide ((k : Int) ≤ signedOf w v + 1)
+    | .sge => side && decide ((k : Int) ≤ signedOf w v)
+    | .slt => !side && decide ((k : Int) ≤ signedOf w v)
+    | .sle => !side && decide ((k : Int) ≤ signedOf w v + 1)
   | _ => false
 
 theorem lower_sound {w k x y : Nat} {side : Bool} {q : IcmpPred} {rhs : Val}
@@ -476,6 +488,10 @@ theorem lower_sound {w k x y : Nat} {side : Bool} {q : IcmpPred} {rhs : Val}
   split at ok <;> try contradiction
   simp [evalScalar] at read
   subst y
+  have le : signedOf w (maskU w x) ≤ (maskU w x : Int) := by
+    unfold signedOf
+    have h : (0 : Int) ≤ 2^w := Int.pow_nonneg (by decide)
+    split <;> omega
   cases q <;> cases side <;>
     simp [compareInt, bne_iff_ne] at ok cmp <;> simp only [Word] at * <;> omega
 
@@ -484,21 +500,47 @@ def Seen (r : Rt) : Signal → Prop
   | none => True
   | some (c, side) => ∃ x, evalVal r 1 c = some x ∧ (x != 0) = side
 
-def guarded (z : Point) (xs : List Stmt) (s : Signal) : Bool :=
+/-- A strict upper guard on the old offset leaves room for a stride.
+For an unknown end only the unit stride follows from unsigned order. -/
+def room (w stride : Nat) (side : Bool) (q : IcmpPred) (rhs : Val) : Bool :=
+  stride == 0 || ((match q with | .ult => side | .uge => !side | _ => false) &&
+    (stride == 1 || match rhs with
+      | .int _ c => decide (maskU w (mask w c) + stride ≤ 2^w)
+      | _ => false))
+
+private theorem room_sound {w k x y : Nat} {side : Bool} {q : IcmpPred} {rhs : Val}
+    (ok : room w k side q rhs = true) (read : evalScalar r w rhs = some (.word y))
+    (cmp : compareInt q w x y = side) : maskU w x + k < 2^w := by
+  have hx := Nat.mod_lt x (Nat.two_pow_pos w)
+  have hy := Nat.mod_lt y (Nat.two_pow_pos w)
+  simp only [room, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at ok
+  rcases ok with rfl | ⟨guard, step⟩
+  · exact hx
+  have lt : maskU w x < maskU w y := by
+    cases q <;> cases side <;> simp [compareInt] at guard cmp <;> first | assumption | contradiction | omega
+  rcases step with rfl | step
+  · exact Nat.lt_of_le_of_lt lt hy
+  split at step <;> try contradiction
+  simp [evalScalar] at read
+  subst y
+  simp only [decide_eq_true_eq, Word] at step lt ⊢
+  omega
+
+def window (stride : Nat) (z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   match xs[xs.length - 1]?, s with
   | some ⟨some flag, .icmp q (.int w) (.reg key) rhs⟩, some (.reg c, side) =>
     flag == c && key == z.key && flag != key && width w == z.bits &&
-      lower z.bits z.floor side q rhs
+      lower z.bits z.floor side q rhs && room z.bits stride side q rhs
   | _, _ => false
 
-theorem guarded_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
-    (ok : guarded z xs s = true) :
-    (∃ x, t.get z.key = some (.word x)) ∧ z.floor ≤ z.value t := by
-  unfold guarded at ok
+theorem window_sound {stride : Nat} {s : Signal} (run : Run r xs t) (seen : Seen t s)
+    (ok : window stride z xs s = true) :
+    (∃ x, t.get z.key = some (.word x)) ∧ z.floor ≤ z.value t ∧ z.value t + stride < 2^z.bits := by
+  unfold window at ok
   split at ok <;> try contradiction
   rename_i flag q w key rhs c side hit
   simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at ok
-  obtain ⟨⟨⟨⟨rfl, keyEq⟩, ne⟩, bits⟩, low⟩ := ok
+  obtain ⟨⟨⟨⟨⟨rfl, keyEq⟩, ne⟩, bits⟩, low⟩, space⟩ := ok
   subst key
   obtain ⟨a, b, _, mid, tail⟩ := atStep run hit
   rw [List.drop_eq_nil_of_le (by omega)] at tail
@@ -516,12 +558,20 @@ theorem guarded_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
   rw [read] at get
   refine ⟨⟨x, get⟩, ?_⟩
   simp only [Point.value, get, ← bits]
-  rw [← bits] at low
-  apply lower_sound low arg
+  rw [← bits] at low space
   subst v
   have flagValue (b : Bool) : ((if b then 1 else 0 : Nat) != 0) = b := by cases b <;> rfl
   rw [flagValue] at same
-  simpa [width] using same
+  have cmp : compareInt q (width w) x y = side := by simpa [width] using same
+  exact ⟨lower_sound low arg cmp, room_sound space arg cmp⟩
+
+abbrev guarded := window 0
+
+theorem guarded_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
+    (ok : guarded z xs s = true) :
+    (∃ x, t.get z.key = some (.word x)) ∧ z.floor ≤ z.value t :=
+  let h := window_sound run seen ok
+  ⟨h.1, h.2.1⟩
 
 def progress (op : BinOp) (fl : Flags) (w k y : Nat) : Bool :=
   let v := maskU w y
@@ -529,6 +579,7 @@ def progress (op : BinOp) (fl : Flags) (w k y : Nat) : Bool :=
   | .add => if k == 0 then fl.nuw && decide (0 < v)
             else decide (2^w ≤ k + v)
   | .sub => decide (0 < v ∧ v ≤ k)
+  | .lshr => decide (0 < k ∧ 0 < v)
   | _ => false
 
 /-- A defined increment cannot wrap under nuw. For a decrement, the
@@ -571,13 +622,78 @@ theorem progress_sound {op : BinOp} {fl : Flags} {w k x y v : Nat}
     have stride : 0 < y % 2^w ∧ y % 2^w ≤ k := of_decide_eq_true ok
     rw [Nat.mod_mod, Nat.mod_eq_sub_mod (by omega), Nat.mod_eq_of_lt (by omega)]
     split <;> omega
+  · have stride : 0 < k ∧ 0 < y % 2^w := of_decide_eq_true ok
+    simp only [evalBinary, deferred, evalBinop, BitVec.toNat_ofNat] at run
+    split at run
+    · simp at run
+    split at run <;> simp at run
+    subst v
+    have drop := Nat.div_lt_self (Nat.lt_of_lt_of_le stride.1 bound)
+      (Nat.one_lt_two_pow (Nat.ne_of_gt stride.2))
+    rw [ite_eq_right (Nat.ne_of_gt stride.1)]
+    exact Nat.lt_of_le_of_lt (Nat.mod_le ..) drop
+
+def isReg (key : String) : Val → Bool
+  | .reg k => k == key
+  | _ => false
+
+/-- A following AND may clear additional bits of a countdown. It must
+read the actual arithmetic result; no restriction on the mask is needed. -/
+def projects (z : Point) (key : String) (rest : List Stmt) : Bool :=
+  (key == z.key && kept key rest) ||
+  (z.floor != 0 && match rest with
+    | ⟨some dst, .binop .and _ w lhs rhs⟩ :: tail =>
+      dst == z.key && width w == z.bits && kept dst tail &&
+        (isReg key lhs || isReg key rhs)
+    | _ => false)
+
+private theorem and_drop {a b : Scalar} {w v : Nat} {fl : Flags}
+    (ok : evalBinary .and fl w a b = some (.word v)) :
+    ∃ x y, a = .word x ∧ b = .word y ∧ maskU w v ≤ maskU w x ∧ maskU w v ≤ maskU w y := by
+  cases a <;> cases b <;> simp [evalBinary, deferred, evalBinop, BitVec.toNat_and] at ok
+  subst v
+  refine ⟨_, _, rfl, rfl, ?_⟩
+  simp only [maskU]
+  exact ⟨Nat.le_trans (Nat.mod_le ..) Nat.and_le_left, Nat.le_trans (Nat.mod_le ..) Nat.and_le_right⟩
+
+theorem projects_sound {key : String} (run : Run r xs t) (ok : projects z key xs = true)
+    (get : ∃ v, t.get z.key = some (.word v)) :
+    ∃ v, r.get key = some (.word v) ∧
+      (if z.floor = 0 then z.value t = maskU z.bits v else z.value t ≤ maskU z.bits v) := by
+  obtain ⟨v, get⟩ := get
+  simp only [projects, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at ok
+  rcases ok with ⟨rfl, same⟩ | ⟨pos, ok⟩
+  · exact ⟨v, (kept_sound run same).symm.trans get, by simp [Point.value, get]⟩
+  split at ok <;> try contradiction
+  rename_i dst fl w lhs rhs rest
+  simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨rfl, size⟩, keep⟩, source⟩ := ok
+  cases run with
+  | cons step tail =>
+    have exec := step.scalar rfl
+    simp only [applyInstr, ← width.eq_def, size, Option.bind_eq_bind,
+      Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at exec
+    obtain ⟨a, ha, b, hb, val, bin, rfl⟩ := exec
+    have hv := get
+    rw [kept_sound tail keep] at hv
+    simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at hv
+    subst val
+    obtain ⟨x, y, rfl, rfl, lo, hi⟩ := and_drop bin
+    simp only [Point.value, get, ite_eq_right pos]
+    rcases source with hs | hs
+    · cases lhs <;> simp [isReg] at hs
+      subst_vars
+      exact ⟨x, ha, lo⟩
+    · cases rhs <;> simp [isReg] at hs
+      subst_vars
+      exact ⟨y, hb, hi⟩
 
 def advances (d z : Point) (xs : List Stmt) : Bool :=
   match xs[d.update]? with
   | some ⟨some key, .binop op fl w (.reg input) (.int _ c)⟩ =>
-    key == z.key && width w == d.bits &&
+    width w == d.bits &&
       copies d.pred d.key input (xs.take d.update) &&
-      kept key (xs.drop (d.update + 1)) &&
+      projects z key (xs.drop (d.update + 1)) &&
       progress op fl d.bits d.floor (mask d.bits c)
   | _ => false
 
@@ -590,10 +706,9 @@ theorem advances_sound (run : Run (r.arrive d.pred) xs t)
   split at ok <;> try contradiction
   rename_i key op fl w input lit c hit
   simp only [Bool.and_eq_true, beq_iff_eq] at ok
-  obtain ⟨⟨⟨⟨rfl, size⟩, copy⟩, keep⟩, move⟩ := ok
+  obtain ⟨⟨⟨size, copy⟩, keep⟩, move⟩ := ok
   obtain ⟨a, b, pre, step, post⟩ := atStep run hit
-  obtain ⟨v, get⟩ := concrete
-  rw [kept_sound post keep] at get
+  obtain ⟨v, get, le⟩ := projects_sound post keep concrete
   have exec := step.scalar rfl
   simp only [applyInstr, ← width.eq_def, size, evalScalar, copies_sound pre copy,
     Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at exec
@@ -601,14 +716,95 @@ theorem advances_sound (run : Run (r.arrive d.pred) xs t)
   simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at get
   subst y
   simp only [Point.value, read] at bound
-  simp only [Point.rank, Point.value, kept_sound post keep, Rt.bindResult, Loop.get_set_self,
-    read, ← bits, ← floor]
+  rw [← bits, ← floor] at le
+  unfold Point.rank
+  rw [← floor]
   cases x with
   | word x =>
     have h := progress_sound move bound bin
-    split at h <;> simp_all only [↓reduceIte]
+    have same : d.value r = maskU d.bits x := by simp [Point.value, read]
+    rw [same]
+    split at h
+    · rename_i eq
+      simp only [eq, ↓reduceIte] at le ⊢
+      rwa [le, ← bits]
+    · rename_i eq
+      simp only [eq, ↓reduceIte] at le ⊢
+      exact Nat.lt_of_le_of_lt le h
   | poison => cases op <;> simp [progress, evalBinary, deferred] at move bin
 
+
+/-- Use the offset projection of the same incoming pointer as the GEP.
+Pointer order across blocks is unconstrained, so a raw pointer comparison
+cannot replace this integer guard. -/
+def pointerStep (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
+  match xs[d.update]?, xs[xs.length - 2]? with
+  | some ⟨some out, .gep elem (.reg ptr) [⟨_, .int _ n⟩]⟩,
+    some ⟨some off, .zext 64 64 (.reg src) false⟩ =>
+    let delta := n * (allocSize elem : Int)
+    d.floor == 0 && d.bits == 64 && decide (0 < delta) && out == z.key &&
+      copies d.pred d.key ptr (xs.take d.update) && kept out (xs.drop (d.update+1)) &&
+      copies d.pred d.key src (xs.take (xs.length-2)) && kept off (xs.drop (xs.length-2+1)) &&
+      window delta.toNat {d with key := off} xs s
+  | _, _ => false
+
+private theorem pointer_drop {m : Mem} {elem ty : Ty} {x q lit : Nat} {n : Int}
+    (addr : gepOf m elem x r [⟨ty, .int lit n⟩] = some q)
+    (pos : 0 < n * (allocSize elem : Int))
+    (space : ofsOf x + (n * (allocSize elem : Int)).toNat < 2^64) :
+    2^64 - ofsOf q < 2^64 - ofsOf x := by
+  obtain ⟨delta, path, eq, _⟩ := Address.result addr
+  rw [Address.path_element] at path
+  change some (n * (allocSize elem : Int)) = some delta at path
+  rw [← Option.some.inj path] at eq
+  have offEq : (ofsOf x : Int) + n * allocSize elem =
+      ((ofsOf x + (n * (allocSize elem : Int)).toNat : Nat) : Int) := by
+    rw [Int.natCast_add, Int.toNat_of_nonneg (Int.le_of_lt pos)]
+  rw [eq, offEq, Address.mask_of_lt space, Address.ofsOf_ptrOf _ space]
+  omega
+
+private theorem gepStep {a b : Rt} {key ptr : String} {elem : Ty} {x y : Nat}
+    {steps : List GepStep}
+    (op : applyInstr a (some key) (.gep elem (.reg ptr) steps) = some b)
+    (input : a.get ptr = some (.word x))
+    (indices : (steps.mapM fun idx => evalScalar a idx.ty.bits idx.value) = some [.word y]) :
+    ∃ q, gepOf a.mem elem x a steps = some q ∧ b.get key = some (.word q) := by
+  simp only [applyInstr, show evalScalar a 64 (.reg ptr) = some (.word x) from input,
+    indices, Option.bind_eq_bind, Option.bind_some] at op
+  have good : ([Scalar.word y].contains .poison) = false := rfl
+  simp [good, Scalar.concrete] at op
+  cases addr : gepOf a.mem elem x a steps <;> rw [addr] at op <;> cases op
+  exact ⟨_, rfl, Loop.get_set_self ..⟩
+
+theorem pointerStep_sound {s : Signal} (run : Run (r.arrive d.pred) xs t) (seen : Seen t s)
+    (ok : pointerStep d z xs s = true) (bits : d.bits = z.bits) (floor : d.floor = z.floor) :
+    z.floor ≤ z.value t ∧ z.rank t < d.rank r := by
+  unfold pointerStep at ok
+  split at ok <;> try contradiction
+  rename_i out elem ptr ty lit n off src gep cast
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨zero, size⟩, pos⟩, rfl⟩, cp⟩, keep⟩, source⟩, stable⟩, guard⟩ := ok
+  obtain ⟨⟨v, get⟩, _, space⟩ := window_sound run seen guard
+  obtain ⟨a, b, pre, step, post⟩ := atStep run cast
+  have exec := step.scalar rfl
+  simp only [applyInstr, evalScalar, copies_sound pre source, Option.bind_eq_bind,
+    Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at exec
+  obtain ⟨x, read, rfl⟩ := exec
+  change t.get off = some (.word v) at get
+  have hv := get
+  rw [kept_sound post stable] at hv
+  cases x <;> simp [Rt.bindResult, Loop.get_set_self, evalZext, Scalar.map, maskU] at hv
+  rename_i x
+  subst v
+  simp only [Point.value, size, get, maskU, Nat.mod_mod] at space
+  obtain ⟨a', b', pre', step', post'⟩ := atStep run gep
+  obtain ⟨q, addr, result⟩ := gepStep (y := mask ty.bits n) (step'.scalar rfl)
+    ((copies_sound pre' cp).trans read) rfl
+  have drop := pointer_drop addr pos space
+  refine ⟨by simp [← floor, zero], ?_⟩
+  have dst : t.get z.key = some (.word q) := (kept_sound post' keep).trans result
+  simp only [Point.rank, ← floor, zero, ↓reduceIte, Point.value, ← bits, size, read, dst]
+  exact drop
 
 /-- Every edge pays the whole block. A reset pays the worst case of
 the next component, a copy spends fixed credit, and a strict step can
@@ -618,7 +814,8 @@ def pays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   (decide (cost + z.peak ≤ d.base) && (z.floor == 0 || guarded z xs s)) ||
     (d.bits == z.bits && d.floor == z.floor && d.scale == z.scale &&
       ((decide (cost + z.base ≤ d.base) && copies d.pred d.key z.key xs) ||
-       (decide (cost + z.base ≤ d.base + d.scale) && guarded z xs s && advances d z xs)))
+       (decide (cost + z.base ≤ d.base + d.scale) &&
+         ((guarded z xs s && advances d z xs) || pointerStep d z xs s))))
 
 theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     (bound : d.floor ≤ d.value r) (seen : Seen t s) (ok : pays d z xs s = true) :
@@ -632,17 +829,81 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     · have le := peak z t
       unfold Point.credit at le ⊢
       omega
-  · rcases step with ⟨cost, copy⟩ | ⟨⟨cost, guard⟩, move⟩
+  · rcases step with ⟨cost, copy⟩ | ⟨cost, move⟩
     · have same : z.value t = d.value r := by
         simp only [Point.value, copies_sound run copy, bits]
       have rank : z.rank t = d.rank r := by simp only [Point.rank, same, bits, floor]
       simp only [Point.credit, rank, scale, same, ← floor]
       omega
-    · obtain ⟨get, low⟩ := guarded_sound run seen guard
-      have drop := Nat.mul_le_mul_left d.scale (advances_sound run bound move get bits floor)
+    · have strict : z.floor ≤ z.value t ∧ z.rank t < d.rank r := by
+        rcases move with ⟨guard, adv⟩ | ptr
+        · obtain ⟨get, low⟩ := guarded_sound run seen guard
+          exact ⟨low, advances_sound run bound adv get bits floor⟩
+        · exact pointerStep_sound run seen ptr bits floor
+      obtain ⟨low, smaller⟩ := strict
+      have drop := Nat.mul_le_mul_left d.scale smaller
       rw [Nat.mul_succ] at drop
       refine ⟨low, ?_⟩
       simp only [Point.credit, ← scale]
+      omega
+
+/-- Encode the lexicographic pair in Nat. Keeping the outer rank fixed
+requires a complete inner payment. Changing it must cover the maximum
+inner credit, even if the new counter is unrelated to the old one. -/
+def Point.major (d : Point) (base : Nat) : Point :=
+  let a := d.outer.getD ⟨0, "", 0, 0, 0⟩
+  ⟨d.pred, d.label, base, a.scale, a.key, a.bits, a.floor, a.update, 0, 0, none⟩
+
+def Point.total (d : Point) (r : Rt) := (d.major (d.credit r)).credit r
+def Point.maximum (d : Point) := (d.major d.peak).peak
+def Point.valid (d : Point) (r : Rt) :=
+  d.floor ≤ d.value r ∧ (d.major 0).floor ≤ (d.major 0).value r
+
+theorem maximum (d : Point) (r : Rt) : d.total r ≤ d.maximum := by
+  apply Nat.le_trans (peak _ _)
+  exact Nat.add_le_add_right (peak d r) _
+
+def lexPays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
+  (d.outer.isNone && z.outer.isNone && pays d z xs s) ||
+  (decide (d.outer = z.outer) && kept (d.major 0).key xs && pays d z xs s) ||
+  ((z.floor == 0 || guarded z xs s) && pays (d.major d.base) (z.major z.peak) xs s)
+
+theorem lexPays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
+    (bound : d.valid r) (seen : Seen t s) (ok : lexPays d z xs s = true) :
+    z.valid t ∧ xs.length + 1 + z.total t ≤ d.total r := by
+  simp only [lexPays, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none] at ok
+  rcases ok with ((⟨⟨hd, hz⟩, pay⟩ | ⟨⟨eq, keep⟩, pay⟩) | ⟨init, pay⟩)
+  · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
+    refine ⟨⟨low, ?_⟩, ?_⟩
+    · simp [Point.major, hz]
+    · simpa only [Point.total, Point.major, hd, hz, Option.getD, Point.credit,
+        Nat.zero_mul, Nat.add_zero] using le
+  · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
+    have same : (z.major 0).value t = (d.major 0).value r := by
+      have h : t.get (d.major 0).key = r.get (d.major 0).key := kept_sound (r := r.arrive d.pred) run keep
+      simp only [Point.value, Point.major, ← eq] at h ⊢
+      rw [h]
+    have rank : (z.major (z.credit t)).rank t = (d.major (d.credit r)).rank r := by
+      change (z.major 0).rank t = (d.major 0).rank r
+      unfold Point.rank
+      rw [same]
+      simp only [Point.major, eq]
+    refine ⟨⟨low, by rw [same]; simpa only [Point.major, eq] using bound.2⟩, ?_⟩
+    change xs.length + 1 + (z.credit t + (z.major 0).scale * (z.major (z.credit t)).rank t) ≤
+      d.credit r + (d.major 0).scale * (d.major (d.credit r)).rank r
+    rw [rank, show (z.major 0).scale = (d.major 0).scale by simp [Point.major, eq]]
+    omega
+  · obtain ⟨low, le⟩ := pays_sound (d := d.major d.base) (z := z.major z.peak) run bound.2 seen pay
+    refine ⟨⟨?_, low⟩, ?_⟩
+    · rcases init with zero | guard
+      · simp [zero]
+      · exact (guarded_sound run seen guard).2
+    · have small := peak z t
+      have large : d.base ≤ d.credit r := Nat.le_add_right ..
+      change xs.length + 1 + (z.peak + (z.major 0).scale * (z.major 0).rank t) ≤
+        d.base + (d.major 0).scale * (d.major 0).rank r at le
+      change xs.length + 1 + (z.credit t + (z.major 0).scale * (z.major 0).rank t) ≤
+        d.credit r + (d.major 0).scale * (d.major 0).rank r
       omega
 
 def successorsOK (d : Point) (go : Nat → String → Signal → Bool) (term : Term) :=
@@ -655,20 +916,23 @@ def successorsOK (d : Point) (go : Nat → String → Signal → Bool) (term : T
 def checkPoint (fn : Fn) (a : Plan) (d : Point) : Bool :=
   (fn.blocks.find? (·.label == d.label)).any fun b =>
     let go (i : Nat) (l : String) (s : Signal) := a[i]?.any fun z =>
-      z.pred == b.label && z.label == l && pays d z b.body s
+      z.pred == b.label && z.label == l && lexPays d z b.body s
     decide (b.body.length < d.base) &&
       successorsOK d go b.term
 
-def covers (fn : Fn) (a : Plan) (limit : Nat) :=
+def tableOK (fn : Fn) (a : Plan) (limit : Nat) :=
   a.all (checkPoint fn a) &&
     a[0]?.any fun e => e.pred == "" && e.label == "entry" &&
-      e.floor == 0 && decide (e.peak ≤ limit)
+      e.floor == 0 && (e.major 0).floor == 0 && decide (e.maximum ≤ limit)
 
 def check (fn : Fn) (a : Plan) (limit : Nat) :=
-  Cutpoint.internalBody fn && covers fn a limit
+  Cutpoint.internalBody fn && tableOK fn a limit
+
+def responding (fn : Fn) (a : Plan) (limit : Nat) :=
+  directBody fn && tableOK fn a limit
 
 def checkReturning (fn : Fn) (a : Plan) (limit : Nat) :=
-  LoopBound.returningBody fn && covers fn a limit
+  LoopBound.returningBody fn && tableOK fn a limit
 
 variable {a : Plan}
 
@@ -690,11 +954,12 @@ theorem jump {term : Term} {ty : Ty} {l : String}
     · exact ⟨d.no, some (c, false), by simpa [h] using no, x, hx, by simp [h]⟩
     · exact ⟨d.yes, some (c, true), by simpa [h] using yes, x, hx, by simp [h]⟩
 
-theorem points_sound (all : a.all (checkPoint fn a) = true) (mem : d ∈ a)
+theorem points_sound
+    (all : a.all (checkPoint fn a) = true) (mem : d ∈ a)
     (found : fn.blocks.find? (·.label == d.label) = some b)
-    (bound : d.floor ≤ d.value r) :
-    Within (d.credit r) (.running ⟨fn, b, r.arrive d.pred⟩) := by
-  generalize eq : d.credit r = budget
+    (bound : d.valid r) :
+    Within (d.total r) (.running ⟨fn, b, r.arrive d.pred⟩) := by
+  generalize eq : d.total r = budget
   induction budget using Nat.strongRecOn generalizing d b r with
   | ind budget ih =>
     have ok : checkPoint fn a d = true := by
@@ -705,35 +970,36 @@ theorem points_sound (all : a.all (checkPoint fn a) = true) (mem : d ∈ a)
     let m := budget - (b.body.length + 1)
     have total : m + b.body.length + 1 = budget := by
       unfold m
-      unfold Point.credit at eq
+      simp only [Point.total, Point.credit, Point.major] at eq
       omega
     rw [← total]
     have valid : Valid (r.arrive d.pred) ⟨[], none⟩ := ⟨fun _ => trivial, trivial⟩
-    apply block_run (g := none) valid trivial
+    apply block_effects (g := none) valid trivial
     · intro t trace _ _ l run target hit
       obtain ⟨i, s, go, seen⟩ := jump (d := d)
         (go := fun i l s => a[i]?.any fun z =>
-          z.pred == b.label && z.label == l && pays d z b.body s) branches run
+          z.pred == b.label && z.label == l && lexPays d z b.body s) branches run
       cases row : a[i]? with
       | none => simp [row] at go
       | some z =>
         simp only [row, Option.any_some, Bool.and_eq_true, beq_iff_eq] at go
         obtain ⟨⟨pred, label⟩, pay⟩ := go
-        obtain ⟨low, le⟩ := pays_sound trace bound seen pay
+        obtain ⟨low, le⟩ := lexPays_sound trace bound seen pay
         rw [← pred]
         rw [← label] at hit
-        exact (ih (z.credit t) (by omega) (Array.mem_of_getElem? row) hit low rfl).mono
+        exact (ih (z.total t) (by omega) (Array.mem_of_getElem? row) hit low rfl).mono
           (by unfold m; omega)
 
-private theorem covered {limit : Nat} (ok : covers fn a limit = true) :
+theorem tableWithin {limit : Nat} (ok : tableOK fn a limit = true) :
     ∃ b, fn.blocks.find? (·.label == "entry") = some b ∧
       ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩) := by
-  obtain ⟨all, start⟩ := Bool.and_eq_true_iff.mp ok
+  simp only [tableOK, Bool.and_eq_true] at ok
+  obtain ⟨all, start⟩ := ok
   cases row : a[0]? with
   | none => simp [row] at start
   | some d =>
     simp only [row, Option.any_some, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at start
-    obtain ⟨⟨⟨pred, label⟩, low⟩, le⟩ := start
+    obtain ⟨⟨⟨⟨pred, label⟩, low⟩, outer⟩, le⟩ := start
     have mem := Array.mem_of_getElem? row
     have valid : checkPoint fn a d = true := by
       obtain ⟨hi, heq⟩ := Array.getElem?_eq_some_iff.mp row
@@ -742,21 +1008,29 @@ private theorem covered {limit : Nat} (ok : covers fn a limit = true) :
     cases found : fn.blocks.find? (·.label == d.label) with
     | none => simp [checkPoint, found] at valid
     | some b =>
-      refine ⟨b, label ▸ found, fun args rt => ?_⟩
-      have h := points_sound (r := entryState fn args rt) all mem found (by simp [low])
+      refine ⟨b, label ▸ found, ?_⟩
+      intro args rt
+      have h := points_sound (r := entryState fn args rt) all mem found (by simp [Point.valid, low, outer])
       rw [pred] at h
-      exact h.mono (Nat.le_trans (peak d _) le)
+      exact h.mono (Nat.le_trans (maximum d _) le)
 
 theorem verified {limit : Nat} (ok : check fn a limit = true) :
     LoopBound.Verified fn limit := by
-  obtain ⟨inside, rest⟩ := Bool.and_eq_true_iff.mp ok
-  obtain ⟨_, found, within⟩ := covered rest
-  exact verified_of_within inside found within
+  obtain ⟨inside, table⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨_, entry, within⟩ := tableWithin table
+  exact verified_of_within inside entry within
+
+theorem responding_sound {limit : Nat} (ok : responding fn a limit = true) :
+    Responding fn limit := by
+  obtain ⟨direct, table⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨b, entry, within⟩ := tableWithin table
+  exact ⟨direct, caller_of_within entry within,
+    fun args rt => ⟨_, by simp [enter, entry], within args rt⟩⟩
 
 theorem verifiedReturning {limit : Nat} (ok : checkReturning fn a limit = true) :
     LoopBound.VerifiedReturning fn limit := by
   obtain ⟨inside, rest⟩ := Bool.and_eq_true_iff.mp ok
-  obtain ⟨_, found, within⟩ := covered rest
+  obtain ⟨_, found, within⟩ := tableWithin rest
   exact verifiedReturning_of_within inside found within
 
 end Linear

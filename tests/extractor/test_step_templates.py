@@ -102,15 +102,45 @@ class StepTemplates(unittest.TestCase):
             fn, = K.iter_functions(source)
             hashes = {quote(fn["name"], safe="$") + "@unit.ll":
                       sha1(K.canon_fn(fn).encode()).hexdigest()[:16]}
+            units = {"unit.ll": {}}
             report = ssa.replay(work, None, pack, work / "lock",
                                 dict(function_hashes=hashes, functions_extracted=len(hashes)),
-                                {"unit.ll": {}})
+                                units)
+            self.reconcile(work, report, units)
+            self.published = report, units
             sample = work / "template-step-bounds.jsonl"
             rows = [json.loads(line) for line in sample.read_text().splitlines()]
             row = report["step_bounds"]["straight_templates"]
             self.assertEqual(row["receipts_sha256"],
                              sha256(sample.read_bytes()).hexdigest())
             return row, rows
+
+    def reconcile(self, work, report, units):
+        """Recompute every published digest and total from the stream bytes."""
+        streams = {p.stem.replace("-", "_"): p.read_bytes() for p in work.glob("*.jsonl")}
+
+        def published(node):
+            if isinstance(node, dict):
+                if "receipts_sha256" in node:
+                    yield node["receipts_sha256"]
+                for value in node.values():
+                    yield from published(value)
+
+        digests = sorted(published(report))
+        self.assertEqual(digests, sorted(sha256(b).hexdigest() for b in streams.values()))
+        for key, raw in streams.items():
+            rows = [json.loads(line) for line in raw.decode().splitlines()]
+            closed = sum(not r["residual"] for r in rows)
+            scope = units["unit.ll"].get(key, {})
+            self.assertEqual((scope.get("checked", 0), scope.get("closed", 0)),
+                             (len(rows), closed), key)
+
+    def test_replay_counts_a_closed_row(self):
+        # No call or assembly: the step bound carries no residual.
+        self.replay("")
+        report, units = self.published
+        self.assertEqual(report["step_bounds"]["tiers"]["ClosedForProperty"], 1)
+        self.assertEqual(units["unit.ll"]["step_bounds"]["closed"], 1)
 
     def test_replay_reports_empty_and_populated_template_streams(self):
         row, rows = self.replay("")

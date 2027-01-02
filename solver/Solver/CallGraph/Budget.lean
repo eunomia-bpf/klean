@@ -9,7 +9,6 @@ namespace Solver.CallGraph.Budget
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware Solver.EndToEnd.SSA
 open Solver.EndToEnd.StepBound (Ranks credit)
-open ReadOnly (mark)
 
 structure Entry extends ReadOnly.Body where
   ranks : Ranks
@@ -235,21 +234,6 @@ private theorem transfer (ok : checkPart g code code = true)
     refine ⟨⟨saved _ _ List.mem_cons_self, fun i u mem =>
       saved i u (List.mem_cons_of_mem _ mem)⟩, by omega, ?_⟩
     exact fun _ fit => fit.pop top
-  | marker pc call scalar isMarker =>
-    rw [pc] at cur
-    obtain ⟨b, r, found, row, fn, all, here⟩ := cur
-    simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
-    simp only [inv, switch, DMA.update, ↓reduceIte, fuel, pc]
-    unfold mark
-    split
-    · refine ⟨⟨⟨b, r, found, row, fn, all,
-        Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr here.1, here.2.2⟩⟩, saved⟩,
-        ?_, fun _ fit => fit⟩
-      simp [remaining, resume, found, cost, call, charge, localCall, isMarker]
-      <;> omega
-    · refine ⟨⟨trivial, saved⟩, ?_, fun _ fit => fit⟩
-      simp [remaining, found, cost]
-      <;> omega
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨b, r, found, _, _, _, here⟩ := cur

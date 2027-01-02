@@ -132,12 +132,6 @@ def switch (s : State p d) (c : CpuId) (stk : Stack) (x : Control) : State p d :
   { s with cpus := DMA.update s.cpus c { s.cpus c with
       arch := ((s.cpus c).arch.1, stk), control := x } }
 
-/-- The word evaluator runs a marker. An unreadable pointer is a fault. -/
-def mark (f : Frame) (name : Option String) (a : Call) (rest : List Stmt) : Control :=
-  match applyInstr f.rt name (.call a) with
-  | some t => resume f rest t
-  | none => .faulted "invalid instruction"
-
 inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d → Prop where
   | invoke {s : State p d} {f name a rest j b args rt x} (after : Rt)
       (pc : (s.cpus c).control = .running f)
@@ -150,12 +144,6 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | pop {s : State p d} {v i x tail} (pc : (s.cpus c).control = .halted v)
       (saved : (s.cpus c).arch.2.saved = (i, x) :: tail) :
       Transfer img c s .tau (switch s c ⟨i, tail⟩ x)
-  | marker {s : State p d} {f name a rest}
-      (pc : (s.cpus c).control = .running f)
-      (call : f.block.body = ⟨name, .call a⟩ :: rest)
-      (scalar : (scalarCall a).isSome = false)
-      (isMarker : (lifetimeMarker a).isSome = true) :
-      Transfer img c s .tau (switch s c (s.cpus c).arch.2 (mark f name a rest))
   | external {s t : State p d} {l f name a rest}
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
@@ -299,17 +287,6 @@ private theorem transfer (graph : check g = true) (ok : checkPart g img img = tr
     · cases eq
       exact ⟨r, row, quiet, all, Bool.and_eq_true_iff.mpr ⟨here.1, here.2.2⟩⟩
     exact stack k u rest
-  | marker pc call scalar isMarker =>
-    rw [pc] at cur
-    obtain ⟨r, row, quiet, all, here⟩ := cur
-    simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
-    refine ⟨?_, rfl, rfl, trivial⟩
-    simp only [inv, switch, DMA.update, ↓reduceIte]
-    refine ⟨?_, stack⟩
-    unfold mark
-    split
-    · exact ⟨r, row, quiet, all, Bool.and_eq_true_iff.mpr ⟨here.1, here.2.2⟩⟩
-    · trivial
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨r, row, quiet, _, here⟩ := cur

@@ -41,8 +41,8 @@ private def memory (sources : Option (List String)) : Memory.Code :=
 example : Memory.checkPart .order graph (memory none) (memory none) = true := by decide +kernel
 example : Memory.checkPart .defined graph (memory none) (memory none) = true := by
   decide +kernel
--- No register source claim spans a marker.
-example : Memory.checkPart .defined graph (memory (some ["p"])) (memory (some ["p"])) = false := by
+-- A register source claim spans a marker, which binds no register.
+example : Memory.checkPart .defined graph (memory (some ["p"])) (memory (some ["p"])) = true := by
   decide +kernel
 
 -- The leaf step bound runs both markers itself.

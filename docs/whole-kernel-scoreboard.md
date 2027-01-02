@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `245261b4`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `f4f51a1f`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -80,7 +80,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `245261b4`.
+This refresh consolidates `origin/main` at revision `f4f51a1f`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh.
@@ -94,10 +94,9 @@ audit. The proof replays were not rerun for this refresh.
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 433 / 645 guarded returns (67.13%), 3 interleaved examples |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `bcfcf5a3` (#1908) | 27 well-founded SCCs, 19 full bounds, 4 concrete returns, 431 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
-| [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 direct jumps; 3 / 3 conditional successors |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
-| Current `origin/main` HEAD | `245261b4` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `f4f51a1f` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -310,26 +309,13 @@ and closed read-only results from 14 to **80** (5.7×).
 | Symbolic only | 39 | 1 | 3 | 0 | 2 | 3 |
 | Total | 431 | 80 | 87 | 359 | 81 | 88 |
 
-All **245** installed callbacks have write-footprint proofs for ordinary
+`Relocation.Footprint` covers reachable direct imports for all **245**
+installed callback sites. The write-footprint proofs cover ordinary
 shared stores. Inline assembly remains opaque in this projection.
 Each property must hold for every alternative. Own steps exclude nested
 execution, assembly and device effects. The two frames are projections.
 Static resolution leaves runtime receiver, reaching-store and interference
 obligations open. Separate proofs cover six enclosing callers for each property.
-
-At `bcfcf5a3` (#1908), `docs/indirect-scc-ledger.json` re-measures the
-same populations at Linux 7.4 and musl 1.2.5 with recursive-return
-and relocated-callback witnesses. Linux reports 19 nesting proofs
-(12 linked) and 12 full bounds (6 linked) over 2,835 indirect calls,
-with 245 installed sites carrying closed footprints; musl reports
-8 nesting proofs and 7 full bounds over 112 indirect calls. The
-22 well-founded SCCs and 347 / 2,835 resolved sites above remain
-the `846cd34c` snapshot; the ledger's per-implementation counts are
-not added to them. `RecursiveReturn.sound` and
-`RecursiveReturn.successful` require a concrete SSA execution with
-at least one child pop and a concrete outer result, and
-`Relocation.Footprint` closes only over reachable direct imports,
-with listed inline templates treated as opaque events.
 
 #### Four-layer BusyBox replays
 
@@ -382,10 +368,10 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `245261b4` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 245261b4`.
+at `f4f51a1f` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head f4f51a1f`.
 
-| Scope at `245261b4` | Files | Physical lines | Delta | Reduction |
+| Scope at `f4f51a1f` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |

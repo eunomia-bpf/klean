@@ -192,6 +192,7 @@ jobs:
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_negative.py
+          python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py

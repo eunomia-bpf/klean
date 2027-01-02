@@ -259,6 +259,17 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
+  | 0xf0 :: rest =>
+    -- Group 1 byte-immediate mask updates. Consume the complete ModRM,
+    -- SIB and displacement before looking for the single immediate.
+    let h :: tail := rest | none
+    let rex := if h / 16 == 4 then h else 0
+    let 0x80 :: args := (if rex == 0 then rest else tail) | none
+    let a ← modRM none rex .b args
+    let .mem ea := a.rm | none
+    guard (a.digit == 1 || a.digit == 4)
+    return .bin (← binary a.digit) .b (.mem { ea with lock := true })
+      (.imm (← field 1 a.rest false))
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0x98] => return .cext .cwde
   | [0x48, 0x98] => return .cext .cdqe

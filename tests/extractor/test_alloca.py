@@ -67,9 +67,25 @@ class AllocaTypeTest(unittest.TestCase):
                 self.assertIn("Instr.extram", emit(line))
                 self.assertNotIn("Instr.alloca", emit(line))
 
+    def test_canonical_form_binds_operands(self):
+        def canon(body, params="i64 %a, i64 %b"):
+            fn, = K.parse_ll(f"define i64 @f({params}) {{\nentry:\n{body}\n}}\n")
+            return K.canon_fn(fn)
+        locals_ = "  %x = add i64 %a, 1\n  %y = add i64 %b, 1\n  ret i64 "
+        for before, after in (
+                (canon("  ret i64 %a"), canon("  ret i64 %b")),
+                (canon(locals_ + "%x"), canon(locals_ + "%y")),
+                (canon("  %p = alloca i8, i64 %a\n  ret i64 0"),
+                 canon("  %p = alloca i8, i64 %b\n  ret i64 0")),
+                (canon("  ret i64 %a"), canon("  ret i64 %a", "i64 %b, i64 %a")),
+                (canon("  ret i64 %0", "i64 %0, i64 %1"),
+                 canon("  ret i64 %1", "i64 %0, i64 %1"))):
+            self.assertNotEqual(before, after)
+        self.assertEqual(canon(locals_ + "%x"), canon(locals_ + "%x"))
+
     def test_canonical_form_keeps_type_and_count(self):
         def canon(line):
-            return K.canon_insn(K.parse_one_insn(line), str)
+            return K.canon_insn(K.parse_one_insn(line))
         self.assertNotEqual(canon("%p = alloca i32, i64 0"),
                             canon("%p = alloca i8, i64 64"))
         self.assertNotEqual(canon("%p = alloca i64, i64 1"),

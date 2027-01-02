@@ -1,9 +1,11 @@
 """Field dispatch replay. Set VMLINUX and KLEAN_IR for the linked Linux run."""
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -93,7 +95,84 @@ class FieldContractTest(unittest.TestCase):
     def test_bad_extension(self):
         self.reject("⟨7, none, 0⟩", "⟨9, none, 0⟩", "plugin.cost ≤ 7")
 
-    @unittest.skipUnless(os.getenv("VMLINUX") or os.getenv("KLEAN_IR"), "external Linux artifacts required")
+    def test_graph_ordinals(self):
+        lines = ["import Solver.CallGraph.FieldContract", "open Klean.Llvm Solver.CallGraph"]
+        for i, head in enumerate(("", "invoke void @other() to label %next unwind label %fail",
+                                  "callbr void @other() to label %next [label %fail]")):
+            text = "define void @use(ptr %obj) {\nentry:\n"
+            if head:
+                text += f"  {head}\nnext:\n"
+            text += """  %addr = getelementptr i8, ptr %obj, i64 8
+  %fn = load ptr, ptr %addr
+  call void %fn()
+  ret void
+fail:
+  ret void
+}
+"""
+            row, = field_contract.scc.scan("input.ll", None, set(), {}, text=text)
+            fn, = field_contract.extract.iter_functions(text)
+            body = StringIO()
+            field_contract.extract.emit_lean_fn(body, fn)
+            count = len(row["sites"])
+            self.assertEqual(count, 2 if head else 1)
+            lines += [f"namespace Case{i}", body.getvalue().split("\ndef asmSites_")[0],
+                      f"example : Relocation.readsField fn_use 0 8 false (some {count}) = "
+                      f"{'false' if head else 'true'} := by decide +kernel", f"end Case{i}"]
+        result = self.check_lean("\n".join(lines))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_shared_candidate_is_open(self):
+        site = dict(targets=[0], needs_ownership=False, block=0)
+        rows = [dict(sites=[]), dict(sites=[site, dict(site, needs_ownership=True)])]
+        components = [dict(members=[i], effects=[], recursive=False) for i in range(2)]
+        bodies = {i: [("entry", 1, [])] for i in range(2)}
+        self.assertEqual(field_contract.scc.read_only_plan(rows, components, bodies), [0])
+        self.assertEqual(list(field_contract.scc.step_plan(rows, components, bodies)), [0])
+
+    def test_module_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, code, image = (Path(tmp) / name for name in ("table.o", "code.o", "image"))
+            def assemble(path, text):
+                subprocess.run(["clang", "-x", "assembler", "-c", "-", "-o", path],
+                               input=text, text=True, check=True)
+            assemble(obj, ".section .rodata\n.type ops,@object\nops: .quad target\n.size ops,8\n")
+            assemble(code, ".globl target\n.type target,@function\ntarget: ret\n.size target,1\n")
+            subprocess.run(["ld", "-e", "target", "-o", image, code], check=True)
+            rel = field_contract.module_entry(obj, image, "ops", 0, "target")
+            entry = field_contract.scc.render_entry([dict(name="target")], "ops", 0, 0, rel)
+            lines = ["import Solver.CallGraph.FieldContract", "import Solver.Certificate.LoadMap",
+                     "open Solver.Binary.Artifact Solver.CallGraph Solver.CallGraph.Field.SSA",
+                     f"def receipt : Relocation.Entry := {entry}"]
+            def literal(name, data):
+                path = Path(tmp) / name
+                path.write_bytes(data)
+                lines.append(f'noncomputable def {name} : File := load_map% "{path}"')
+            raw = obj.read_bytes()
+            literal("table", raw)
+            linked = image.read_bytes()
+            literal("exe", linked)
+            headers, _ = field_contract.symbols(raw)
+            off = headers[rel["rela"]][4] + 24 * rel["index"]
+            for name, pos in (("badKind", off + 8), ("badSymbol", off + 12)):
+                data = bytearray(raw)
+                data[pos] = 0
+                literal(name, data)
+            literal("unlinked", linked[:16] + b"\x01" + linked[17:])
+            ph, = struct.unpack_from("<Q", linked, 32)
+            base, = struct.unpack_from("<Q", linked, ph + 16)
+            data = bytearray(linked)
+            data[ph + 4] |= 2
+            literal("writableImage", data)
+            for arg, expected in (("table exe", "true"), ("badKind exe", "false"),
+                                  ("badSymbol exe", "false"), ("table unlinked", "false")):
+                lines.append(f"example : imported {arg} receipt = {expected} := by decide +kernel")
+            lines += [f"example : protectedSlot exe {base} = true := by decide +kernel",
+                      f"example : protectedSlot writableImage {base} = false := by decide +kernel"]
+            result = self.check_lean("\n".join(lines))
+            self.assertEqual(result.returncode, 0, result.stdout)
+
+    @unittest.skipUnless(os.getenv("VMLINUX") and os.getenv("KLEAN_IR"), "external Linux artifacts required")
     def test_live(self):
         image = Path(os.environ["VMLINUX"]).resolve()
         ir = Path(os.environ["KLEAN_IR"]).resolve()

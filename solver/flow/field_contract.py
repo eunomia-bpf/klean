@@ -116,10 +116,11 @@ set_option maxRecDepth 100000
 
 def site(lines, rows, i, k, record, offset, inv, world, limit):
     caller = rows[i]["name"]
+    count = len(rows[i]["sites"])
     fn = f"Input{i}.fn_{extract.lean_symbol(caller)}"
     field = f"⟨{json.dumps(record)}, {offset}⟩"
     lines.append(f"theorem use{i}_{k} : Field.SSA.SiteSafe (Field.SSA.spec fid {limit}) "
-                 f"{world} {field} {fn} {k} := Field.SSA.siteSafe {inv} (by decide +kernel) rfl")
+                 f"{world} {field} {fn} {count} {k} := Field.SSA.siteSafe {inv} (by decide +kernel) rfl")
     return dict(caller=caller, ordinal=k)
 
 

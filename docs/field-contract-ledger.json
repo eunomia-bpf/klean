@@ -6,7 +6,7 @@
     "Preserve the loaded code and the link-address protection of the checked slots, including aliases, raw stores, copies, assembly, external calls, devices and interference. All changes must be covered by the machine binding.",
     "Other receivers and further modules must supply extension proofs. Resource balance is open for these SSA callbacks."
   ],
-  "module": "usecases/linux/module/snapshot.c compiled with MODULE to a relocatable object. The extension covers snapshot_ops.proc_lseek only. Resolve the import as checked and protect the relocated constant table. Other module effects must respect the field frame. No loading, teardown or whole-module safety claim.",
+  "module": "usecases/linux/module/snapshot.c compiled with MODULE to a relocatable object. The extension covers snapshot_ops.proc_lseek only. Resolve the import as checked and protect the relocated constant table. Other module effects must respect the field frame. The proof field names invariant preservation only. Addition.verified checks the import and extension, Addition.installed proves callback satisfaction, and the caller theorem requires the machine binding. No loading, teardown or whole-module safety claim.",
   "fields": [
     {
       "record": "bpf_map_ops",

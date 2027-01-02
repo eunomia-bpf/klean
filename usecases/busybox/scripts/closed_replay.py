@@ -3,13 +3,15 @@
 The boot layout and observation offsets below describe the BusyBox, musl
 1.2.5 and Linux 7.4 fixture. Exploration proposes instruction lengths only.
 The proof embeds all three files again and starts from the initial state.
-It stops in kernel mode with RDI = 0 at __x64_sys_exit_group + 13
-(0xffffffff8105336d in this fixture), before executing call do_group_exit.
+It executes the call in __x64_sys_exit_group and stops at the entry of
+do_group_exit in kernel mode with RDI = 0. The addresses come from the ELF
+symbol table and the proof checks their names and extents on the same file.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,48 @@ def symbols(path):
         if len(fields) == 3:
             result.setdefault(fields[2], int(fields[0], 16))
     return result
+
+
+# file_operations.write is 32 bytes into null_fops in this build.
+SLOT = 32
+HANDOFF = {"table": "null_fops", "service": "write_null",
+           "caller": "__x64_sys_exit_group", "callee": "do_group_exit"}
+
+
+def handoff(raw):
+    """Propose the symbol table entries; Lean checks each against the file."""
+    shoff = int.from_bytes(raw[40:48], "little")
+    stride, count = (int.from_bytes(raw[i:i+2], "little") for i in (58, 60))
+    sections = [struct.unpack_from("<IIQQQQIIQQ", raw, shoff + i*stride) for i in range(count)]
+    wanted = {name.encode(): role for role, name in HANDOFF.items()}
+    found = {}
+    for table, (_, kind, _, _, start, size, link, _, _, entry) in enumerate(sections):
+        if kind != 2:
+            continue
+        strings = sections[link][4]
+        for index, (name, _, _, _, addr, length) in enumerate(
+                struct.iter_unpack("<IBBHQQ", raw[start:start+size])):
+            text = raw[strings+name:raw.index(b"\0", strings+name)]
+            if text in wanted:
+                found.setdefault(wanted[text], [text, table, index, addr, length])
+    if set(found) != set(HANDOFF):
+        raise ValueError("missing handoff symbols")
+    return found
+
+
+def handoff_source(found):
+    def literal(role):
+        name, table, index, addr, size = found[role]
+        return f"⟨{list(name)}, {table}, {index}, {addr}, {size}⟩"
+
+    return f"""
+def handoff : LinkedWrite.Handoff where
+  table := {literal("table")}
+  offset := {SLOT}
+  service := {literal("service")}
+  caller := {literal("caller")}
+  callee := {literal("callee")}
+"""
 
 
 def initial(names, images, rows):
@@ -87,11 +131,6 @@ def bootOf (client library kernel : LinkedWrite.Object) : Boot where
   regs := {{ rdi := 2, rsi := {argv+16}, rdx := {argv}, rsp := 0x7fffffff0008 }}
   tls := {tls}
 """
-
-
-def exit_call_pc(kernel):
-    """Address of the call instruction, before control enters do_group_exit."""
-    return kernel["__x64_sys_exit_group"] + 13
 
 
 def probe(paths, images, rows, names):
@@ -148,7 +187,7 @@ def explore : IO Unit := do""")
       break
 #eval explore
 """)
-    return "\n".join(lines).replace("DESTINATION", str(exit_call_pc(names[2])))
+    return "\n".join(lines).replace("DESTINATION", str(names[2]["do_group_exit"]))
 
 
 def route(trace, names):
@@ -161,7 +200,8 @@ def route(trace, names):
     restore = perform + 2  # ENDBR64 and the result move, before RET
     resume = pcs.index(pcs[write] + 2, restore)
     status = pcs.index(client["echo_main"] + 0xa3, resume)  # after SETNE %bpl
-    cuts = [0, app, write, resume, status, terminate, len(trace)]
+    call = len(trace) - 1
+    cuts = [0, app, write, resume, status, terminate, call]
     counts = dict(zip(("dispatch", "request", "service", "compare", "finish", "terminate"),
                       (b - a for a, b in zip(cuts, cuts[1:]))))
     return f"""
@@ -179,12 +219,13 @@ def route : Route where
   statusReg := .rbp
   finish := {widths[status:terminate]}
   exitNumber := 231
-  terminate := {widths[terminate:]}
-  destination := {exit_call_pc(kernel)}
-""", counts
+  terminate := {widths[terminate:call]}
+  site := {pcs[call]}
+  destination := {kernel["do_group_exit"]}
+""", counts | {"call": 1}
 
 
-def proof(paths, images, rows, names, proposal):
+def proof(paths, images, rows, names, proposal, found=None):
     """Bind parsed PT_LOAD tables, import receipts and the route to the same files."""
     lines = ["import Solver.EndToEnd.LinkedWrite", imports.certificate(*paths[:2], rows),
              OPEN, initial(names, images, rows)]
@@ -206,24 +247,17 @@ def proof(paths, images, rows, names, proposal):
     receipts = ".nil"
     for i in reversed(range(len(rows))):
         receipts = f".cons match{i} ({receipts})"
-    # The file_operations.write slot in this build is 32 bytes into null_fops.
-    slot = names[2]["null_fops"] + 32
-    target = list(names[2]["write_null"].to_bytes(8, "little"))
-    lines.extend([proposal, f"""
+    lines.extend([proposal, handoff_source(found or handoff(paths[2].read_bytes())), f"""
 def boot := bootOf Client.obj Provider.obj Supervisor.obj
 theorem boot_valid : boot.valid :=
   ⟨Client.valid, Provider.valid, Supervisor.valid, {receipts},
    by decide +kernel, by decide +kernel⟩
 
-theorem fileOperation :
-    Solver.Machine.Image.fetch boot.ram (boot.layout.phys {slot}) 8 = {target} := by
-  decide +kernel
-
 theorem nonempty : ∃ s, LinkedWrite.InitialEnv boot s :=
   LinkedWrite.nonempty boot_valid
 
-theorem closed : LinkedWrite.Closed boot route :=
-  LinkedWrite.closed boot_valid (by decide +kernel)
+theorem closed : LinkedWrite.Closed boot route handoff :=
+  LinkedWrite.closed boot_valid (by decide +kernel) (by decide +kernel)
 
 run_cmd do
   unless Klean.constantOk (← Lean.getEnv) ``nonempty do throwError "invalid initial state proof"
@@ -279,10 +313,10 @@ def replay(paths, directory, witness):
         "boundaries": [
             "Boot.valid checks ELF load maps and the four dynamic imports",
             "InitialEnv fixes argv, TLS, allocator, stdio, task, stacks and descriptor table",
-            "fd 1 is /dev/null with null_fops.write = write_null",
+            "fd 1 is /dev/null with null_fops.write = write_null, checked in the file and in RAM",
             "Unpatched linked vmlinux, sequential execution without interrupts",
-            f"Stopped at __x64_sys_exit_group + 13 ({exit_call_pc(names[2]):#x}) "
-            "in kernel mode with RDI = 0, before executing call do_group_exit",
+            f"Executed the call in __x64_sys_exit_group and stopped at the entry of "
+            f"do_group_exit ({names[2]['do_group_exit']:#x}) in kernel mode with RDI = 0",
         ],
     }
 

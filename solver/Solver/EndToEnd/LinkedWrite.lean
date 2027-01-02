@@ -750,10 +750,15 @@ structure Route where
   finish : List Nat
   exitNumber : X86.Val
   terminate : List Nat
+  /-- The address of the final call, and the entry it must reach. -/
+  site : Nat
   destination : Nat
 
 def Route.exitTrace (q : Route) : Trace :=
   .vis (.syscallEnter 0 q.exitNumber.toNat) :: List.replicate (q.terminate.length - 1) .tau
+
+/-- A near relative CALL: its opcode and its five-byte length. -/
+def callOpcode : UInt8 := 0xe8
 
 def Route.check (q : Route) (b : Boot) : Option Snapshot := do
   let m := b.map
@@ -770,15 +775,54 @@ def Route.check (q : Route) (b : Boot) : Option Snapshot := do
   let y ← leg m 0 q.finish (silent q.finish) v
   guard ((cpu y 0).regs.get .rax = q.exitNumber ∧ (cpu y 0).regs.get .rdi = 0)
   let z ← leg m 0 q.terminate q.exitTrace y
-  guard ((z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.destination ∧
+  guard ((z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.site ∧
     (cpu z 0).regs.get .rdi = 0)
-  return z
+  guard (UserSegment.Physical.fetch m z 0 1 = some [callOpcode])
+  let w ← leg m 0 [5] [.tau] z
+  guard ((w.cpus 0).arch.mode = .kernel ∧ (cpu w 0).rip.toNat = q.destination ∧
+    (cpu w 0).regs.get .rdi = 0)
+  return w
 
-/-- One connected execution. Its final observation is the supervisor
-handoff of the exit status, before task teardown. -/
-def Closed (b : Boot) (q : Route) : Prop :=
+/-- Names for the observation points of a route. They are proposals until
+`Handoff.Bound` checks them against the kernel file. `table + offset` is the
+function-pointer slot that selects the service; `caller` holds the final call
+to `callee`. -/
+structure Handoff where
+  table : Symbol
+  offset : Nat
+  service : Symbol
+  caller : Symbol
+  callee : Symbol
+
+/-- The little-endian image of a function pointer. -/
+def pointerBytes (a : Nat) : List UInt8 :=
+  (List.range 8).map fun i => UInt8.ofNat (a >>> (8 * i))
+
+/-- The route's addresses are the named entries of the same kernel file, and
+the service slot holds its target both in the file and in initialized RAM.
+The two slot facts are separate: an overlay can hide a changed file. -/
+def Handoff.Bound (h : Handoff) (b : Boot) (q : Route) : Prop :=
+  h.table.matches b.kernel.file false = true ∧
+  h.service.matches b.kernel.file true = true ∧
+  h.caller.matches b.kernel.file true = true ∧
+  h.callee.matches b.kernel.file true = true ∧
+  q.service.target = h.service.addr ∧
+  h.caller.addr ≤ q.site ∧ q.site + 5 ≤ h.caller.addr + h.caller.size ∧
+  q.destination = h.callee.addr ∧
+  h.offset + 8 ≤ h.table.size ∧
+  (let pa := b.layout.phys (h.table.addr + h.offset)
+   (∃ r ∈ b.kernel.loads, r.1.base ≤ pa ∧ pa + 8 ≤ r.1.base + r.1.len ∧
+      b.kernel.file.slice (r.1.off + (pa - r.1.base)) 8 = pointerBytes h.service.addr) ∧
+   Image.fetch b.ram pa 8 = pointerBytes h.service.addr)
+
+instance (h : Handoff) (b : Boot) (q : Route) : Decidable (h.Bound b q) := by
+  unfold Handoff.Bound; infer_instance
+
+/-- One connected execution. Its final observation is the entry of the named
+exit handler with the exit status, before task teardown. -/
+def Closed (b : Boot) (q : Route) (h : Handoff) : Prop :=
   let machine := UserSegment.Physical.machine closedPlatform b.map 0
-  ∃ s₀ a s u v y z : Snapshot,
+  h.Bound b q ∧ ∃ s₀ a s u v y z w : Snapshot,
     InitialEnv b s₀ ∧ Steps machine s₀ (silent q.dispatch) a ∧ (cpu a 0).rip.toNat = q.app ∧
     Steps machine a (silent q.request) s ∧
     Call b.layout.space (TranslatedBlock.tlb s 0) s.memory (s.cpus 0).arch
@@ -789,24 +833,30 @@ def Closed (b : Boot) (q : Route) : Prop :=
     (cpu v 0).regs.get q.statusReg = 0 ∧
     Steps machine v (silent q.finish) y ∧ (cpu y 0).regs.get .rax = q.exitNumber ∧
     (cpu y 0).regs.get .rdi = 0 ∧ Steps machine y q.exitTrace z ∧
-    (z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.destination ∧
-    (cpu z 0).regs.get .rdi = 0
+    (z.cpus 0).arch.mode = .kernel ∧ (cpu z 0).rip.toNat = q.site ∧
+    (cpu z 0).regs.get .rdi = 0 ∧
+    UserSegment.Physical.fetch b.map z 0 1 = some [callOpcode] ∧
+    Steps machine z [.tau] w ∧ (w.cpus 0).arch.mode = .kernel ∧
+    (cpu w 0).rip.toNat = q.destination ∧ (cpu w 0).regs.get .rdi = 0
 
-theorem closed {b : Boot} {q : Route} (valid : b.valid) (ok : (q.check b).isSome = true) :
-    Closed b q := by
-  obtain ⟨z, done⟩ := Option.isSome_iff_exists.mp ok
+theorem closed {b : Boot} {q : Route} {h : Handoff} (valid : b.valid)
+    (ok : (q.check b).isSome = true) (bound : h.Bound b q) : Closed b q h := by
+  obtain ⟨w, done⟩ := Option.isSome_iff_exists.mp ok
   simp only [Route.check, Option.bind_eq_bind, Option.bind_eq_some_iff, guard, pure,
     Option.some.injEq] at done
-  obtain ⟨a, h₁, _, ha, s, h₂, _, hs, u, h₃, v, h₄, _, hv, y, h₅, _, hy, t, h₆, _, ht, rfl⟩ := done
+  obtain ⟨a, h₁, _, ha, s, h₂, _, hs, u, h₃, v, h₄, _, hv, y, h₅, _, hy, z, h₆, _, hz,
+    _, hc, t, h₇, _, ht, rfl⟩ := done
   split at ha <;> try contradiction
   split at hs <;> try contradiction
   split at hv <;> try contradiction
   split at hy <;> try contradiction
+  split at hz <;> try contradiction
+  split at hc <;> try contradiction
   split at ht <;> try contradiction
-  rename_i app args status request exit
-  exact ⟨b.initial, a, s, u, v, y, t, ⟨valid, rfl, rfl, b.layout.separate⟩,
+  rename_i app args status request site call exit
+  exact ⟨bound, b.initial, a, s, u, v, y, z, t, ⟨valid, rfl, rfl, b.layout.separate⟩,
     leg_sound h₁, app, leg_sound h₂, ⟨args.1, args.2.1, args.2.2.2⟩, args.2.2.1,
     ServicePath.sound h₃, leg_sound h₄, status.1, status.2, leg_sound h₅, request.1, request.2,
-    leg_sound h₆, exit⟩
+    leg_sound h₆, site.1, site.2.1, site.2.2, call, leg_sound h₇, exit⟩
 
 end Solver.EndToEnd.LinkedWrite

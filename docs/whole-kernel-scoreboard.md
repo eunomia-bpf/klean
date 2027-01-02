@@ -203,13 +203,18 @@ count of 7 SCC proofs and 48 / 2,835 indirect calls is superseded.
 `entry_SYSCALL_64`, `do_syscall_64`, `__x64_sys_write`, `ksys_write`,
 `fdget_pos`, `vfs_write`, the loaded `null_fops.write` (`write_null`),
 `arch_exit_to_user_mode_prepare`, `SYSRET`, `echo_main`'s status check
-`0`, `free`, and musl `_Exit(0)` to `__x64_sys_exit_group + 13` at
-`0xffffffff8105336d` in kernel mode with `RDI = 0` immediately before
-`call do_group_exit`. It is one connected execution over **1,052**
-linked ELF instructions of unmodified BusyBox 1.37.0
-`busybox_unstripped`, musl 1.2.5 `libc.so` and Linux 7.4 `vmlinux`,
-using `LinkedWrite.closed` plus the constructive non-vacuity
-`LinkedWrite.nonempty` with ZERO `Dispatch.Returns`:
+`0`, `free`, and musl `_Exit(0)` into `__x64_sys_exit_group`, then
+through its `call` to the entry of `do_group_exit` in kernel mode with
+`RDI = 0`. It is one connected execution over **1,053** linked ELF
+instructions of unmodified BusyBox 1.37.0 `busybox_unstripped`, musl
+1.2.5 `libc.so` and Linux 7.4 `vmlinux`, using `LinkedWrite.closed`
+plus the constructive non-vacuity `LinkedWrite.nonempty` with ZERO
+`Dispatch.Returns`. `LinkedWrite.Handoff.Bound` (issue #1577) checks
+the names and extents of `null_fops`, `write_null`,
+`__x64_sys_exit_group` and `do_group_exit` on the same `vmlinux`, and
+the `null_fops.write` slot both in the file and in initialized RAM.
+The run observes entry into `do_group_exit`; it does not cover task
+teardown:
 
 | Layer | Count |
 | --- | ---: |
@@ -218,8 +223,8 @@ using `LinkedWrite.closed` plus the constructive non-vacuity
 | ConditionallyMachineVerified | 1 |
 | ClosedForProperty | 1 |
 
-`usecases/busybox/ci/test_closed_replay.py` passes 5/5, with 4/4
-genuine non-OOM Lean-kernel tamper rejections. The separate async TTY
+`usecases/busybox/ci/test_closed_replay.py` passes 9/9, with 8/8
+non-OOM tamper rejections. The separate async TTY
 [`usecases/busybox/scripts/console.py`](../usecases/busybox/scripts/console.py)
 row stays honest at Extracted 1, LocallyCertified 1,
 ConditionallyMachineVerified 1, ClosedForProperty 0 (9/9

@@ -136,7 +136,7 @@ theorem other {n m : String} (v : Scalar) (ne : m ≠ n) :
 private theorem insertvalue_get {r t : Rt} {name : Option String} {src ins : Val}
     {idx : Nat} {m : String}
     (step : applyInstr r name (.insertvalue src ins idx) = some t) : t.get m = r.get m := by
-  simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def] at step
+  simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at step
   obtain ⟨x, hx, ht⟩ := step
   simp only [Rt.get]
   rw [Rt.insertPair_regs ht]

@@ -895,7 +895,7 @@ so these counts are not part of the tables above.
 
 ### Step bounds across inline assembly
 
-[StepBound.verifiedReturning](../solver/Solver/EndToEnd/StepBound.lean)
+[StepBound.verifiedReturning](../solver/Solver/Flow/StepBound.lean)
 applies to any call without a scalar evaluator, so the step bound search also
 submits functions that contain inline assembly. A statement counts once. The
 bound claims nothing about the instructions inside it, including whether they

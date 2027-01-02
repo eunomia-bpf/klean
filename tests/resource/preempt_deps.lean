@@ -1,6 +1,6 @@
 import Lean
 import Solver.Resource
-import Solver.EndToEnd.PreemptionClosure
+import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
 
 open Lean Solver.Certificate Solver.EndToEnd Solver.Resource
@@ -33,7 +33,7 @@ run_cmd do
       (``LinkedCounter.closed, ownership ++ moves),
       (``LinkedCounter.Fast.replay,
         ``Solver.Certificate.CounterTransfer.transfer :: (ownership ++ moves)),
-      (``PreemptionClosure.replay, ownership ++ machine),
+      (``Solver.EndToEnd.PreemptionClosure.replay, ownership ++ machine),
       (``Solver.Resource.verified, ``Solver.Resource.sound :: machine),
       (``verifiedNet, ``soundNet :: machine),
       (``Correlated.verified_correlated, ``Correlated.sound_correlated :: machine),

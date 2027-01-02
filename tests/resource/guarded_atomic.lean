@@ -43,3 +43,33 @@ example : (Fast.run 128 0 [⟨16, [0x65, 0x48, 0xff, 13, 104, 0, 0, 0]⟩,
     ⟨24, [0xc3]⟩] (entry 1 128) saved 0).isNone = true := by decide +kernel
 example : (Fast.run 128 0 [⟨16, [0x89, 15]⟩, ⟨18, [0xc3]⟩] (entry 1 128) saved 0).isNone = true := by decide +kernel
 example : (Fast.run 128 0 [⟨16, [0x89, 15]⟩, ⟨18, [0xc3]⟩] (entry 1 136) saved 0).isSome = true := by decide +kernel
+
+-- Independent arguments, a byte load and the overflow arm of NEG must
+-- all agree with the actual code. A proposal cannot choose the successor.
+private def guardedArgs : Plan :=
+  { cas with front := [⟨2, [0x39, 0xf7]⟩, ⟨4, [0x74, 16]⟩,
+    ⟨6, [0x80, 0x3a, 1]⟩, ⟨9, [0x75, 16]⟩,
+    ⟨11, [0x66, 0xf7, 0xd9]⟩, ⟨14, [0x71, 16]⟩] }
+
+private def args (second byte signed : Val) : LinkedCounter.Arch :=
+  let x := entry 1 136
+  { x with isa := { x.isa with
+      rip := 2
+      regs := { x.isa.regs with rsi := second, rdx := 160, rcx := signed },
+      mem := x.isa.mem.writeSize .b 160 byte } }
+
+example : domain guardedArgs 2 128 (args 0 1 0x8000) = true := by decide +kernel
+example : domain guardedArgs 2 128 (args 136 1 0x8000) = false := by decide +kernel
+example : domain guardedArgs 2 128 (args 0 0 0x8000) = false := by decide +kernel
+example : domain guardedArgs 2 128 (args 0 1 0x7fff) = false := by decide +kernel
+
+-- A frame-relative spill is subject to the same byte-separation proof.
+private def spill : Plan :=
+  { cas with body := [⟨24, [0x89, 0x45, 0xfc]⟩, ⟨27, [0x90]⟩] }
+
+private def frameAt (base : Val) : LinkedCounter.Arch :=
+  let x := entry 1 136
+  { x with isa := { x.isa with regs := { x.isa.regs with rbp := base } } }
+
+example : domain spill 16 128 (frameAt 140) = true := by decide +kernel
+example : domain spill 16 128 (frameAt 139) = false := by decide +kernel

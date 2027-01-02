@@ -9,7 +9,9 @@ import re
 import subprocess
 import sys
 
+import scc_summary
 import summary
+from barrier import is_barrier
 from resource_tx import boolean_branches, names_global, template_names
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +23,7 @@ import translated
 def quiet(ins):
     if "site" in ins:
         s = ins["site"]
-        return (s["kind"] == "emptyMemoryClobber" or
+        return (is_barrier(ins) or
                 (re.fullmatch(r"mov[lq] %gs:(?:\$1|\$\{1:a\}), \$0", s["text"])
                  and s["constraints"].startswith(("=r,*m,", "=r,i,")) and not s["flags"]))
     if ins["op"] == "call":
@@ -75,7 +77,17 @@ def unclassified_access(ins, obj):
         if quiet(ins) or update(ins, obj):
             return False
         return template_names(site, [obj]) or any(names_global(arg, obj) for arg in site["operands"])
-    return ins["op"] != "load" and names_global(str(ins), obj)
+    return ins["op"] != "load" and any(names_global(text, obj) for text in strings(ins))
+
+
+def strings(value):
+    """The string fields of an instruction. The repr of their container
+    re-escapes backslashes, which hides an escaped global name."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings(item)
 
 
 def branch_arms(defs, cond, jump):
@@ -107,7 +119,107 @@ def branch_arms(defs, cond, jump):
     return ()
 
 
-def route(fn, row, obj, key, events, stores, spills=0):
+def condition_key(defs, cond):
+    """Normalize a synthetic per-block test to the SSA value it tests."""
+    test = defs.get(cond)
+    if (isinstance(cond, tuple) and cond[:1] == ("nonzero",) and test
+            and test.get("op") == "icmp" and test.get("pred") == "ne"
+            and test.get("rhs") == "0" and test.get("lhs") == cond[1]):
+        return cond[1]
+    return cond
+
+
+def literal_arm(cond):
+    """Arm forced by a literal i1 condition: "t", "f", none for symbolic,
+    or "impossible" for undef and poison."""
+    if cond in ("true", "1"):
+        return "t"
+    if cond in ("false", "0"):
+        return "f"
+    if cond in ("undef", "poison"):
+        return "impossible"
+    return None
+
+
+def assign(facts, cond, value):
+    """Record one equality or inequality on a condition, rejecting a conflict.
+
+    A boolean branch outcome is an equality with zero or one, so a switch
+    on the same value can contradict it. Inequalities never conflict alone.
+    """
+    value = ("eq", int(value)) if isinstance(value, bool) else value
+    for key, other in facts:
+        if key != cond:
+            continue
+        other = ("eq", int(other)) if isinstance(other, bool) else other
+        if value[0] == other[0]:
+            if value[0] == "eq" and value[1] != other[1]:
+                return None
+        elif value[1] == other[1]:
+            return None
+    return facts | {(cond, value)}
+
+
+def switch_arm(facts, default, cases, dst, key):
+    """Case equalities and default exclusions carried by one switch edge.
+
+    Several cases sharing a destination remain unconstrained: reaching it
+    does not say which equality holds.
+    """
+    if dst == default:
+        result = facts
+        for value, _ in cases:
+            result = assign(result, key, ("ne", value))
+            if result is None:
+                return None
+        return result
+    values = [value for value, label in cases if label == dst]
+    if len(values) == 1:
+        return assign(facts, key, ("eq", values[0]))
+    return facts
+
+
+def components(blocks):
+    """Strongly connected block indices, so only revisitable blocks are keyed."""
+    index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    graph = {}
+    for i, (_, body) in enumerate(blocks):
+        term = body[-1]
+        graph[i] = [index[t] for t in
+                    [term[k] for k in ("target", "t", "f", "default") if k in term]
+                    + [l for _, l in term.get("cases", [])] if t in index]
+    part = {}
+    for component in scc_summary.tarjan(graph):
+        members = frozenset(component)
+        for item in component:
+            part[item] = members
+    return part
+
+
+def reachable_keys(blocks, defs):
+    """Normalized branch conditions testable from each block index."""
+    keys, succs = {}, {}
+    for i, (label, body) in enumerate(blocks):
+        term = body[-1]
+        selector = term.get("cond" if term["op"] == "cbr" else "v")
+        keys[i] = {condition_key(defs, selector)} if term["op"] in ("cbr", "switch") else set()
+        succs[i] = {t.lstrip("%") for t in
+                    [term[k] for k in ("target", "t", "f", "default") if k in term]
+                    + [l for _, l in term.get("cases", [])]}
+    index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    arcs = {i: {index[s] for s in succs[i] if s in index} for i in succs}
+    live = {i: set(ks) for i, ks in keys.items()}
+    changed = True
+    while changed:
+        changed = False
+        for i in live:
+            grown = live[i] | {k for d in arcs[i] for k in live[d]}
+            if grown != live[i]:
+                live[i], changed = grown, True
+    return live
+
+
+def route(fn, row, obj, key, events, stores, spills=0, profile=None):
     """Match a lowered switch or flag-producing operation on the original CFG.
 
     Search the product of block and caller event position. Data predicates
@@ -119,11 +231,17 @@ def route(fn, row, obj, key, events, stores, spills=0):
     blocks = fn["blocks"]
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
-    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0)])
+    live = reachable_keys(blocks, defs)
+    part = components(blocks)
+    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
+    dequeued = 0
     while queue:
-        b, pos, path, split, writes, copies = queue.popleft()
-        state = b, pos, writes, copies, split is not None
+        b, pos, path, split, writes, copies, facts = queue.popleft()
+        dequeued += 1
+        facts = frozenset((c, v) for c, v in facts if c in live[b])
+        visited = frozenset(i for i in path if i in part[b])
+        state = b, pos, writes, copies, split is not None, facts, visited
         if state in seen or b in path:
             continue
         seen.add(state)
@@ -172,26 +290,58 @@ def route(fn, row, obj, key, events, stores, spills=0):
                 continue
             term = body[-1]
 
-            def push(label, end):
-                queue.append((labels[label], end, path, split, writes, copies))
+            def push(label, end, nf=None):
+                queue.append((labels[label], end, path, split, writes, copies,
+                              facts if nf is None else nf))
 
             if term["op"] == "ret":
                 if split and pos == len(events) and writes <= stores <= writes + copies + spills:
+                    if profile is not None:
+                        profile.update(states=len(seen), dequeued=dequeued)
                     return path[:split], path[split:]
             elif term["op"] == "br":
                 push(term["target"], pos)
             elif split == len(path):
-                push(term["f"], pos)
+                cond = condition_key(defs, term["cond"])
+                lit = literal_arm(cond)
+                if lit == "t" or lit == "impossible":
+                    continue
+                nf = None if lit == "f" else assign(facts, cond, False)
+                if nf is not None:
+                    push(term["f"], pos, nf)
             elif term["op"] == "switch":
                 # A switch can lower to a sequence of conditional jumps.
+                selector = condition_key(defs, term["v"])
+                # Extract normalizes a literal selector to its unsigned word.
+                # Only the case it names is reachable, else the default.
+                literal = int(term["v"]) if term["v"].isdigit() else None
+                arms = [term["default"], *(dst for _, dst in term["cases"])]
+                if literal is not None:
+                    arms = [next((dst for value, dst in term["cases"]
+                                  if value == literal), term["default"])]
+                arms = [label if label in labels else "%" + label
+                        for label in dict.fromkeys(arms)]
                 for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
                     if events[end] not in INVERSE:
                         break
-                    for label in [term["default"], *(dst for _, dst in term["cases"])]:
-                        push(label, end + 1)
+                    for label in arms:
+                        nf = facts if literal is not None else switch_arm(
+                            facts, term["default"], term["cases"], label, selector)
+                        if nf is not None:
+                            push(label, end + 1, nf)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
-                for arm in branch_arms(defs, term["cond"], events[pos]):
-                    push(term[arm], pos + 1)
+                cond = condition_key(defs, term["cond"])
+                lit = literal_arm(cond)
+                if lit != "impossible":
+                    arms = (lit,) if lit is not None else branch_arms(
+                        defs, term["cond"], events[pos])
+                    for arm in arms:
+                        nf = facts if lit is not None else assign(
+                            facts, cond, arm == "t")
+                        if nf is not None:
+                            push(term[arm], pos + 1, nf)
+    if profile is not None:
+        profile.update(states=len(seen), dequeued=dequeued)
 
 
 def pair(fn, row, rules):
@@ -658,7 +808,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
             receipts.append(dict(symbol=row["name"], ir_hash=row["ir_hash"], pc=hex(fn["addr"]),
                                  size=fn["size"], counter=counter["name"], slot=hex(counter["addr"]),
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="preempted", residual=[]))
         for row, key, fn, slot, j, literal, path, pcs, chunks, seed, calls, nested in general:
             i = len(receipts)
             out.write(fast_certificate(i, row, key, fn, slot, j, literal, path, seed))
@@ -667,7 +817,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
                                  pcs=list(map(hex, pcs)), lengths=list(map(len, chunks)),
                                  blocks=path, calls=calls, nested_updates=nested, witness=seed, domain=f"Fast.domain plan{i}",
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="sequential", residual=[]))
     if len({r["pc"] for r in receipts}) != len(receipts):
         raise ValueError("duplicate entry address")
     profile["executed_calls"] = sum(bool(r.get("calls")) for r in receipts)
@@ -694,8 +844,10 @@ def replay(elf, ir, pack, work, *, examples=samples):
                   pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1",
                                  "follow the recorded data branches where present"],
-                  preemption="acquire/release adequacy between selected instructions; outside "
-                             "steps are assumed to keep this CPU's registers, the text and the word",
+                  preemption=dict(
+                      receipts=sum(r["contract"] == "preempted" for r in receipts),
+                      property="acquire/release adequacy between selected instructions",
+                      assumption="outside steps keep this CPU's registers, the text and the word"),
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),
                              ClosedForProperty=len(receipts)), receipts=receipts)

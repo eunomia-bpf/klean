@@ -1,4 +1,5 @@
 import Solver.Flow.Dispatch
+import Solver.Isa.StraightTemplate
 
 /-! A bound on the number of steps taken by one LLVM invocation. A rank
 records the remaining budget *after* each block's terminator. The checker
@@ -25,6 +26,20 @@ def edges (f : Fn) (r : Ranks) (b : Block) : Bool :=
 def check (f : Fn) (r : Ranks) (limit : Nat) : Bool :=
   ((f.blocks.find? fun a => a.label == "entry").any fun a => cost r a == limit) &&
   f.blocks.all (edges f r)
+
+/-- The terminators `AsmGoto` models: a `callbr` must be inline assembly
+without outputs. Other terminators are unaffected. -/
+def resumable : Term → Bool
+  | .callbr a _ _ => a.ret.isNone && match a.callee with
+    | .asm .. => true
+    | _ => false
+  | _ => true
+
+/-- The rank check, on a function whose `callbr` terminators are all modelled.
+Without the second part a bound would cover a machine that stops at a branch
+the function can take. -/
+def checkBranching (f : Fn) (r : Ranks) (limit : Nat) : Bool :=
+  check f r limit && f.blocks.all fun b => resumable b.term
 
 def remaining (r : Ranks) : Control → Nat
   | .running f => cost r f.block
@@ -383,8 +398,8 @@ def branchingContract (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) 
 branches. Each branch counts once; the assembly's instructions do not. -/
 def VerifiedBranching (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked .branching f r limit
 
-theorem verifiedBranching {f : Fn} {limit : Nat} (ok : check f r limit = true) :
-    VerifiedBranching f r limit := sound .branching ok
+theorem verifiedBranching {f : Fn} {limit : Nat} (ok : checkBranching f r limit = true) :
+    VerifiedBranching f r limit := sound .branching (Bool.and_eq_true_iff.mp ok).1
 
 /-- Every counted prefix, including call returns and `asm goto` branches, fits
 the entry bound. -/
@@ -397,5 +412,41 @@ theorem VerifiedBranching.bound {f : Fn} {limit n : Nat} {args : List Word} {rt 
   have budgetLeft := (sat.reachPost s (Reachable.refl s)).2 tr t n path
   have initial : remaining r (s.cpus c).control = limit := sat.initPre
   omega
+
+end Solver.EndToEnd.StepBound
+
+
+/-! Step bounds for functions with inline assembly.
+
+`VerifiedReturning` counts every resumed call as one step, an assembly
+statement included. That reading of a statement is only meaningful when its
+template runs once through to the next statement, so the templates are
+restricted to `Isa.StraightTemplate`. An implementation must still bind each
+statement to the instructions in the linked image. -/
+namespace Solver.EndToEnd.StepBound
+open Klean.Llvm Solver.Isa
+
+def straightStatement (st : Klean.Llvm.Stmt) : Bool :=
+  match st.body with
+  | .call { callee := .asm template _, .. } => StraightTemplate.straight template
+  | _ => true
+
+/-- A `callbr` terminator chooses its successor in assembly, so its block
+cannot be counted as one straight step through to a fixed successor. -/
+def straightTerminator (t : Klean.Llvm.Term) : Bool :=
+  match t with
+  | .callbr _ _ _ => false
+  | _ => true
+
+def straightTemplates (f : Klean.Llvm.Fn) : Bool :=
+  f.blocks.all fun b => b.body.all straightStatement && straightTerminator b.term
+
+def VerifiedTemplates (f : Klean.Llvm.Fn) (r : Ranks) (limit : Nat) : Prop :=
+  straightTemplates f = true ∧ VerifiedReturning f r limit
+
+theorem verifiedTemplates {f : Klean.Llvm.Fn} {r : Ranks} {limit : Nat}
+    (ok : (straightTemplates f && check f r limit) = true) : VerifiedTemplates f r limit := by
+  obtain ⟨straight, bound⟩ := Bool.and_eq_true_iff.mp ok
+  exact ⟨straight, verifiedReturning bound⟩
 
 end Solver.EndToEnd.StepBound

@@ -1,0 +1,27 @@
+# Boot-time instruction alternatives: `struct alt_instr` of the pinned kernel,
+# `ALT_FLAG_NOT`, and the 64-bit `x86_nops` table.
+[alternatives]
+section = ".altinstructions"
+stride = 14
+site_at = 0
+repl_at = 4
+feature_at = 8
+flags_at = 10
+site_len_at = 12
+repl_len_at = 13
+invert = 1
+# X86_FEATURE_ALWAYS (3*32+21) is set on every boot.
+always = [117]
+nops = [
+  "90",
+  "6690",
+  "0f1f00",
+  "0f1f4000",
+  "0f1f440000",
+  "660f1f440000",
+  "0f1f8000000000",
+  "0f1f840000000000",
+  "2e0f1f840000000000",
+  "662e0f1f840000000000",
+  "66662e0f1f840000000000",
+]

@@ -30,6 +30,18 @@ class AsmTest(unittest.TestCase):
             ("lock decl $0", "x86LockRmw"), ("lock orb ${1:b},$0", "x86LockRmw"),
             ("xaddl $0, $1", "unknown"), ("cli; sti", "unknown"),
             (r"lock xaddq $0,$1\0Asti", "unknown"), ("# cli", "unknown"),
+            # Decoded non-ASCII/control bytes are rejected by Clang's
+            # assembler even though Unicode strip()/\\s would match them.
+            (r"\A0cli", "unknown"), (r"cli\A0", "unknown"),
+            (r"lock\A0addl $$1,(%rax)", "unknown"), (r"lock\01addl $$1,(%rax)", "unknown"),
+            (r"lock\0Aaddl $$1,(%rax)", "x86LockRmw"),
+            # CR, LF and CRLF end an assembly statement: a second
+            # instruction after any of them is not a LOCK prefix.
+            (r"lock addl $$1,(%rax)\0Dsti", "unknown"),
+            (r"lock addl $$1,(%rax)\0Ast i".replace(" ", ""), "unknown"),
+            (r"lock addl $$1,(%rax)\0D\0Asti", "unknown"),
+            (r"\09cli", "x86Cli"), (r"\0Acli", "x86Cli"),
+            (r"lock\09addl $$1,(%rax)", "x86LockRmw"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template), expected)
@@ -41,14 +53,37 @@ class AsmTest(unittest.TestCase):
             line = 'call void asm sideeffect "", "~{memory}"()'
             self.assertEqual(K.parse_one_insn(line, triple)["site"]["kind"], "emptyMemoryClobber")
             self.assertEqual(kind("", triple), "unknown")
+            # Byte escapes decoding to only whitespace are the same blank
+            # template, while a decoded literal backslash is not.
+            esc = r'call void asm sideeffect "\0A\09", "~{memory}"()'
+            self.assertEqual(K.parse_one_insn(esc, triple)["site"]["kind"], "emptyMemoryClobber")
+            lit = r'call void asm sideeffect "\\0A", "~{memory}"()'
+            self.assertEqual(K.parse_one_insn(lit, triple)["site"]["kind"], "unknown")
+            # Flag and clobber requirements are retained for escaped blanks.
+            self.assertEqual(K.parse_one_insn(
+                r'call void asm "\0A\09", "~{memory}"()', triple)["site"]["kind"], "unknown")
+            self.assertEqual(K.parse_one_insn(
+                r'call void asm sideeffect "\0A\09", ""()', triple)["site"]["kind"], "unknown")
 
     def test_arm(self):
         for template, expected in [
-            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
             ("casal $1, $2, $0", "armLse"), ("staddl $1, $0", "armLse"),
             ("dmb ish", "armDmb"), ("dsb sy", "armDsb"), ("isb", "armIsb"),
             ("msr daifset, #2", "armIrqMask"), ("msr daifclr, #2", "armIrqUnmask"),
             ("msr daifclr, #1", "unknown"), (r"dsb sy\0Aisb", "unknown"),
+            ("dmb\tish", "armDmb"), ("msr\tdaifset, #2", "armIrqMask"),
+            ("ldaddal\tw0, w1, [x2]", "armLse"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
+            # CR, LF and CRLF end an AArch64 statement; only the LSE
+            # directive may precede the single instruction.
+            (r"ldaddal w0, w1, [x2]\0Disb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0Aisb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0D\0Aisb", "unknown"),
+            (r"dmb\0Aish", "unknown"), (r"dmb\0Dish", "unknown"),
+            (r"dmb\0D\0Aish", "unknown"),
+            (r"msr\0Adaifset, #2", "unknown"),
+            (r"msr\0Ddaifset, #2", "unknown"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0\0A\09isb", "unknown"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template, ARM), expected)
@@ -75,6 +110,37 @@ class AsmTest(unittest.TestCase):
             self.assertEqual(classify(line), "preempt" + op.capitalize())
         read = '%r = call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr @depth)'
         self.assertEqual(classify(read), "preemptRead")
+
+        # A decoded non-ASCII separator is rejected by Clang's assembler, so
+        # the pack selector must not specialize it even though asm_kind is
+        # already unknown; the tab control keeps its counter kind.
+        inc = (f'call void asm "incq %gs:$0", "=*m,*m"'
+               '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+        malformed = inc.replace("incq ", r"incq\A0")
+        self.assertEqual(classify(malformed), "unknown")
+        self.assertEqual(classify(inc.replace("incq ", r"incq\09")), "preemptInc")
+        self.assertEqual(classify(inc.replace("incq ", r"incq\01")), "unknown")
+        # A CR, LF or CRLF between mnemonic and %gs operand ends the
+        # statement, so the operand belongs to a different instruction.
+        for sep in (r"\0A", r"\0D", r"\0D\0A"):
+            self.assertEqual(classify(inc.replace("incq ", "incq" + sep)), "unknown")
+        add = ('call void asm "addl $1, %gs:$0", "=*m,*m"'
+               '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+        self.assertEqual(classify(add.replace("addl ", r"addl\0D")), "unknown")
+        self.assertEqual(classify(read.replace("movq ", r"movq\0A")), "unknown")
+        # The original escaped text is kept for contract identity.
+        rules = K.asm_global_rules({"depth": "preempt"})
+        cr = inc.replace("incq ", r"incq\0D")
+        bad, = K.asm_sites(next(iter(K.iter_functions(
+            f'target triple = "{X86}"\ndefine void @f() {{\n  {cr}\n  ret void\n}}\n',
+            asm_rules=rules))))
+        self.assertIn(r"\0D", bad["text"])
+        self.assertEqual(bad["kind"], "unknown")
+        rules = K.asm_global_rules({"depth": "preempt"})
+        ir = f'target triple = "{X86}"\ndefine void @f() {{\n  {malformed}\n  ret void\n}}\n'
+        bad, = K.asm_sites(next(iter(K.iter_functions(ir, asm_rules=rules))))
+        self.assertIn(r"\A0", bad["text"])
+        self.assertEqual(bad["kind"], "unknown")
 
         self.assertEqual(K.parse_one_insn(read, X86)["site"]["kind"], "unknown")
         self.assertEqual(classify(read, target=ARM), "unknown")

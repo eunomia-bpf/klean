@@ -8,7 +8,9 @@ is unchanged. These lemmas discharge the side condition the counter proposer
 (`solver/flow/resource_tx.py`, `update`) uses to report such an update as no
 counter change: for `and`, every counter bit of the constant operand is set;
 for `or`, no counter bit of the constant operand is set. The lemmas are
-generic over the word width and the flag mask.
+generic over the word width and the flag mask. The integer `testBit` forms
+carry an explicit word width and the proposer's truncated masked equality,
+so bits above the word do not enter the guard and do not make it vacuous.
 -/
 
 namespace Solver.Resource
@@ -66,20 +68,43 @@ theorem counterProjection_and_flag {n : Nat} (x f : BitVec n) :
   · have hm2 : f[i]'hi = false := by cases h' : f[i]'hi <;> simp_all
     rw [hm2]; simp
 
-/-- The same `and` side condition, in the integer bitmask form a pack
-declares: every counter bit of the constant operand is set. -/
-theorem andMask_preserves_testBit {x c f : Nat}
-    (h : ∀ i, f.testBit i = false → c.testBit i = true) (i : Nat)
-    (hi : f.testBit i = false) : (x &&& c).testBit i = x.testBit i := by
-  rw [Nat.testBit_and, h i hi]
+/-- The counter bits among the low `w` bits of a word, given the flag
+mask `f`: every bit below `w` that `f` does not declare a flag. This is
+the integer form of the proposer's `((1 << width) - 1) & ~flags`. -/
+def counterBits (w f : Nat) : Nat :=
+  (2 ^ w - 1) &&& (2 ^ w - 1 ^^^ f)
+
+theorem testBit_counterBits {w f i : Nat} (hi : i < w) :
+    (counterBits w f).testBit i = !f.testBit i := by
+  simp [counterBits, Nat.testBit_and, Nat.testBit_xor,
+    Nat.testBit_two_pow_sub_one, hi]
+
+/-- An `and` whose constant operand sets every counter bit below the word
+width leaves those bits unchanged. The hypothesis is the proposer's
+truncated masked equality, so operands may carry bits above `w`. -/
+theorem andMask_preserves_testBit {w x c f : Nat}
+    (h : c &&& counterBits w f = counterBits w f) (i : Nat) (hi : i < w)
+    (hf : f.testBit i = false) : (x &&& c).testBit i = x.testBit i := by
+  have hc : c.testBit i = true := by
+    have bit := congrArg (fun n => n.testBit i) h
+    simp only [Nat.testBit_and] at bit
+    rw [testBit_counterBits hi, hf] at bit
+    simpa using bit
+  rw [Nat.testBit_and, hc]
   simp
 
-/-- The same `or` side condition, in the integer bitmask form a pack
-declares: no counter bit of the constant operand is set. -/
-theorem orMask_preserves_testBit {x v f : Nat}
-    (h : ∀ i, f.testBit i = false → v.testBit i = false) (i : Nat)
-    (hi : f.testBit i = false) : (x ||| v).testBit i = x.testBit i := by
-  rw [Nat.testBit_or, h i hi]
+/-- An `or` whose constant operand sets no counter bit below the word
+width leaves those bits unchanged. The hypothesis is the proposer's
+truncated masked equality, so operands may carry bits above `w`. -/
+theorem orMask_preserves_testBit {w x v f : Nat}
+    (h : v &&& counterBits w f = 0) (i : Nat) (hi : i < w)
+    (hf : f.testBit i = false) : (x ||| v).testBit i = x.testBit i := by
+  have hv : v.testBit i = false := by
+    have bit := congrArg (fun n => n.testBit i) h
+    simp only [Nat.testBit_and, Nat.zero_testBit] at bit
+    rw [testBit_counterBits hi, hf] at bit
+    simpa using bit
+  rw [Nat.testBit_or, hv]
   simp
 
 /-- A unit acquisition cannot carry into a high flag field if there
@@ -93,5 +118,17 @@ theorem acquire_high {x y bits : Nat} (up : y = x + 1)
     omega
   · rw [Nat.mul_comm, Nat.mul_add, Nat.mul_one]
     omega
+
+/-- A whole-word add, modulo the `n`-bit width, is the same add on a `k`-bit
+low counter field while the result stays in that field. This is the side
+condition of the acquire and release actions of the counter proposer
+(`solver/flow/resource_tx.py`, `counter_field`). -/
+theorem counterField_add {n k : Nat} (width : k ≤ n) (word delta : Int)
+    (low : 0 ≤ word % 2 ^ k + delta) (high : word % 2 ^ k + delta < 2 ^ k) :
+    (word + delta) % 2 ^ n % 2 ^ k = word % 2 ^ k + delta := by
+  have divides : (2 : Int) ^ k ∣ 2 ^ n := by
+    obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le width
+    exact ⟨2 ^ d, Int.pow_add 2 k d⟩
+  rw [Int.emod_emod_of_dvd _ divides, ← Int.emod_add_emod, Int.emod_eq_of_lt low high]
 
 end Solver.Resource

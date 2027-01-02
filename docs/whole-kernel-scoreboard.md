@@ -2,15 +2,15 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `origin/main` revision `1114eb18`
-(PR #1373). Every updated row below is reconciled against the exact
-merged commit cited in its section; the remaining rows retain their
-earlier property-specific measurements and are not re-measured here.
-The header revision cited before this refresh, bc8d092b, does not
-resolve in this repository's history and is not cited further.
+This scoreboard is consolidated at `56add80b`. The [33-hour refresh](#provenance-refresh)
+counts only theorems checked by the Lean 4 kernel. Heuristic searches
+and unverified proposals earn no credit. Universal (∀) results quantify
+over inputs satisfying their premises. The two BusyBox executions and
+four recursive returns are concrete witnesses. The asynchronous TTY
+path remains open.
 
 Each row counts a separate property. A function can occur
-in several rows. All five SSA rows count proofs about the emitted
+in several rows. The SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`, except that callee execution uses
 [a machine with a call stack](#write-exclusion-through-direct-callees) and selector proofs
 for functions with calls use
@@ -21,36 +21,46 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [163 guarded](ssa-counter-return.md) |
-| [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
-| [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
-| [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
-| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
-| [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
-| [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly | 16,979 | 1,788 | 1,788 | 0 |
-| [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
-| [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 10,732 |
-| [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
-| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
-| [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
-| [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
-| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
-| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
-| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
-| [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
-| [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
-| [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
-| [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
-| [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
-| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots | 4,193 | 1,099 | 1,099 | 1,099 |
-| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
-| [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
-| [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
-| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
-| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
+| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 352 |
+| [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions `7661c060` | 16,979 | 2,813 | 2,813 | 400 |
+| [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions `64468253` | 16,979 | 1,545 | 1,545 | 1,545 |
+| [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |
+| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls `637ce749` | 16,979 | 201 | 201 | 201 |
+| [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions `b28c0c4b` | 16,979 | 2,530 | 2,530 | 2,530 |
+| [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly `e63defca` | 16,979 | 1,788 | 1,788 | 0 |
+| [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions `7661c060` | 16,979 | 254 | 254 | 112 |
+| [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions `64468253` | 16,979 | 101 | 101 | 101 |
+| [Canonical sequential effects](#linked-inline-assembly), inline assembly sites `c32d1e23` | 22,069 | 21,851 | 17,722 | 15,174 |
+| [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
+| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
+| [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
+| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `7ddec28d` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
+| [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
+| [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
+| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges `dc08bccc` | 16,435 | 982 | 982 | 982 |
+| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges `c3e62dc3` | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges `45a20e45` | 16,435 | 2,206 | 2,206 | 2,206 |
+| [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses `b1c704c2` | 676 | 616 | 616 | 616 |
+| [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs `28dbaadf` | 1 | 1 | 1 | 1 |
+| [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses `a4f74ffa` | 337 | 319 | 319 | 319 |
+| [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation `b637a346` | 111 | 111 | 111 | 111 |
+| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `7b51a9c4` | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Function address in a register and entry decode](#function-addresses-moved-into-registers), linked MOV sites | 10,595 | 845 | 845 | 845 |
+| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `bbd20f2e` | 4,193 | 1,093 | 1,093 | 1,093 |
+| [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots `b8a63fed` | 4,193 | 1,099 | 1,099 | 1,099 |
+| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `dd9a8de7` | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges `3140be61` | 16,435 | 2,356 | 2,356 | 2,356 |
+| [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges `9dac318a` | 249 | 107 | 107 | 107 |
+| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges `bf253604` | 544 | 461 | 461 | 461 |
+| [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` (#1949) | 27,318 | 25,710 | 25,710 | 25,710 |
+| [Both successors of a conditional branch reached by an internal direct jump](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` (#1949) | 3 | 3 | 3 | 3 |
+| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
+
+The 2,530 SSA step bounds are the historical count published at
+`b28c0c4b`, on the same inventory as 1,847 at `64468253`. The 201
+callee-execution bounds and the ranked-loop searches have separate
+contracts. No totals here add those populations together.
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -61,16 +71,9 @@ inline assembly inventories.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
-- Of the 645 active certificates, **163** close on a nonzero,
-  nonwrapping invocation through RET (163 / 645, 25.27%), up from 32.
-  Each executes both GS updates. The [replay](ssa-counter-return.md)
-  checks a nonempty domain for each selected path, including 25 walks
-  across more than two SSA blocks. `e28f1e86` (PR #1341) adds 68
-  direct-call functions and reduces the root-cause blockers to 2; all
-  eight root–target Iris/MoverLogic proof-body dependency checks and
-  21 witness paths are verified in
-  [`tests/resource/preempt_deps.lean`](../tests/resource/preempt_deps.lean).
-  Other data branches remain open.
+- Of the 645 active certificates, **352** close on a guarded return at
+  `90ec706e`. The other 2,757 conditional Flow proofs concern transitive
+  resource preservation and are outside this denominator.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
@@ -78,24 +81,34 @@ inline assembly inventories.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `1114eb18`
-(PR #1373) as the provenance index. Every updated row cites the exact
-merged commit that produced it; the remaining rows retain their
-earlier property-specific measurements and are not re-measured here.
-Every abbreviated commit id cited in this file resolves in git history:
+This refresh consolidates `origin/main` at revision `56add80b`.
+The rows cite the revisions that produced each result. The final row
+pins the verification snapshot for the committed ledgers and source-line
+audit. The proof replays were not rerun for this refresh, except for
+the `5afc1c0b` (`#2071`) peer-interference replay recorded in
+[Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes).
+The `5f942f10` (`#2069`) replay is recorded in
+[Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans).
 
-```sh
-python3 scripts/check_scoreboard.py --check-git --require-git-ok
-```
-
-| Consolidated area | Commit | Headline result |
+| Refreshed area | Producing commit | Result |
 | --- | --- | --- |
-| Linked inline assembly | `db1629b2` (PR #1266) | 10,732 / 22,069 sites closed (48.63%) |
-| SSA preemption balance | `e28f1e86` (PR #1341) | 163 / 645 guarded returns (25.27%) |
+| [BusyBox writes and exit](#four-layer-busybox-replays) | `5602f72f` (#1554), `d270d80e` (#1797), `e9e15772` (#1620) | Two concrete fixed-input linked executions of 1,053 and 1,494 instructions |
+| [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
+| [Universal translation](#universal-ssa-to-binary-translation-validation) | `f4086968` (#1936) | 2,229 strict and 2,374 body proofs |
+| Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
+| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 352 / 645 guarded returns (54.57%), 3 interleaved examples |
+| [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `bcfcf5a3` (#1908) | 27 well-founded SCCs, 19 full bounds, 4 concrete returns, 431 / 2,835 resolved sites |
+| [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
+| [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
+| [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
+| [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
+| [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
+| Current `origin/main` HEAD | `56add80b` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
+
+| Retained evidence | Producing commit | Scope |
+| --- | --- | --- |
 | Whole-function mutable-memory certificates | `66f74569` (PR #1237) | 127 unmodified functions |
-| Recursive SCC termination and Linux indirect calls | `57701666` (PR #1287) | 7 recursive SCC proofs; 48 / 2,835 indirect calls |
-| Inductive SSA loop bounds | `27bcebe9` (PR #1370) | 914 / 5,011 cyclic functions (18.24%) |
-| Universal SSA-to-binary translation validation | `1114eb18` (PR #1373) | 851 universal proofs |
+| 4-layer closed null-write and exit-group handoff | `e9e15772` (PR #1620) | 1 / 1 / 1 / 1 over 1,053 linked ELF instructions, final call executed |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
 | External `eDieSeL` Lake dependency | `523a60f0` (PR #1285) | Pinned external dependency |
@@ -103,49 +116,173 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 
 #### Inductive SSA loop bounds (`--loop-visits 0`)
 
-`27bcebe9` (PR #1370) proves inductive step bounds for **914 of 5,011**
-cyclic functions (18.24%) across musl (362), BusyBox (224) and Linux
-(4,425). The original two-category count in PR #1136 was 654 (13.05%).
-The classifications below overlap and do not sum to 914:
+The [production replay](../tests/summary/README.md#replay-of-production-cyclic-functions)
+at `2d495ee8` covers all **5,011 cyclic functions** in 2,238 IR files
+with 19,498 functions. Each identity is an IR file and function name.
+The [inventory](../tests/summary/production/summary.json) counts 362 musl,
+224 BusyBox and 4,425 Linux cyclic functions.
 
-| Classification | Count |
-| --- | ---: |
-| Strict whole-function internal-body (zero external calls anywhere) | 208 (musl 22, BusyBox 13, Linux 173) |
-| Kernel-proven call-free cycles (no external call on any cycle) | 405 (339 in the original two categories) |
-| Caller-only under arbitrary responses | 706 (446 named caller + 260 returning calls) |
-| Nested lexicographic loops | 72 (16 internal + 56 caller-only; 53 in the original two categories) |
-| Real unmodified pointer-distance byte-range walks | 2 (BusyBox `crc32_block_endian0` and `crc32_block_endian1`; misaligned strides rejected) |
+| Series over 5,011 functions | `27bcebe9` (#1370) | `65fcca87` (#1489) | `66962af2` (#1762) | `2d495ee8` (#1937) |
+| --- | ---: | ---: | ---: | ---: |
+| Strict internal body | 208 | 262 | 359 | 451 |
+| Direct caller only | 446 | 609 | 1,049 | 1,423 |
+| **Comparable combined** | **654** | **871** | **1,408 (28.10%)** | **1,874 (37.39%)** |
+| Additional returning callers | 260 | 348 | 939 | 1,814 |
+| **Expanded combined** | **914** | **1,219** | **2,347 (46.84%)** | **3,688 (73.60%)** |
+| Call-free cycles | 405 | 532 | 851 | 1,080 |
+| Nested lexicographic ranks | 72 | 115 | 153 | 194 |
 
-The linked preemption counter proof has eight Iris and MoverLogic
-witness paths, checked by `tests/resource/preempt_deps.lean` (proof
-bodies only, no types, imports or axiom-audit registrations). Both
-roots reach the four targets through `CounterTransfer.transfer`:
+Comparable counts sum internal bodies and direct callers. Expanded counts
+add returning callers. Of the 3,688 bounds, **1,337** use recurrence
+ranks and **2,351** have acyclic pricing graphs after invariant cuts.
+These are universal prefix bounds under the stated assumptions.
+Caller-only budgets exclude callee work. Both series
+bound prefixes that may fault. Locality and nested ranks overlap these
+populations. The current replay retains 260 of the 262 prior internal
+bodies at their original SSA identities. The two exceptions,
+`arch_irq_stat_cpu` and the archived 32-bit boot `strncmp`, are in
+[retained.json](../tests/summary/production/retained.json) and
+contribute nothing extra to the current denominator or totals.
+The earlier `b8658368` baseline comprised 126 internal bodies and 316
+direct callers, including 107 and 287 respectively in Linux.
+
+**Memory-dependent traversals (2 → 18, different guarantees).** The two `strlen` proofs at `a7fc2dfc`
+establish exit only. The [heap replay](../tests/summary/production/heap.json)
+at `2d495ee8` separately proves **18 successful return completions**:
+**5 universal** under their premises and **13 concrete**. The five cover
+three zero-needle searches (`strchrnul`, `strchr`, `strrchr`),
+two mutable-memory pointer traversals (`llist_reverse_order`,
+`llist_rev`). For every
+initialized private, non-poison span with first zero at offset `n` and
+defined nonwrapping increments, Linux `strchrnul(x, 0)` returns the pointer
+to that byte within `n + 3` block visits, and the other two searches
+return within `2n + 2` and `n + 3` block visits. The two cell
+reversals quantify over heap extensions of a fixed four-cell layout and
+do not establish reversal for arbitrary list lengths. The 13 concrete
+completions are fixed-input executions, not general claims. The
+sentinel mutations are rejected for **18/18**: byte 2 changed
+from 0 to 88 (66 for `memchr_inv`) breaks the span predicate, and
+changing the last link to 8 violates the cell invariant. The two
+exit-only proofs remain outside the eighteen, and only the three
+searches are general span proofs.
+
+**Transitive execution.** At `2d495ee8` the [cyclic pairs](../tests/summary/production/pairs.json)
+cover 41 caller-plus-callee budgets and 33 concrete call-site executions.
+Restricting the call site to a cycle gives **32 budgets** and **24
+executed sites**. A site witness includes callee return and one resumed
+caller step. Across the full set, **9** prefixes start at caller entry,
+all **9** match the arguments, and **6** complete the caller return.
+Of these, 3 entry prefixes and 2 returns use in-cycle sites. A separate
+32-byte request executes **8** repeated calls in one caller.
+The [cross-tab](../tests/summary/production/cross-tab.json) shows **0/201**
+shared roots with `637ce749` (#1196). These results add no entries to
+either combined series.
+
+**Shared cutpoints.** The [executable replay](../tests/summary/production/reuse.py)
+at `2d495ee8` records [one shared ReducedProduct per function](../tests/summary/production/reuse.json)
+for **12 production functions** (92 cutpoints). Each uses one inference
+for selector, store-payload and step-bound proofs. Narrowing one interval
+per function yields **36/36** rejections across three loops and nine
+acyclic functions.
+
+#### Guarded SSA preemption
+
+The [identity ledger](../tests/resource/preemption-identities.json) at
+`90ec706e` (#1955) extends **271** guarded returns at `324db143` (#1750)
+by **81** to **352/645 (54.57%)**. Of 860 active functions, 215 lack
+a candidate and 293 certified entries remain open. The property covers
+counter balance on a nonzero, nonwrapping return.
+The [three interleaved Iris and MoverLogic examples](../tests/resource/CounterReplay.lean)
+cover `bp_constraints_unlock`, `perf_lock_task_context` and `irq_has_action`.
+They add no extra identities to the total.
+
+The overlapping classes include 190 direct
+calls, 137 calls while held, 49 balanced nested updates, 64 locked paths,
+34 switches, four repeated conditions and 327 walks across more than two
+SSA blocks.
+
+[Proof dependencies](../tests/resource/preempt_deps.lean) retain **22/22**
+live paths from eight entrypoints at `324db143`, including the paths
+introduced at `810cda5f`. The check follows theorem bodies. The table
+below scopes the eight Iris and MoverLogic paths from the two linked-counter
+roots only, and the complete Iris and MoverLogic inventory is ten
+root–target pairs across three entrypoints. `PreemptionClosure.replay`
+adds two more ownership pairs, to `Iris.BI.sep_mono_left` and
+`UPred.bupd_ownM_update`, without a `CounterTransfer.transfer` edge: its
+third pair goes to `Solver.Core.Reachable.invariant_induction`. The eight
+linked-counter paths include the following edges through
+`CounterTransfer.transfer`.
 
 | Root | Target | Witness path (from `CounterTransfer.transfer`) |
 | --- | --- | --- |
-| `LinkedCounter.closed` | `Iris.BI.sep_mono_left` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
-| `LinkedCounter.closed` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
-| `LinkedCounter.closed` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
-| `LinkedCounter.closed` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
-| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
-| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.closed` `324db143` | `Iris.BI.sep_mono_left` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.closed` `324db143` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.closed` `324db143` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.closed` `324db143` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.Fast.replay` `324db143` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.Fast.replay` `324db143` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.Fast.replay` `324db143` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.Fast.replay` `324db143` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+
+The other 14 paths at `324db143` check the transfer itself from
+`LinkedCounter.Fast.replay`, the three `PreemptionClosure.replay` pairs
+above (two ownership dependencies and one machine-lift path), five
+property-specific soundness proofs and the other five paths to
+`Solver.Core.Reachable.invariant_induction`. The wrapper fold at
+`53483070` preserves these checks.
 
 #### Universal SSA-to-binary translation validation
 
-`1114eb18` (PR #1373), building on `c6ff1a34` (PR #1224), validates
-**851 universal proofs** over 19,081 ELF symbols with 16,895 matched
-LLVM functions, with the `Simulation.satisfied_observed` contract
-transferring under the stricter default. Against the #1224 body
-comparison (910 total: Linux 741 / 798, musl 105 / 107, BusyBox 5 / 5),
-the stricter default retains **41 universal branching** proofs (44 in
-the body comparison) and **101 universal memory effects** (127 in the
-body comparison: 93 reads + 8 framed spills). Sample-only proofs fall
-from 45 to 5 (14 in the body comparison); 987 functions are eligible
-(1,064 in the body comparison). An adversarial `0x74` JE to `0x75` JNE
-ELF byte-flip is rejected, and 61 symbolic translation statements are
-recorded in [`.klean/AxiomCheck.lean`](../.klean/AxiomCheck.lean).
+At `f4086968` (#1936), **2,229 strict** and **2,374 body** proofs
+hold for `∀ cpu` under their stated preconditions. The three images have
+19,081 ELF entries and 16,895 matched LLVM functions. Strict requires
+signature and load refinements. Body covers the complete projection
+without result-range retries. Sample-only receipts earn no universal credit.
+
+| Image at `f4086968` | Strict eligible | Strict universal | Body eligible | Body universal |
+| --- | ---: | ---: | ---: | ---: |
+| Linux 7.4 | 2,456 | 1,917 | 2,620 | 2,054 |
+| musl 1.2.5 | 355 | 295 | 355 | 300 |
+| BusyBox 1.37.0 | 21 | 17 | 33 | 20 |
+| Total | 2,832 | 2,229 | 3,008 | 2,374 |
+
+| Overlapping characteristics | Strict `d116b91b` | Strict `a74402b6` | Strict `f4086968` | Body `d116b91b` | Body `a74402b6` | Body `f4086968` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Branching | 89 | 125 | 164 | 94 | 142 | 175 |
+| Memory effects | 272 | 410 | 589 | 306 | 461 | 576 |
+| Framed spills | 23 | 37 | 53 | 26 | 40 | 56 |
+| Mutable non-stack writes | 25 | 64 | 86 | 25 | 64 | 86 |
+| Executed direct CALL | 63 | 105 | 187 | 68 | 114 | 136 |
+| Executed indirect CALL | 0 | 1 | 3 | 0 | 1 | 3 |
+| Tail transfers | 324 | 923 | 1,081 | 348 | 1,061 | 1,219 |
+| Sample only (excluded) | 4 | 12 | 12 | 14 | 31 | 31 |
+
+**Identity reconciliation.** [The comparison](../solver/isa/tv_report.py)
+at `f4086968` keys receipts by image, entry PC and symbol. The
+[disjoint membership classes](https://github.com/eunomia-bpf/leancc/pull/1747)
+track eligibility and proof separately. The translation identity ledger
+at `f4086968` ([`docs/tv-identity-ledger.json`](../docs/tv-identity-ledger.json))
+records **3,008 identities** across both scopes. Each entry carries its
+PC, ELF symbol-table section, symbol index and 18 membership bits.
+The historical 633 had no identity list and remain unmeasured.
+In the current inventory, **591** strict and **603** body candidates
+lack receipts. The earlier archive had 706 candidates
+and 609 proofs. At `1114eb18` (#1373), 584 of those proofs remained
+strict and 25 were body-only. **987** strict and **1,064** body
+candidates yielded **851** and **910** universal proofs respectively.
+At `d116b91b` (#1499) all survived, with 412 strict and 441 body
+additions. At `a74402b6` the strict count rose **1,263 → 1,953**
+(+690) and the body count rose **1,351 → 2,165** (+814), with zero
+identities lost in either scope. At `f4086968` the strict count rose
+**1,953 → 2,229** (+276) and the body count rose **2,165 → 2,374**
+(+209), with zero identities lost in either scope.
+
+The [AxiomGate audit](../.klean/AxiomCheck.lean) at `f4086968` covers
+**144 symbolic translation statements**. [Translation tests](../tests/binary/test_translation.py)
+passed **21/21** with zero skipped in #1936, including **8** mutation
+rejections and **4** constructive production witnesses. The loaded indirect call requires a
+checked selector and a returning callee. Its fixed slot establishes
+neither boot reachability nor stability under arbitrary writes.
 
 #### Whole-function mutable-memory certificates
 
@@ -158,21 +295,211 @@ above, which keeps its own honest count.
 
 #### Recursive SCC termination and Linux indirect calls
 
-`57701666` (PR #1287) proves **7 well-founded recursive SCC** proofs
-(6 Linux + 1 musl), 3 with full execution block bounds and negative
-cycle rejection, and verifies **48 / 2,835** default Linux indirect
-calls against 75 ordered ELF relocation entries.
+The [SSA ledger](indirect-scc-ledger.json) at `bcfcf5a3` (#1908) records
+**27 well-founded recursive SCCs** (19 Linux, 8 musl) and **19 full
+block-tree bounds** (12 Linux, 7 musl). Restricting to symbols present
+in linked images leaves **20** and **13** respectively. These universal
+bounds concern the SSA control projection. The **4 concrete recursive
+return executions** (3 Linux, 1 musl) each pop a child and return an outer
+result for one input. Only the musl symbol is linked. Symbol presence
+alone establishes no binary equivalence.
 
-#### 4-layer E2E console replay
+Default Linux resolves **431 / 2,835** indirect call sites. **392** have
+ELF evidence (147 initializers and 245 installations). Relative to
+`846cd34c` (#1685), closed step bounds rise from 16 to **87** (5.4×)
+and closed read-only results from 14 to **80** (5.7×).
 
-[`usecases/busybox/scripts/console.py`](../usecases/busybox/scripts/console.py)
-keeps the honest four-layer counts Extracted 1, LocallyCertified 1,
-ConditionallyMachineVerified 1, ClosedForProperty 0. Merged progress
-behind those counts: `6bbaa611` (PR #1213) bounds the
-`entry_SYSCALL_64` 21-push save and 14-pop exit and stack switch to
-loaded `vmlinux` bytes, and `3949025c` (PR #1340) makes user stores
-RAM-coherent through `Layout.space` and replays the decoded Linux 7.4
-`vmlinux` `do_syscall_64` fast path, rejecting a tampered body.
+| Binding at `bcfcf5a3` | Resolved | Closed read-only | Closed steps | Own steps | Write frame | Resource frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initializer | 147 | 79 | 84 | 114 | 79 | 85 |
+| Installation | 245 | 0 | 0 | 245 | 0 | 0 |
+| Symbolic only | 39 | 1 | 3 | 0 | 2 | 3 |
+| Total | 431 | 80 | 87 | 359 | 81 | 88 |
+
+`Relocation.Footprint` covers reachable direct imports for all **245**
+installed callback sites. The write-footprint proofs cover ordinary
+shared stores. Inline assembly remains opaque in this projection.
+Each property must hold for every alternative. Own steps exclude nested
+execution, assembly and device effects. The two frames are projections.
+Static resolution leaves runtime receiver, reaching-store and interference
+obligations open. Separate proofs cover six enclosing callers for each property.
+
+#### Installed callback slots under peer writes
+
+`5afc1c0b` (#2071) lifts counter schedules from `Runs` to
+`InterleavedRuns`, in which peer steps change memory only outside a
+protected frame while the owning CPU steps keep fetching from that
+frame. `peer_interleaved` preserves the counter schedule and frame
+agreement for arbitrary schedules, and `legacy_interleaved` recovers
+the plain `Runs` conclusion by embedding. `PeerStep.dispatch` keeps a
+checked field invariant and the loaded slot value across a peer write
+disjoint from the slot.
+
+The [runtime callback closure ledger](../docs/runtime-callback-closure-ledger.json)
+at `5afc1c0b` records **245** `Field.Runtime.Closed` installation sites
+over **12 distinct callees** and **2 fields** of `uart_port`:
+`serial_out` at byte offset 32 (159 sites, 6 alternatives, step bound
+12) and `serial_in` at byte offset 24 (86 sites, 6 alternatives, step
+bound 12). The site set matches, exactly, the ELF-installation subset of
+the [indirect SCC ledger](../docs/indirect-scc-ledger.json). Each
+alternative names its linked PC and the file offset of the installer
+immediate. These are universal prefix bounds for the selected
+returning SSA invocation after a checked non-null installation: a
+resumed call counts as one own step, and callee execution, assembly,
+device activity and peer steps are excluded, so no termination claim
+follows. Transitive ordinary SSA stores are confined to the named
+globals; assembly templates remain separate opaque events. The
+ledger's residual obligations — binding the extracted type, offset,
+receiver, ABI, code and SSA to execution, and accounting for all
+physical writers, aliases, remapping and torn writes — remain open,
+and no caller-wide step bound, resource balance, boot reachability or
+binary refinement claim is made. In particular, the `Closed steps`
+and `Closed read-only` columns in the binding table above stay **0**
+for installations: the closure here is conditional on a checked
+installation, not an unconditional `ClosedForProperty` result.
+
+The [peer-interference replay](../tests/resource/test_peer_interference.py)
+at `5afc1c0b` passes **9/9**: six kernel-checked witnesses depend only
+on `propext`, `Classical.choice` and `Quot.sound`, and seven
+mutations are rejected by the Lean kernel (counter offset, partial
+frame, shared byte, entry cost, missing installation, slot clobber
+and SSA bound). The live cross-check against extracted IR and the
+linked image runs only when `KLEAN_IR` and `VMLINUX` are set.
+
+#### Ranked total correctness for portable musl string scans
+
+`5f942f10` (#2069) adds `Solver.Core.MustReach`, an inductive
+all-paths termination relation: a state succeeds either at a goal
+state or when every successor does, with no fairness, fuel or
+preferred-path premise. `CutpointSim.total` lifts per-cutpoint
+`BlockSpec` obligations to `MustReach` by well-founded induction on
+the cutpoint rank, and `CutpointCert.check_sound` lifts a Boolean
+certificate check over a rule library to the same conclusion. Both
+are universal over arbitrary start states and goals under their
+stated premises.
+
+The [bench](../tests/core/MustReachBench.lean) re-emits the two
+portable musl function terms afresh from the repository extractor
+and proves, for arbitrary `buf`, `len`, `base` and `flat64`:
+`strlen_total` reaches `Returned len` with the caller frame
+preserved, and `strchrnul_total` reaches the first match
+(`Returned (base + i)`), under `LoadedInput` (a zero byte at `len`
+and no zero before it) and `Fits`. The zero-needle case runs the
+length scan and adds the base; the other case searches for the
+first byte equal to the low byte of the needle. No termination
+claim covers inputs outside those premises. The three checked
+theorems (`loaded`, `strlen_total`, `strchrnul_total`) depend only
+on `propext`, `Classical.choice` and `Quot.sound`.
+
+The [replay](../tests/core/test_must_reach.py) passes **8/8**:
+one universal axiom check and seven kernel rejections — removing the
+NUL premise, increasing the scan rank, reversing a guard,
+clobbering the caller frame, returning `n + 1`, reporting the last
+match instead of the first, and dropping the progress premise of
+`MustReach.of_step`.
+
+#### Four-layer BusyBox replays
+
+#1554, #1797 and #1620 establish **concrete fixed-input linked executions**.
+They give no unbounded ∀ end-to-end guarantee.
+The [linked replay](../usecases/busybox/scripts/closed_replay.py) at
+`d270d80e` (#1797) gives **ClosedForProperty: 1 → 2** across distinct
+descriptor bindings. Each row follows a single connected execution of
+BusyBox 1.37.0 `echo`, musl 1.2.5 and Linux 7.4 from unmodified linked
+ELF bytes under fixed initial conditions without interrupts.
+
+| Execution and producer | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| `/dev/null`, 1,053 steps `e9e15772` | 1 | 1 | 1 | 1 |
+| `/proc/self/comm`, 1,494 steps `d270d80e` | 1 | 1 | 1 | 1 |
+| Both synchronous writes `d270d80e` | 2 | 2 | 2 | 2 |
+| Separate asynchronous [TTY](../usecases/busybox/scripts/console.py) `7ae35b3e` | 1 | 1 | 1 | 0 |
+
+- **Null write.** At `e9e15772` (#1620), `LinkedWrite.closed` and
+  `LinkedWrite.nonempty` connect `echo_main`, allocation, musl `write`,
+  Linux `vfs_write` and `null_fops.write` (`write_null`) through `SYSRET`,
+  status 0, `free` and `_Exit(0)`. `LinkedWrite.Handoff.Bound` checks
+  ELF target symbol binding for the `null_fops` slot and
+  the `__x64_sys_exit_group` call against the
+  kernel ELF and initial RAM, and execution performs the five-byte
+  `call do_group_exit` with `RDI = 0`, one step
+  past the 1,052-step stop at `5602f72f` (#1554).
+- **Task name and exit.** At `d270d80e`, `LinkedWrite.closedOutput`
+  follows `comm_write` into `_copy_from_user REP MOVSB`, reading `[10]`
+  from user RAM. `__set_task_comm` changes `current->comm` from `"echo"`
+  to `[10, 0, ...]` (15 trailing zeros). After `SYSRET`, `echo` observes
+  count 1 and computes status 0. The path executes `do_group_exit(0)`
+  and stops at `do_exit(0) + 0x148` after the store, with `PF_EXITING`,
+  `SIGNAL_GROUP_EXIT`, `group_exit_code=0` and `task_exit_code=0`.
+  Visibility ends in kernel RAM. A later proc read and teardown remain open.
+
+[Closed replay tests](../usecases/busybox/ci/test_closed_replay.py) at
+`e9e15772` pass **17/17** live checks with two positive executions and
+**15/15** tamper rejections. The Lean kernel rejects 4 retained (null-write,
+restore, status, exit) and 6 task-name mutations, and `Handoff.Bound`
+rejects 5 named-target mutations (removed call, retargeted call,
+masked slot, moved slot mapping, symbol evidence), all without OOM.
+The separate [console tests](../usecases/busybox/ci/test_console.py)
+retain the **9/9** fixture result at `e9e15772` with asynchronous closure **0**.
+
+#### Comparable source lines for #1015
+
+The [audit](consolidation-loc-audit.md) at `324db143` introduced the
+[comparison](../scripts/check_consolidation_loc.py). Its 26 EndToEnd files
+and 3,451 lines for the original eight checkers with hosts and Python
+are historical. `53483070` (#1767) folded eight thin wrappers into shared
+hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
+at `56add80b` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 56add80b`.
+
+| Scope at `56add80b` | Files | Physical lines | Delta | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
+| Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |
+| Linked with ISA bridge and Python | 42 → 30 | 9,929 → 14,013 | +4,084 | −41.132037% |
+| Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 4,361 | +996 | −29.598811% |
+| Solver Lean | 417 → 298 | 94,199 → 98,091 | +3,892 | −4.131679% |
+| Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
+| Solver Lean excluding eDieSeL | 295 → 298 | 70,651 → 98,091 | +27,440 | −38.838799% |
+
+**The 25% deletion target remains open.** The audit follows 16 relocated
+sources (4,238 lines) into hosts now containing 5,254 lines. The totals
+already include those hosts. `523a60f0` externalized the 23,548 baseline
+eDieSeL lines. The 87-line saving with Python at `3a2c62e9` is already
+included. File removals, moves and externalization earn no extra credit.
+
+#### Linked inline assembly
+
+For the canonical sequential effect at instruction entry, `c32d1e23`
+(#1932) retains all 14,278 prior closed receipts and adds **896**
+nonempty effects (403 invalid-opcode traps, 233 pause steps and 260
+register-indexed BTS/BTR sites), on top of `aee449b2` (#1705),
+which retained all 12,427 prior receipts and added **1,851** nonempty
+effects. The [Linux report](../usecases/linux/SUBSYSTEM_REPORT.md)
+reconciles every source prefix in the [subsystem table](#subsystem-totals).
+
+| Checkpoint | Sites | LocallyCertified | PrivAsmTCB | Conditional | Nonempty | Empty barriers | Closed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `db1629b2` (#1266) | 22,069 | 21,735 | 334 | 15,818 | 6,419 | 4,313 | 10,732 |
+| `512e2b74` (#1430) | 22,069 | 21,769 | 300 | 15,818 | 8,114 | 4,313 | 12,427 |
+| `aee449b2` (#1705) | 22,069 | 21,820 | 249 | 17,086 | 9,965 | 4,313 | 14,278 |
+| `c32d1e23` (#1932) | 22,069 | 21,851 | 218 | 17,722 | 10,861 | 4,313 | 15,174 |
+
+At `c32d1e23`, **10,861 + 4,313 = 15,174 / 22,069 (68.76%)**.
+The byte-exact [linked ledger](../usecases/linux/inline-linked.jsonl)
+records 10,861 nonempty sites across **28 families** and 4,313 empty
+barriers. The [residual ledger](../usecases/linux/inline-residual.jsonl)
+classifies all 218 outstanding sites.
+The [nonempty families](../usecases/linux/SUBSYSTEM_REPORT.md#nonempty-linked-families)
+count instruction addresses. Empty barriers count zero-length cuts.
+The conditional tier includes 15,818 direct proofs, 1,268 linked call
+transfers, 403 invalid-opcode traps and 233 pause steps. Callee
+execution and concurrent atomicity remain separate.
+**21,851 + 218 = 22,069**. The 218 remaining sites have
+**0 unclassified** across [14 semantic responsibilities](../usecases/linux/SUBSYSTEM_REPORT.md#local-certificates-and-residual-responsibilities).
+Their primary debts are 122 ISA, 67 control-flow, 11 device, 10 privilege
+and 8 interrupt obligations.
 
 ### Linked executable memory preservation
 
@@ -180,7 +507,7 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **3,053** ranges for sequential
+[sweep](../solver/isa/linked.py) at `dd9a8de7` closed **3,053** ranges for sequential
 memory preservation through the first RET or unconditional direct JMP.
 This retains all 1,833 ranges from `a871cf8` and adds 422 straight-line
 ranges, 697 with conditional branches and 101 that transfer before the
@@ -194,9 +521,9 @@ segments.
 
 | Replay path | Closed ranges |
 | --- | ---: |
-| Straight line ending in a near return | 1,114 |
-| Straight line ending in a direct jump | 1,242 |
-| Conditional control flow | 697 |
+| Straight line ending in a near return `dd9a8de7` | 1,114 |
+| Straight line ending in a direct jump `dd9a8de7` | 1,242 |
+| Conditional control flow `dd9a8de7` | 697 |
 
 Of the straight-line ranges, 924 returning and 998 jumping ranges contain
 work before the transfer beyond ENDBR64. The conditional ranges contain
@@ -280,6 +607,81 @@ receipts passed the Lean kernel check and axiom audit. Memory destinations
 remain rejected. The other linked rows were not swept again and keep their
 recorded counts.
 
+### Writes from direct call continuations
+
+Of 48,056 distinct direct CALL addresses proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**1,300** closed across 1,175 enclosing function ranges (replayed with this
+property added to `8ff5d597`). The continuations
+contain 2,371 writes. They end at RET in 603 cases and direct JMP in 697,
+with at most 71 instructions from resumption through the transfer. Counts
+are by call site, including sites inside functions whose entry paths remain
+open. Aliases count once. An independent LLVM disassembly gives the same
+bytes for every call and continuation instruction of the closed sites.
+
+[Continuation.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
+the enclosing ELF symbol and fetches the call and continuation from the same
+executable mapping. A live CALL saves exactly the start address of the
+checked continuation. From any live state at that address, the selected
+processor has one execution for each prefix length up to the transfer.
+Bytes outside the dynamic footprint of each prefix keep their values at
+resumption. Instruction fetch uses immutable text and data accesses use the
+sequential virtual store. The result does not establish that the call is
+reachable, that its callee returns or preserves any state, or that the final
+transfer succeeds.
+
+The sweep found 163 sites outside sized functions, 33,805 without a
+straight path to a supported exit inside the symbol and 1,042 without a
+matching executable mapping or symbol binding. Of the 13,046 remaining
+proposals, 11,746 lacked an accepted plan with at least one write.
+The default linked sweep includes `continuation_writes`. To replay only this
+property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --continuation-writes --work-dir "$WORK/resumed"
+```
+
+The SHA-256 of `continuation-writes.jsonl` is
+`48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
+
+### Direct CALL round trips through scalar leaves
+
+Of 48,056 direct CALL addresses (opcode `E8`) proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**2,455** closed, reaching 492 distinct callees. Of these, 767 sites reach 162
+callees that contain a branch or jump. The proposed callee instructions total
+23,988 summed over sites, at most 168 per site.
+
+[LinkedRoundTrip.replay](../solver/Solver/EndToEnd/LinkedRoundTrip.lean)
+binds the computed target to a sized ELF64 function symbol and reads the
+call, the callee instructions and the resumed window from one executable
+segment. The callee is register-only scalar code that leaves RSP alone.
+Conditional branches and direct jumps must lead to a checked instruction at a
+higher address inside the symbol, so loops are refused. From any live state at
+the site, the sequential linked machine has a run of CALL, callee path and RET,
+at most one step longer than the symbol size in bytes, and every run of the
+same length ends in the same state. It ends at the address after the CALL with
+RSP restored, the pushed word still in its slot, CALL's push as the only data
+write and a decodable instruction at the resumed address. The resumed
+instruction is not executed. The result does not establish that the site is
+reachable, that loads in the callee do not fault, or anything under
+interrupts or other processors, and it does not constrain the values the
+callee computes.
+
+Of the other sites, 43,085 have a callee that the proposer cannot keep inside
+this fragment, 279 have no single executable segment for both ends, 70 have no
+unique sized entry and 2,167 proposals fail the Lean predicate. To replay only
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --round-trips --work-dir "$WORK/round-trips"
+```
+
+The SHA-256 of `round-trips.jsonl` is
+`7fb127549637b9eaec74e7399720c3e3d60f3646400bcfc4c36de6886fe13c25`.
+
 ### Write exclusion through external conditional transfers
 
 On the same minimal image, 249 distinct source ranges contain a proposed
@@ -326,6 +728,31 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Internal direct jumps
+
+The minimal image has **27,318** distinct direct jumps whose destination
+lies in the same sized function symbol. Lean verified **25,710**, of which
+9,399 do not move forward. Another 112 failed the candidate check and 1,496
+had no source symbol bound to an executable load segment. Only **3** of the
+27,318 destinations are conditional branches, and all 3 have both successor
+instructions checked.
+
+[`LinkedExit.Jump`](../solver/Solver/EndToEnd/LinkedRange.lean) binds both
+instruction windows to one ELF64 function symbol and executable segment,
+with canonical first and last bytes. For a live CPU at the jump, the byte
+machine and lifted graph take two steps: the jump, then the destination
+instruction on the resulting state. `LinkedExit.Fork` adds that the flags at
+the jump select the taken or fall-through address, where the CPU is still
+live and a complete instruction in the same symbol is present. Neither
+successor is executed.
+
+The `internal_jumps` and `jump_branches` reports write
+`InternalJumps.jsonl` and `JumpBranches.jsonl`. The counts come from running
+those two parts of the linked sweep on the minimal image. The property gives
+no credit for reachability of the jump, termination, address translation or
+safety of the rest of the function. Instructions between a destination and a
+later conditional branch are not covered.
 
 ### Linked scalar store footprints
 
@@ -431,7 +858,7 @@ requirement, peak and net change. Aliases count once. These results use a
 different property and unit from the source Flow row.
 
 Lean checks the complete function symbol and executable load window again.
-The [binding proof](../solver/Solver/EndToEnd/PreemptionClosure.lean)
+The [binding proof](../solver/Solver/EndToEnd/LinkedInterleave.lean)
 projects each selected instruction onto the checked resource stack.
 Intermediate steps leave it unchanged and RET pops it. Every 32-bit word
 in the entry store is covered, including a counter at any fixed per-CPU
@@ -527,7 +954,7 @@ the decoder at `169aee8`.
 
 For **1,099 slots at 784 targets**, Lean also checks a fair exit under
 interference. These are the slots whose graph is accepted and has only
-forward edges. Between selected instructions, other agents may change data,
+forward edges. Between selected instructions, other processors may change data,
 including the slot, and registers, while preserving RIP, liveness and every
 instruction window. The slot must name the destination when the transfer reads
 it, not afterwards. Every run that is weakly fair to the selected CPU takes the
@@ -540,6 +967,26 @@ that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
+
+### Function addresses moved into registers
+
+`linked.py --addresses` takes MOVABS and sign-extending MOV instructions
+whose immediate names executable file-backed bytes. It finds 10,595 sites
+in the minimal executable. Of these, 7,621 name an address that is not a
+sized function entry. Another 2,129 sit in `.init.text` or `.exit.text`,
+which this file maps without execute permission.
+
+For **845 sites naming 509 distinct entries**, Lean checks the function
+symbol, the instruction bytes and the first instruction at the entry against
+the same loaded image. The [MOV proof](../solver/Solver/Certificate/LinkedPointer.lean)
+shows that the only step from the site leaves the entry address in the
+register and preserves memory, and that fetching through the register yields
+bytes that decode. The counts are instruction sites. They are neither call
+sites nor whole functions.
+
+The claim assumes that execution is at the site. It does not show that the
+site is reached, that the register is later used as a call target, or that
+the entry instruction executes. Relocation and runtime patching are outside it.
 
 ### Instruction fetch from physical memory
 
@@ -670,7 +1117,7 @@ For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
 a word. This covers both private and shared loads. The other 297 functions
-have an empty residual list. `Verified.discharge` consumes the exact
+have an empty residual list in that search. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
 
@@ -682,17 +1129,17 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 194 | 194 | 30 |
-| fs | 2,224 | 231 | 231 | 33 |
-| ipc | 0 | 0 | 0 | 0 |
-| kernel/locking | 138 | 14 | 14 | 1 |
-| kernel/sched | 672 | 88 | 88 | 9 |
-| drivers | 2,386 | 361 | 361 | 44 |
-| net | 0 | 0 | 0 | 0 |
-| crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 280 | 280 | 72 |
-| Other | 7,335 | 805 | 805 | 108 |
-| Total | 16,979 | 1,973 | 1,973 | 297 |
+| mm `10802b1b` | 1,680 | 194 | 194 | 30 |
+| fs `10802b1b` | 2,224 | 231 | 231 | 33 |
+| ipc `10802b1b` | 0 | 0 | 0 | 0 |
+| kernel/locking `10802b1b` | 138 | 14 | 14 | 1 |
+| kernel/sched `10802b1b` | 672 | 88 | 88 | 9 |
+| drivers `10802b1b` | 2,386 | 361 | 361 | 44 |
+| net `10802b1b` | 0 | 0 | 0 | 0 |
+| crypto `10802b1b` | 0 | 0 | 0 | 0 |
+| kernel/bpf `10802b1b` | 2,544 | 280 | 280 | 72 |
+| Other `10802b1b` | 7,335 | 805 | 805 | 108 |
+| Total (earlier search) `10802b1b` | 16,979 | 1,973 | 1,973 | 297 |
 
 #### Casts, addresses, allocations and shifts
 
@@ -704,7 +1151,11 @@ or `nuw` flag. A `gep` needs a word for its base and every index.
 A replay over the emitted functions of the minimal build had the kernel accept
 all 1,973 proposals, 243 more than the 1,730 of the previous search, with
 29 more closed. The replay skipped the inventory identity check of the full
-sweep. The tables here use its counts.
+sweep. The tables here use its counts. The consolidated count at the
+top of this file is **2,813** certified / **400** closed, from the
+later replay in
+[Selector load dependencies and guarded store payloads](#selector-load-dependencies-and-guarded-store-payloads);
+the 1,973 / 297 figures above describe the earlier search.
 
 #### Scalar intrinsics
 
@@ -732,7 +1183,7 @@ The hardware machine has no response for an external call.
 the same property with a return step for every direct or indirect external call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
-`setjmp` does, is outside this model, so the sweep skips every function with
+`setjmp` does, is outside these semantics, so the sweep skips every function with
 calls in a module that mentions `returns_twice`. No module in this build does.
 
 The sweep submits functions with calls against this theorem and the others
@@ -850,9 +1301,9 @@ of the full sweep, so the table above keeps its earlier measurement.
 
 | Proposal | Before | After |
 | --- | ---: | ---: |
-| Write exclusion | 1,761 | 1,854 |
-| Step bound | 2,034 | 2,143 |
-| Step bound with returning calls | 6,257 | 7,040 |
+| Write exclusion `7c50421b` | 1,761 | 1,854 |
+| Step bound `7c50421b` | 2,034 | 2,143 |
+| Step bound with returning calls `7c50421b` | 6,257 | 7,040 |
 
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
@@ -867,20 +1318,16 @@ so the row does not overlap the step bound row above.
 
 | Proposal over 16,979 emitted functions | Accepted by the kernel |
 | --- | ---: |
-| Step bound for functions with ranked loops | 96 |
+| Step bound for functions with ranked loops `59fbf138` | 96 |
 
 All 96 use linear ranking. A bound can be as large as the counter's word
 range and says nothing about successful return. Loops in functions that
 make calls are excluded. The replay did not repeat the inventory identity
 check of the full sweep, so the table above keeps its earlier measurement.
-This 96 is superseded as a headline by the consolidated inductive
-loop-bound count of 914 / 5,011 at `27bcebe9` (PR #1370); see the
-Inductive SSA loop bounds section above.
-A later nested-loop replay in
-[`tests/summary/README.md`](../tests/summary/README.md) raises the
-Linux internal-body count to 107 and records 287 separate caller-only
-proofs for functions that make direct calls; the 96 above is the
-pre-nested internal count of this replay.
+The historical Linux-only search at `59fbf138` predates nested ranks.
+At `b8658368`, Linux accounted for 107 internal bodies and 287 direct
+callers. See the [three-image replay](../tests/summary/README.md#replay-of-production-cyclic-functions)
+at `66962af2` for the two combined series.
 
 ### Step bounds through `asm goto`
 
@@ -891,7 +1338,7 @@ assembly instructions do not. `Term.callbr` now carries every indirect label.
 
 | Proposal over 16,979 emitted functions | Accepted by the kernel |
 | --- | ---: |
-| Step bound for functions with `asm goto` | 58 |
+| Step bound for functions with `asm goto` `08d474ee` | 58 |
 
 The emitted functions with an output-free `asm goto` include others that have
 further assembly statements or loops; this search does not submit them. The
@@ -910,7 +1357,7 @@ are [counted separately](#ranked-loops-with-inline-assembly).
 
 | Proposal over 16,979 emitted functions | Accepted by the kernel |
 | --- | ---: |
-| Step bound for functions with ranked loops and calls | 318 |
+| Step bound for functions with ranked loops and calls `852613bf` | 318 |
 
 These functions make external calls, and the rows above for ranked loops and
 for returning calls do not include them. The replay did not repeat the
@@ -937,13 +1384,16 @@ access a port or hold more than one instruction remain rejected.
 
 ### Step bounds across straight-line inline assembly
 
-[StepBound.verifiedTemplates](../solver/Solver/EndToEnd/StepBound.lean)
+[StepBound.verifiedTemplates](../solver/Solver/Flow/StepBound.lean)
 bounds the own steps of a function on the returning-call machine, counting
 each assembly statement once, when every template passes
 [StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
 That check admits only listed mnemonics, optionally after `lock`, and so
 rejects jumps, calls, returns, `rep`, labels and assembler directives. It also
-rejects a trailing `lock`, quotes, block comments and unread escapes. The
+rejects a trailing `lock`, quotes, block comments and unread escapes. At
+`d5bea3ef` (#1810) it also rejects LLVM dialect alternatives
+(`$(`, `$|`, `$)`), whose discarded arm could hide a trap mnemonic from
+the comment-stripping tokenizer. The
 result is a text check paired with a bound on the abstract SSA machine. No
 theorem relates it to the linked image: that each statement executes just those
 instructions is the residual `binaryBinding` premise, so none of these
@@ -1010,7 +1460,7 @@ all blank barriers, 5 more in the same replay.
 The returning-call search also reads either field of a two-word call result,
 whose value the machine leaves arbitrary. A field read of any other aggregate,
 including one that reaches it through a phi or select, is replayed as an
-unmodelled member, whose value is likewise arbitrary.
+unsupported member, whose value is likewise arbitrary.
 Replayed over the emitted functions of the minimal build, this adds **63** step
 bound, **10** write exclusion and **11** access order certificates, all
 accepted by the kernel. These too are outside the tables above.
@@ -1028,8 +1478,8 @@ It did not repeat the inventory identity check of the full sweep.
 
 | Property | Without external calls | Across returning calls |
 | --- | ---: | ---: |
-| Write exclusion outside the slots | 3 | 3 |
-| Access order outside the slots | 9 | 4 |
+| Write exclusion outside the slots `c01483ef` | 3 | 3 |
+| Access order outside the slots `c01483ef` | 9 | 4 |
 
 The yield is small because few slots stay private: of 4,834 slots, 305 are
 used only as the address of an integer access or lifetime marker, and most of
@@ -1054,17 +1504,22 @@ at the same entry, preserving the caller's remaining obligations.
 - **Write exclusion** covers 1,545 functions in 348 units. Every selected
   step preserves physical memory and its metadata. MMIO reads can still
   change device state.
-- **Step bounds** cover 1,847 functions in 377 units. Lean checks a budget
+- **Step bounds** cover 1,847 functions in 377 units in the sweep
+  recorded here. Lean checks a budget
   for each block against the emitted body length and every successor.
   The largest entry budget is 98. Erasing the counter preserves executions.
   The bound counts only steps by this invocation. It gives no scheduling,
   return or fault-freedom guarantee.
-- **Defined stores** cover 414 stores in 167 functions. A backwards
+- **Defined stores** cover 414 stores in 167 functions in the sweep
+  recorded here. A backwards
   register analysis proposes the invariant checked at every assignment.
   The CPU cannot request a shared poison store or add poison marks to RAM.
   For 99 functions, `AllAssumptionsHold` still requires the exact
   `softwareContract` for defined results of relevant loads. The other
-  68 need no load premise. Order or progress proofs cannot supply it.
+  68 need no load premise in that sweep. Order or progress proofs cannot supply it.
+  The consolidated count at the top of this file is **254** certified /
+  **112** closed, from the later replay in
+  [Selector load dependencies and guarded store payloads](#selector-load-dependencies-and-guarded-store-payloads).
 - **Access order** covers 101 functions containing both loads and stores.
   Lean checks a set of block entries reachable after a store, including
   back edges. After a RAM or MMIO write, no later step by this invocation
@@ -1083,9 +1538,9 @@ retain their original measurements.
 
 | Register search | Certified before | Closed before | Certified after | Closed after |
 | --- | ---: | ---: | ---: | ---: |
-| Branch and switch selectors | 1,989 | 298 | 2,813 | 400 |
-| Shared store payloads | 221 | 89 | 254 | 112 |
-| Caller store payloads with external returns | — | — | 482 | 482 |
+| Branch and switch selectors `7661c060` | 1,989 | 298 | 2,813 | 400 |
+| Shared store payloads `7661c060` | 221 | 89 | 254 | 112 |
+| Caller store payloads with external returns `7661c060` | — | — | 482 | 482 |
 
 Every previous certificate was retained. The 102 additional closed selectors
 are newly admitted functions, including 70 with assembly. The emitted SSA
@@ -1109,7 +1564,7 @@ not prove the branch selector itself defined. The separate returning-call
 row allows arbitrary return values and memory changes and excludes callee
 writes. Its coverage may overlap the reduced product below.
 
-[LoadFrame](../solver/Solver/EndToEnd/LoadFrame.lean) connects both load
+[LoadFrame](../solver/Solver/EndToEnd/PrivateSlot.lean) connects both load
 contracts to private and translated RAM bytes at the read. A defined
 store covers a private subrange. A non-escaping slot supports exact
 forwarding on the private-slot machine. On the ordinary hardware machine,
@@ -1148,7 +1603,7 @@ give no credit for the instructions inside those templates.
 
 | Emitted SSA functions | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Minimal build, caller store payloads | 16,979 | 1,495 | 1,495 | 1,495 |
+| Minimal build, caller store payloads `cce6ba0a` | 16,979 | 1,495 | 1,495 | 1,495 |
 
 The earlier replay at `a298668a` included 96 cyclic functions and 454
 with external calls among its 574 proofs. It covered all 89 functions
@@ -1225,43 +1680,47 @@ discharges a separate preserving case directly from executable bytes.
 ### Subsystem totals
 
 The [scope manifest](../usecases/linux/packs/sweep.toml) partitions C
-inputs by source path. Flow local and conditional counts coincide. Frame
-proofs form a subset of Flow. Empty scopes have no compiled C inputs.
+inputs by source path. The first four columns retain the historical
+`1327b9f4` function sweep. Frame proofs are a subset of Flow. The six
+site columns follow the [inline inventory](../usecases/linux/SUBSYSTEM_REPORT.md#subsystem-inventory)
+at `c32d1e23`. Each row satisfies local + debt = sites. Nonempty effects
+are included in closed sites.
 
-| Scope | C units | Functions | Flow | Frame proofs | Sites | Sites local | Sites conditional | Sites closed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| mm | 58 | 1,680 | 246 | 185 | 2,947 | 2,933 | 2,267 | 1,522 |
-| fs | 95 | 2,224 | 385 | 217 | 3,255 | 3,237 | 2,600 | 1,896 |
-| ipc | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/locking | 9 | 138 | 29 | 10 | 561 | 560 | 456 | 293 |
-| kernel/sched | 4 | 672 | 187 | 114 | 1,285 | 1,284 | 1,046 | 790 |
-| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 698 | 371 |
-| net | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,302 | 1,622 |
-| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,654 | 6,449 | 4,238 |
-| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,730 | 15,818 | 10,732 |
+| Scope | C units | Functions | Flow | Frame proofs | Sites | Local | Conditional | Closed | Debt | Nonempty |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mm `c32d1e23` | 58 | 1,680 | 246 | 185 | 2,947 | 2,938 | 2,590 | 2,293 | 9 | 1,717 |
+| fs `c32d1e23` | 95 | 2,224 | 385 | 217 | 3,255 | 3,255 | 3,037 | 2,846 | 0 | 1,821 |
+| ipc `c32d1e23` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| kernel/locking `c32d1e23` | 9 | 138 | 29 | 10 | 561 | 560 | 542 | 518 | 1 | 379 |
+| kernel/sched `c32d1e23` | 4 | 672 | 187 | 114 | 1,285 | 1,285 | 1,143 | 1,014 | 0 | 759 |
+| drivers `c32d1e23` | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 787 | 640 | 0 | 547 |
+| net `c32d1e23` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| crypto `c32d1e23` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| kernel/bpf `c32d1e23` | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,577 | 2,251 | 10 | 1,502 |
+| Other `c32d1e23` | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,751 | 7,046 | 5,612 | 198 | 4,136 |
+| Total `c32d1e23` | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,851 | 17,722 | 15,174 | 218 | 10,861 |
 
-For the following four properties the local and conditional counts coincide. Only the
-defined-store property has a smaller closed count.
+The following historical SSA breakdown at `64468253` predates the later
+step-bound and store-payload counts. Local and conditional counts coincide.
+Only defined stores have a smaller closed count.
 
 | Scope | Write exclusion | Step bound | Stores conditional | Stores closed | Access order |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| mm | 90 | 113 | 8 | 2 | 6 |
-| fs | 132 | 170 | 33 | 11 | 17 |
-| ipc | 0 | 0 | 0 | 0 | 0 |
-| kernel/locking | 6 | 9 | 2 | 2 | 0 |
-| kernel/sched | 54 | 72 | 9 | 4 | 7 |
-| drivers | 153 | 194 | 19 | 11 | 17 |
-| net | 0 | 0 | 0 | 0 | 0 |
-| crypto | 0 | 0 | 0 | 0 | 0 |
-| kernel/bpf | 292 | 314 | 24 | 11 | 19 |
-| Other | 818 | 975 | 72 | 27 | 35 |
-| Total | 1,545 | 1,847 | 167 | 68 | 101 |
+| mm `64468253` | 90 | 113 | 8 | 2 | 6 |
+| fs `64468253` | 132 | 170 | 33 | 11 | 17 |
+| ipc `64468253` | 0 | 0 | 0 | 0 | 0 |
+| kernel/locking `64468253` | 6 | 9 | 2 | 2 | 0 |
+| kernel/sched `64468253` | 54 | 72 | 9 | 4 | 7 |
+| drivers `64468253` | 153 | 194 | 19 | 11 | 17 |
+| net `64468253` | 0 | 0 | 0 | 0 | 0 |
+| crypto `64468253` | 0 | 0 | 0 | 0 | 0 |
+| kernel/bpf `64468253` | 292 | 314 | 24 | 11 | 19 |
+| Other `64468253` | 818 | 975 | 72 | 27 | 35 |
+| Total (earlier sweep) `64468253` | 1,545 | 1,847 | 167 | 68 | 101 |
 
 ## Minimal build and assembly accounting
 
-| Input | Value |
+| Minimal build input at `836a8563` | Value |
 | --- | --- |
 | Linux | 7.4.0+ at `f69035c81d74357401522b7e4275fa6d7f482a85` |
 | Build | x86-64 `build-minimal`, LLVM=1, SMP, BPF JIT |
@@ -1281,7 +1740,7 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
-The old cutoff omitted 1,330 instruction receipts, 233 empty compiler
+In the historical `029c18f2` sweep, the cutoff omitted 1,330 instruction receipts, 233 empty compiler
 barriers and 70 unresolved sites. The latter comprise 18 control-flow,
 44 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
 site still needs binary binding. The sweep checks the two disjoint parts
@@ -1289,21 +1748,11 @@ against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
 scope for both sets of tiers and the later sites' primary debt.
 
-The linked replay at `db1629b2` (PR #1266) closes 10,732 of the
-22,069 sites, broken down by linked effect:
+The [current inventory](#linked-inline-assembly) at `c32d1e23` includes
+both parts. The following subsections retain the earlier experiments
+and their original proof boundaries.
 
-| Linked effect | Sites |
-| --- | ---: |
-| Segment reads | 2,388 |
-| Register scans, BT and LEA | 1,182 |
-| Segment INC and DEC | 2,316 |
-| Empty compiler memory barriers | 4,313 |
-| LOCK OR and AND byte updates | 511 |
-| Register to segment MOV stores | 22 |
-| **ClosedForProperty** | **10,732 (48.63%)** |
-
-The remaining local `PrivAsmTCB` inventory is 334, as recorded in
-[`usecases/linux/SUBSYSTEM_REPORT.md`](../usecases/linux/SUBSYSTEM_REPORT.md).
+### Historical locked-site and assembly sweeps
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -1311,7 +1760,7 @@ finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
 proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
-also have atomicity receipts in the x86-TSO word model. Ordering between
+also have atomicity receipts in the x86-TSO word semantics. Ordering between
 cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
@@ -1322,8 +1771,8 @@ interference. These counts are subsets of the 22,069 sites and do not increase t
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+| Canonical sequential effects `64468253` | 3,455 | 3,455 | 3,453 | 0 |
+| Concurrent atomicity `0330fe77` | 3,455 | 3,453 | 3,453 | 0 |
 
 `Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
 compare-exchange and 534 exchange-and-add sites through 30 instruction
@@ -1333,11 +1782,11 @@ memory changes only by the store the decoded instruction computes from it.
 Peers may keep buffering stores while the lock is held. The status is
 conditional on two assumptions: processors implement LOCK as the
 [x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
-model does, and accesses to one cell all use its address and width. Accesses
-that overlap at other widths, page translation and device memory are outside
-the model. No source-level lock or ordering property follows.
+semantics require, and accesses to one cell all use its address and width.
+Overlapping widths, page translation and device memory are outside
+these assumptions. No source-level lock or ordering property follows.
 
-Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
+At `029c18f2`, of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
@@ -1345,16 +1794,17 @@ device visibility.
 
 | Assembly result | Through first `callbr` | Full stream |
 | --- | ---: | ---: |
-| Empty memory clobber | 4,194 | 4,427 |
-| Empty register constraint | 70 | 75 |
-| Sequential x86lean | 13,789 | 14,725 |
-| System interface | 2,114 | 2,503 |
-| LNSym | 0 | 0 |
-| PrivAsmTCB | 269 | 339 |
-| Total | 20,436 | 22,069 |
+| Empty memory clobber `029c18f2` | 4,194 | 4,427 |
+| Empty register constraint `029c18f2` | 70 | 75 |
+| Sequential x86lean `029c18f2` | 13,789 | 14,725 |
+| System interface `029c18f2` | 2,114 | 2,503 |
+| LNSym `029c18f2` | 0 | 0 |
+| PrivAsmTCB `029c18f2` | 269 | 339 |
+| Total `029c18f2` | 20,436 | 22,069 |
 
-The assembly command and sweep agree on 21,730 locally certified sites.
-Of these, 17,303 reference 236 distinct instruction certificates. Another
+The historical sweep at `029c18f2` counted 21,730 locally certified
+sites before the divider refinement. Of these, 17,303 reference 236
+distinct instruction certificates. Another
 4,427 match one audited empty barrier template. Of 5,457 functions with
 sites, 5,258 have no residual site in the assembly command's classification.
 
@@ -1381,25 +1831,21 @@ sites without a linked receipt, including all five residual categories.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
-| ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
-| IsaContractDebt | 202 | Operand constraints, decoding and remaining instruction effects |
-| MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
-| MissingPrivilegeSemantics | 10 | Privileged register effects |
-| MissingDeviceSemantics | 11 | Remaining device interactions |
-| MissingBinaryBinding | 21,641 | Link final instruction bytes, operands and relocations |
+| ControlFlowLiftingDebt `029c18f2` | 108 | Branching assembly and alternatives |
+| IsaContractDebt `029c18f2` | 202 | Operand constraints, decoding and remaining instruction effects |
+| MissingInterruptSemantics `029c18f2` | 8 | Interrupt acceptance and restore |
+| MissingPrivilegeSemantics `029c18f2` | 10 | Privileged register effects |
+| MissingDeviceSemantics `029c18f2` | 11 | Remaining device interactions |
+| MissingBinaryBinding `029c18f2` | 21,641 | Link final instruction bytes, operands and relocations |
 
 ### Linked inline segment loads
 
-[LinkedInline.replay](../solver/Solver/EndToEnd/LinkedInline.lean) closes
-**10,732 of 22,069** sites (48.63%) at distinct instruction addresses
-at `db1629b2` (PR #1266), including the original 428 GS loads with an
-eight-byte symbolic operand. The new families add 4,313 compiler
-barriers, 511 `LOCK OR`/`AND` atomic byte updates with disjoint-address
-preservation and fence ordering, and 22 register-to-memory segment
-stores. They are a subset of the 11,391 direct sites. The [driver](../usecases/linux/scripts/linked_sites.py)
-requires one extracted definition, one nonempty template in that function
-and one matching load in its linked range. Empty compiler barriers can
-coexist with the load and receive no linked credit. Of 434 unique proposals,
+The original [LinkedInline replay](../solver/Solver/EndToEnd/LinkedInline.lean)
+at `029c18f2` closed 428 GS loads with an eight-byte symbolic operand.
+The [driver](../usecases/linux/scripts/linked_sites.py) then required one
+extracted definition, one nonempty template in that function and one
+matching load in its linked range. Empty barriers received no credit in
+this load-only search. Of 434 unique proposals,
 six lacked executable file backing.
 
 Lean checks the extracted key and constraints, both named ELF symbols,
@@ -1415,8 +1861,8 @@ reachability, runtime text patching, address translation or fault behavior.
 ### Faultable accesses that resume in line
 
 Some sites pair one instruction with an exception table entry that resumes
-at the next instruction. The sweep now matches 18 of them that it left
-residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+at the next instruction. At `dfe626f8` the sweep discharged 18 earlier
+residuals including 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
 `lock xadd`. The loads use
 [FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
 [FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
@@ -1429,43 +1875,38 @@ includes the [divider-clearing alternative](#divider-clearing-alternative).
 
 | Assembly sites | Before | After |
 | --- | ---: | ---: |
-| LocallyCertified | 21,735 | 21,753 |
-| ConditionallyMachineVerified | 15,818 | 15,818 |
-| PrivAsmTCB | 334 | 316 |
-| IsaContractDebt | 202 | 184 |
-| Functions with every site discharged | 5,263 | 5,274 |
+| LocallyCertified `dfe626f8` | 21,735 | 21,753 |
+| ConditionallyMachineVerified `dfe626f8` | 15,818 | 15,818 |
+| PrivAsmTCB `dfe626f8` | 334 | 316 |
+| IsaContractDebt `dfe626f8` | 202 | 184 |
+| Functions with every site discharged `dfe626f8` | 5,263 | 5,274 |
 
-The consolidated local `PrivAsmTCB` inventory at `db1629b2` is 334, as
-recorded in
-[`usecases/linux/SUBSYSTEM_REPORT.md`](../usecases/linux/SUBSYSTEM_REPORT.md);
-the before/after table above records an earlier driver run. The other
-tables in this section describe earlier revisions. The new
-sites receive no machine or closed result. The table tag, the handler's
-fixup, register allocation, atomicity under interference and binary binding
-remain open.
+This historical comparison at `dfe626f8` concerns local discharge only.
+The additional 18 received no machine or closed result in that replay.
+See [linked inline assembly](#linked-inline-assembly) for the later
+`512e2b74` and `aee449b2` checkpoints.
 
 ### Register instructions
 
-[PlatformRegister.effect](../solver/Solver/Isa/PlatformRegister.lean)
+At `f35208e4`, [PlatformRegister.effect](../solver/Solver/Isa/PlatformRegister.lean)
 covers 20 sites: SERIALIZE (5), XGETBV (2), RDRAND (3), RDSEED (2),
 RDFSBASE (3), RDGSBASE (1), WRFSBASE (2), WRGSBASE (1) and STR (1).
 SERIALIZE retires only with an empty issuer store buffer. The CR4 gates,
 the canonical address check for base writes and the zeroed arithmetic
-flags of the random instructions are part of the model. Values of XGETBV,
+flags of the random instructions are specified. Values of XGETBV,
 RDRAND, RDSEED and STR come from an external response source. Feature
 support, fault delivery, operand allocation and binary binding remain
 open, so no site gains a conditional or closed result. WBINVD and VERW
-stay residual because their effect on caches and CPU buffers is not
-modelled.
+stay residual because cache and CPU buffer effects remain unspecified.
 
-The same family reads the ES, DS, FS and GS selectors into a 32-bit
+At `6485d981` the same family reads the ES, DS, FS and GS selectors into a 32-bit
 register, which zero-extends to 64 bits. The selector is an external
 response. These 16 sites are included in the system interface total.
 They gain no conditional or closed result.
 
 ### String moves
 
-The assembly command also accepts the single-element `movsb`, `movsw`,
+At `cb7dde55` the assembly command accepts the single-element `movsb`, `movsw`,
 `movsl` and `movsq` interface with RDI and RSI tied to early-clobber
 outputs. The counts include four `movsb` and `movsw` sites in
 `memcpy_fromio` and `memcpy_toio`. The certificate covers either
@@ -1474,7 +1915,7 @@ and binary binding remain premises.
 
 ### Divider-clearing alternative
 
-The assembly command accepts an alternative whose original path is empty and
+At `eb5e2b38` the assembly command accepts an alternative whose original path is empty and
 whose replacement is an input-only `div $2` on the literal 32-bit values 0, 0
 and 1. Both paths are recorded, and the replacement uses the checked register
 divide certificate. The literal inputs leave EAX and EDX unchanged, which the
@@ -1486,8 +1927,9 @@ remain premises. The sweep tables above were not re-measured for this change.
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
-To reproduce just the inline assembly row in an isolated checkout, use
-the build's `source` link and a fresh output directory.
+For the current inline assembly row, follow the [replay instructions](../usecases/linux/SUBSYSTEM_REPORT.md#replay)
+at `c32d1e23`. The commands and receipt digests below describe historical
+sweeps. The inline digest belongs to the 428-load replay at `029c18f2`.
 
 ```sh
 export LAKE_JOBS=2

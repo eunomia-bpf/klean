@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "tests/resource/preempt.toml"
 sys.path.insert(0, str(ROOT / "solver" / "flow"))
-from resource_tx import blockers
+from resource_tx import INSTANCES, active_effect, blockers, counters, infer_net
 from summary import load_pack
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n@__preempt_count = external global i64\n'
 
@@ -109,6 +109,20 @@ def flag_site(op, value):
 
 def straight(name, *body):
     return define(name, "".join(body) + "  ret void\n")
+
+
+def straight_quoted(name, *body):
+    """A definition whose name is quoted, as LLVM prints it for odd names."""
+    return f'define void @"{name}"(i1 %c, i64 %v) {{\n' + "".join(body) + "  ret void\n}\n"
+
+
+def call_quoted(name):
+    return f'  call void @"{name}"(i1 true, i64 0)\n'
+
+
+def call_escaped(name):
+    # `name` is a raw LLVM spelling with single-backslash hex escapes.
+    return f'  call void @"{name}"(i1 true, i64 0)\n'
 
 
 UNITS = {
@@ -435,6 +449,157 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {"lock": (0, 1, [1]), "flag_set": (0, 0, [0])})
         self.assertEqual(report["stats"]["flag_mask"], 9223372036854775808)
 
+    def test_sparse_flag_mask_rejects_adds(self):
+        # With flag bit 1, adding 1 to the word 1 gives 2, whose counter bits
+        # are 0. No add projects onto such a field, while and/or still do.
+        bare = ('[asm_globals]\n__preempt_count = "preempt"\n\n'
+                '[asm.preemptInc]\nacquire = "pinned"\n\n'
+                '[asm.preemptDec]\nrelease = "pinned"\n')
+        units = {"f.ll": straight("unit", INC) + straight("weighted", site("addq", 512))
+                 + straight("released", site("subq", 1))
+                 + straight("parameter", "  %d = sub i32 1, %arg\n  %wide = sext i32 %d to i64\n",
+                            site("addq", "%wide")).replace("i64 %v", "i32 %arg")
+                 + straight("caller", "  call void @parameter(i1 true, i32 0)\n")
+                 + straight("flag_set", flag_site("or", 2))}
+        for extra, pack in ((("--flag-mask", "0x2"), bare),
+                            ((), bare + "\n[flag_masks]\n__preempt_count = 2\n")):
+            code, report = self.run_tool("--propose-only", *extra, units=units, pack=pack)
+            self.assertEqual(code, 0)
+            self.assertEqual([f["name"] for f in report["functions"]], ["flag_set"])
+            self.assertIsNone(report["stats"]["counter_limit"])
+
+    def test_counter_limit(self):
+        # Flag bit 63 leaves a 63-bit field; a caller entering at B needs
+        # B + peak within it.
+        units = {"f.ll": straight("up", INC) + straight("down", DEC)}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+        self.assertEqual({f["name"]: (f["req"], f["peak"]) for f in report["functions"]},
+                         {"up": (0, 1), "down": (1, 0)})
+
+    def test_word_replay_headroom(self):
+        # `up` is function 0 with peak 1: the last entry count with room for
+        # its add is accepted by the replayed theorem, the next one is not.
+        self.run_tool("--propose-only", units={"f.ll": straight("up", INC)})
+
+        def use(count):
+            return self.source + f"""
+example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
+    (peak : F.sum.peak = 1) (req : F.sum.req = 0) (s : Word.State 63)
+    (run : Word.Steps graph ⟨BitVec.ofNat 63 {count}, [⟨0, 0, B.acts, none⟩]⟩ s) :
+    Safe F.sum {count} ⟨s.count.toNat, false, s.stack⟩ :=
+  replayWord 0 F B hf hb {count} (by omega) (by rw [peak]; decide) s run
+"""
+        done = self.check_source(use(2**63 - 2))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotEqual(self.check_source(use(2**63 - 1)).returncode, 0)
+
+    def test_add_width_must_match_operand(self):
+        # A 32-bit add on a 64-bit operand drops the carry the graph predicts.
+        units = {"f.ll": straight("unit", INC) + straight("short_inc", site("incl"))
+                 + straight("short_add", site("addl", 1)) + straight("short_sub", site("subl", 1))
+                 + straight("short_xadd", site("xaddl", 1))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+
+    def test_rule_cannot_override_the_write(self):
+        # The rule for `add` claims a unit acquisition, or an effect on
+        # another resource only; the instruction adds 5 either way.
+        units = {"f.ll": straight("unit", INC) + straight("five", site("addq", 5))
+                 + straight("one", site("addq", 1))}
+        for claimed, accepted in (("pinned", ["one", "unit"]), ("other", ["unit"])):
+            pack = (PACK.read_text()
+                    + f'\n[asm.preemptAdd]\nacquire = "{claimed}"\n')
+            code, report = self.run_tool("--propose-only", "--resource", "pinned",
+                                         units=units, pack=pack)
+            self.assertEqual(code, 0)
+            self.assertEqual(sorted(f["name"] for f in report["functions"]), accepted, claimed)
+
+    def test_counter_binding_covers_every_changing_rule(self):
+        # With flag bit 1, `incq` takes the word 1 to 2, whose count is 0.
+        head = '[asm_globals]\n__preempt_count = "preempt"\n[flag_masks]\n__preempt_count = 2\n'
+        extra = ('[asm.preemptInc]\nrequires = ["pinned"]\nacquire = "pinned"\n'
+                 '[asm.preemptDec]\nrelease = "pinned"\n')
+        units = {"f.ll": straight("unit", INC) + straight("idle", "")}
+        code, report = self.run_tool("--propose-only", units=units, pack=head + extra)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["idle"])
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 1})
+        # With a low field the extra requirement stays part of the summary.
+        code, report = self.run_tool("--propose-only", units=units,
+                                     pack=head.replace("= 2", "= 0x8000000000000000") + extra)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"]: (f["req"], f["deltas"]) for f in report["functions"]},
+                         {"unit": (1, [1]), "idle": (0, [0])})
+        # Rules which change the resource without an acquiring increment are
+        # refused, since nothing would check the instructions against them.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pack.toml"
+            for rules in ('[asm.preemptDec]\nrelease = "pinned"\n',
+                          '[asm.preemptAdd]\nacquire = "pinned"\n',
+                          '[asm.preemptInc]\nrelease = "pinned"\n'):
+                path.write_text(head + rules)
+                with self.assertRaisesRegex(ValueError, "unsupported counter binding"):
+                    counters(load_pack(path), "pinned")
+                self.assertEqual(counters(load_pack(path), "other"), set())
+
+    def test_one_counter_object_per_summary(self):
+        pack = '[asm_globals]\n__preempt_count = "preempt"\nother_count = "preempt"\n'
+        pack += ('[asm.preemptInc]\nacquire = "preempt"\n'
+                 '[asm.preemptDec]\nrelease = "preempt"\n')
+        other = DEC.replace("@__preempt_count", "@other_count")
+        units = {"f.ll": straight("up", INC) + straight("down_other", other)
+                 + straight("local_mix", INC, other)
+                 + straight("call_mix", call("up"), call("down_other"))
+                 + straight("above", call("call_mix"))
+                 + straight("add_other", INC, call("down_other"))
+                 + straight("same", INC, DEC) + straight("call_same", call("up"), DEC)}
+        code, report = self.run_tool("--propose-only", units=units, pack=pack)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(f["name"] for f in report["functions"]),
+                         ["call_same", "down_other", "same", "up"])
+        self.assertEqual(report["stats"]["unsummarized"],
+                         {"mixed counter objects": 3, "callee without summary": 1})
+        # Internal globals which share a name are one object per unit.
+        internal = "@__preempt_count = internal global i64 0\n"
+        units = {"a.ll": internal + straight("up", INC),
+                 "b.ll": internal + straight("down", DEC) + straight("both", call("up"), DEC)}
+        code, report = self.run_tool("--propose-only", units=units, pack=pack)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(f["name"] for f in report["functions"]), ["down", "up"])
+
+    def test_rejected_function_does_not_narrow_the_counter_limit(self):
+        # `mixed` has an accepted 32-bit add but no summary.
+        units = {"f.ll": straight("unit", INC)
+                 + straight("mixed", site("incl").replace("i64", "i32"), site("addq", "%v"))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+        self.assertIn("Word.Verified graph 63", self.source)
+
+    def test_immediates_are_signed_at_the_access_width(self):
+        def xadd(value):
+            ptr = "ptr elementtype(i64) @__preempt_count"
+            return (f'  %o = call i64 asm "xaddq $0, %gs:$1", "=r,=*m,0,*m"'
+                    f'({ptr}, i64 {value}, {ptr})\n')
+
+        units = {"f.ll": straight("down", site("addq", 2**64 - 1))
+                 + straight("up", site("subq", 2**64 - 1))
+                 + straight("fetch", xadd(2**64 - 2))
+                 # A 32-bit literal on a 64-bit add is not that literal widened.
+                 + straight("narrow", site("addq", 2**32 - 1).replace("i64 4", "i32 4"))
+                 # The template, not the unused operand, gives the addend.
+                 + straight("fixed", site("addq", 1).replace("$1, %gs", "$$5, %gs"))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"]: (f["req"], f["peak"], f["deltas"])
+                          for f in report["functions"]},
+                         {"down": (1, 0, [-1]), "up": (0, 1, [1]), "fetch": (2, 0, [-2])})
+
     def test_cmpxchg_recognition(self):
         # An unrecognized cmpxchg before a recognized one in the same block
         # must not be silently skipped: the function gets no summary.
@@ -480,6 +645,7 @@ out:
         add = "add i64 %old, 2"
         body = (exchange("increase", add) + exchange("decrease", "sub i64 %old, 3")
                 + reset("identity", "%old") + straight("caller", call("increase"))
+                + straight("calls_identity", call("identity"))
                 + exchange("dynamic", "add i64 %old, %v")
                 + exchange("wrong_value", "add i64 %first, 2")
                 + exchange("wrong_flags", add, flag_source="%first")
@@ -492,9 +658,15 @@ out:
         found = {f["name"]: f for f in report["functions"]}
         self.assertEqual({n: (r["req"], r["peak"], r["deltas"]) for n, r in found.items()},
                          {"increase": (0, 2, [2]), "decrease": (3, 0, [-3]),
-                          "identity": (0, 0, [0]), "caller": (0, 2, [2])})
+                          "identity": (0, 0, [0]), "caller": (0, 2, [2]),
+                          "calls_identity": (0, 0, [0])})
         self.assertEqual(found["identity"]["assumptions"], [])
         self.assertEqual(found["caller"]["assumptions"], ["counter-no-wrap"])
+        self.assertEqual(found["calls_identity"]["assumptions"], [])
+        # A zero-delta exchange and its caller are preserving; the caller of a
+        # nonzero exchange stays active.
+        self.assertEqual({n: found[n]["active"] for n in ("identity", "calls_identity", "caller")},
+                         {"identity": False, "calls_identity": False, "caller": True})
         self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 7})
 
     def test_atomic_flags_and_other_object(self):
@@ -527,6 +699,119 @@ out:
         self.assertEqual({r["name"]: (r["req"], r["deltas"]) for r in report["functions"]},
                          {"a": (512, [-512]), "b": (513, [-513])})
         self.assertEqual(report["stats"]["unsummarized_blockers"][0]["affected"], 1)
+
+    @staticmethod
+    def adjuster(flags="", base=1, formal="i32 %arg"):
+        """`adjust(c, arg)` adds `base - arg` to the counter."""
+        return straight("adjust", f"  %d = sub {flags}i32 {base}, %arg\n  %wide = sext i32 %d to i64\n",
+                        site("addq", "%wide")).replace("i64 %v", formal)
+
+    @staticmethod
+    def passing(name, argument, callee="adjust", formal="i32 %n"):
+        return straight(name, f"  call void @{callee}(i1 true, i32 {argument})\n").replace(
+            "i64 %v", formal)
+
+    def test_poisonous_counter_argument(self):
+        """A subtraction which its flags make poison gives no summary."""
+        for flags, base, argument, summary in (
+                ("", 1, 2, (1, [-1])), ("nuw ", 1, 2, None), ("nuw ", 2, 1, (0, [1])),
+                ("nsw ", 2147483647, -1, None), ("", 2147483647, -1, (2147483648, [-2147483648])),
+                ("nsw ", -2147483648, 1, None), ("nuw nsw ", 5, 3, (0, [2]))):
+            with self.subTest(flags=flags, base=base, argument=argument):
+                body = (self.adjuster(flags, base) + self.passing("caller", argument)
+                        + straight("lock", INC))
+                code, report = self.run_tool("--propose-only", units={"args.ll": body})
+                self.assertEqual(code, 0)
+                found = {r["name"]: (r["req"], r["deltas"]) for r in report["functions"]}
+                self.assertEqual(found.pop("lock"), (0, [1]))
+                self.assertEqual(found, {"caller": summary} if summary else {})
+
+    def test_forwarded_counter_argument(self):
+        body = (self.adjuster() + self.passing("inner", "%n") + self.passing("outer", "%n", "inner")
+                + self.passing("direct", 512, formal="i32 %unused")
+                + self.passing("wrapped", 512, "outer", "i32 %unused")
+                + straight("variable", "  %arg = trunc i64 %v to i32\n",
+                           "  call void @outer(i1 true, i32 %arg)\n"))
+        code, report = self.run_tool(units={"args.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"]: (r["req"], r["peak"], r["deltas"]) for r in report["functions"]},
+                         {"direct": (511, 0, [-511]),
+                          "wrapped": (511, 0, [-511])})
+
+    def test_specialized_add_records_its_counter_object(self):
+        """A specialized copy acts on one counter; a caller may not add another."""
+        pack = '[asm_globals]\n__preempt_count = "preempt"\nother_count = "preempt"\n'
+        pack += ('[asm.preemptInc]\nacquire = "preempt"\n'
+                 '[asm.preemptDec]\nrelease = "preempt"\n')
+        other = DEC.replace("@__preempt_count", "@other_count")
+        body = (self.adjuster() + self.passing("same", 512)
+                + straight("mixed", call("down_other"), "  call void @same(i1 true, i64 %v)\n")
+                + straight("down_other", other))
+        code, report = self.run_tool("--propose-only", units={"args.ll": body}, pack=pack)
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"] for r in report["functions"]}, {"same", "down_other"})
+        self.assertEqual(report["stats"]["unsummarized"]["mixed counter objects"], 1)
+
+    def test_ranged_counter_argument(self):
+        """A `range` attribute can make a literal argument poison."""
+        ranged = "i32 range(i32 0, 8) %arg"
+        at_call = self.passing("caller", 512).replace("i32 512", "i32 range(i32 0, 8) 512")
+        for body in (self.adjuster(formal=ranged) + self.passing("caller", 512),
+                     self.adjuster() + at_call,
+                     self.adjuster() + self.passing("inner", "%n", formal="i32 range(i32 0, 8) %n")
+                     + self.passing("caller", 512, "inner")):
+            code, report = self.run_tool("--propose-only",
+                                         units={"args.ll": body + straight("lock", INC)})
+            self.assertEqual(code, 0)
+            self.assertNotIn("caller", {r["name"] for r in report["functions"]})
+
+    def test_counter_instance_budget(self):
+        body = self.adjuster() + "".join(self.passing(f"c{k}", k) for k in range(2, INSTANCES + 3))
+        # A repeated argument reuses its copy after the budget is spent.
+        body += self.passing("again", 2)
+        code, report = self.run_tool("--propose-only", units={"args.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"] for r in report["functions"]},
+                         {f"c{k}" for k in range(2, INSTANCES + 2)} | {"again"})
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 1,
+                                                           "callee without summary": 1})
+
+    def test_zero_weight_literal_instance_is_inactive(self):
+        def row(name, acts):
+            return {"unit": "args.ll", "name": name,
+                    "blocks": [{"acts": acts, "succ": [], "ret": True}],
+                    "reason": None, "open": False, "assumptions": set(), "local": False}
+
+        # A zero-only specialized instance (acq 0) and its caller are inactive
+        # on the net-only path; a nonzero weight and a set 0 stay active.
+        rows = [row("zero", [("acq", 0)]), row("net_caller", [("call", 0)]),
+                row("nonzero", [("rel", 1)]), row("active_caller", [("call", 2)])]
+        infer_net(rows, {0: [], 1: [0], 2: [], 3: [2]}, 16, set())
+        for i in (0, 1):
+            self.assertEqual(rows[i]["net"], (0, 0, (0,)))
+            self.assertFalse(rows[i]["active"])
+        for i in (2, 3):
+            self.assertTrue(rows[i]["active"], rows[i]["name"])
+        # Saves, restores, constants and requirements stay active.
+        for kind, value in (("need", 0), ("save", 0), ("restore", 0), ("set", 0),
+                            ("acq", 1), ("rel", -1)):
+            self.assertTrue(active_effect(kind, value), kind)
+        self.assertFalse(active_effect("acq", 0))
+        self.assertFalse(active_effect("rel", 0))
+        # A bounded caller of a zero-weight literal specialization (`acq 0` in a
+        # checked exchange) keeps its zero-delta summary and is inactive.
+        identity = reset("identity", "%old")
+        body = (identity + straight("calls_identity", call("identity"))
+                + reset("to_other", "%other") + straight("calls_other", call("to_other")))
+        code, report = self.run_tool("--propose-only", units={"delta.ll": body})
+        self.assertEqual(code, 0)
+        found = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(found["identity"]["deltas"], [0])
+        self.assertEqual(found["calls_identity"]["deltas"], [0])
+        self.assertEqual({n: found[n]["active"] for n in ("identity", "calls_identity")},
+                         {"identity": False, "calls_identity": False})
+        self.assertTrue(found["to_other"]["active"])
+        self.assertTrue(found["calls_other"]["active"])
 
     def test_narrow_restore_bound_is_open(self):
         # `restores` uses the shl/ashr-32 form, so its restore is valid only
@@ -575,6 +860,46 @@ out:
         self.assertEqual(blockers(rows), [
             {"unit": "c.ll", "name": "root",
              "reason": "unmodeled counter update", "affected": 4}])
+
+    def test_symbol_identity_public_competition(self):
+        # @callee (acquires) and @"callee" (releases) are one public symbol
+        # spelled two ways, so the caller sees both summaries, in either
+        # input order, and the escaped spelling reaches the same pair.
+        units = {
+            "a.ll": straight("callee", INC),
+            "b.ll": straight_quoted("callee", DEC),
+            "c.ll": straight("via_plain", call("callee"))
+                    + straight("via_quoted", call_quoted("callee"))
+                    + straight("via_escaped", call_escaped(r"cal\6c\65\65")),
+        }
+        for order in (units, dict(reversed(list(units.items())))):
+            code, report = self.run_tool("--propose-only", units=order)
+            self.assertEqual(code, 0)
+            found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                     for f in report["functions"]}
+            for name in ("via_plain", "via_quoted", "via_escaped"):
+                self.assertEqual(found[name], (1, 1, [-1, 1], False), name)
+            self.assertEqual(report["stats"]["unsummarized"], {})
+
+    def test_symbol_identity_unique_public_and_local_namesake(self):
+        # A uniquely defined public symbol matches across spellings, and a
+        # local namesake in the caller's own unit wins over the public one.
+        units = {
+            "a.ll": straight_quoted("only", INC),
+            "b.ll": straight("via_only", call_escaped(r"on\6cy")),
+            "c.ll": straight("shared", INC),
+            # The caller's own unit defines an internal `shared` (releasing),
+            # which wins over the public definition in c.ll.
+            "d.ll": 'define internal void @shared(i1 %c, i64 %v) {\n' + DEC + "  ret void\n}\n"
+                    + straight("via_local_shared", call("shared")),
+        }
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                 for f in report["functions"]}
+        self.assertEqual(found["via_only"], (0, 1, [1], False))
+        self.assertEqual(found["via_local_shared"], (1, 0, [-1], False))
+        self.assertEqual(report["stats"]["unsummarized"], {})
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

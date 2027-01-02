@@ -18,6 +18,7 @@ import tempfile
 import elf_projection
 import linked_array
 import linked_value
+import pointers
 import translated
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -163,25 +164,74 @@ def direct_load(fn):
     return reads[0]
 
 
-def effect_candidate(fn, symbols, chunks, ops):
-    """One ordinary scalar write, or one statically bound ABI transfer."""
+def callback(elf, pairs, targets, loads, params=()):
+    """Find an actual aligned absolute pointer to a returning void import.
+
+    This supplies a concrete table instance, never a guess about the value
+    of an arbitrary input register. Replay also checks dynamic dispatch.
+    """
+    entries = {}
+    for row, name, (_, fn) in pairs:
+        pc = row["pc"]
+        if (name in targets and fn["ret"] == "void" and tuple(fn["ptypes"]) == params
+                and positional_abi(fn) and row["size"] == len(pointers.LANDING) + 1
+                and elf.text[pc-elf.base:pc-elf.base+row["size"]] == pointers.LANDING + b"\xc3"):
+            entries[pc] = name
+    if not entries:
+        return None
+    slots, _ = pointers.inventory(elf.data, entries)
+    for slot, pc in sorted(slots.items()):
+        name = entries[pc]
+        _, size, table, index = targets[name]
+        text = translated.executable(loads, pc, size)
+        for start, va, _, length, mem, flags in loads:
+            if text is not None and va <= slot and slot + 8 <= va + length:
+                return dict(indirect=True, callee=name, target=pc, target_size=size,
+                            target_table=table, target_slot=index, arg_bits=[64 for _ in params],
+                            direct=False, optional=False, pointer=slot, text=text,
+                            mapping=[start, length, va, mem, bool(flags & 2)], execute=bool(flags & 1))
+    return None
+
+
+def effect_candidate(fn, symbols, chunks, ops, callback_target=None):
+    """Ordered scalar writes or one ABI transfer."""
     insns = [i for _, block in fn["blocks"] for i in block]
     if "store" in ops:
-        if ops not in (["store", "ret"], ["gep", "store", "ret"]):
+        if "call" in ops or ops.count("cbr") > 1 or ops[-1] != "ret":
             return None
-        if not re.fullmatch(r"store (?:ptr|i(?:8|16|32|64)) (?:%[-.$\w]+|-?\d+|null), "
-                            r"ptr %[-.$\w]+(?:, align \d+)?", insns[-2]["raw"]):
+        if any(not re.fullmatch(r"store (?:ptr|i(?:1|8|16|32|64)) (?:%[-.$\w]+|-?\d+|null|true|false), "
+                            r"ptr [@%][-.$\w]+(?:, align \d+)?", store["raw"])
+               for store in insns if store["op"] == "store"):
             return None
-        return {"write": True}
+        if ops.count("store") > 1 and ("load" in ops or "cbr" in ops):
+            return None
+        return {"write": True, "guarded_write": True} if "cbr" in ops else {"write": True}
     if ops.count("call") != 1 or ops.count("cbr") > 1 or ops[-1] != "ret":
         return None
-    # A single pre-call read is resolved in the entry memory. The callee
+    # Pre-call reads are resolved in the entry memory. The callee
     # can change arbitrary data, so the suffix may not reuse that memory.
-    if ops.count("load") > 1 or ops.count("gep") > 1 or "load" in ops[ops.index("call"):]:
+    if "load" in ops[ops.index("call"):]:
         return None
     call = insns[ops.index("call")]
     name = call.get("callee")
-    if call.get("indirect") or name not in symbols or name.startswith("llvm."):
+    if call.get("indirect"):
+        if callback_target and callback_target.get("global_slot"):
+            if (not call["result"] and insns[0]["raw"].startswith("load ptr, ptr @")
+                    and any(c[0] == 255 and len(c) > 1 and c[1] & 56 == 16 for c in chunks)
+                    and ((ops == ["load", "load", "call", "ret"] and call["arg_tys"] == ["ptr"]
+                          and call["operand"] == insns[1]["result"])
+                         or (ops == ["load", "icmp", "cbr", "call", "br", "ret"]
+                             and not call["args"] and call["operand"] == insns[0]["result"]))):
+                return callback_target
+            return None
+        if (ops == ["gep", "load", "call", "ret"] and not call["args"] and not call["result"]
+                and insns[1]["result"] == call["operand"] and insns[1]["raw"].startswith("load ptr,")
+                and len(chunks) >= 3 and chunks[0] == list(pointers.LANDING)
+                and len(chunks[1]) > 1 and chunks[1][0] == 0xff
+                and chunks[1][1] & 0x38 == 0x10):
+            return callback_target
+        return None
+    if name not in symbols or name.startswith("llvm."):
         return None
     if any(v in ("poison", "undef") for v in call["args"]):
         return None
@@ -191,14 +241,11 @@ def effect_candidate(fn, symbols, chunks, ops):
     body = [b for b in chunks if b != [243, 15, 30, 250]]
     direct = any(len(b) == 5 and b[0] == 232 for b in body)
     # Pure tail forwarding, including argument loads and conditional dispatch.
-    if not direct and not ("cbr" in ops or "load" in ops or len(body) == 1):
-        return None
     if not direct and not any(b[0] in (233, 235) or 112 <= b[0] <= 127 or
                               b[0] == 15 and len(b) == 6 for b in body):
         return None
-    # Count CALL only for straight-line dispatch. Conditional wrappers
-    # use the tail rule, where one branch can return without dispatch.
-    if direct and ("cbr" in ops or not any(b == [195] for b in body)):
+    # A conditional path may return without dispatch.
+    if direct and not any(b == [195] for b in body):
         return None
     pc, size, table, slot = symbols[name]
     return dict(callee=name, target=pc, target_size=size, target_table=table, target_slot=slot,
@@ -218,6 +265,41 @@ def candidates(elf, ir, loads, population=None):
         yield row
 
 
+def literals(text):
+    """A private unnamed-address byte array may be merged or suffix-shared."""
+    pattern = (r'^@([-.$\w]+) = private unnamed_addr constant \[(\d+) x i8\] '
+               r'c"((?:[^"\\]|\\[\da-fA-F]{2})*)"')
+    for name, length, encoded in re.findall(pattern, text, re.M):
+        data = extract.decode_hex_escapes(encoded).encode("latin1")
+        if data and len(data) == int(length):
+            yield name, data
+
+
+def literal_object(elf, loads, name, data, pc, chunks):
+    """Propose addresses in immediates or RIP-relative displacements.
+    The proof still checks both the pointer passed and every literal byte.
+    """
+    if not data:
+        return None
+    addresses = set()
+    for chunk in chunks:
+        pc += len(chunk)
+        if len(chunk) >= 5:
+            disp = int.from_bytes(bytes(chunk[-4:]), "little", signed=True)
+            addresses.update((disp % 2**64, disp % 2**32, (pc + disp) % 2**64))
+        if len(chunk) >= 9:
+            addresses.add(int.from_bytes(bytes(chunk[-8:]), "little"))
+    for addr in sorted(addresses):
+        for start, va, _, length, mem, flags in loads:
+            off = start + addr - va
+            if (not flags & 2 and va <= addr and addr + len(data) <= va + length
+                    and elf.data[off:off+len(data)] == data):
+                return dict(name=name, addr=addr, size=len(data), table=0, index=0,
+                            literal=list(data), mapping=[start, length, va, mem, False],
+                            execute=bool(flags & 1))
+    return None
+
+
 def body_candidates(elf, ir, loads, population=None):
     """Enumerate the scalar Fn projection for coverage comparisons.
 
@@ -234,8 +316,11 @@ def body_candidates(elf, ir, loads, population=None):
                 global_names.add(name)
             addresses[name].add((pc, size))
         rows.append(dict(pc=pc, size=size, symbols=names))
+    constants = {}
     for unit, path in cache.inputs(ir, None):
-        for fn in extract.iter_functions(path.read_text()):
+        text = path.read_text()
+        constants[unit] = dict(literals(text))
+        for fn in extract.iter_functions(text):
             if fn["name"] in addresses:
                 sources[fn["name"]].append((unit, fn))
 
@@ -250,10 +335,13 @@ def body_candidates(elf, ir, loads, population=None):
         # Count raw sized STT_FUNC entries, including aliases and both tables.
         population.update(total_elf_symbols=sum(map(len, elf.functions.values())),
                           matched_llvm_functions=len(pairs), eligible_candidates=0)
-    wanted = {name: 1 for _, _, (_, fn) in pairs if len(fn["blocks"]) == 1
-              for ins in fn["blocks"][0][1] for value in ins.values() if isinstance(value, str)
+    wanted = {name: 1 for _, _, (_, fn) in pairs
+              for _, block in fn["blocks"] for ins in block
+              for value in [*ins.values(), *ins.get("args", [])] if isinstance(value, str)
               for name in re.findall(r"@([-.$A-Za-z0-9_]+)", value)}
     objects = linked_array.symbols(elf, wanted, strict=False) if wanted else {}
+    callback_target = callback(elf, pairs, targets, loads)
+    unary_target = callback(elf, pairs, targets, loads, ("ptr",))
     base, widths = elf_projection.boundaries(elf.path)
     for row, name, (unit, fn) in pairs:
         if not positional_abi(fn):
@@ -269,7 +357,10 @@ def body_candidates(elf, ir, loads, population=None):
             continue
         if effect and (len(ops) > 16 or row["size"] > 64):
             continue
-        reads = plain_reads(fn, branches=effect)
+        if not effect and "load" in ops and "cbr" in ops and (
+                ops.count("cbr") > 2 or len(ops) > 16 or row["size"] > 64):
+            continue
+        reads = plain_reads(fn, branches=True)
         if "load" in ops and reads is None:
             continue
         ptr = reads[0] if reads else None
@@ -287,15 +378,27 @@ def body_candidates(elf, ir, loads, population=None):
         if pos != pc + size:
             continue
         table, slot = row["symbols"][name]
-        extra = effect_candidate(fn, targets, chunks, ops) if effect else {}
+        target = callback_target
+        if effect and ops[0] == "load" and ptr and ptr.startswith("@"):
+            target = unary_target if ops.count("load") == 2 else callback_target
+            if target:
+                target = dict(target, global_slot=True, nested=ops.count("load") == 2)
+        extra = effect_candidate(fn, targets, chunks, ops, target) if effect else {}
         if extra is None:
             continue
         body = linked_value.emit_definition(fn, extract)
-        if extract.UNSUPPORTED in body:
+        if extract.UNSUPPORTED in body or (not effect and extract.open_operand(body)):
             continue
-        globals_used = set(re.findall(r'Val.glob "([^"]+)"', body))
+        globals_used = set(re.findall(r'Val.glob(?:Addr)? "([^"]+)"', body))
         obj = objects.get(next(iter(globals_used))) if len(globals_used) == 1 else None
-        if globals_used and (effect or (ptr and obj is None)):
+        if effect and len(globals_used) == 1 and obj is None:
+            symbol = next(iter(globals_used))
+            if symbol in targets and "call" in ops:
+                addr, extent, tab, index = targets[symbol]
+                obj = dict(name=symbol, addr=addr, size=extent, table=tab, index=index)
+            elif "call" in ops:
+                obj = literal_object(elf, loads, symbol, constants[unit].get(symbol), pc, chunks)
+        if globals_used and (effect or ptr) and obj is None:
             continue
         literal = (ops == ["ret"] and
                    re.fullmatch(r"-?[0-9]+|null|true|false", str(fn["blocks"][0][1][0].get("v"))) is not None)
@@ -307,6 +410,12 @@ def body_candidates(elf, ir, loads, population=None):
         # The wrapping interval [1, 0) contains precisely the nonzero pointers.
         if promise and not signature and not annotated:
             interval = (1, 0)
+        if extra.get("global_slot"):
+            if not obj or obj["size"] != 8 or "literal" in obj:
+                continue
+            extra = dict(extra, image_entry=translated.layout(elf.data)[0][0])
+        if extra.get("indirect") and (promise or has_result_range(fn)):
+            continue
         yield dict(**extra, name=name, nonnull_result=promise,
                    body_only=signature or annotated or has_result_range(fn) or promise, result_range=interval,
                    unit=unit, pc=pc, size=size, segment=segment, table=table,
@@ -329,9 +438,38 @@ def sample (pc seed : Nat) : X86.Cpu :=
 """
 
 
+DISPATCH = """
+def entrySample (pc seed p value : Nat) : X86.Cpu :=
+  let a := sample pc seed
+  if value = 0 then a else
+    { a with mem := a.mem.writeSize .q (BitVec.ofNat 64 p) (BitVec.ofNat 64 value) }
+
+-- Search for a taken arm. Only the fetched proof can establish execution.
+def dispatchInput (pc : Nat) (g : Solver.Binary.Graph) : Option (Nat × Nat × Nat) := Id.run do
+  let constants := g.filterMap fun inst => match inst.2 with
+    | .user ⟨.bin _ _ _ (.imm v), _⟩ => some v.toNat
+    | _ => none
+  for seed in [1, 0, 2, 18446744073709551615] ++ constants do
+    let base := sample pc seed
+    let slots := g.filterMap fun (ip, ins) => match ins with
+      | .user ⟨.mov _ _ (.mem ea), len⟩ | .user ⟨.bin _ _ (.mem ea) _, len⟩ =>
+        some (ea.addr base (BitVec.ofNat 64 (ip + len))).toNat
+      | _ => none
+    for (p, v) in (0, 0) :: slots.flatMap (fun p => (1 :: 2 :: constants).map (p, ·)) do
+      let mut a := entrySample pc seed p v
+      for _ in [:g.length] do
+        let some (_, .user ins) := g.find? (fun b => b.1 == a.rip.toNat) | break
+        if let .call (.rel _) := ins.op then return some (seed, p, v)
+        if (Symbolic.Modular.update ins a (a.rip + BitVec.ofNat 64 ins.len)).isSome then
+          return some (seed, p, v)
+        a := Symbolic.machineStep ins a
+  return none
+"""
+
+
 def lean(source, work, *, search=False):
     proc = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true",
-                           "-M3200", "--stdin", *(["--json"] if search else [])],
+                           "-M6144", "--stdin", *(["--json"] if search else [])],
                           input=source, text=True, cwd=ROOT, capture_output=True,
                           env=dict(os.environ, LEAN_NUM_THREADS="1", LEAN_PATH=os.pathsep.join(
                               filter(None, (str(work), os.getenv("LEAN_PATH"))))))
@@ -356,6 +494,18 @@ def arguments(i, row):
 
 def proof_args(row, graph):
     """Supply the same witness to open-term search and file-bound replay."""
+    if row.get("global_slot"):
+        obj = row["obj"]
+        return ("Symbolic.Modular.Indirect.Global",
+                f'⟨⟨{json.dumps(obj["name"])}, {obj["addr"]}, {obj["size"]}, '
+                f'{obj["table"]}, {obj["index"]}⟩, {str(row["nested"]).lower()}⟩ '
+                f'⟨{json.dumps(row["callee"])}, {row["target"]}, {row["target_size"]}, '
+                f'{row["target_table"]}, {row["target_slot"]}, {row["arg_bits"]}, true, false, false⟩', graph)
+    if row.get("indirect"):
+        return ("Symbolic.Modular.Indirect",
+                f'⟨{row["ea"]}, {len(row["chunks"][1])}⟩ '
+                f'⟨{json.dumps(row["callee"])}, {row["target"]}, {row["target_size"]}, '
+                f'{row["target_table"]}, {row["target_slot"]}, [], false, false, false⟩', graph)
     if row.get("write"):
         return "Symbolic.Modular", "none", graph
     if "callee" in row:
@@ -375,6 +525,13 @@ def proof_args(row, graph):
 
 
 def bounds_arg(row):
+    if row.get("global_slot"):
+        return ""
+    obj = row.get("obj")
+    if obj and ("callee" in row or row.get("write")):
+        bounds = f'(some ({row["bounds"][0]}, {row["bounds"][1]}))' if "bounds" in row else "none"
+        return (f' {bounds} (some ⟨{json.dumps(obj["name"])}, {obj["addr"]}, {obj["size"]}, '
+                f'{obj["table"]}, {obj["index"]}⟩)')
     if "bounds" not in row:
         return ""
     lo, hi = row["bounds"]
@@ -405,9 +562,9 @@ def symbolic(rows, graphs, work):
         yield from (i for line, i in lines.items() if line not in failed)
 
 
-def propose(batch, work):
+def propose(batch, work, *, hints=(), discover=True):
     """Use the executable checker to search. Only the later kernel proofs count."""
-    code = [PRELUDE]
+    code = [PRELUDE, DISPATCH]
     for i, row in enumerate(batch):
         args = arguments(i, row)
         fn, pc, chunks = args.split()
@@ -418,6 +575,12 @@ def propose(batch, work):
       IO.println s!"tv [{i},null,[],{{v}}]"
       return
   if let some g := Solver.Binary.lift (Solver.Binary.layout {pc} {chunks}) then
+    if {str(bool(row.get("indirect") and not row.get("global_slot"))).lower()} then
+      let some (_, Solver.Binary.Insn.user ⟨.call (.indirect (.mem ea)), _⟩) := g[1]? | return
+      IO.println ("ea {i} " ++ (reprStr ea).replace "\\n" " ")
+    if {str(bool(row.get("guarded_write") or row.get("direct") and row["optional"])).lower()} then
+      if let some (seed, p, v) := dispatchInput {pc} g then
+        IO.println s!"dispatch {i} {{seed}} {{p}} {{v}}"
     let body := g.dropWhile fun inst => match inst.2 with
       | .user ⟨.endbr64, _⟩ => true
       | _ => false
@@ -425,7 +588,10 @@ def propose(batch, work):
     if {str("callee" in row).lower()} && (body.countP (fun inst => match inst.2 with
         | .user ⟨.push .q _, _⟩ => true
         | _ => false)) > 1 then return
-    if let (_, .user ⟨.push .q x, _⟩) :: _ := body then
+    let saves := if {str("callee" in row).lower()} then body.filter (fun inst => match inst.2 with
+      | .user ⟨.push .q _, _⟩ => true
+      | _ => false) else body
+    if let (_, .user ⟨.push .q x, _⟩) :: _ := saves then
       IO.println ("push {i} " ++ (reprStr x).replace "\\n" " ")
     if g.any (fun inst => match inst.2 with
         | .user ⟨.cmov .., _⟩ | .user ⟨.jcc .., _⟩ => true
@@ -443,6 +609,12 @@ def propose(batch, work):
 """)
     inputs, graphs = defaultdict(list), {}
     for line in lean("".join(code), work).splitlines():
+        if line.startswith("dispatch "):
+            _, i, *params = line.split()
+            batch[int(i)]["dispatch_seed"] = list(map(int, params))
+        if line.startswith("ea "):
+            _, i, ea = line.split(" ", 2)
+            batch[int(i)]["ea"] = ea.replace("ripWf := _", "ripWf := by decide")
         if line.startswith("push "):
             _, i, operand = line.split(" ", 2)
             batch[int(i)]["push"] = operand.replace("ripWf := _", "ripWf := by decide")
@@ -460,7 +632,10 @@ def propose(batch, work):
     # Framed stores have a separate theorem without a result-range premise.
     graphs = {i: g for i, g in graphs.items()
               if not ("bounds" in batch[i] and "push" in batch[i] and "callee" not in batch[i])}
-    universal = set(symbolic(batch, graphs, work))
+    # An earlier proof can skip speculative search, never file-bound replay.
+    universal = {i for i in graphs if (batch[i]["pc"], batch[i]["name"], "bounds" in batch[i]) in hints}
+    if discover:
+        universal.update(symbolic(batch, {i: g for i, g in graphs.items() if i not in universal}, work))
     for i, row in enumerate(batch):
         if i in universal:
             yield dict(row, graph=graphs[i]), None, None, None
@@ -468,8 +643,158 @@ def propose(batch, work):
             yield from inputs[i]
 
 
-def replay(batch, work):
-    code = [cache.AUDIT_IMPORT, "import ElfData\n", PRELUDE]
+def indirect_proof(i, row, args, ns, param):
+    mapping = json.dumps(row["mapping"])[1:-1]
+    execute = str(row["execute"]).lower()
+    text = row["text"]
+    ip = row["pc"] + len(row["chunks"][0])
+    site, target = param.split("⟩ ⟨")
+    return f"""open Solver.EndToEnd.LinkedPointer in
+def pointer_{i} : Row := ⟨{row["pointer"]}, {row["target"]}, [landing, [0xc3]],
+  {row["target_table"]}, {row["target_slot"]}⟩
+def mapping_{i} : Solver.Binary.Artifact.Mapping := ⟨{mapping}⟩
+def site_{i} : {ns}.Site := {site}⟩
+def target_{i} : Symbolic.Modular.Target := ⟨{target}
+open Solver.CallGraph.Linked Solver.EndToEnd.LinkedPointer in
+def call_{i} : Solver.CallGraph.Linked.Call := ⟨{ip}, {row["chunks"][1]}, {row["chunks"][2]},
+  [(pointer_{i}.slot, target_{i}.pc)], [target_{i}.pc], 8, [], true⟩
+open Solver.EndToEnd.LinkedPointer Solver.CallGraph.Linked Solver.Machine.Image in
+theorem cert_{i} : {ns}.Universal binary {args} {param} ∧
+    ∃ img, Receipt binary img pointer_{i} ∧
+      ∀ prior (a : X86.Cpu), a.rip.toNat = {row["pc"]} →
+        a.mem = store img prior → ({ns}.slot a site_{i}).toNat = pointer_{i}.slot →
+        ({ns}.table target_{i}).matches [{ns}.row a site_{i} target_{i}] ({ns}.read a) = true := by
+  refine ⟨{ns}.sound (g := {row["graph"]}) bytes_{i} (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by tv_symbolic), ?_⟩
+  have h := batch (rows := [pointer_{i}]) (data := mapping_{i}) (exec := {execute})
+    virtParsed (by decide +kernel) (by simp [virt, mapping_{i}, Solver.Binary.Artifact.Mapping.segment])
+    virt{text}Valid virt{text}Mem (by decide +kernel)
+  have receipt := h pointer_{i} (by simp)
+  refine ⟨_, receipt, ?_⟩
+  intro prior a rip mem slot
+  have bytes := (receipt.2 prior).1
+  have bound : Slots call_{i} ({ns}.atCall a).mem := by
+    intro pair member
+    simp only [call_{i}, List.mem_singleton] at member
+    subst pair
+    change (Solver.CallGraph.Linked.word (fetch (Solver.EndToEnd.LinkedBlock.mirror a.mem)
+      pointer_{i}.slot 8)).toNat = target_{i}.pc
+    rw [mem, Solver.Binary.Artifact.fetch_slice (r := mapping_{i}) (f := binary) (exec := {execute}) (by decide +kernel)
+      (by simp [virt, mapping_{i}, Solver.Binary.Artifact.Mapping.segment])
+      bytes (by decide +kernel) (by decide +kernel)]
+    decide +kernel
+  have back : {ns}.back a site_{i} = call_{i}.next := by
+    have pc : a.rip = BitVec.ofNat 64 {row["pc"]} := by
+      rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    unfold {ns}.back {ns}.atCall
+    change a.rip + 4 + _ = _
+    rw [pc]
+    rfl
+  have sel : call_{i}.Selector ({ns}.atCall a) (.indirect (.mem site_{i}.ea)) := by
+    intro _
+    refine ⟨target_{i}.pc, ?_⟩
+    rw [← back]
+    exact List.mem_singleton.mpr (Prod.ext slot rfl)
+  have hit := included (by decide +kernel) bound sel
+  simp only [call_{i}, List.mem_singleton] at hit
+  have eq : ({ns}.word a site_{i}).toNat = target_{i}.pc := by
+    unfold {ns}.word {ns}.slot
+    rw [back]
+    exact hit
+  simp [{ns}.table, Solver.CallGraph.Table.matches, {ns}.row, {ns}.read,
+    show (a.readMem .q ({ns}.slot a site_{i})).toNat = _ from eq]
+"""
+
+
+def global_proof(i, row, args, ns, param):
+    """Bind the initializer to a real slot, then execute a concrete selection.
+
+    The global is runtime state. For an extra indirection it holds the slot
+    address. Otherwise its contents are the word copied from that slot.
+    """
+    mapping = json.dumps(row["mapping"])[1:-1]
+    execute = str(row["execute"]).lower()
+    seg = row["text"]
+    site, target = param.split("⟩ ⟨")
+    count = next(j + 1 for j, chunk in enumerate(row["chunks"])
+                 if chunk[0] == 255 and len(chunk) > 1 and chunk[1] & 56 == 16)
+    addr = row["pc"]
+    back = addr + sum(map(len, row["chunks"][:count]))
+    value = row["pointer"] if row["nested"] else row["target"]
+    slot = row["pointer"] if row["nested"] else row["obj"]["addr"]
+    pc = row["target"]
+    leaf = f"[({pc}, .user ⟨.endbr64, 4⟩), ({pc+4}, .user ⟨.ret, 1⟩)]"
+    return f"""open Solver.EndToEnd.LinkedPointer in
+def pointer_{i} : Row := ⟨{row["pointer"]}, {pc}, [landing, [0xc3]],
+  {row["target_table"]}, {row["target_slot"]}⟩
+def mapping_{i} : Solver.Binary.Artifact.Mapping := ⟨{mapping}⟩
+def site_{i} : {ns}.Site := {site}⟩
+def target_{i} : Symbolic.Modular.Target := ⟨{target}
+def graph_{i} : Solver.Binary.Graph := {row["graph"]}
+def caller_{i} : X86.Cpu :=
+  let a := sample {addr} 1
+  let m := a.mem.writeSize .q {row["pointer"]} {pc}
+  {{ a with mem := m.writeSize .q {row["obj"]["addr"]} {value} }}
+def entry_{i} := (graph_{i}.take {count}).foldl (fun a ins => match ins.2 with
+  | .user inst => Symbolic.machineStep inst a
+  | _ => a) caller_{i}
+open Solver.EndToEnd.LinkedPointer Solver.Machine.Image Solver.Binary.Artifact
+  Solver.Certificate.Translation.Symbolic.Modular in
+theorem cert_{i} : {ns}.Universal binary {args} {param} ∧
+    ∃ img, Receipt binary img pointer_{i} ∧
+      (∀ prior, (pointer pointer_{i}.slot).load
+        (Solver.EndToEnd.LinkedBlock.mirror (store img prior)) 0 = ({ns}.target caller_{i} site_{i}).toNat) ∧
+      caller_{i}.stopped = false ∧ caller_{i}.rip.toNat = {addr} ∧
+      X86.canonical (dst caller_{i}) = true ∧ X86.canonical ({ns}.target caller_{i} site_{i}) = true ∧
+      {ns}.slot caller_{i} site_{i} = {slot} ∧ {ns}.Selector caller_{i} site_{i} target_{i} ∧
+      ∀ before, {ns}.Prefix (load img before) caller_{i} ({ns}.target caller_{i} site_{i})
+          entry_{i} (some {back}) ∧
+        Requires (load img before) caller_{i} entry_{i} ({ns}.cut entry_{i} {back} target_{i}) := by
+  have lift : Solver.Binary.lift (Solver.Binary.layout {addr} Input{i}.code) = some graph_{i} :=
+    by decide +kernel
+  refine ⟨{ns}.sound bytes_{i} (by decide +kernel) (by decide +kernel) lift (by tv_symbolic), ?_⟩
+  have h := batch (rows := [pointer_{i}]) (data := mapping_{i}) (exec := {execute})
+    virtParsed (by decide +kernel) (by simp [virt, mapping_{i}, Mapping.segment])
+    virt{seg}Valid virt{seg}Mem (by decide +kernel)
+  have receipt := h pointer_{i} (by simp)
+  refine ⟨_, receipt, fun prior => (receipt.2 prior).2.1, rfl, rfl, rfl, rfl, rfl, rfl, fun before => ?_⟩
+  obtain ⟨img, parsed, raw⟩ := bytes_{i}.2
+  rw [virtParsed] at parsed
+  cases parsed
+  constructor
+  · have run : {ns}.route graph_{i} ({ns}.target caller_{i} site_{i})
+        (fun b ret => b = entry_{i} ∧ ret = some {back}) Input{i}.code.length caller_{i} := by
+      repeat' first
+        | apply And.intro
+        | rfl
+        | intro h; first | exact absurd h (by decide +kernel) | skip
+    obtain ⟨_, _, path, rfl, rfl⟩ := {ns}.route_sound lift
+      (Solver.Binary.Control.bound_chunks (raw before)) rfl rfl (.refl _ _) run
+    exact path
+  · let leaf : Chunks := [[243, 15, 30, 250], [195]]
+    have bytes : fetch (load ⟨{row["image_entry"]}, virt⟩ before) {pc} leaf.flatten.length =
+        leaf.flatten := by
+      rw [fetch_slice virt{seg}Valid virt{seg}Mem (load_loaded (parse_check virtParsed) before)
+        (by decide +kernel) (by decide +kernel)]
+      decide +kernel
+    have bound := Solver.Binary.Control.bound_chunks bytes
+    have decode : Solver.Binary.lift (Solver.Binary.layout {pc} leaf) =
+        some {leaf} := by decide +kernel
+    obtain ⟨n, p⟩ := fetched decode bound (a := entry_{i}) rfl
+      (i := ⟨.endbr64, 4⟩) (by decide +kernel)
+    obtain ⟨m, q⟩ := fetched decode bound (a := Symbolic.machineStep ⟨.endbr64, 4⟩ entry_{i})
+      rfl (i := ⟨.ret, 1⟩) (by decide +kernel)
+    exact ⟨⟨n, [m], p.trans q, rfl, rfl⟩, fun _ => rfl⟩
+"""
+
+
+def replay_source(batch):
+    """Expose the complete file-bound declarations for independent instantiation."""
+    include = "import Solver.CallGraph.Linked\n" if any(r.get("indirect") for r, *_ in batch) else ""
+    code = [cache.AUDIT_IMPORT, include, "import ElfData\n", PRELUDE]
+    if any("dispatch_seed" in row for row, *_ in batch):
+        code.append(DISPATCH)
     for i, (row, seed, widths, value) in enumerate(batch):
         args = arguments(i, row)
         code.append(declarations(i, row))
@@ -482,14 +807,38 @@ def replay(batch, work):
             raise ValueError("a result range needs a universal return proof")
         if "graph" in row:
             ns, param, _ = proof_args(row, row["graph"])
+            if row.get("indirect"):
+                emit = global_proof if row.get("global_slot") else indirect_proof
+                code.append(emit(i, row, args, ns, param))
+                continue
             extra = f" {param}" if ns in ("Symbolic.Load", "Symbolic.Modular") else ""
             fuel = "" if extra else f" (fuel := {param})"
             push = f' (x := {row["push"]})' if ns == "Symbolic.Spill" else ""
             check = " (by decide +kernel)" if extra or push else ""
-            code.append(f"""theorem cert_{i} : {ns}.Universal binary {args}{extra}{bounds_arg(row)} :=
-  {ns}.sound{fuel}{push} (g := {row['graph']}) bytes_{i}
-    (by decide +kernel){check} (by tv_symbolic)
-""")
+            named = "(by decide +kernel)"
+            literal = ""
+            if (obj := row.get("obj")) and "literal" in obj:
+                literal = f' (some {obj["literal"]})'
+                mapping = json.dumps(obj["mapping"])[1:-1]
+                execute = str(obj["execute"]).lower()
+                named = (f"⟨by decide +kernel, Symbolic.Modular.literal (r := ⟨{mapping}⟩) "
+                         f"(exec := {execute}) virtParsed (by decide +kernel) "
+                         f"(by simp [virt, Solver.Binary.Artifact.Mapping.segment]) "
+                         f"(by decide +kernel) (by decide +kernel) (by decide +kernel)⟩")
+            prop = f"{ns}.Universal binary {args}{extra}{bounds_arg(row)}{literal}"
+            term = (f"{ns}.sound{fuel}{push} (g := {row['graph']}) bytes_{i} "
+                    f"{named}{check} (by tv_symbolic)")
+            if "dispatch_seed" in row:
+                reached = "Stored" if row.get("guarded_write") else "Reached"
+                # Universal correspondence covers both arms. Count a CALL only
+                # with a second proof that a concrete entry executes it.
+                prop += f" ∧ {ns}.{reached} binary {row['pc']} {param}"
+                term = f"""by
+  refine ⟨{term}, {ns}.{reached.lower()} (g := {row['graph']}) bytes_{i} (by decide +kernel)
+    (entrySample {row['pc']} {" ".join(map(str, row["dispatch_seed"]))}) rfl rfl rfl ?_⟩
+  tv_reduce
+  all_goals decide +kernel"""
+            code.append(f"theorem cert_{i} : {prop} := {term}\n")
             continue
         if seed is None:
             prop, rule = f"Constant binary {args} {value}", "constant"
@@ -498,7 +847,11 @@ def replay(batch, work):
             prop = f"ClosedForProperty binary {args} {row['fuel']} {cpu} {widths} {value}"
             rule = "closed"
         code.append(f"theorem cert_{i} : {prop} := {rule} bytes_{i} (by decide +kernel)\n")
-    lean("".join(code) + cache.AUDIT.format(len(batch)), work)
+    return "".join(code) + cache.AUDIT.format(len(batch))
+
+
+def replay(batch, work):
+    lean(replay_source(batch), work)
     for row, seed, widths, value in batch:
         receipt = {k: v for k, v in row.items() if k not in ("body", "graph")}
         if "graph" in row:
@@ -530,7 +883,7 @@ def prepare(path, work, header, loads):
     image = work / "ElfData.lean"
     with image.open("w") as out:
         translated.emit(out, header, loads)
-    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", f"--root={work}",
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M6144", f"--root={work}",
                     "-o", image.with_suffix(".olean"), image], cwd=ROOT, check=True,
                    env=dict(os.environ, LEANCC_ELF=str(path), LEAN_NUM_THREADS="1"))
 
@@ -540,19 +893,22 @@ def _scoped_report(receipts, population=None):
     by_kind = defaultdict(set)
     branching, flags, void = set(), set(), set()
     writes, calls, tails, spills = set(), set(), set(), set()
+    indirect = set()
     for row in receipts:
         by_kind[row["kind"]].add(row["pc"])
         if row["kind"] == "specific_input":
             continue
         pc = row["pc"]
-        if row.get("write"):
+        if row.get("write") and (not row.get("guarded_write") or "dispatch_seed" in row):
             writes.add(pc)
         if "callee" in row:
-            if not row["direct"]:
+            if row.get("indirect"):
+                indirect.add(pc)
+            elif not row["direct"]:
                 tails.add(pc)
-            elif not row["optional"]:
+            elif not row["optional"] or "dispatch_seed" in row:
                 calls.add(pc)
-        if "push" in row and not row.get("optional"):
+        if "push" in row and (not row.get("optional") or "dispatch_seed" in row):
             spills.add(pc)
         if row.get("void"):
             void.add(row["pc"])
@@ -574,7 +930,8 @@ def _scoped_report(receipts, population=None):
                       without_receipt=eligible - len(universal | specific))
     return dict(counts, universal_const=len(constants), universal_symbolic=len(symbolic),
                 universal_spills=len(spills), universal_writes=len(writes),
-                universal_direct_calls=len(calls), universal_tail_transfers=len(tails),
+                universal_direct_calls=len(calls), universal_indirect_calls=len(indirect),
+                universal_tail_transfers=len(tails),
                 universal_branching=len(branching & universal), universal_memory=len(memory),
                 universal_setcc=len(flags & universal), universal_void=len(void & universal),
                 universal_total=len(universal), sample_only=len(specific),
@@ -583,8 +940,11 @@ def _scoped_report(receipts, population=None):
 
 def report(receipts, population=None):
     """Count PCs once per scope. Projection-only receipts never enter default totals."""
-    default = [row for row in receipts if not row.get("body_only")]
-    body = [row for row in receipts if row.get("body_only")]
+    # Single traversal: each input row lands in exactly one scope, so a
+    # one-shot iterator yields the same report as a re-iterable list.
+    default, body = [], []
+    for row in receipts:
+        (body if row.get("body_only") else default).append(row)
     totals = _scoped_report(default, population)
     body_totals = _scoped_report(body)
     return dict(totals,

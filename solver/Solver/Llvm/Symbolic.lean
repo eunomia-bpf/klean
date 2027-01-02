@@ -83,9 +83,9 @@ def exitTree (f : Fn) (blk : Block) (s : State ι) (jump : String → Tree ι) :
       | none => some (.word 0)
     return (⟨f, { blk with body := [] }, r⟩, x)
   | .br t => jump t
-  | .cbr c t e => .fork (fun i => do return (← evalVal (← s i) 1 c) != 0)
+  | .cbr c t e => .fork (fun i => do return (← controlWord (← s i) 1 c) != 0)
       fun b => jump (if b then t else e)
-  | .switch v d cs => dispatch (fun i => do evalVal (← s i) 64 v) jump d cs
+  | .switch v d cs => dispatch (fun i => do controlWord (← s i) 64 v) jump d cs
   | .callbr .. | .unreachable => .leaf fun _ => none
 
 /-- No fallback semantics for placeholder operations in an extracted body. -/

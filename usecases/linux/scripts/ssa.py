@@ -1,9 +1,7 @@
 """Share one identity check, SSA emission and audited replay across properties."""
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack
-import fcntl
 from hashlib import sha1, sha256
-from io import StringIO
 import json
 import re
 from urllib.parse import quote
@@ -44,7 +42,8 @@ STEP_BOUNDS = ("step_bounds", "returning_step_bounds", STEP_TEMPLATES, LOOPS,
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
-                 cache.ROOT / ".lake/packages/compcertlean/compcert-port/.lake/build/lib/lean")
+                 cache.ROOT / ".lake/packages/compcertlean/compcert-port/.lake/build/lib/lean",
+                 cache.ROOT / ".lake/packages/edsl/.lake/build/lib/lean")
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
@@ -56,9 +55,8 @@ RETURNING_CLAIMS = {
 }
 
 
-SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
-          "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
-          "alloca", "phi", "freeze"}
+SCALAR = rp.SCALAR | {"icmp", "select", "zext", "sext", "trunc", "gep", "load",
+                      "alloca", "phi", "freeze"}
 
 
 def lowered(fn):
@@ -106,14 +104,9 @@ def call_fields(fn):
 
 def read_only_candidate(fn, *, calls=False):
     """Restrict search to operations with an explicit SSA emitter."""
-    terms = {"ret", "br", "cbr", "switch", "unreachable"}
-    blocks = fn["blocks"]
     modelled = lowered(fn)
-    return (bool(blocks) and blocks[0][0] == "entry" and
-            all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or calls and may_return(i)
-                    for i in ins[:-1])
-                for _, ins in blocks))
+    return rp.terminated(fn, lambda i: i["op"] in SCALAR or intrinsic(i) or modelled(i)
+                         or calls and may_return(i)) is not None
 
 
 def barrier(ins):
@@ -193,15 +186,11 @@ def read_template(ins):
 
 def template_candidate(fn):
     """Functions the returning search rejects only for their read templates."""
-    terms = {"ret", "br", "cbr", "switch", "unreachable"}
-    blocks = fn["blocks"]
     modelled = lowered(fn)
-    return (bool(blocks) and blocks[0][0] == "entry" and
-            any(read_template(i) for _, ins in blocks for i in ins) and
-            all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or may_return(i)
-                    or read_template(i) for i in ins[:-1])
-                for _, ins in blocks))
+    if not any(read_template(i) for _, ins in fn["blocks"] for i in ins):
+        return False
+    return rp.terminated(fn, lambda i: i["op"] in SCALAR or intrinsic(i) or modelled(i)
+                         or may_return(i) or read_template(i)) is not None
 
 
 # Mirror Isa.StraightTemplate. Lean decides; this only selects proposals.
@@ -216,6 +205,9 @@ def straight_template(ins):
     text = re.sub(r"\\0[Aa]", "\n", ins["text"]).replace("\\09", " ")
     # Other escapes, quotes and block comments could hide a line break or `#`.
     if any(mark in text for mark in ("\\", "/*", '"', "'")):
+        return False
+    # LLVM dialect alternatives select one arm at lowering; both are present.
+    if any(mark in text for mark in ("$(", "$|", "$)")):
         return False
     locked = False
     for line in text.split("\n"):
@@ -250,7 +242,7 @@ def assembly_classes(fn):
 
 def resumable(ins):
     """Mirror StepBound.AsmGoto: an inline-assembly `callbr` without outputs."""
-    return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
+    return ins["op"] == "callbr" and "site" in ins and extract.asm_return(ins["site"]) == "void"
 
 
 def step_plan(fn, *, calls=False, assembly=False, templates=False, gotos=False):
@@ -275,7 +267,7 @@ def step_plan(fn, *, calls=False, assembly=False, templates=False, gotos=False):
             return None
         last = ins[-1]
         op = last["op"]
-        if op not in ("br", "cbr", "switch", "ret", "unreachable") and not (gotos and resumable(last)):
+        if op not in rp.TERMS and not (gotos and resumable(last)):
             return None
         # emit_block inserts a truncation before narrow register switches.
         narrow = op == "switch" and int(last["ty"][1:]) < 64 and last["v"].startswith("%")
@@ -314,19 +306,227 @@ def goto_step_plan(fn):
     return None
 
 
+def ascending_plan(product):
+    """Use the fixed point itself for small increasing self loops.
+
+    An edge with a byte-sized range needs at most 256 singleton bands.
+    Wider ranges retain the symbolic linear proof. Recheck all cutpoints
+    in Lean, including the exit and the weaker step-entry environment.
+    """
+    cuts = product.step_cuts
+    if not cuts or product.cuts is not cuts:
+        return None
+    blocks = product.blocks
+    ranks = {}
+    for label, body in blocks.items():
+        if body[-1]["op"] == "switch":
+            return None
+        if label not in rp.successors(body[-1]):
+            continue
+        env = cuts.get((label, label), {})
+        for phi in body:
+            if phi["op"] != "phi":
+                return None
+            key = rp.incoming(phi, label, product.slot)
+            span = env.get(key)
+            if not span or span.hi is None or not span.lo < span.hi < 256:
+                continue
+            if not any(i["op"] == "add" and i["lhs"] == phi["result"] and
+                       i["rhs"] == "1" and i["result"] == key for i in body):
+                continue
+            top = {**env, key: rp.Span(span.hi, span.hi)}
+            if any(dst == label for dst, _ in rp.transfer(body, label, product.slot, top, {})):
+                continue
+            ranks[label] = key[1:], span.hi - span.lo
+            break
+        if label not in ranks:
+            return None
+    if not ranks:
+        return None
+
+    ids = {edge: i for i, edge in enumerate(sorted(cuts))}
+    cfg, costs, links = [], {}, {}
+    for edge in ids:
+        pred, label = edge
+        body = blocks[label]
+        targets = [(label, dst) for dst in rp.successors(body[-1])]
+        if any(t not in ids for t in targets):
+            return None
+        links[edge] = [ids[t] for t in targets]
+        bands = ranks[label][1] if pred == label else 0
+        costs[edge] = forward.block_cost(body) * (1 + bands)
+        cfg.append(("entry" if not pred else edge, costs[edge], set(targets) - {edge}))
+    result = scc_summary.rank_blocks(cfg, [], {})
+    if not result:
+        return None
+    credits, limit = result
+    credit = dict(credits)
+    rows, parts = [], []
+    for edge in ids:
+        pred, label = edge
+        cut = rp.cutpoint(pred, label, cuts[edge])
+        total = costs[edge] + credit.get("entry" if not pred else edge, 0)
+        yes, no = (links[edge] + [0, 0])[:2]
+        rank = "none"
+        if pred == label:
+            key, bands = ranks[label]
+            span = cuts[edge]["%" + key]
+            parts.append(dict(index=ids[edge], key=key, lo=span.lo, hi=span.hi,
+                              credit=total, cost=forward.block_cost(blocks[label])))
+            rank = f"some ({json.dumps(key)}, [0, {bands}])"
+        rows.append(f"⟨{cut}, {total}, {yes}, {no}, {rank}⟩")
+    return dict(limit=limit, rows="#[" + ", ".join(rows) + "]",
+                ranking="ascending", induction=len(ranks), bands=parts, points=len(rows))
+
+
+def ascending_certificate(i, name, plan):
+    """Split reductions on large bodies. Each segment rejoins the same table."""
+    ns = f"Ascending{i}"
+    limit = plan["limit"]
+    code = [f"namespace {ns}\nopen Solver.Certificate.InductiveBound\n",
+            f"private def table : Table := {plan['rows']}\n"]
+    ranked = {r["index"]: r for r in plan["bands"]}
+    for j in range(plan["points"]):
+        row = f"(table[{j}]'(by decide))"
+        claim = f"private theorem row{j} : checkRow {name} table {row} = true := "
+        if j not in ranked:
+            code.append(claim + "by decide +kernel\n")
+            continue
+        band = ranked[j]
+        lo, hi = band["lo"], band["hi"]
+        span = hi - lo
+        key = json.dumps(band["key"])
+        code.append(f"private def b{j} : Block := ({name}.blocks.find? "
+                    f"(·.label == {row}.cut.label)).get (by decide +kernel)\n")
+        args = f"table {row} b{j} {key} {hi}"
+        last = f"a{j}_{hi}"
+        credit = band["credit"] - band["cost"] * span
+        code.append(f"private theorem {last} : ascending {args} 0 {hi} {credit} = true := "
+                    "by decide +kernel\n")
+        for start in reversed(range(lo, hi, 32)):
+            size = min(32, hi - start)
+            credit = band["credit"] - band["cost"] * (start - lo)
+            part, whole = f"p{j}_{start}", f"a{j}_{start}"
+            code.append(f"private theorem {part} : segment {args} {size} {start} {credit} = true := "
+                        "by decide +kernel\n")
+            code.append(f"private theorem {whole} : ascending {args} {hi-start} {start} {credit} = true := "
+                        f"joinSegments (j := {hi-start-size}) {part} {last}\n")
+            last = whole
+        code.append(claim + f"ascendingRow (b := b{j}) (key := {key}) (lo := {lo}) (hi := {hi}) "
+                    f"(k := {span}) rfl (by decide +kernel) (by decide +kernel) {last}\n")
+    count = plan["points"]
+    code.append(f"private theorem allRows : table.all (checkRow {name} table) = true := by\n"
+                "  apply Array.all_eq_true.mpr\n  intro j h\n"
+                f"  change j < {count} at h\n  match j with\n")
+    code.extend(f"  | {j} => exact row{j}\n" for j in range(count))
+    code.append(f"  | n+{count} => omega\nend {ns}\n")
+    code.append(f"theorem cert_{i} : Solver.Certificate.LoopBound.Verified {name} {limit} := "
+                f"Solver.Certificate.InductiveBound.verified (rows := {ns}.table) "
+                "(Bool.and_eq_true_iff.mpr ⟨by decide +kernel, Bool.and_eq_true_iff.mpr "
+                f"⟨Bool.and_eq_true_iff.mpr ⟨{ns}.allRows, by decide +kernel⟩, by decide +kernel⟩⟩)\n")
+    return "".join(code)
+
+
+def offset_plan(fn):
+    """Induct over incoming edges, carrying block-zero facts from pointer loads.
+
+    Only the pricing graph can omit a transfer. Offset.check always receives
+    the original, complete definition and checks why a jump is impossible.
+    """
+    blocks = dict(fn["blocks"])
+    graph = {l: forward.edges(b[-1]) for l, b in blocks.items()}
+    if ("entry" not in blocks or any(b[-1]["op"] not in forward.TERMS or
+            not graph[l] <= blocks.keys() for l, b in blocks.items())):
+        return None
+    edges = {("", "entry"): set()}
+    todo = deque(edges)
+    stopped = {}
+    live = set()
+    while todo:
+        edge = pred, label = todo.popleft()
+        body = blocks[label]
+        words = edges[edge].copy()
+        demanded = forward.demanded_words(body)
+        for pos, ins in enumerate(body[:-1]):
+            op = ins["op"]
+            if op == "phi" and rp.incoming(ins, pred, fn.get("entry_slot")) in edges[edge]:
+                words.add(ins["result"])
+            elif op == "load" and re.match(r"load (?:atomic )?(?:volatile )?ptr,", ins["raw"]):
+                words.add(ins["result"])
+            elif (op == "gep" and ins["base"] in words and ins["result"] in demanded
+                  and ins["elem"] in ("i8", "i16", "i32", "i64", "ptr")
+                  and len(ins["steps"]) == 1 and ins["steps"][0][1].lstrip("-").isdigit()
+                  and int(ins["steps"][0][1])):
+                stopped[edge] = pos
+                break
+        else:
+            stopped.pop(edge, None)
+            live.add(label)
+            for target in graph[label]:
+                successor = label, target
+                if successor not in edges or not edges[successor] <= words:
+                    edges[successor] = words & edges.get(successor, words)
+                    todo.append(successor)
+    if not stopped:
+        return None
+
+    # Keep the block cost, including any implicit switch truncation.
+    pricing = {l: b if l in live else b[:-1] + [{"op": "unreachable"}] *
+               (1 + forward.block_cost(b) - len(b)) for l, b in blocks.items()}
+    residual = {l: graph[l] if l in live else set() for l in blocks}
+    plan = forward.linear_bound(fn, pricing, residual, acyclic=True)
+    if not plan:
+        return None
+
+    # Project away facts that no rejection or subsequent phi needs.
+    wanted = {blocks[l][i]["base"] for (_, l), i in stopped.items()}
+    while True:
+        size = len(wanted)
+        for body in blocks.values():
+            for ins in body:
+                if ins["op"] == "phi" and ins["result"] in wanted:
+                    wanted.update(v for v, _ in ins["incoming"])
+        if len(wanted) == size:
+            break
+    rows = []
+    for edge in sorted(edges):
+        keys = sorted(k[1:] for k in edges[edge] & wanted)
+        index = f"some {stopped[edge]}" if edge in stopped else "none"
+        if keys or edge in stopped:
+            rows.append(f"(({json.dumps(edge[0])}, {json.dumps(edge[1])}), {json.dumps(keys)}, {index})")
+    plan["flow"] = "[" + ", ".join(rows) + "]"
+    plan["blockedEdges"] = len(stopped)
+    return plan
+
+
+def offset_certificate(i, name, plan, *, caller=False):
+    goal, rule = (("VerifiedReturning", "returning") if plan.get("returning") else
+                  ("Responding", "responding") if caller else ("Verified", "verified"))
+    return (f"theorem cert_{i} : Solver.Certificate.LoopBound.{goal} {name} {plan['limit']} := "
+            f"Solver.Certificate.InductiveBound.Linear.Offset.{rule} "
+            f"(a := {plan['rows']}) (facts := {plan['flow']}) "
+            "(by decide +kernel) (by decide +kernel)\n")
+
+
+def _loop_step_plan(fn, product, calls):
+    # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
+    plan = forward.solve(fn, calls=calls, product=product, step_only=True).get("StepBound")
+    if isinstance(plan, dict):
+        if product and not calls and plan.get("ranking") == "linear":
+            return ascending_plan(product) or plan
+        return plan
+
+
 def returning_loop_step_plan(fn, product=None):
     """Loops in functions with calls or assembly statements, on the returning machine."""
-    if not (calls_out(fn) or has_assembly(fn)):
-        return None
-    plan = forward.solve(fn, calls=True, product=product, step_only=True).get("StepBound")
-    return plan if isinstance(plan, dict) else None
+    if calls_out(fn) or has_assembly(fn):
+        return _loop_step_plan(fn, product, True)
+    return None
 
 
 def loop_step_plan(fn, product=None):
     """Budgets for call-free loops whose edge certificates Lean can check directly."""
-    plan = forward.solve(fn, product=product, step_only=True).get("StepBound")
-    # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
-    return plan if isinstance(plan, dict) else None
+    return _loop_step_plan(fn, product, False)
 
 
 def store_sources(fn, *, calls=False):
@@ -394,6 +594,14 @@ def store_sources(fn, *, calls=False):
     return sorted(v[1:] for v in names), reads, counts
 
 
+def access_order(fn, calls=False):
+    """Receipt fields for the access-order plan, or None."""
+    order = access_plan(fn, calls=calls)
+    if order:
+        marked, counts = order
+        return dict(marked=marked, loads=counts["load"], stores=counts["store"])
+
+
 def access_plan(fn, *, calls=False):
     """Propagate the possibility of a prior store to a fixed point at joins and loops."""
     edges, loads, pending = {}, set(), []
@@ -445,9 +653,8 @@ def plans(fn, product=None):
         keys, reads, counts = sources
         result["defined_stores"] = dict(registers=keys, loads=counts["load"], stores=counts["store"],
                                         residual=["softwareContract"] if reads else [])
-    if order := access_plan(fn):
-        marked, counts = order
-        result["access_order"] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
+    if order := access_order(fn):
+        result["access_order"] = order
     return result
 
 
@@ -482,10 +689,8 @@ def returning_plans(fn, product=None):
         keys, _, counts = sources
         result["returning_defined_stores"] = dict(registers=keys, loads=counts["load"],
                                                   stores=counts["store"])
-    if order := access_plan(fn, calls=True):
-        marked, counts = order
-        result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
-                                                stores=counts["store"])
+    if order := access_order(fn, calls=True):
+        result["returning_access_order"] = order
     return result
 
 
@@ -559,9 +764,8 @@ def private_plans(fn, proposed, returns_twice):
                 continue
             if read_only_candidate(erased, calls=returning):
                 result[key] = {}
-        elif calls_out(erased) == returning and (order := access_plan(erased, calls=returning)):
-            marked, counts = order
-            result[key] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
+        elif calls_out(erased) == returning and (order := access_order(erased, returning)):
+            result[key] = order
     return result
 
 
@@ -594,10 +798,8 @@ def candidates(work, build, pack, inventory, selectors=None):
         proposed |= private_plans(fn, proposed, returns_twice)
         if not proposed:
             continue
-        out = StringIO()
         # The identity above hashes the parsed body; field reads are for replay.
-        extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
-        definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+        definition, marker = rp.emit(call_fields(fn) if RETURNING.keys() & proposed else fn)
         # The step bound and the reduced store proof make no claim about
         # effects inside arbitrary assembly calls. Every other proposal
         # still requires a barrier, except read templates of a proposal
@@ -611,7 +813,7 @@ def candidates(work, build, pack, inventory, selectors=None):
                 and not (GOTOS in proposed and resumable(i))
                 for _, _, i in extract.instructions(fn))):
             raise ValueError("unexpected assembly in SSA replay: " + key)
-        if "Instr.extram " in definition:
+        if extract.has_extram(definition):
             continue
         if extract.unresolved(definition):
             for key in STEP_BOUNDS:
@@ -638,6 +840,9 @@ def certificate(i, name, key, plan):
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
                 f'[{ranks}] {plan["limit"]} :=\n'
                 "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
+    if key == LOOPS and plan.get("ranking") == "ascending" and any(
+            band["hi"] - band["lo"] > 32 for band in plan["bands"]):
+        return ascending_certificate(i, name, plan)
     if key in (LOOPS, RETURNING_LOOPS):
         return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
@@ -686,8 +891,6 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
-        code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     if any(PRIVATE.keys() & proposed.keys() for _, _, proposed in batch):
@@ -700,26 +903,16 @@ def check(batch, guard=None):
             code.append(certificate(count, name, key, plan))
             count += 1
     libs = TEMPLATE_LIBS if templates else ()
-    if guard is None:
-        return cache.run_lean("".join(code), count, cache.MEMORY_MIB, libs)
-    fcntl.flock(guard, fcntl.LOCK_EX)
-    try:
-        cache.run_lean("".join(code), count, cache.MEMORY_MIB, libs)
-    finally:
-        fcntl.flock(guard, fcntl.LOCK_UN)
+    return cache.run_locked("".join(code), count, cache.MEMORY_MIB, guard, libs)
 
 
-def tiers(total, counts):
-    if not 0 <= counts["closed"] <= counts["checked"] <= total:
-        raise ValueError("inconsistent SSA counts")
-    return dict(Extracted=total, LocallyCertified=counts["checked"],
-                ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
+tiers = rp.tiers
 
 
 def replay(work, build, pack, lock, inventory, units, selectors=None):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, LOOPS,
-                       RETURNING_LOOPS, GOTOS]}
+             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES,
+                       STEP_TEMPLATES, LOOPS, RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
@@ -741,75 +934,59 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
                             assembly[key, subset, "checked"] += 1
                             assembly[key, subset, "closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
-    result = {key: dict(property=title, unit="emitted SSA function",
-                      theorem=f"Solver.EndToEnd.{module}.verified",
-                      machine="Klean.Llvm.Effect.Hardware.machine",
-                      tiers=tiers(inventory["functions_extracted"], totals[key]),
-                      receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
-            for key, (module, title) in PROPERTIES.items()}
+    def row(title, theorem, machine, key, **extra):
+        return dict(property=title, unit="emitted SSA function", theorem=theorem,
+                    machine=machine, **extra,
+                    tiers=tiers(inventory["functions_extracted"], totals[key]),
+                    receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    result = {key: row(title, f"Solver.EndToEnd.{module}.verified",
+                        "Klean.Llvm.Effect.Hardware.machine", key)
+              for key, (module, title) in PROPERTIES.items()}
     result["defined_stores"]["reduced_product"] = rp.store_report(
         inventory["functions_extracted"], totals["reduced_stores"]["closed"])
     result["defined_stores"]["reduced_product"]["receipts_sha256"] = sha256(
         paths["reduced_stores"].read_bytes()).hexdigest()
     for key, base in RETURNING.items():
         title, module = RETURNING_CLAIMS[base]
-        result[base]["returning_calls"] = dict(
-            property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
-            machine="Solver.EndToEnd.Dispatch.returning",
-            tiers=tiers(inventory["functions_extracted"], totals[key]),
-            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+        result[base]["returning_calls"] = row(
+            title, f"Solver.EndToEnd.{module}.verifiedReturning",
+            "Solver.EndToEnd.Dispatch.returning", key)
     for key, (base, returning) in PRIVATE.items():
         module = PROPERTIES[base][0]
         theorem = "readOnly" if base == "read_only" else "readsFirst"
         claim = RETURNING_CLAIMS[base][0] if returning else PROPERTIES[base][1]
-        result[base]["private_slots_returning" if returning else "private_slots"] = dict(
-            property=claim + "; non-escaping stack slots are frame storage",
-            theorem=f"Solver.EndToEnd.PrivateSlot.{theorem}_verified" + ("Returning" if returning else ""),
-            machine="Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine"),
-            tiers=tiers(inventory["functions_extracted"], totals[key]),
-            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
-    result["step_bounds"]["loops"] = dict(
-        property="upper bound on steps by the executing LLVM CPU, functions with ranked loops",
-        theorem="Solver.Certificate.LoopBound.Verified",
-        machine="Klean.Llvm.Effect.Hardware.machine",
-        tiers=tiers(inventory["functions_extracted"], totals[LOOPS]),
-        receipts_sha256=sha256(paths[LOOPS].read_bytes()).hexdigest())
-    result["step_bounds"]["returning_loops"] = dict(
-        property="upper bound on own steps, functions with ranked loops that make calls or "
-                 "execute assembly; callee steps excluded",
-        theorem="Solver.Certificate.LoopBound.VerifiedReturning",
-        machine="Solver.EndToEnd.Dispatch.returning",
-        tiers=tiers(inventory["functions_extracted"], totals[RETURNING_LOOPS]),
-        receipts_sha256=sha256(paths[RETURNING_LOOPS].read_bytes()).hexdigest())
+        result[base]["private_slots_returning" if returning else "private_slots"] = row(
+            claim + "; non-escaping stack slots are frame storage",
+            f"Solver.EndToEnd.PrivateSlot.{theorem}_verified" + ("Returning" if returning else ""),
+            "Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine"), key)
+    result["step_bounds"]["loops"] = row(
+        "upper bound on steps by the executing LLVM CPU, functions with ranked loops",
+        "Solver.Certificate.LoopBound.Verified", "Klean.Llvm.Effect.Hardware.machine", LOOPS)
+    result["step_bounds"]["returning_loops"] = row(
+        "upper bound on own steps, functions with ranked loops that make calls or "
+        "execute assembly; callee steps excluded",
+        "Solver.Certificate.LoopBound.VerifiedReturning",
+        "Solver.EndToEnd.Dispatch.returning", RETURNING_LOOPS)
     # Subsets of the two returning rows. Nothing inside a statement is claimed.
-    for row, key in (("returning_calls", "returning_step_bounds"),
-                     ("returning_loops", RETURNING_LOOPS)):
+    for row_key, key in (("returning_calls", "returning_step_bounds"),
+                          ("returning_loops", RETURNING_LOOPS)):
         for name, subset in (("inline_assembly", "assembly"),
                              ("nonblank_assembly", "nonblank_assembly")):
-            result["step_bounds"][row][name] = tiers(
+            result["step_bounds"][row_key][name] = tiers(
                 inventory["functions_extracted"],
                 {c: assembly[key, subset, c] for c in ("checked", "closed")})
-    result["step_bounds"]["asm_goto"] = dict(
-        property="upper bound on own steps, functions with asm goto; each return and "
-                 "branch counts once, callee and assembly instructions excluded",
-        theorem="Solver.EndToEnd.StepBound.VerifiedBranching",
-        machine="Solver.EndToEnd.StepBound.branching",
-        tiers=tiers(inventory["functions_extracted"], totals[GOTOS]),
-        receipts_sha256=sha256(paths[GOTOS].read_bytes()).hexdigest())
-    result["read_only"]["read_templates"] = dict(
-        property="no RAM or MMIO writes by own steps and recognized read templates; "
-                 "callee writes excluded",
-        theorem="Solver.EndToEnd.ReadOnly.verifiedTemplates",
-        machine="Solver.EndToEnd.ReadOnly.templated",
-        residual=["binaryBinding"],
-        tiers=tiers(inventory["functions_extracted"], totals[TEMPLATES]),
-        receipts_sha256=sha256(paths[TEMPLATES].read_bytes()).hexdigest())
-    result["step_bounds"]["straight_templates"] = dict(
-        property="upper bound on own steps; each returning call and straight-line assembly "
-                 "statement counts once, callee steps excluded",
-        theorem="Solver.EndToEnd.StepBound.verifiedTemplates",
-        machine="Solver.EndToEnd.Dispatch.returning",
-        residual=["binaryBinding"],
-        tiers=tiers(inventory["functions_extracted"], totals[STEP_TEMPLATES]),
-        receipts_sha256=sha256(paths[STEP_TEMPLATES].read_bytes()).hexdigest())
+    result["step_bounds"]["asm_goto"] = row(
+        "upper bound on own steps, functions with asm goto; each return and "
+        "branch counts once, callee and assembly instructions excluded",
+        "Solver.EndToEnd.StepBound.VerifiedBranching",
+        "Solver.EndToEnd.StepBound.branching", GOTOS)
+    result["read_only"]["read_templates"] = row(
+        "no RAM or MMIO writes by own steps and recognized read templates; "
+        "callee writes excluded", "Solver.EndToEnd.ReadOnly.verifiedTemplates",
+        "Solver.EndToEnd.ReadOnly.templated", TEMPLATES, residual=["binaryBinding"])
+    result["step_bounds"]["straight_templates"] = row(
+        "upper bound on own steps; each returning call and straight-line assembly "
+        "statement counts once, callee steps excluded",
+        "Solver.EndToEnd.StepBound.verifiedTemplates",
+        "Solver.EndToEnd.Dispatch.returning", STEP_TEMPLATES, residual=["binaryBinding"])
     return result

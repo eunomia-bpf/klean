@@ -773,7 +773,8 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       split at ok <;> try contradiction
       next cond =>
         cases ok
-        obtain ⟨b, gotC, _⟩ := operand_sound holds.regs cond
+        obtain ⟨b, gotC, small⟩ := operand_sound holds.regs cond
+        have narrow : maskU 1 b = b := Nat.mod_eq_of_lt small
         obtain ⟨u, gotU, withinU, _⟩ := possible_sound holds.regs first
         obtain ⟨v, gotV, withinV, _⟩ := possible_sound holds.regs second
         have within : Within (if b != 0 then u else v) (l ||| rm) := by
@@ -781,7 +782,7 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
           · exact withinU.left _
           · exact withinV.right _
         exact local_ _ (by simp [site, kind]) (by simp [internal, kind])
-          (by simp [applyInstr, kind, gotC, gotU, gotV]) (holds.bind _ within)
+          (by simp [applyInstr, kind, gotC, gotU, gotV, narrow]) (holds.bind _ within)
   | zext fw tw v nneg =>
     simp only [step, kind] at ok
     split at ok <;> try contradiction
@@ -1026,8 +1027,9 @@ theorem walkState_sound {σ : Type} {accept : σ → Bool} {scan : σ → Abs �
           rw [h] at ok
           simp only [Bool.and_eq_true] at ok
           obtain ⟨⟨cond, left⟩, right⟩ := ok
-          obtain ⟨b, got, _⟩ := operand_sound typed.regs cond
-          have word : evalVal t 1 c = some b := by simp [evalVal, got, Scalar.concrete]
+          obtain ⟨b, got, small⟩ := operand_sound typed.regs cond
+          have word : controlWord t 1 c = some b :=
+            controlWord_of_lt (by simp [evalVal, got, Scalar.concrete]) small
           by_cases taken : (b != 0) = true
           · refine ⟨.jump yes, ?_, goto _ left⟩
             simp [finish, word, show b ≠ 0 by simpa using taken]
@@ -1037,8 +1039,9 @@ theorem walkState_sound {σ : Type} {accept : σ → Bool} {scan : σ → Abs �
           rw [h] at ok
           simp only [Bool.and_eq_true, List.all_eq_true] at ok
           obtain ⟨⟨selector, fallback⟩, every⟩ := ok
-          obtain ⟨x, got, _⟩ := operand_sound typed.regs selector
-          have word : evalVal t 64 v = some x := by simp [evalVal, got, Scalar.concrete]
+          obtain ⟨x, got, small⟩ := operand_sound typed.regs selector
+          have word : controlWord t 64 v = some x :=
+            controlWord_of_lt (by simp [evalVal, got, Scalar.concrete]) small
           cases taken : cases.find? fun c => mask 64 c.value == x with
           | none => exact ⟨.jump d, by simp [finish, word, taken], goto _ fallback⟩
           | some case =>

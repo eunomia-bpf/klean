@@ -54,7 +54,10 @@ class NegativePairShape(unittest.TestCase):
         # the untracked aggregate form instead of a tracked field write.
         self.assertIn('Instr.insertvalue (Val.reg "p") Val.undef 2',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 2"))
-        self.assertIn('Instr.insertvalue (Val.reg "p") (Val.int 64 (42)) 1',
+        self.assertIn('Instr.insertvalue (Val.reg "p") (Val.int 64 (1)) 1',
+                      emit("%r = insertvalue { i64, i1 } %p, i1 1, 1"))
+        # The second field is `i1`: a wider value is not this field's.
+        self.assertIn('Instr.extram "other"',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 1"))
 
     def test_leading_zero_index_parses_as_its_value(self):
@@ -64,6 +67,17 @@ class NegativePairShape(unittest.TestCase):
                       emit("%r = extractvalue { i64, i1 } %p, 01"))
         self.assertIn('Instr.insertvalue (Val.reg "p") Val.undef 1',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 01"))
+
+    def test_surplus_operand_is_extram_not_a_stale_index(self):
+        # A surplus operand does not fit the pair grammar: the instruction
+        # is refused outright, not degraded to the untracked form keeping
+        # the first index and dropping the surplus operand.
+        for line in ("%r = extractvalue { i64, i1 } %p, 0, 1",
+                     "%r = insertvalue { i64, i1 } %p, i64 42, 0, 1"):
+            with self.subTest(line=line):
+                self.assertIn('Instr.extram "other" 0 Val.undef Val.undef', emit(line))
+                self.assertNotIn("Instr.extractvalue", emit(line))
+                self.assertNotIn("Instr.insertvalue", emit(line))
 
 
 class NegativeCheckedIntrinsic(unittest.TestCase):
@@ -85,6 +99,35 @@ class NegativeCheckedIntrinsic(unittest.TestCase):
                       emit("%r = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %a, i32 %b)"))
         self.assertNotIn("Instr.checked",
                          emit("%r = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 %b, i32 %c)"))
+
+    def test_checked_empty_argument_slot_is_refused(self):
+        # A blank top-level slot is malformed IR, not a dropped operand: it
+        # must not collapse the list into the two-operand checked call.
+        control = "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, i8 %y)"
+        self.assertIn("Instr.checked .add false 8", emit(control))
+        for line in (
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x,, i8 %y)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, i8 %y,)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(, i8 %x, i8 %y)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, , i8 %y)",
+        ):
+            with self.subTest(line=line):
+                out = emit(line)
+                self.assertNotIn("Instr.checked", out)
+                self.assertIn('Instr.extram "other"', out)
+
+    def test_empty_slot_refused_for_plain_and_asm_calls(self):
+        # The same blank-slot refusal applies to ordinary and inline-asm
+        # calls; a genuinely empty `()` stays a zero-argument call.
+        self.assertNotIn('Instr.call { callee := Callee.fn "f"',
+                         emit("%p = call i32 @f(i32 %x,, i32 %y)"))
+        self.assertIn('Instr.extram "other"', emit("%p = call i32 @f(i32 %x,, i32 %y)"))
+        self.assertNotIn("Callee.asm", emit('%p = call i32 asm "nop", "=r,0"(i32 %x,, i32 %y)'))
+        self.assertIn('Instr.extram "other"', emit('%p = call i32 asm "nop", "=r,0"(i32 %x,, i32 %y)'))
+        self.assertIn('Instr.call { callee := Callee.fn "f", args := []',
+                      emit("%p = call void @f()"))
+        self.assertIn('Instr.call { callee := Callee.asm "nop" false, args := []',
+                      emit('call void asm "nop", ""()'))
 
     def test_checked_requires_defined_operands(self):
         # `poison` is not a definable operand, so the intrinsic stays a call
@@ -135,9 +178,8 @@ class NegativeAllocaCount(unittest.TestCase):
         self.assertNotIn("Instr.alloca", emit("%p = alloca i32, i64 poison"))
 
     def test_count_keeps_its_own_width(self):
-        # A narrower count is still a count, emitted at 64-bit width like
-        # every other count; dropping it would hide the size.
-        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 4))",
+        # A narrower count keeps its width, which replay reads it at.
+        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 32 4)) 32",
                       emit("%p = alloca i32, i32 4"))
         self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 2))",
                       emit("%p = alloca i32, i64 2"))

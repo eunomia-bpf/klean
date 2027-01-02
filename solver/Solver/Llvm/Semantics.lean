@@ -145,9 +145,9 @@ theorem Rt.project_setPair (r : Rt) (name : String) (v : Scalar × Scalar) :
   simp [setPair, project]
 
 /-- Replace one field of the 2-field pair held under `src` (a `.reg` name)
-with `v`, keeping the other field. The result is stored under `name` when
-given, else under `src`. Returns `none` when `src` is not a stored pair or
-`idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
+with `v`, keeping the other field. The result is stored under `name`; without
+a name it is discarded, and `src` keeps its fields. Returns `none` when `src`
+is not a stored pair or `idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
 def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option String) :
     Option Rt := do
   let .reg srcName := src | failure
@@ -158,7 +158,7 @@ def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option S
     | _ => none
   match name with
   | some n => return r.setPair n pair
-  | none => return r.setPair srcName pair
+  | none => return r
 
 private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {idx : Nat}
     {name : Option String} {n : String} {x y : Scalar}
@@ -166,9 +166,9 @@ private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {
     r.insertPair (.reg srcName) v idx name =
       match idx, name with
       | 0, some n' => some (r.setPair n' (v, y))
-      | 0, none => some (r.setPair srcName (v, y))
+      | 0, none => some r
       | 1, some n' => some (r.setPair n' (x, v))
-      | 1, none => some (r.setPair srcName (x, v))
+      | 1, none => some r
       | _, _ => none := by
   unfold Rt.insertPair
   simp only [hfind]
@@ -192,9 +192,15 @@ private theorem insertPair_preserves {r : Rt} {src : Val} {v : Scalar} {idx : Na
       obtain ⟨n', x, y⟩ := e
       rw [insertPair_eq_setPair hfind] at h
       cases idx with
-      | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+      | zero =>
+        cases name <;> simp at h <;> subst t
+        · rfl
+        · exact hf _ _
       | succ k => cases k with
-        | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+        | zero =>
+          cases name <;> simp at h <;> subst t
+          · rfl
+          · exact hf _ _
         | succ _ => simp at h
   | _ => simp [Rt.insertPair] at h
 
@@ -255,11 +261,34 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
   | .int _ v => some (.word (mask bits v))
   | .poison => some .poison
   | .glob name => some (.word (r.globalAddr name))
+  -- Same refusal as `evalPtrtoint`: a tagged address has no integer value.
+  | .globAddr name =>
+      if r.globalAddr name < 2 ^ 64 then some (.word (r.globalAddr name)) else none
   | .null | .undef | .unit => some (.word 0)
 
 /-- Only for uses that require a concrete word, including control and addresses. -/
 def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
   (evalScalar r bits v).bind Scalar.concrete
+
+/-- The word a branch or switch reads: the operand at the terminator's width.
+Registers and arguments are held unmasked, so this masks them as literals are. -/
+def controlWord (r : Rt) (bits : Nat) (v : Val) : Option Word :=
+  (evalVal r bits v).map (maskU bits)
+
+/- A comparison or overflow bit is already within the i1 width. Generated
+branch proofs rely on `simp` to drop the mask from such a guard. -/
+@[simp] theorem boolWord_mod_two (p : Prop) [Decidable p] :
+    (if p then 1 else 0 : Nat) % 2 = if p then 1 else 0 := by
+  split <;> rfl
+
+@[simp] theorem boolToNat_mod_two (b : Bool) : b.toNat % 2 = b.toNat := by
+  cases b <;> rfl
+
+/-- A word already within the width is read as it is. -/
+theorem controlWord_of_lt {r : Rt} {bits : Nat} {v : Val} {x : Word}
+    (run : evalVal r bits v = some x) (small : x < 2 ^ bits) :
+    controlWord r bits v = some x := by
+  simp [controlWord, run, maskU, Nat.mod_eq_of_lt small]
 
 /-- Resolve an integer index value: a constant keeps its signed value; a
 register is read from the state at the index type's width. -/
@@ -670,14 +699,15 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       if y == 0 || (fl.exact && x % y != 0) then none else some (x / y)
   | .urem =>
       if y == 0 then none else some (x % y)
+  -- LeanMLIR defines the i1 case separately: -1 / -1 = -1, remainder 0.
   | .sdiv =>
       if sy = 0 then none
-      else if sx = smin ∧ sy = -1 then none
+      else if m ≠ 1 ∧ (sx = smin ∧ sy = -1) then none
       else if fl.exact && sx.tmod sy != 0 then none
       else some (mask m (Int.tdiv sx sy))
   | .srem =>
       if sy = 0 then none
-      else if sx = smin ∧ sy = -1 then none
+      else if m ≠ 1 ∧ (sx = smin ∧ sy = -1) then none
       else some (mask m (sx - Int.tdiv sx sy * sy))
 
 /-- Keep deferred failures inside the scalar even for symbolic operands.
@@ -691,8 +721,8 @@ def signedDivision : BinOp → Bool
   | _ => false
 
 /-- A poisoned divisor is immediate UB, and so is a signed division of a
-poisoned dividend by minus one, since the dividend may stand for the minimum
-signed value. An inexact division with a valid divisor produces poison, as do
+poisoned dividend by minus one above i1, since it may represent the signed
+minimum. An inexact division with a valid divisor produces poison, as do
 invalid shifts and wrap flag violations. -/
 def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
   match op with
@@ -704,9 +734,19 @@ def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scala
       | none => if (evalBinop op {} m x y).isSome then some .poison else none
     | _, .poison => none
     | .poison, .word y =>
-      if maskU m y == 0 || (signedDivision op && signedOf m (maskU m y) == -1) then none
+      if maskU m y == 0 || (signedDivision op && m != 1 && signedOf m (maskU m y) == -1) then none
       else some .poison
   | _ => some (deferred op fl m a b)
+
+/-- LeanMLIR's PoisonOr has one bottom element. Forget the timing of UB
+only at the comparison boundary. Execution still refuses an invalid divisor. -/
+theorem evalBinary_project (op : BinOp) (fl : Flags) (w x y : Nat) :
+    (evalBinary op fl w (.word x) (.word y)).bind Scalar.concrete =
+      evalBinop op fl w x y := by
+  cases op <;> simp only [evalBinary, deferred]
+  all_goals
+    generalize evalBinop _ fl w x y = result
+    cases result <;> first | rfl | simp [Scalar.concrete]
 
 namespace OverflowOp
 
@@ -815,6 +855,13 @@ result rather than a truncated offset. -/
 def evalPtrtoint (tw : Bits) : Scalar → Option Scalar
   | .poison => some .poison
   | .word x => if x < 2 ^ 64 then some (.word (maskU tw x)) else none
+
+/-- The constant operand reads exactly what the `ptrtoint` instruction
+computes from the same global. -/
+theorem evalScalar_globAddr (r : Rt) (bits : Nat) (name : String) :
+    evalScalar r bits (.globAddr name) = evalPtrtoint 64 (.word (r.globalAddr name)) := by
+  by_cases small : r.globalAddr name < 2 ^ 64 <;>
+    simp [evalScalar, evalPtrtoint, maskU, Nat.mod_eq_of_lt, small]
 
 theorem ptrtoint_tagged (tw : Bits) {b : Nat} (ofs : Nat) (tagged : b ≠ 0) :
     evalPtrtoint tw (.word (ptrOf b ofs)) = none := by
@@ -931,7 +978,7 @@ def writesVarList (callee : String) : Bool :=
     "llvm.va_copy".toList.isPrefixOf callee.toList
 
 inductive MemIntrinsic where
-  | set | copy | move
+  | set | copy | copyInline | move
   deriving DecidableEq
 
 /-- Only default-address-space overloads have byte semantics. The second
@@ -941,7 +988,7 @@ def MemIntrinsic.parse (name : String) : Option (MemIntrinsic × Nat) := do
     | ["llvm", "memset", "p0", ty] => some (MemIntrinsic.set, ty)
     | ["llvm", "memset", "inline", "p0", ty] => some (.set, ty)
     | ["llvm", "memcpy", "p0", "p0", ty] => some (.copy, ty)
-    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copyInline, ty)
     | ["llvm", "memmove", "p0", "p0", ty] => some (.move, ty)
     | _ => none
   match ty with
@@ -958,14 +1005,35 @@ def memCall (c : Call) : Option String :=
   | .fn n => if isMemName n then some n else none
   | _ => none
 
-/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
-defined. A zero length accesses nothing. `memcpy` ranges must be equal or
-disjoint; `memmove` has no such condition. -/
+/-- A literal operand records its declared width. Other operands do not, so
+the extractor checks their types. -/
+def Val.literalFits (width : Nat) : Val → Bool
+  | .int bits _ => bits == width
+  | _ => true
+
+/-- An integer literal is never a pointer operand. -/
+def Val.literalPointer : Val → Bool
+  | .int .. => false
+  | _ => true
+
+/-- The literal operands of a memory intrinsic agree with its overload. -/
+def MemIntrinsic.literalsFit (op : MemIntrinsic) (w : Nat) (dst src len volatile : Val) : Bool :=
+  dst.literalPointer && (if op = .set then src.literalFits 8 else src.literalPointer) &&
+    len.literalFits w && volatile.literalFits 1
+
+/-- Memory after a memory intrinsic. Literal operands must have the overload's
+types. Pointers, length and volatile flag must be defined. The length is
+masked to the overload width before any footprint decision, so a register
+carrying `2 ^ 32 + 2` behaves as length 2 under an `i32` overload. A zero
+length accesses nothing. Ordinary `memcpy` ranges must be equal or disjoint;
+inline `memcpy` ranges must be disjoint, since the inline form has no
+equal-range exception; `memmove` has no such condition. -/
 def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let (op, w) ← MemIntrinsic.parse name
   let [dst, src, len, volatile] := args | none
+  guard (op.literalsFit w dst src len volatile)
   let d ← evalVal r 64 dst
-  let n ← evalVal r w len
+  let n ← (evalVal r w len).map (maskU w)
   let _ ← evalVal r 1 volatile
   match op with
   | .set =>
@@ -974,10 +1042,11 @@ def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
     r.mem.fill (blockOf d) (ofsOf d) n <| match v with
       | .word x => (UInt8.ofNat x, true, false)
       | .poison => (0, true, true)
-  | .copy | .move =>
+  | .copy | .copyInline | .move =>
     let s ← evalVal r 64 src
     if n = 0 then return r.mem
-    guard (op = .move ∨ blockOf d ≠ blockOf s ∨ ofsOf d = ofsOf s ∨
+    guard (op = .move ∨ blockOf d ≠ blockOf s ∨
+      (op = .copy ∧ ofsOf d = ofsOf s) ∨
       ofsOf d + n ≤ ofsOf s ∨ ofsOf s + n ≤ ofsOf d)
     r.mem.copy (blockOf d) (ofsOf d) (blockOf s) (ofsOf s) n
 
@@ -1042,10 +1111,10 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         -- Keep the choice inside the word for symbolic conditions. A missing
         -- or poisoned unchosen operand must not affect the selected value.
         match evalScalar r ty.bits t, evalScalar r ty.bits f with
-        | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
-        | a, b => return bind (← if cv != 0 then a else b)
+        | some (.word a), some (.word b) => return bind (.word (if maskU 1 cv != 0 then a else b))
+        | a, b => return bind (← if maskU 1 cv != 0 then a else b)
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
-  | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
+  | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw ∘ maskU fw))
   | .ptrtoint tw v => return bind (← evalPtrtoint tw (← evalScalar r 64 v))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>
@@ -1066,10 +1135,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
-  | .alloca elem count =>
+  | .alloca elem count bits =>
       let n ← match count with
-        | some c => evalVal r 64 c
+        | some c => (evalVal r bits c).map (maskU bits)
         | none => some 1
+      -- A block offset has 64 bits: a larger extent has no pointer encoding.
+      guard (allocSize elem * n < 2 ^ 64)
       let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
@@ -1189,9 +1260,9 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
   | .br t => return .jump t
-  | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
+  | .cbr c t e => return .jump (if (← controlWord r 1 c) != 0 then t else e)
   | .switch v d cases =>
-      let w ← evalVal r 64 v
+      let w ← controlWord r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
   -- The template chooses the destination and may have effects. Neither is
   -- modeled here, so the fallthrough label is not a sound default.

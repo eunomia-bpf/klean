@@ -29,27 +29,27 @@ from collections import defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
-from struct import unpack_from
 import subprocess
 import sys
+
+if __package__:
+    from .pyelf import ELF64
+else:
+    from pyelf import ELF64
 
 
 class Elf:
     def __init__(self, path):
         self.path = path
-        self.data = path.read_bytes()
-        ident, self.kind, machine = unpack_from("<16sHH", self.data)
-        if (ident[:7] != b"\x7fELF\x02\x01\x01" or machine != 62
-                or self.kind not in (1, 2, 3)):
+        self.elf = elf = ELF64(path)
+        self.data, self.kind = elf.data, elf.kind
+        if (not elf.little_endian or elf["e_ident"]["EI_VERSION"] != "EV_CURRENT"
+                or elf.machine != "EM_X86_64" or self.kind not in (1, 2, 3)):
             raise ValueError(f"{path}: expected little-endian x86-64 ELF")
-        offset, _, _, _, _, stride, count, names = unpack_from("<QI6H", self.data, 40)
-        if stride < 64 or not 0 < names < count:
+        if not 0 < elf["e_shstrndx"] < elf["e_shnum"]:
             raise ValueError(f"{path}: invalid or extended section table")
-        self.sections = [unpack_from("<IIQQQQIIQQ", self.data, offset + i * stride)
-                         for i in range(count)]
-        strings = self.section(names)
-        indices = [i for i, s in enumerate(self.sections)
-                   if strings[s[0]:].split(b"\0", 1)[0] == b".text"]
+        self.sections = list(elf.section_headers())
+        indices = [i for i, _ in elf.sections(name=".text")]
         if len(indices) != 1:
             raise ValueError(f"{path}: expected one .text section")
         self.index = indices[0]
@@ -59,27 +59,17 @@ class Elf:
         self.text = self.section(self.index)
         self.symbols = defaultdict(set)
         self.functions = defaultdict(set)
-        for i, s in enumerate(self.sections):
-            if s[1] not in (2, 11):
+        for sym in elf.symbols():
+            if sym.section != self.index:
                 continue
-            table = self.section(i)
-            strings = self.section(s[6])
-            if s[9] != 24 or len(table) % 24:
-                raise ValueError(f"{path}: invalid symbol table")
-            for pos in range(0, len(table), 24):
-                name, info, _, idx, value, size = unpack_from("<IBBHQQ", table, pos)
-                if idx == self.index and info & 15 == 2 and size and self.kind != 1:
-                    label = strings[name:strings.index(0, name)]
-                    self.functions[value, size].add((label, i, pos // 24))
-                # A linker can give hidden definitions local binding.
-                if idx == self.index and name and (self.kind != 1 or info >> 4 in (1, 2)):
-                    self.symbols[strings[name:strings.index(0, name)]].add(value)
+            if sym.type == "STT_FUNC" and sym.size and self.kind != 1:
+                self.functions[sym.value, sym.size].add((sym.raw_name, sym.table, sym.slot))
+            # A linker can give hidden definitions local binding.
+            if sym.raw_name and (self.kind != 1 or sym.binding in ("STB_GLOBAL", "STB_WEAK")):
+                self.symbols[sym.raw_name].add(sym.value)
 
     def section(self, index):
-        start, size = self.sections[index][4:6]
-        if start + size > len(self.data):
-            raise ValueError(f"{self.path}: truncated section")
-        return self.data[start:start + size]
+        return self.elf.section_data(index)
 
     def locate(self, obj):
         if obj.kind != 1 or self.kind == 1:
@@ -94,16 +84,11 @@ class Elf:
             raise ValueError("object extent outside linked text")
         linked = self.text[start:start + len(obj.text)]
         relocated = set()
-        for i, s in enumerate(obj.sections):
-            if s[1] not in (4, 9) or s[7] != obj.index:
-                continue
-            data = obj.section(i)
-            for pos in range(0, len(data), 24 if s[1] == 4 else 16):
-                off, kind = unpack_from("<QI", data, pos)
-                width = {1: 8, 2: 4, 4: 4, 10: 4, 11: 4}.get(kind)
-                if width is None or off + width > len(linked):
-                    raise ValueError("unsupported text relocation")
-                relocated.update(range(off, off + width))
+        for rel in obj.elf.relocations(obj.index):
+            width = {1: 8, 2: 4, 4: 4, 10: 4, 11: 4}.get(rel.r_type)
+            if width is None or rel.offset + width > len(linked):
+                raise ValueError("unsupported text relocation")
+            relocated.update(range(rel.offset, rel.offset + width))
         if any(a != b and i not in relocated
                for i, (a, b) in enumerate(zip(obj.text, linked))):
             raise ValueError("unexplained linked text difference")

@@ -101,6 +101,19 @@ SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
                       "call_asm", "extractvalue", "ptrtoint", "inttoptr",
                       "insertvalue", "extractelement", "insertelement",
                       "shufflevector", "bitcast", "fneg"}
+TERMS = ("ret", "br", "cbr", "switch", "unreachable")
+
+
+def terminated(fn, admit, *, entry_first=True):
+    """Blocks in order, or None unless each ends in a terminator and
+    admits every preceding instruction."""
+    blocks = fn["blocks"]
+    if not blocks or (entry_first and blocks[0][0] != "entry"):
+        return None
+    for _, body in blocks:
+        if not body or body[-1]["op"] not in TERMS or not all(admit(i) for i in body[:-1]):
+            return None
+    return blocks
 
 
 def read(env, value, width):
@@ -697,7 +710,7 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False, paramet
         return None
     thresholds = {0, 1}
     for body in blocks.values():
-        if not body or body[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
+        if not body or body[-1]["op"] not in TERMS:
             return None
         if any(dst not in blocks for dst in successors(body[-1])):
             return None
@@ -841,6 +854,10 @@ def bound(s):
     return "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
 
 
+def pairs(rows):
+    return "[" + ", ".join(f"({json.dumps(b)}, {json.dumps(v)})" for b, v in rows) + "]"
+
+
 def cutpoint(p, label, env):
     values = ", ".join(f"({json.dumps(n[1:])}, {bound(s)})" for n, s in sorted(env.items()))
     return f"⟨{json.dumps(p)}, {json.dumps(label)}, [{values}]⟩"
@@ -857,13 +874,91 @@ set_option maxHeartbeats 0
 """
 
 
-def declaration(fn):
+def byte_loops(fn):
+    """Expose the iterations of ordinary nonvolatile byte transfers.
+
+    This is an alternative emitted SSA, not a claim of equivalence under
+    interference. Retain the zero-count bypass, both addresses and each
+    memory effect. The fresh continuation becomes the predecessor at
+    every original successor phi, including back edges.
+    """
+    def transfer(ins):
+        if ins["op"] != "call" or ins.get("result") or ins.get("indirect"):
+            return False
+        signature = {"llvm.memcpy.p0.p0.i64": "ptr", "llvm.memset.p0.i64": "i8"}
+        kind = signature.get(ins.get("callee"))
+        return (kind and ins["arg_tys"] == ["ptr", kind, "i64", "i1"]
+                and ins["args"][-1] == "false" and not ins.get("bundles")
+                and all(re.fullmatch(r"[%@][-\w.$]+|-?\d+", v) for v in ins["args"][:3]))
+
+    stem = "byte."
+    text = str(fn["blocks"]) + str(fn["pnames"])
+    while stem in text:
+        stem += "."
+    blocks, renamed = [], {}
+    slot = fn.get("entry_slot")
+    for label, body in fn["blocks"]:
+        here, prefix = label, []
+        for ins in body:
+            if not transfer(ins):
+                prefix.append(ins)
+                continue
+            dst, src, length, _ = ins["args"]
+            base = stem + str(len(blocks))
+            loop, after = base + ".loop", base + ".done"
+            key = "%" + base
+            zero, idx, nxt = key + ".zero", key + ".index", key + ".next"
+            predecessor = slot if here == "entry" and slot else "%" + here
+            prefix.extend(map(extract.parse_one_insn, [
+                f"{zero} = icmp eq i64 {length}, 0",
+                f"br i1 {zero}, label %{after}, label %{loop}"]))
+            blocks.append((here, prefix))
+            lines = [f"{idx} = phi i64 [ 0, {predecessor} ], [ {nxt}, %{loop} ]"]
+            if ins["arg_tys"][1] == "ptr":
+                lines.extend([f"{key}.in = getelementptr i8, ptr {src}, i64 {idx}",
+                              f"{key}.value = load i8, ptr {key}.in, align 1"])
+                src = key + ".value"
+            lines.extend([f"{key}.out = getelementptr i8, ptr {dst}, i64 {idx}",
+                          f"store i8 {src}, ptr {key}.out, align 1",
+                          f"{nxt} = add nuw i64 {idx}, 1",
+                          f"{key}.more = icmp ult i64 {nxt}, {length}",
+                          f"br i1 {key}.more, label %{loop}, label %{after}"])
+            blocks.append((loop, list(map(extract.parse_one_insn, lines))))
+            here, prefix = after, []
+        if here != label:
+            renamed[slot if label == "entry" and slot else "%" + label] = "%" + here
+        blocks.append((here, prefix))
+    if not renamed:
+        return None
+    for label, body in blocks:
+        if label.startswith(stem):
+            continue
+        for i, ins in enumerate(body):
+            if ins["op"] == "phi":
+                body[i] = dict(ins, incoming=[(v, renamed.get(p, p)) for v, p in ins["incoming"]])
+    return dict(fn, blocks=blocks)
+
+
+def emit(fn):
+    """Emit the function body and report whether its asm site list follows."""
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
-    if not sep:
+    return code, bool(sep)
+
+
+def declaration(fn):
+    code, marker = emit(fn)
+    if not marker:
         raise ValueError("missing emitted function boundary")
     return code + "\n"
+
+
+def tiers(total, counts):
+    if not 0 <= counts["closed"] <= counts["checked"] <= total:
+        raise ValueError("inconsistent SSA counts")
+    return dict(Extracted=total, LocallyCertified=counts["checked"],
+                ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
 
 
 @dataclass(frozen=True)
@@ -883,7 +978,7 @@ def propose(fn, bindings, posts, *, selectors=True):
     results = []
     cuts = infer(fn, {name: posts[i] for name, i in deps.items()}, results, selectors=selectors)
     # Lean cannot replay an operand which has no result.
-    if cuts is None or extract.UNSUPPORTED in declaration(fn):
+    if cuts is None or extract.open_operand(declaration(fn)):
         return None
     post = None
     if results and None not in results:
@@ -1063,7 +1158,7 @@ def solve(files, shard_size, report_path, output):
         rows.append(row)
         if not fn["returns_twice"] and (plan := store_plan(fn)):
             definition = declaration(fn)
-            if "Instr.extram " not in definition:
+            if not extract.has_extram(definition):
                 ns = f"Store{i}"
                 name = f"{ns}.fn_{extract.lean_symbol(fn['name'])}"
                 code = f"namespace {ns}\n{definition}end {ns}\n" + store_theorem(len(pending), name, plan)
@@ -1084,7 +1179,7 @@ def solve(files, shard_size, report_path, output):
         row.update(status="closed", ssa_sha256=sha256(declaration(fn).encode()).hexdigest(),
                    certificate_sha256=sha256(code.encode()).hexdigest(), cuts=len(selected[i].cuts),
                    uses_summary=bool(selected[i].dependencies), dependencies=list(selected)[1:],
-                   arbitrary_results="Instr.extram" in code or "Callee.asm" in code or
+                   arbitrary_results=extract.has_extram(code) or "Callee.asm" in code or
                                      "Callee.indirect" in code)
         if len(pending) == shard_size:
             flush()

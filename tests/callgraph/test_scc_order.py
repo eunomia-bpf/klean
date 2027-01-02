@@ -1,4 +1,5 @@
 """Offline tests for the iterative Tarjan routine in scc_summary."""
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -18,6 +19,26 @@ def position(components_list):
 
 
 class TarjanOrderTest(unittest.TestCase):
+    def test_kernel_rejects_cyclic_field_and_block_orders(self):
+        head = "import Solver.CallGraph.SccSummary\nopen Solver.CallGraph.Structural\n"
+        for good, bad in [
+            ("ordered [(2, 8, 1), (1, 8, 0)] [0, 1, 2]",
+             "ordered [(2, 8, 1), (1, 8, 2)] [0, 1, 2]"),
+            ('check [⟨"entry", [8], ["done"], []⟩] ["done", "entry"]',
+             'check [⟨"entry", [8], ["entry"], []⟩] ["done", "entry"]'),
+        ]:
+            for term, status in [(good, 0), (bad, 1)]:
+                result = subprocess.run(
+                    ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                    input=head + f"example : {term} = true := by decide +kernel\n",
+                    text=True, capture_output=True, cwd=ROOT)
+                log = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, log)
+                if status:
+                    self.assertIn("Tactic `decide` proved that the proposition", log)
+                    self.assertIn("is false", log)
+                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier|timeout")
+
     def test_empty_and_isolated(self):
         self.assertEqual(components({}), [])
         self.assertEqual(components({"a": []}), [{"a"}])

@@ -1,5 +1,49 @@
 """Conservative AT&T control-flow projection. Keep symbol and label case."""
-import re
+
+
+def decimal(text):
+    return text.isascii() and text.isdecimal()
+
+
+def word(text):
+    return bool(text) and all(c.isalnum() or c == "_" for c in text)
+
+
+def split_op(text):
+    """Split one mnemonic/directive from its argument string."""
+    parts = text.split(None, 1)
+    return (parts[0] if parts else "", parts[1] if len(parts) == 2 else "")
+
+
+def binary(text, *, space_before=False):
+    op, args = split_op(text)
+    left, comma, right = args.partition(",")
+    if not comma or "," in right or (not space_before and left != left.rstrip()):
+        return "", "", ""
+    return op, left.rstrip(), right.lstrip()
+
+
+def placeholder(token, prefixes="$%"):
+    """LLVM positional operand or braced operand with a single view."""
+    if not token or token[0] not in prefixes:
+        return None
+    if decimal(token[1:]):
+        return int(token[1:]), None
+    if token[1:2] == "{" and token.endswith("}"):
+        index, _, view = token[2:-1].partition(":")
+        if decimal(index) and len(view) == 1 and view.isascii() and view.isalpha():
+            return int(index), view
+
+
+def position(token, view=None):
+    parsed = placeholder(token, "$")
+    if parsed and parsed[1] == view:
+        return parsed[0]
+
+
+def symbol(text, extra=""):
+    return (bool(text) and text.isascii() and (text[0].isalpha() or text[0] in "_." + extra)
+            and all(c.isalnum() or c in "_." + extra for c in text))
 
 
 def inputs(site):
@@ -10,13 +54,8 @@ def inputs(site):
 
 
 def tag_word(text):
-    """One unsigned 32-bit tag word in canonical ASCII decimal.
-
-    The assembler reads a leading zero as octal, so only `0` or a
-    nonzero digit followed by digits can be trusted to name the
-    little-endian word the receipt records. Overflow is residual.
-    """
-    if not re.fullmatch(r"(?:0|[1-9]\d*)", text):
+    """A canonical ASCII decimal word. Leading zeroes imply octal in assembly."""
+    if not decimal(text) or len(text) > 10 or (len(text) > 1 and text.startswith("0")):
         return None
     value = int(text)
     return value if value < 2**32 else None
@@ -25,18 +64,21 @@ def tag_word(text):
 def immediate(site, index):
     if site["constraints"].split(",")[index] != "i":
         raise ValueError("nonconstant operand")
-    arg = inputs(site)[index]
-    match = re.fullmatch(r"i(8|16|32|64) (\d+)", arg)
-    if not match or int(match[2]) >= 1 << int(match[1]):
+    ty, _, value = inputs(site)[index].partition(" ")
+    if ty not in ("i8", "i16", "i32", "i64") or not decimal(value) or int(value) >= 1 << int(ty[1:]):
         raise ValueError("invalid immediate")
-    return int(match[2])
+    return int(value)
 
 
 def direct_call(site, text):
     """Resolve a literal symbol with optional unsigned constant suffix."""
-    m = re.fullmatch(r"(?i:callq?)\s+([A-Za-z_.][A-Za-z0-9_.]*)(?:\$\{(\d+):c\})?", text)
-    if m and m[1] != ".":
-        return m[1] + (str(immediate(site, int(m[2]))) if m[2] else "")
+    op, args = split_op(text)
+    name, dollar, suffix = args.partition("$")
+    if op.lower() in ("call", "callq") and name != "." and symbol(name):
+        if not dollar:
+            return name
+        if (index := position(dollar + suffix, "c")) is not None:
+            return name + str(immediate(site, index))
 
 
 def branch_targets(site):
@@ -48,28 +90,37 @@ def branch_targets(site):
     return {f"${{{i}:l}}": s for i, s in zip(labels, successors[1:])}
 
 
-def split_sections(text):
-    """Collect all executable alternatives, including out-of-line blocks.
+def labelled(text):
+    label, colon, rest = text.partition(":")
+    if colon and decimal(label):
+        return label, rest.lstrip()
+    return None, text
 
-    Only numeric local labels, NOP padding and non-executable integer tables
-    may accompany the code. No arbitrary macros, section switches or bytes.
-    Relocation and patch selection are external. Every body is mandatory.
-    """
+
+def section_header(line):
+    directive, args = split_op(line)
+    fields = [x.lstrip() for x in args.split(",")]
+    if (directive == ".pushsection" and len(fields) in (2, 4)
+            and word(fields[0].replace(".", "_")) and fields[1] in ('"ax"', '"aM"', '"M"', '"a"')
+            and (len(fields) == 2 or fields[2] == "@progbits" and decimal(fields[3]))):
+        return tuple(fields)
+    return ()
+
+
+def split_sections(text):
+    """Collect executable alternatives. Every body is mandatory."""
     sections = [[]]
     stack = [sections[0]]
     for line in text.splitlines():
         for item in line.split("#", 1)[0].split(";"):
-            item = item.strip()
+            label, item = labelled(item.strip())
+            if label and stack[-1] is not None:
+                stack[-1].append(label + ":")
             if not item:
                 continue
-            if m := re.match(r"(\d+):\s*", item):
-                if stack[-1] is not None:
-                    stack[-1].append(m[1] + ":")
-                item = item[m.end():]
-                if not item:
-                    continue
-            if m := re.fullmatch(r'\.pushsection\s+[\w.]+,\s*"(ax|aM|M|a)"(?:,\s*@progbits,\s*\d+)?', item):
-                if m[1] == "ax":
+            op, args = split_op(item)
+            if header := section_header(item):
+                if header[1] == '"ax"':
                     sections.append([])
                     stack.append(sections[-1])
                 else:
@@ -77,10 +128,13 @@ def split_sections(text):
             elif item == ".popsection" and len(stack) > 1:
                 stack.pop()
             elif stack[-1] is None:
-                if not re.fullmatch(r"\.(?:byte|4byte|long|balign)\s+[-+ *().,\d$:{}fbcl]+", item):
+                if (op not in (".byte", ".4byte", ".long", ".balign") or not args
+                        or not all(c in "-+ *().,0123456789$:{}fbcl" for c in args)):
                     raise ValueError("unknown data")
-            elif re.fullmatch(r"\.skip\s+[-+ *()\d>fb]+,\s*0x90", item):
-                continue
+            elif op == ".skip":
+                count, _, pad = args.partition(",")
+                if not count or not all(c in "-+ *()0123456789>fb" for c in count) or pad.lstrip() != "0x90":
+                    raise ValueError("unknown padding")
             elif item.startswith("."):
                 raise ValueError("unknown directive")
             else:
@@ -91,7 +145,7 @@ def split_sections(text):
 
 
 def operations(section):
-    return [x for x in section if not re.fullmatch(r"\d+:", x)]
+    return [x for x in section if not (x.endswith(":") and decimal(x[:-1]))]
 
 
 def branch_paths(site, text):
@@ -104,28 +158,32 @@ def branch_paths(site, text):
         ops = operations(section)
         if not ops:
             paths.append(([], [fall]))
-        elif len(ops) == 1 and (m := re.fullmatch(r"(jmp|jne|jnz|je|jz)\s+(\S+)", ops[0])):
-            op = {"jnz": "jne", "jz": "je"}.get(m[1], m[1])
-            if m[2] in labels:
-                paths.append(([op], [labels[m[2]]] + ([] if op == "jmp" else [fall])))
-            elif (op == "jmp" and re.fullmatch(r"\d+f", m[2]) and section is sections[0]
-                  and sum(s.count(m[2][:-1] + ":") for s in sections) == 1
-                  and any(s and s[0] == m[2][:-1] + ":" for s in sections[1:])):
-                target = next(i for i, s in enumerate(sections) if s and s[0] == m[2][:-1] + ":")
-                paths.append(([op], [target]))
+        elif len(ops) == 1:
+            mnemonic, dest = split_op(ops[0])
+            op = {"jnz": "jne", "jz": "je"}.get(mnemonic, mnemonic)
+            if op in ("jmp", "jne", "je") and dest in labels:
+                paths.append(([op], [labels[dest]] + ([] if op == "jmp" else [fall])))
+            elif op == "jmp" and dest.endswith("f") and decimal(dest[:-1]) and section is sections[0]:
+                label = dest[:-1] + ":"
+                targets = [i for i, s in enumerate(sections) if s and s[0] == label]
+                if not targets or not targets[0] or sum(s.count(label) for s in sections) != 1:
+                    raise ValueError("unknown jump")
+                paths.append(([op], targets))
             else:
                 raise ValueError("unknown jump")
         elif len(ops) == 3:
-            test = re.fullmatch(r"testb\s+\$(\d+),\s*\$\{(\d+):a\}", ops[0])
-            taken = re.fullmatch(r"(?:jne|jnz)\s+(\S+)", ops[1])
-            other = re.fullmatch(r"jmp\s+(\S+)", ops[2])
-            if not (test and taken and other and site["constraints"].split(",")[int(test[2])] == "i"
-                    and inputs(site)[int(test[2])].startswith("ptr ")):
+            op, mask, address = binary(ops[0])
+            taken, yes = split_op(ops[1])
+            other, no = split_op(ops[2])
+            index = position(address, "a")
+            if not (op == "testb" and taken in ("jne", "jnz") and other == "jmp"
+                    and position(mask) is not None and index is not None
+                    and site["constraints"].split(",")[index] == "i" and inputs(site)[index].startswith("ptr ")):
                 raise ValueError("unknown test")
-            value = immediate(site, int(test[1]))
+            value = immediate(site, position(mask))
             if value > 255:
                 raise ValueError("byte range")
-            paths.append(([f"testb ${value}, 256", "jne", "jmp"], [labels[taken[1]], labels[other[1]]]))
+            paths.append(([f"testb ${value}, 256", "jne", "jmp"], [labels[yes], labels[no]]))
         else:
             raise ValueError("unknown block")
     if not any(ops for ops, _ in paths):
@@ -134,93 +192,121 @@ def branch_paths(site, text):
 
 
 def integer_table(text):
-    """Recognize a trailing non-executable table with a local data macro.
-
-    Check containment only. Register numbering, relocation and interpretation
-    of the table belong to the external handler and assembler.
-    """
+    """Check containment of a non-executable table and its local data macro."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if (len(lines) < 3 or lines[-1] != ".popsection" or not re.fullmatch(
-            r'\.pushsection\s+[\w.]+,\s*"(?:aM|a)"(?:,\s*@progbits,\s*\d+)?', lines[0])):
+    if (len(lines) < 3 or lines[-1] != ".popsection" or not (header := section_header(lines[0]))
+            or header[1] not in ('"aM"', '"a"')):
         return False
     stack, macro = [], None
     for line in lines[1:-1]:
-        if re.fullmatch(r"\.(?:long|balign)\s+[-+ *().,\dfb]+", line):
+        op, args = split_op(line)
+        if op in (".long", ".balign") and args and all(c in "-+ *().,0123456789fb" for c in args):
             continue
         if not stack:
-            if macro is None and (m := re.fullmatch(r"\.macro\s+(\w+)\s+(?:\w+:req[ ,]*)+", line)):
-                macro = m[1]
+            if macro is None and op == ".macro":
+                name, params = split_op(args)
+                fields = params.replace(",", " ").split()
+                if not word(name) or not fields or not all(
+                        p.endswith(":req") and word(p[:-4]) for p in fields):
+                    return False
+                macro = name
                 stack.append(".endm")
             elif macro and line == ".purgem " + macro:
                 macro = None
-            elif not (macro and re.fullmatch(macro + r"\s+\w+=\$0,\s*\w+=\d+", line)):
+            elif macro and op == macro:
+                first, _, last = args.partition(",")
+                key, _, value = last.lstrip().partition("=")
+                if not (first.endswith("=$0") and word(first[:-3]) and word(key) and decimal(value)):
+                    return False
+            else:
                 return False
         elif line == stack[-1]:
             stack.pop()
-        elif re.fullmatch(r"\.irp\s+\w+(?:,\w+)+", line):
+        elif op == ".irp" and "," in args and all(map(word, args.split(","))):
             stack.append(".endr")
-        elif re.fullmatch(r"\.ifc\s+\\\w+,\s*%\\\w+|\.if\s+\(\.\w+\s*!=\s*\d+\)", line):
+        elif op == ".ifc":
+            left, _, right = args.partition(",")
+            right = right.lstrip()
+            if not (left.startswith("\\") and word(left[1:]) and right.startswith("%\\") and word(right[2:])):
+                return False
             stack.append(".endif")
-        elif not re.fullmatch(r'\.(?:set|long)\s+[-+ (),.\\<\w]+|\.error\s+"[\w :]+"', line):
+        elif op == ".if":
+            left, _, right = args.partition("!=")
+            if not (left.startswith("(.") and word(left[2:].rstrip())
+                    and right.endswith(")") and decimal(right[:-1].lstrip())):
+                return False
+            stack.append(".endif")
+        elif op in (".set", ".long") and args and all(c.isalnum() or c in "_-+ (),.\\<" for c in args):
+            continue
+        elif not (op == ".error" and len(args) > 2 and args[0] == args[-1] == '"'
+                  and all(c.isalnum() or c in "_ :" for c in args[1:-1])):
             return False
     return not stack and macro is None
 
 
-def local_fixup(text):
-    """One labelled instruction whose recovery entry is the next instruction.
+def relative_reference(line):
+    op, args = split_op(line)
+    ref, close, diff = args.partition(")")
+    if op == ".long" and ref.startswith("(") and close and diff.lstrip().startswith("-"):
+        if diff.lstrip()[1:].lstrip() == ".":
+            return ref[1:]
 
-    The single record names the instruction and the label right after it.
-    Return the instruction, table section and either the numeric tag or the
-    error register with its tag expression. The handler is not interpreted.
-    """
+
+def fixup_table(section, align, origin, label, end):
+    header = section_header(section)
+    if (label and header[1:] == ('"aM"', "@progbits", "12") and end == ".popsection"
+            and split_op(align) == (".balign", "4") and relative_reference(origin) == label + "b"):
+        return header[0]
+
+
+def local_fixup(text):
+    """One labelled instruction with recovery at the following label."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) < 8:
         return None
     code, after, section, align, origin, dest, *body, end = lines
-    insn = re.fullmatch(r"(\d+):\s*(\S.*)", code)
-    label = re.fullmatch(r"(\d+):", after)
-    table = re.fullmatch(r'\.pushsection\s+([\w.]+),\s*"aM",\s*@progbits,\s*12', section)
-    if not insn or not label or label[1] == insn[1] or not table or end != ".popsection":
+    label, insn = labelled(code)
+    resume, tail = labelled(after)
+    table = fixup_table(section, align, origin, label, end)
+    if (not insn or not resume or tail or resume == label or not table
+            or relative_reference(dest) != resume + "b"):
         return None
-    if (not re.fullmatch(r"\.balign\s+4", align)
-            or not re.fullmatch(rf"\.long\s+\({insn[1]}b\)\s*-\s*\.", origin)
-            or not re.fullmatch(rf"\.long\s+\({label[1]}b\)\s*-\s*\.", dest)):
-        return None
-    if len(body) == 1 and (value := re.fullmatch(r"\.long\s+(\S+)", body[0])):
-        if (tag := tag_word(value[1])) is not None:
-            return insn[2], table[1], tag, None
-    calls = [i for i, line in enumerate(body) if re.match(r"\w+\s+reg=", line)]
+    if len(body) == 1:
+        directive, value = split_op(body[0])
+        if directive == ".long" and (tag := tag_word(value)) is not None:
+            return insn, table, tag, None
+    calls = [i for i, line in enumerate(body) if split_op(line)[1].startswith("reg=")]
     if len(calls) != 1:
         return None
-    call = re.fullmatch(
-        r"(\w+)\s+reg=\$(\d+),\s*type=\((\d+\s*\$\|\s*\(\(-?\d+\)\s*<<\s*16\))\)", body[calls[0]])
-    if not call:
+    macro, reg, arg = binary(body[calls[0]])
+    if not (word(macro) and reg.startswith("reg=$") and decimal(reg[5:])
+            and arg.startswith("type=(") and arg.endswith(")")):
         return None
-    # Validate the surrounding macro with its register and tag abstracted.
-    body[calls[0]] = f"{call[1]} reg=$0, type=0"
+    expr = arg[6:-1]
+    kind, _, shift = expr.partition("$|")
+    literal, _, bits = shift.lstrip().partition("<<")
+    literal = literal.rstrip()
+    if not (decimal(kind.rstrip()) and literal.startswith("((") and literal.endswith(")")
+            and decimal(literal[2:-1].removeprefix("-")) and bits.lstrip() == "16)"):
+        return None
+    body[calls[0]] = f"{macro} reg=$0, type=0"
     if not integer_table("\n".join([section, *body, end])):
         return None
-    return insn[2], table[1], " ".join(call[3].replace("$|", "|").split()), int(call[2])
+    return insn, table, " ".join(expr.replace("$|", "|").split()), int(reg[5:])
 
 
 def relative_fixup(text):
-    """Match one labelled instruction and a pair of relative references.
-
-    Keep the data section and tag for the consumer. Their meaning and
-    the handler's use of the record are separate platform obligations.
-    """
+    """One labelled MOV and a pair of relative references into a fixup table."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) != 7:
         return None
     code, section, align, origin, dest, tag, end = lines
-    insn = re.fullmatch(r"(\d+):\s*(mov[bwlq]\s+.+)", code)
-    table = re.fullmatch(r'\.pushsection\s+([\w.]+),\s*"aM",\s*@progbits,\s*12', section)
-    if not insn or not table or end != ".popsection":
-        return None
-    here = re.fullmatch(r"\.long\s+\((\d+)b\)\s*-\s*\.", origin)
-    target = re.fullmatch(r"\.long\s+\((\$\{\d+:l\})\)\s*-\s*\.", dest)
-    value = re.fullmatch(r"\.long\s+(\S+)", tag)
-    if (not re.fullmatch(r"\.balign\s+4", align) or not here or here[1] != insn[1]
-            or not target or not value or (tag_word(value[1]) is None)):
-        return None
-    return insn[2], table[1], target[1], tag_word(value[1])
+    label, insn = labelled(code)
+    op, args = split_op(insn)
+    table = fixup_table(section, align, origin, label, end)
+    target = relative_reference(dest)
+    directive, value = split_op(tag)
+    if (op in ("movb", "movw", "movl", "movq") and args and table and target
+            and position(target, "l") is not None and directive == ".long"
+            and (number := tag_word(value)) is not None):
+        return insn, table, target, number

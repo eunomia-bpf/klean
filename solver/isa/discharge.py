@@ -2,9 +2,10 @@
 """Replay inline-assembly instances from klean-extract llvm --asm-jsonl.
 
 Each distinct canonical instruction is assembled once. On x86 we check the
-disassembly round trip and give Lean a post-decode Instr, trusting LLVM and
-the operand translation. Displacement-only segment loads and register pair
-arithmetic also check the complete encoding. The latter proves both
+disassembly round trip with Capstone and give Lean a post-decode Instr,
+trusting LLVM, Capstone and the operand translation. Displacement-only
+segment loads and register pair arithmetic also check the complete encoding.
+The latter proves both
 retirement and divide errors. System transfers use a separate ring-zero
 interface with explicit platform obligations. On
 AArch64 Lean decodes the little-endian word. Certificates check effects on
@@ -28,7 +29,6 @@ import hashlib
 from itertools import zip_longest
 import json
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
@@ -38,6 +38,8 @@ if str(ROOT / "extractor" / "llvm") not in sys.path:
     sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
 from extract import asm_text, asm_kind
 import templates
+from templates import binary, decimal, split_op, placeholder, position
+import capstone_decode as decoder
 
 # ROOT set above
 BARRIER = "emptyMemoryClobber"
@@ -71,14 +73,107 @@ def require(ok, reason="operands"):
         raise Unsupported(reason)
 
 
-# LLVM placeholders, including register views and GCC positional spellings.
-SLOT = re.compile(r"(?:\$|%)(?:\{(\d+):([a-z])\}|(\d+))")
+def signed(text):
+    return decimal(text.removeprefix("-"))
+
+
+def displacement(text):
+    digits = text.removeprefix("-")
+    return decimal(digits) and len(digits) <= 10 and (digits == "0" or digits[0] != "0")
+
+
+def integer_literal(text):
+    if text.startswith(("0x", "0X")):
+        return len(text) > 2 and all(c in "0123456789abcdefABCDEF" for c in text[2:])
+    return decimal(text) and (text == "0" or text[0] != "0")
+
+
+def identifier(text, prefixes="%"):
+    return (len(text) > 1 and text[0] in prefixes and text.isascii()
+            and all(c.isalnum() or c in "-$._" for c in text[1:]))
+
+
+def typed(arg, *types):
+    ty, _, value = arg.partition(" ")
+    return ty in types and bool(value) and "\n" not in value
+
+
+def scalar(arg, ty, bits=None, max_digits=None):
+    actual, _, value = arg.partition(" ")
+    if ty != actual:
+        return False
+    if identifier(value):
+        return True
+    if not signed(value) or (max_digits and len(value.removeprefix("-")) > max_digits):
+        return False
+    return bits is None or -(1 << (bits - 1)) <= int(value) < 1 << bits
+
+
+def pointer(arg, element=None, prefixes="%", *, opaque=False):
+    if not arg.startswith("ptr "):
+        return False
+    field = arg[4:].removeprefix("nonnull ")
+    ty, sep, name = field.partition(") ")
+    if not sep or not ty.startswith("elementtype(") or not ty[12:] or ")" in ty:
+        return False
+    if element is not None and ty[12:] != element:
+        return False
+    if opaque:
+        return len(name) > 1 and name[0] in prefixes and not any(c.isspace() for c in name)
+    return identifier(name, prefixes)
+
+
+def uncomment(text):
+    return "\n".join(line.partition("#")[0] for line in text.split("\n"))
+
+
+def words(text):
+    """Yield whole words and explicit control/debug register references in order."""
+    start = 0
+    for i, c in enumerate(text + " "):
+        if not (c.isalnum() or c == "_"):
+            if start < i:
+                token = text[start:i]
+                if (start and text[start-1] == "%" and token[:2] in ("cr", "dr", "db")
+                        and token[2:3].isdecimal()):
+                    yield "%" + token[:2]
+                yield token
+            start = i + 1
+
+
+def instruction_pair(text):
+    """Require a statement separator without consuming extra instructions."""
+    if ";" in text:
+        first, _, second = text.partition(";")
+    else:
+        first, _, second = text.partition("\n")
+    return first.rstrip(), second.lstrip()
+
+
+def unlock(text):
+    rest = text[4:]
+    if text.startswith("lock") and (rest.startswith(";") or rest[:1].isspace()):
+        return True, rest.lstrip().removeprefix(";").lstrip()
+    return False, text
+
+
+def register_transfer(text, prefixes, digits):
+    op, left, right = binary(text)
+    if op in ("mov", "movq") and "$0" in (left, right):
+        reg = right if left == "$0" else left
+        if len(reg) == 4 and reg[:3] in prefixes and reg[3] in digits:
+            return right == "$0", reg[3]
+
+
+def arm_number(token):
+    return token[:1] in ("x", "w") and decimal(token[1:]) and len(token) <= 3 and (
+        token[1:] == "0" or token[1] != "0" and int(token[1:]) <= 30)
 
 
 def slot(token, site):
-    m = SLOT.fullmatch(token)
-    require(m)
-    i = int(m[1] or m[3])
+    parsed = placeholder(token)
+    require(parsed and (parsed[1] is None or parsed[1].islower()))
+    i, view = parsed
     constraints = site["constraints"].split(",")
     require(i < len(constraints))
     c = constraints[i]
@@ -86,7 +181,7 @@ def slot(token, site):
         i = int(c)
         require(i < len(constraints) and constraints[i].startswith("="))
         c = constraints[i]
-    return i, m[2], c.lstrip("=&")
+    return i, view, c.lstrip("=&")
 
 
 # Concrete registers are distinct from the accumulator and address base.
@@ -140,11 +235,11 @@ def x86_operand(token, site, suffix, lock):
     seg = ""
     if token.startswith(("%gs:", "%fs:")):
         seg, token = token[1:3], token[4:]
-    if m := re.fullmatch(r"(-?\d+)?\(%(rsp|rsi)\)", token):
-        disp = int(m[1] or 0)
-        require(-512 <= disp < 2**31 and (m[2] == "rsp" or disp >= 0))
-        return memory(m[2], disp, seg, lock)
-    if re.fullmatch(r"\$\$-?\d+", token):
+    if token.endswith(("(%rsp)", "(%rsi)")) and (not token[:-6] or signed(token[:-6])):
+        base, disp = token[-4:-1], int(token[:-6] or 0)
+        require(-512 <= disp < 2**31 and (base == "rsp" or disp >= 0))
+        return memory(base, disp, seg, lock)
+    if token.startswith("$$") and signed(token[2:]):
         require(not seg)
         v = int(token[2:])
     else:
@@ -155,7 +250,7 @@ def x86_operand(token, site, suffix, lock):
             # Absolute symbolic address, with a concrete relocation value.
             return memory("", 256, seg, lock)
         require(not seg)
-        if re.fullmatch("[riqeI]+", c) and ("r" in c or "q" in c):
+        if set(c) <= set("riqeI") and ("r" in c or "q" in c):
             require(i < len(REGS) and view in (None, "k" if suffix == "l" else suffix))
             return register(REGS[i], suffix, i + 3)
         require(c in ("i", "I") and view is None)
@@ -167,8 +262,9 @@ def x86_operand(token, site, suffix, lock):
             arg = next(args, "")
             if j == i:
                 break
-        require(re.fullmatch(r"i\d+ -?\d+", arg))
-        v = int(arg.split()[-1])
+        ty, _, val = arg.partition(" ")
+        require(ty.startswith("i") and decimal(ty[1:]) and signed(val))
+        v = int(val)
         require(c != "I" or 0 <= v <= 31)
     require(0 <= v < 1 << min(31, SIZES[suffix]))
     return Operand(f"${v}", f"(.imm {v})", v)
@@ -184,26 +280,28 @@ class SegmentFamily:
 
 def segment_family(site):
     """Keep symbolic inputs and allocation constraints until linked replay."""
-    match = re.fullmatch(r"(mov|inc|dec)([bwlq]) %(fs|gs):(.*)", site["text"])
-    if (not match or not site["triple"].startswith("x86_64-") or site["callbr"]
+    mnemonic, _, rest = site["text"].partition(" ")
+    op, suffix = mnemonic[:-1], mnemonic[-1:]
+    if (op not in ("mov", "inc", "dec") or suffix not in SIZES or not rest.startswith(("%fs:", "%gs:"))
+            or not site["triple"].startswith("x86_64-") or site["callbr"]
             or site["successors"] or site["flags"] not in ([], ["sideeffect"]) or not site["operands"]):
         return None
-    op, suffix, segment, args = match.groups()
-    symbol = re.search(r"@([a-zA-Z_.$][\w.$]*)$", site["operands"][0])
-    if not symbol:
+    segment, args = rest[1:3], rest[4:]
+    symbol = site["operands"][0].rpartition("@")[2]
+    if not templates.symbol(symbol, "$"):
         return None
     ty = f"i{SIZES[suffix]}"
-    ptr = f"ptr nonnull elementtype({ty}) @{symbol[1]}"
+    ptr = f"ptr nonnull elementtype({ty}) @{symbol}"
     cc = ["dirflag", "fpsr", "flags"]
     if op == "mov":
         output = "=q" if suffix == "b" else "=r"
         if args == "${1:a}, $0":
             inputs = output + ",i"
-            valid = site["operands"] == [f"ptr nonnull @{symbol[1]}"]
+            valid = site["operands"] == [f"ptr nonnull @{symbol}"]
         elif args == "$1, $0":
             inputs = output + ",*m"
             valid = site["operands"] == [ptr] or (
-                suffix == "q" and site["operands"] == [f"ptr nonnull elementtype(ptr) @{symbol[1]}"])
+                suffix == "q" and site["operands"] == [f"ptr nonnull elementtype(ptr) @{symbol}"])
         else:
             return None
         valid = valid and site["signature"] == ty and site["result"]
@@ -218,13 +316,13 @@ def segment_family(site):
             valid = site["signature"] == "i8" and site["result"] and site["flags"] == ["sideeffect"]
     if (valid and site["clobbers"] == cc
             and site["constraints"] == inputs + "".join(",~{" + c + "}" for c in cc)):
-        return SegmentFamily(op, suffix, segment, symbol[1])
+        return SegmentFamily(op, suffix, segment, symbol)
     return None
 
 
 def segment_read(site, mnemonic, match):
     """Infer a displacement-only MOV width from its sole register output."""
-    seg, literal, view = match.groups()
+    seg, literal, view = match
     suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(site["signature"])
     require(suffix and mnemonic in ("mov", "mov" + suffix))
     require(view in (None, "k" if suffix == "l" else suffix))
@@ -250,10 +348,13 @@ def segment_read(site, mnemonic, match):
 
 def rip_lea(site, args):
     """One 64-bit register result, no relocations or address inputs."""
-    match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,9}))?\(%rip\)\s*,\s*\$(?:0|\{0:q\})", args)
-    require(match and site["signature"] == "i64" and not site["operands"])
-    require(re.fullmatch(r"=&?r(?:,~\{[^,{}]+\})*", site["constraints"]))
-    disp = int(match[1] or 0)
+    _, src, dst = binary("lea " + args, space_before=True)
+    require(src.endswith("(%rip)") and (not src[:-6] or displacement(src[:-6]))
+            and dst in ("$0", "${0:q}") and site["signature"] == "i64" and not site["operands"])
+    output, *clobbers = site["constraints"].split(",")
+    require(output in ("=r", "=&r") and all(c.startswith("~{") and c.endswith("}") and c[2:-1]
+            and not set("{}").intersection(c[2:-1]) for c in clobbers))
+    disp = int(src[:-6] or 0)
     require(-(1 << 31) <= disp < (1 << 31))
     value = disp % (1 << 64)
     dst = register(REGS[0], "q", 0)
@@ -268,7 +369,9 @@ def rip_lea(site, args):
 
 def symbolic_lea(site, text):
     """A single global immediate and an independently allocated pointer result."""
-    if not re.fullmatch(r"leaq[ \t]+\$\{1:c\}\(%rip\)[ \t]*,[ \t]*\$(?:0|\{0:q\})", text):
+    op, src, dst = binary(text, space_before=True)
+    if (op != "leaq" or src != "${1:c}(%rip)" or dst not in ("$0", "${0:q}")
+            or any(c.isspace() and c not in " \t" for c in text)):
         return None
     require("x32" not in site["triple"] and "ilp32" not in site["triple"])
     require(site["flags"] in ([], ["sideeffect"]))
@@ -278,12 +381,13 @@ def symbolic_lea(site, text):
     require(set(clobbers) <= {"memory", "flags", "dirflag", "fpsr", "cc"})
     require(site["constraints"] == "=r,i" + "".join(",~{" + c + "}" for c in clobbers))
     require(len(site["operands"]) == 1)
-    symbol = re.fullmatch(r"ptr (?:nonnull )?@([A-Za-z_.$][A-Za-z_.$0-9]*)", site["operands"][0])
-    require(symbol)
+    arg = site["operands"][0]
+    symbol = arg.rpartition("@")[2]
+    require(templates.symbol(symbol, "$") and arg in ("ptr @" + symbol, "ptr nonnull @" + symbol))
     # Only the header is fixed. Never substitute the zero field for a resolved address.
     op = Case("x86_64", "leaq (%rip), %rcx", kind="symbolicLea")
     return [([op], dict(fallthrough=True, compiler_barrier="memory" in clobbers,
-                        symbol=symbol[1], relocation="external", register_binding="external"))]
+                        symbol=symbol, relocation="external", register_binding="external"))]
 
 
 def _ea_uses(ea: str, reg: str) -> bool:
@@ -357,18 +461,17 @@ def effect(op, size, dst, src):
 
 
 def x86(site, text):
-    lock = re.match(r"lock(?:\s*;\s*|\s+)", text)
-    if lock:
-        text = text[lock.end():]
+    lock, text = unlock(text)
     parts = text.split(None, 1)
     require(len(parts) == 2, "unsupported")
     mnemonic, args = parts
     if not lock and mnemonic in ("lea", "leaq"):
         return rip_lea(site, args)
     if not lock and mnemonic in ("mov", "movb", "movw", "movl", "movq"):
-        absolute = re.fullmatch(r"%(fs|gs):(-?(?:0|[1-9][0-9]{0,9}))\s*,\s*\$(?:0|\{0:([bwkq])\})", args)
-        if absolute:
-            return segment_read(site, mnemonic, absolute)
+        _, src, dst = binary(text, space_before=True)
+        if (src.startswith(("%fs:", "%gs:")) and displacement(src[4:])
+                and dst in ("$0", "${0:b}", "${0:w}", "${0:k}", "${0:q}")):
+            return segment_read(site, mnemonic, (src[1:3], src[4:], placeholder(dst)[1]))
     if mnemonic in X86_OPS:
         width = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}
         suffix = width.get(site["signature"])
@@ -384,7 +487,8 @@ def x86(site, text):
     # Explicit register operands need no allocation. Keep them separate
     # from numbered slots so an allocation cannot alias a literal register.
     fixed = {}
-    if not any(SLOT.search(token) for token in tokens):
+    if not any(placeholder(token.removeprefix("%gs:").removeprefix("%fs:"))
+               or token.startswith("$$") for token in tokens):
         for name, value in [("ax", MEM_VALUE), *zip(REGS, range(3, 3 + len(REGS)))]:
             reg = register(name, suffix, value)
             fixed[reg.text] = reg
@@ -442,8 +546,8 @@ def x86(site, text):
 
 
 def arm_reg(token, site):
-    if m := re.fullmatch(r"([xw])([0-9]|[12][0-9]|30)", token):
-        return m[1], int(m[2])
+    if arm_number(token):
+        return token[0], int(token[1:])
     i, view, c = slot(token, site)
     require(c == "r" and i < 31 and view in (None, "x", "w"))
     return view or "x", i
@@ -452,15 +556,19 @@ def arm_reg(token, site):
 def arm(site, text):
     if text == "nop":
         return Case("aarch64", text)
-    if re.fullmatch(r"(?:dmb|dsb) (?:sy|st|ld|(?:ish|osh|nsh)(?:ld|st)?)|isb(?: sy)?"
-                    r"|msr daif(?:set|clr),\s*#2", text):
+    op, _, option = text.partition(" ")
+    if (op in ("dmb", "dsb") and (option in ("sy", "st", "ld") or
+            option[:3] in ("ish", "osh", "nsh") and option[3:] in ("", "ld", "st"))
+            or text in ("isb", "isb sy") or op == "msr" and option.partition(",")[0] in ("daifset", "daifclr")
+            and option.partition(",")[2].lstrip() == "#2"):
         return Case("aarch64", text, reason=text.split()[0])
     if asm_kind(site) == "armLse":
-        text = re.sub(r"^\.arch_extension\s+lse\s+", "", text)
+        if text.split(None, 2)[:2] == [".arch_extension", "lse"]:
+            text = text.split(None, 2)[-1]
         op, args = text.split(None, 1)
         *regs, mem = (arg.strip() for arg in args.split(","))
         require(len(regs) == (1 if op.startswith("st") else 2))
-        if re.fullmatch(r"\[x(?:[0-9]|[12][0-9]|30)\]", mem):
+        if mem.startswith("[x") and mem.endswith("]") and arm_number(mem[1:-1]):
             addr = mem
         else:
             i, view, c = slot(mem, site)
@@ -489,10 +597,11 @@ def arm(site, text):
 
 def port_case(site, body):
     """Canonical scalar AT&T forms with an accumulator and an N/DX port."""
-    m = re.fullmatch(r"(in|out)([bwl])\s+([^,\s]+),\s*([^,\s]+)", body)
-    if not m:
+    op, left, right = binary(body)
+    direction, suffix = op[:-1], op[-1:]
+    if (direction not in ("in", "out") or suffix not in ("b", "w", "l") or not left or not right
+            or any(c.isspace() for c in left + right)):
         return None
-    direction, suffix, left, right = m.groups()
     reading = direction == "in"
     width, reg, slot = {"b": ("byte", "%al", "${0:b}"),
                         "w": ("word", "%ax", "${0:w}"),
@@ -503,7 +612,7 @@ def port_case(site, body):
     require(bool(site["result"]) if reading else site["result"] is None)
     expected = ["i16"] if reading else [ty, "i16"]
     for arg, kind in zip(site["operands"], expected, strict=True):
-        require(re.fullmatch(kind + r" (?:%[-\w.$]+|-?\d+)", arg))
+        require(scalar(arg, kind))
     cs = site["constraints"].split(",")
     require(cs[0] == ("={ax}" if reading else "{ax}") and cs[1] in ("N{dx}", "{dx}"))
     require(cs[2:] == ["~{" + c + "}" for c in site["clobbers"]])
@@ -535,8 +644,7 @@ def cpuid_case(site):
     args = site["operands"]
     require(len(args) in (1, 2))
     for arg in args:
-        m = re.fullmatch(r"i32 (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
-        require(m and (m[1] is None or -(2**31) <= int(m[1]) < 2**32))
+        require(scalar(arg, "i32", 32))
     inputs = cs[len(outputs):len(outputs) + len(args)]
     for token, reg in zip(inputs, ("ax", "cx")):
         require(token == "{" + reg + "}" or
@@ -574,7 +682,7 @@ def register_case(site, body):
     require(site["constraints"] == ",".join(constraints + ["~{" + c + "}" for c in clobbers]))
     require(bool(site.get("result")) == (signature != "void"))
     for arg, ty in zip(site["operands"], inputs, strict=True):
-        require(re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|-?[0-9]+)", arg))
+        require(scalar(arg, ty))
     return Case("x86_64", asm, "." + op, kind="platformRegister")
 
 
@@ -586,12 +694,14 @@ def counter_paths(site, text):
     pmc = sections == [["rdpmc"]]
     clobbers = site["clobbers"]
     require(site["flags"] == ["sideeffect"] and site.get("result"))
-    require(re.fullmatch(r"\{\s*i(32|64),\s*i\1\s*\}", site["signature"]))
+    sig = site["signature"]
+    left, _, right = sig[1:-1].strip().partition(",")
+    require(sig.startswith("{") and sig.endswith("}") and left in ("i32", "i64") and right.lstrip() == left)
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr", "ecx", "rcx"})
     constraints = "={ax},={dx}"
     if pmc:
         require(not {"ecx", "rcx"}.intersection(clobbers))
-        require(len(site["operands"]) == 1 and re.fullmatch(r"i32 .+", site["operands"][0]))
+        require(len(site["operands"]) == 1 and typed(site["operands"][0], "i32"))
         constraints += ",{cx}"
     else:
         require(not site["operands"])
@@ -613,17 +723,24 @@ def counter_paths(site, text):
 
 def msr_status_case(site, body):
     """Successful transfer and status clear, with a separate fault exit."""
-    pair = re.fullmatch(
-        r"(?:\d+:\s*)?(rdmsr|wrmsr)\s*(?:;|\n)\s*xorl?\s+\$0,\s*\$0"
-        r"(?:\s*\n\s*\d+:)?(?:\s*\n\s*(\.pushsection\s+.*))?", body, re.S)
-    if not pair:
+    _, code = templates.labelled(body)
+    msr, rest = instruction_pair(code)
+    if msr not in ("rdmsr", "wrmsr"):
         return None
-    require(not pair[2] or templates.integer_table(pair[2]))
+    clear, _, rest = rest.partition("\n")
+    op, src, dst = binary(clear.rstrip())
+    if op not in ("xor", "xorl") or src != "$0" or dst != "$0":
+        return None
+    rest = rest.strip()
+    label, _, table = rest.partition("\n")
+    if label.endswith(":") and decimal(label[:-1]):
+        rest = table.strip()
+    require(not rest or templates.integer_table(rest))
     require(site["flags"] == ["sideeffect"] and site["result"])
     clobbers = site["clobbers"]
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
     require("flags" in clobbers or "cc" in clobbers)
-    if pair[1] == "rdmsr":
+    if msr == "rdmsr":
         constraints, nargs, reg = "=r,={ax},={dx},{cx}", 1, "%esi"
         require(site["signature"] in ("{ i32, i32, i32 }", "{ i32, i64, i64 }"))
     else:
@@ -631,17 +748,17 @@ def msr_status_case(site, body):
         require(site["signature"] == "i32")
     require(site["constraints"] == constraints + "".join(",~{" + c + "}" for c in clobbers))
     require(len(site["operands"]) == nargs and
-            all(re.fullmatch(r"i32 .+", arg) for arg in site["operands"]))
-    direction = ".read" if pair[1] == "rdmsr" else ".write"
-    return Case("x86_64", f"{pair[1]}\nxorl {reg}, {reg}", direction, kind="msrStatus")
+            all(typed(arg, "i32") for arg in site["operands"]))
+    direction = ".read" if msr == "rdmsr" else ".write"
+    return Case("x86_64", f"{msr}\nxorl {reg}, {reg}", direction, kind="msrStatus")
 
 
 def debug_case(site, body):
     """Long-mode register transfers only. DR4/5 depend on CR4.DE."""
-    read = re.fullmatch(r"movq?\s+%d[br]([0-367]),\s*\$0", body)
-    write = re.fullmatch(r"movq?\s+\$0,\s*%d[br]([0-367])", body)
-    if not (read or write):
+    transfer = register_transfer(body, ("%db", "%dr"), "012367")
+    if not transfer:
         return None
+    read, number = transfer
     clobbers = site["clobbers"]
     require(len(clobbers) == len(set(clobbers)))
     require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
@@ -651,11 +768,11 @@ def debug_case(site, body):
     if read:
         require(site["flags"] in ([], ["sideeffect"]))
         require(site["signature"] == "i64" and site["result"] and not site["operands"])
-        return Case("x86_64", f"movq %dr{read[1]}, %rcx", f"(.read .dr{read[1]})", kind="readDR")
+        return Case("x86_64", f"movq %dr{number}, %rcx", f"(.read .dr{number})", kind="readDR")
     require(site["flags"] == ["sideeffect"])
     require(site["signature"] == "void" and site["result"] is None)
-    require(len(site["operands"]) == 1 and re.fullmatch(r"i64 .+", site["operands"][0]))
-    return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
+    require(len(site["operands"]) == 1 and typed(site["operands"][0], "i64"))
+    return Case("x86_64", f"movq %rcx, %dr{number}", f"(.write .dr{number})", kind="writeDR")
 
 
 def syscall_number(site):
@@ -685,11 +802,15 @@ def syscall_case(site):
             require(value.startswith("i64 "))
             if constraint != "0":
                 # For the new fixed inputs, accept only integer literals or SSA names.
-                require(re.fullmatch(r"i64 (?:-?[0-9]+|%[-a-zA-Z$._0-9]+)", value))
+                require(scalar(value, "i64"))
         else:
-            reg = re.fullmatch(r"\{(?:r?(bx|dx|si|di|bp)|(r(?:8|9|10|1[2-5])))\}", constraint)
-            require(reg and re.fullmatch(r"(?:i(?:8|16|32|64)|ptr) .+", value))
-            name = reg[1] or reg[2]
+            require(constraint.startswith("{") and constraint.endswith("}"))
+            reg = constraint[1:-1]
+            name = reg.removeprefix("r")
+            if name not in ("bx", "dx", "si", "di", "bp"):
+                require(reg in ("r8", "r9", "r10", "r12", "r13", "r14", "r15"))
+                name = reg
+            require(typed(value, "i8", "i16", "i32", "i64", "ptr"))
             require(name not in regs)
             regs.add(name)
     return Case("x86_64", "syscall", ".enter", kind="syscall")
@@ -698,9 +819,11 @@ def syscall_case(site):
 def broadcast_op(body):
     if body in ("invlpgb", "tlbsync"):
         return body
-    raw = re.fullmatch(r"\.byte\s+0[xX]0?[fF]\s*,\s*0[xX]0?1\s*,\s*0[xX][fF]([eEfF])", body)
-    if raw:
-        return "invlpgb" if raw[1].lower() == "e" else "tlbsync"
+    op, args = split_op(body)
+    fields = [v.strip().lower() for v in args.split(",")]
+    if (op == ".byte" and len(fields) == 3 and fields[0] in ("0xf", "0x0f")
+            and fields[1] in ("0x1", "0x01")):
+        return {"0xfe": "invlpgb", "0xff": "tlbsync"}.get(fields[2])
 
 
 def broadcast_case(site, op):
@@ -715,8 +838,7 @@ def broadcast_case(site, op):
             or site["constraints"] != ",".join(inputs + ["~{" + c + "}" for c in clobbers])):
         return None
     for arg, width in zip(args, (64, 32, 32)):
-        m = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
-        if not m or (m[1] and not -(1 << (width - 1)) <= int(m[1]) < 1 << width):
+        if not scalar(arg, f"i{width}", width):
             return None
     return Case("x86_64", op, "." + op, kind=op)
 
@@ -724,7 +846,7 @@ def broadcast_case(site, op):
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
-    body = re.sub(r"#[^\n]*", "", text).strip()
+    body = uncomment(text).strip()
     if body == "syscall":
         return syscall_case(site)
     if op := broadcast_op(body):
@@ -737,22 +859,26 @@ def privilege_case(site, text):
         return cpuid_case(site)
     if register_op := register_case(site, body):
         return register_op
-    if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
-        load = match[1] == "l"
+    mnemonic, operand = split_op(body)
+    desc = mnemonic.removesuffix("q")
+    if desc in ("lgdt", "sgdt", "lidt", "sidt") and operand == "$0":
+        load = desc.startswith("l")
         clobbers = site["clobbers"]
         require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
         require(site["result"] is None and len(site["operands"]) == 1)
         require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
         require(site["constraints"] == ("*m" if load else "=*m") +
                 "".join(",~{" + c + "}" for c in clobbers))
-        require(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) [@%]\S+", site["operands"][0]))
+        require(pointer(site["operands"][0], prefixes="@%", opaque=True))
         op = "load" if load else "store"
-        return Case("x86_64", f"{match[1]}{match[2]}q (%rsi)", f"(.{op} .{match[2]})",
+        return Case("x86_64", f"{desc}q (%rsi)", f"(.{op} .{desc[1:]})",
                     kind="descriptor")
-    save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
-    invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
+    first, second = instruction_pair(body)
+    save = (first in ("pushf", "pushfq")
+            and split_op(second) in (("pop", "$0"), ("popq", "$0")))
+    invalidate = (mnemonic, operand) == ("invlpg", "($0)")
     port = port_case(site, body)
-    halt = re.fullmatch(r"(sti(?:\s*;\s*|\s*\n\s*))?hlt", body)
+    halt = body == "hlt" or (first, second) == ("sti", "hlt")
     if not (save or invalidate or port or halt or body in ("swapgs", "rdpkru", "wrpkru")):
         return None
     clobbers = site["clobbers"]
@@ -770,15 +896,14 @@ def privilege_case(site, text):
         else:
             require(site["signature"] == "void" and site["result"] is None)
             require(len(args) == 3 and args[1:] == ["i32 0", "i32 0"])
-            value = re.fullmatch(r"i32 (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", args[0])
-            require(value and (value[1] is None or -(2**31) <= int(value[1]) < 2**32))
+            require(scalar(args[0], "i32", 32))
         return Case("x86_64", body, "." + body, kind=body)
     if not halt:
         require("memory" in clobbers)
     if halt or body == "swapgs":
         require(site["signature"] == "void" and site["result"] is None and not site["operands"])
         require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
-        if halt and halt[1]:
+        if halt and first == "sti":
             return Case("x86_64", "sti\nhlt", kind="stiHlt")
         return Case("x86_64", body, kind=body)
     require(site["constraints"] == ("=r" if save else "r") +
@@ -787,13 +912,13 @@ def privilege_case(site, text):
         require(site["signature"] == "i64" and site.get("result") and not site["operands"])
         return Case("x86_64", "pushfq\npopq %rcx", kind="saveFlags")
     require(site["signature"] == "void" and site.get("result") is None)
-    require(len(site["operands"]) == 1 and re.fullmatch(r"(?:i64|ptr) .+", site["operands"][0]))
+    require(len(site["operands"]) == 1 and typed(site["operands"][0], "i64", "ptr"))
     return Case("x86_64", "invlpg (%rsi)", kind="invlpg")
 
 
 def test_byte(site):
     """One indirect byte input and a direct condition-code result."""
-    require(not re.search("x32|ilp32", site["triple"], re.I))
+    require(not any(s in site["triple"].lower() for s in ("x32", "ilp32")))
     require(set(site["flags"]) <= {"sideeffect", "alignstack"})
     require(site["signature"] == "i8" and site.get("result"))
     clobbers = site["clobbers"]
@@ -804,10 +929,11 @@ def test_byte(site):
     require(cs[1:] == ["*m", "i"] + ["~{" + c + "}" for c in clobbers])
     require(len(site["operands"]) == 2)
     address, value = site["operands"]
-    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\(i8\) %[-a-zA-Z$._0-9]+", address))
-    m = re.fullmatch(r"i(?:8|16|32|64) ([0-9]{1,3})", value)
-    require(m and int(m[1]) < 256)
-    mask = int(m[1])
+    require(pointer(address, "i8"))
+    ty, _, literal = value.partition(" ")
+    require(ty in ("i8", "i16", "i32", "i64") and decimal(literal) and len(literal) <= 3)
+    mask = int(literal)
+    require(mask < 256)
     printed = mask if mask < 128 else mask - 256
     cc = "nz" if cs[0] == "={@ccnz}" else "z"
     return Case("x86_64", f"testb ${printed}, (%rsi)", f"Solver.Certificate.TestByte.op .rsi 0 {mask}",
@@ -817,7 +943,7 @@ def test_byte(site):
 def implicit_cmpxchg(site):
     """The result, indirect destination, accumulator and source must agree."""
     require(site.get("kind") == "x86LockCmpxchg" and site.get("result"))
-    require(not re.search("x32|ilp32", site["triple"], re.I))
+    require(not any(s in site["triple"].lower() for s in ("x32", "ilp32")))
     flags, clobbers = site["flags"], site["clobbers"]
     require(len(set(flags)) == len(flags) and set(flags) <= {"sideeffect", "alignstack"})
     require(len(set(clobbers)) == len(clobbers))
@@ -828,11 +954,10 @@ def implicit_cmpxchg(site):
     suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(ty)
     require(suffix and len(site["operands"]) == 3)
     address, old, new = site["operands"]
-    require(re.fullmatch(rf"ptr (?:nonnull )?elementtype\({ty}\) [%@][-a-zA-Z$._0-9]+", address))
+    require(pointer(address, ty, "%@"))
     bits = SIZES[suffix]
     for value in (old, new):
-        m = re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|(-?[0-9]{1,20}))", value)
-        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < 1 << bits))
+        require(scalar(value, ty, bits, max_digits=20))
     case = x86(site, f"lock cmpxchg{suffix} $3, $1")
     return replace(case, cmpxchg_size="d" if suffix == "l" else suffix)
 
@@ -854,36 +979,47 @@ def lower(site):
         return "dialect"
     arch = site["triple"].partition("-")[0]
     raw = asm_text(site)
-    text = raw.strip().rstrip(";").strip()
+    # Trim only ASCII whitespace. Python's Unicode strip() also discards
+    # bytes such as \xa0, which would erase a non-assembler byte from the
+    # template and let a malformed site discharge as the stripped text.
+    text = raw.strip(" \t\r\n").rstrip(";").strip(" \t\r\n")
+    if text != text.strip():
+        return "whitespace"
     # Case matters for operand modifiers. Do not fold a distinct modifier
     # into the supported grammar while normalizing mnemonics.
-    if re.search(r"\$\{\d+:[A-Z]\}", text):
-        return "modifier"
+    for part in text.split("${")[1:]:
+        index, _, rest = part.partition(":")
+        if decimal(index) and rest[1:2] == "}" and "A" <= rest[0] <= "Z":
+            return "modifier"
     text = text.lower()
     if not text:
         return "empty-other"
-    if re.search(r'\.pushsection\s+[\w.]+,\s*"ax"', text):
+    if any((header := templates.section_header(item.strip())) and header[1] == '"ax"'
+           for line in uncomment(text).splitlines() for item in line.split(";")):
         return "alternatives"
     try:
         if arch == "aarch64":
             return arm(site, text)
         if arch != "x86_64":
             return "target"
-        if system := re.search(r"\b(?:rdmsr|wrmsr|cli|sti|[msl]fence)\b|%cr\d+", text):
-            return "control-register" if system[0].startswith("%cr") else system[0]
-        if re.match(r"callq?\s", text):
+        for token in words(text):
+            if token in ("rdmsr", "wrmsr", "cli", "sti", "mfence", "sfence", "lfence", "%cr"):
+                return "control-register" if token == "%cr" else token
+        if split_op(text)[0] in ("call", "callq") and len(text.split()) > 1:
             return "call"
         if text == "nop":
             return Case(arch, text, ".nop none")
-        if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
+        single = raw.strip(" \t").lower()
+        horizontal = all(not c.isspace() or c in " \t" for c in single)
+        if horizontal and binary(single, space_before=True) == ("testb", "$2", "$1"):
             return test_byte(site)
-        if re.fullmatch(r"lock(?:[ \t]*;[ \t]*|[ \t]+)cmpxchg[ \t]+\$3[ \t]*,[ \t]*\$1",
-                        raw.strip(" \t"), re.I | re.ASCII):
+        locked, rest = unlock(single)
+        if horizontal and locked and binary(rest, space_before=True) == ("cmpxchg", "$3", "$1"):
             try:
                 return implicit_cmpxchg(site)
             except Unsupported:
                 return "implicit-width"
-        if re.match(r"lock\s+cmpxchg16b\s", text):
+        if text.split(None, 2)[:2] == ["lock", "cmpxchg16b"] and len(text.split()) > 2:
             return "cmpxchg16b"
         return x86(site, text)
     except Unsupported as exc:
@@ -923,27 +1059,29 @@ def system_case(site, text):
             require(cs == ["={ax}", "={dx}", "{cx}"] and sig in ("{ i32, i32 }", "{ i64, i64 }"))
         else:
             require(cs == ["{cx}", "{ax}", "{dx}"] and sig == "void")
-        require(all(re.match(r"i(?:32|64) ", a) for a in args))
+        require(all(a.startswith(("i32 ", "i64 ")) for a in args))
         return Case("x86_64", text, "." + text, kind="system")
-    if m := re.fullmatch(r"movq?\s+%cr([02348]),\s*\$0", text):
+    transfer = register_transfer(text, ("%cr",), "02348")
+    if transfer and transfer[0]:
         require(cs == ["=r"] and sig == "i64")
-        return Case("x86_64", f"movq %cr{m[1]}, %rcx", f".readCR .cr{m[1]}", kind="system")
-    if m := re.fullmatch(r"movq?\s+\$0,\s*%cr([02348])", text):
+        return Case("x86_64", f"movq %cr{transfer[1]}, %rcx", f".readCR .cr{transfer[1]}", kind="system")
+    if transfer:
         require((cs == ["r"] and sig == "void") or (cs == ["=r", "0"] and sig == "i64"))
         require(args[0].startswith("i64 "))
-        return Case("x86_64", f"movq %rcx, %cr{m[1]}", f".writeCR .cr{m[1]}", kind="system")
+        return Case("x86_64", f"movq %rcx, %cr{transfer[1]}", f".writeCR .cr{transfer[1]}", kind="system")
     raise Unsupported("system")
 
 
 def alternative(site, text):
     if text == "lfence":
         return Case("x86_64", text, ".hintop .lfence")
-    if m := re.fullmatch(r"popcnt([lq])\s+\$2,\s*\$0", text):
+    op, src, dst = binary(text)
+    if op in ("popcntl", "popcntq") and (src, dst) == ("$2", "$0"):
         require(site["constraints"].split(",")[:3] == ["={ax}", "={rsp}", "{di}"])
-        return x86(site, "popcntq %rdi, %rax" if m[1] == "q" else "popcntl %edi, %eax")
-    if m := re.fullmatch(r"movq\s+\$(\d+),\s*\$0", text):
+        return x86(site, "popcntq %rdi, %rax" if op == "popcntq" else "popcntl %edi, %eax")
+    if op == "movq" and position(src) is not None and dst == "$0":
         require(site["constraints"].startswith("=r,") and site["signature"] in ("i64", "ptr"))
-        v = templates.immediate(site, int(m[1]))
+        v = templates.immediate(site, position(src))
         require(2**31 <= v < 2**63)
         dst, src = register("cx", "q", 3), Operand(f"${v}", f"(.imm {v})", v)
         return Case("x86_64", f"movabsq ${v}, %rcx", f".mov .q {dst.term} {src.term}",
@@ -957,7 +1095,7 @@ def divider_clear(site, text):
     The constraints declare no output. The literal operands make the quotient
     and remainder equal the EAX and EDX inputs. Other operands are rejected.
     """
-    require(re.fullmatch(r"div\s+\$2", text))
+    require(split_op(text) == ("div", "$2"))
     require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
     require(site["result"] is None)
     clobbers = site["clobbers"]
@@ -1006,10 +1144,9 @@ def repeat_store(site, suffix):
     require(site["constraints"].split(",") == ["={di}", "={cx}", "{ax}", "0", "1"] +
             ["~{" + c + "}" for c in clobbers])
     value, dest, count = site["operands"]
-    require(re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", dest))
+    require(dest.startswith("ptr ") and identifier(dest[4:]))
     for arg, bits in ((value, SIZES[suffix]), (count, 64)):
-        m = re.fullmatch(f"i{bits} " + r"(?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
-        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < (1 << bits)))
+        require(scalar(arg, f"i{bits}", bits))
     acc = {"b": "al", "w": "ax", "l": "eax", "q": "rax"}[suffix]
     size = "d" if suffix == "l" else suffix
     asm = f"rep stos{suffix} %{acc}, %es:(%rdi)"
@@ -1029,7 +1166,7 @@ def string_move(site, suffix):
     require(site["constraints"].split(",") == ["=&{di}", "=&{si}", "0", "1"] +
             ["~{" + c + "}" for c in clobbers])
     require(len(site["operands"]) == 2 and all(
-        re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", arg) for arg in site["operands"]))
+        arg.startswith("ptr ") and identifier(arg[4:]) for arg in site["operands"]))
     size = "." + ("d" if suffix == "l" else suffix)
     width = SIZES[suffix] // 8
     # DF stays a premise of the state. The theorem covers both directions.
@@ -1048,8 +1185,9 @@ def arithmetic_case(site, text):
     if ty not in ("i32", "i64") or not site.get("result"):
         return None
     suffix = "q" if ty == "i64" else "l"
-    parts = re.split(r"[;\n]", text)
-    if not re.match(r"(?:add|adc|sub|and|or|xor)[lq]\s", parts[0]):
+    parts = text.replace(";", "\n").split("\n")
+    first, args = split_op(parts[0])
+    if not args or first[:-1] not in (*BIN, "adc") or first[-1] not in "lq":
         return None
     clobbers = site["clobbers"]
     require(len(set(clobbers)) == len(clobbers))
@@ -1057,35 +1195,40 @@ def arithmetic_case(site, text):
     require(site["constraints"].split(",") ==
             ["=r", "r", "0"] + ["~{" + c + "}" for c in clobbers])
     args = templates.inputs(site)
-    require(all(re.fullmatch(ty + r" (?:%[-\w.$]+|-?\d+)", arg) for arg in args.values()))
+    require(all(scalar(arg, ty) for arg in args.values()))
     dst, src = (register(r, suffix, 0) for r in REGS[:2])
     asm, rows = [], []
     uses_input = False
     for part in parts:
-        op = re.fullmatch(r"(add|adc|sub|and|or|xor)([lq])\s+(\$1|\$\$(?:0x[\da-fA-F]+|0|[1-9]\d*))\s*,\s*\$0",
-                          part.strip())
-        require(op and op[2] == suffix)
-        if op[3] == "$1":
+        mnemonic, source, target = binary(part.strip(), space_before=True)
+        op = mnemonic[:-1]
+        require(op in (*BIN, "adc") and mnemonic[-1] == suffix and target == "$0")
+        if source == "$1":
             value, term = src.text, f".reg .{src.reg}"
             uses_input = True
         else:
-            n = int(op[3][2:], 0)
+            require(source.startswith("$$") and integer_literal(source[2:]) and not source.startswith("$$0X"))
+            n = int(source[2:], 0)
             require(n < 2**31)
             value, term = f"${n}", f".{'short' if n < 128 else 'imm'} {n}"
-        asm.append(f"{op[1]}{suffix} {value}, {dst.text}")
-        rows.append(f"⟨{str(suffix == 'q').lower()}, .{op[1]}, .{dst.reg}, {term}⟩")
+        asm.append(f"{op}{suffix} {value}, {dst.text}")
+        rows.append(f"⟨{str(suffix == 'q').lower()}, .{op}, .{dst.reg}, {term}⟩")
     require(uses_input)
     return Case("x86_64", "\n".join(asm), "[" + ", ".join(rows) + "]", kind="arithmetic")
 
 
 def literal_case(site, text):
     """Register immediate followed by a unary operation on the same output."""
-    m = re.fullmatch(
-        r"(movl?|movabsq)\s+\$\$(~?)(0[xX][0-9A-Fa-f]+|0|[1-9][0-9]*),\s*\$0"
-        r"\s*(?:;|\n)\s*(not|inc|dec|neg)([lq]?)\s+\$0", text)
-    if not m:
+    first, second = instruction_pair(text)
+    mov, source, target = binary(first)
+    unary, dest = split_op(second)
+    suffix = unary[-1:] if unary.endswith(("l", "q")) else ""
+    op = unary.removesuffix(suffix)
+    invert = source.startswith("$$~")
+    token = source[3 if invert else 2:]
+    if (mov not in ("mov", "movl", "movabsq") or not source.startswith("$$")
+            or not integer_literal(token) or target != "$0" or op not in UNARY or dest != "$0"):
         return None
-    mov, invert, token, op, suffix = m.groups()
     require(site["result"] and not site["operands"] and site["signature"] in ("i32", "i64"))
     clobbers = site["clobbers"]
     require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
@@ -1110,12 +1253,13 @@ def literal_case(site, text):
 
 def compare_case(site, text):
     """Two register instructions with explicit ties and independent widths."""
-    match = re.fullmatch(
-        r"cmp\s+\$(\d+),\s*\$(\d+)\s*(?:;|\n)\s*(cmove|cmova|sbb)\s+\$(\d+),\s*\$0", text)
-    if not match:
+    first, second = instruction_pair(text)
+    cmp_op, rhs, lhs = binary(first)
+    op, source, dest = binary(second)
+    right, left, src = map(position, (rhs, lhs, source))
+    if (cmp_op != "cmp" or op not in ("cmove", "cmova", "sbb") or dest != "$0"
+            or None in (right, left, src)):
         return None
-    right, left, op, src = match.groups()
-    right, left, src = int(right), int(left), int(src)
     clobbers = site["clobbers"]
     require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
     require("cc" in clobbers or "flags" in clobbers)
@@ -1124,7 +1268,7 @@ def compare_case(site, text):
     constraints = site["constraints"].split(",")
     cs = constraints[:1 + len(args)]
     require(cs[0] == "=r" and constraints[len(cs):] == ["~{" + c + "}" for c in clobbers])
-    require(all(re.fullmatch(r"(?:i32|i64|ptr)\s+.+", a) for a in args.values()))
+    require(all(split_op(a)[0] in ("i32", "i64", "ptr") and split_op(a)[1] for a in args.values()))
     types = {i: a.split()[0] for i, a in args.items()}
     # Materialize register-or-immediate inputs in distinct canonical GPRs.
     # A tied input supplies the previous destination value to CMOV.
@@ -1157,7 +1301,7 @@ def compare_case(site, text):
 
 def wide_arithmetic(site, match):
     """One explicit source, an accumulator pair and exact input ties."""
-    kind, suffix = match.groups()
+    kind, suffix = match
     div = kind.endswith("div")
     ty = "i64" if suffix == "q" else "i32"
     require(site["result"] and site["signature"] == f"{{ {ty}, {ty} }}")
@@ -1168,7 +1312,7 @@ def wide_arithmetic(site, match):
     require(cs[:2] == ["={ax}", "={dx}"] and cs[2] in ("r", "rm"))
     ties = ["0", "1"] if div else ["0"]
     require(cs[3:] == ties + ["~{" + c + "}" for c in clobbers])
-    require(all(re.fullmatch(ty + r"\s+.+", x) for x in templates.inputs(site).values()))
+    require(all(split_op(x)[0] == ty and split_op(x)[1] for x in templates.inputs(site).values()))
     src = "%rcx" if suffix == "q" else "%ecx"
     code = f"⟨.{kind}, {str(suffix == 'q').lower()}, .rcx⟩"
     case = Case("x86_64", f"{kind}{suffix} {src}", code, kind="wide")
@@ -1187,9 +1331,9 @@ def fault_move(site, record):
     require(site["flags"] == ["sideeffect"] and len(labels) == 1 and target in labels)
     fall, fixup = site["successors"]
     require(fall != fixup)
-    mov = re.fullmatch(r"mov([bwlq])\s+\$([01])\s*,\s*\$([01])", op)
-    require(mov and mov[2] != mov[3])
-    suffix, load = mov[1], mov[2] == "1"
+    mnemonic, src, dst = binary(op, space_before=True)
+    require(mnemonic[:-1] == "mov" and mnemonic[-1] in SIZES and {src, dst} == {"$0", "$1"})
+    suffix, load = mnemonic[-1], src == "$1"
     width = SIZES[suffix]
     clobbers = site["clobbers"]
     require(len(set(clobbers)) == len(clobbers))
@@ -1199,14 +1343,13 @@ def fault_move(site, record):
     require(site["constraints"].split(",") ==
             [first, "*m", "!i"] + ["~{" + c + "}" for c in clobbers])
     args = templates.inputs(site)
-    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[1]))
+    require(pointer(args[1]))
     if load:
         require(site["signature"] == f"i{width}" and site.get("result"))
     else:
         require(site["signature"] == "void" and site.get("result") is None)
-        value = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?\d+))", args[0])
-        require((value and (value[1] is None or -(1 << (width-1)) <= int(value[1]) < 1 << width))
-                or (width == 64 and re.fullmatch(r"ptr (?:null|%[-a-zA-Z$._0-9]+)", args[0])))
+        require(scalar(args[0], f"i{width}", width) or width == 64 and
+                (args[0] == "ptr null" or args[0].startswith("ptr ") and identifier(args[0][4:])))
     direction = "load" if load else "store"
     size = "d" if suffix == "l" else suffix
     mov = x86(site, op)
@@ -1220,8 +1363,14 @@ def fault_move(site, record):
 def fault_access(site, record):
     """A faultable access that resumes at the next instruction either way."""
     op, section, tag, error = record
-    load = re.fullmatch(r"mov([bwlq]?)\s+\$1,\s*\$0", op)
-    rmw = re.fullmatch(r"(xchg|lock\s+xadd|lock\s+cmpxchg)([lq])\s+\$([03]),\s*\$2", op)
+    prefix, rest = split_op(op)
+    locked = prefix == "lock"
+    mnemonic, src, dst = binary(rest if locked else op)
+    load = (not locked and mnemonic in ("mov", "movb", "movw", "movl", "movq")
+            and (src, dst) == ("$1", "$0"))
+    kind, suffix = mnemonic[:-1], mnemonic[-1:]
+    rmw = (kind in (("xadd", "cmpxchg") if locked else ("xchg",))
+           and suffix in ("l", "q") and src in ("$0", "$3") and dst == "$2")
     if not (load or rmw):
         return None
     require(site["flags"] == ["sideeffect"] and site.get("result"))
@@ -1232,11 +1381,10 @@ def fault_access(site, record):
     outputs = site["constraints"].split(",")
     if load:
         suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}.get(site["signature"])
-        require(suffix and load[1] in ("", suffix) and error is None)
+        require(suffix and mnemonic[3:] in ("", suffix) and error is None)
         shape, pointers = ["=q" if suffix == "b" else "=r", "*m"], (1,)
         canonical = f"mov{suffix} $1, $0"
     else:
-        kind, suffix = rmw[1].split()[-1], rmw[2]
         width = f"i{SIZES[suffix]}"
         require(site["signature"] == f"{{ {width}, {width} }}")
         if kind == "cmpxchg":
@@ -1245,10 +1393,9 @@ def fault_access(site, record):
         else:
             shape, pointers = ["=r", "=r", "=*m", "0", "1", "*m"], (2, 5)
             source, failed, values = "0", 1, (3,)
-        require(rmw[3] == source and error == failed)
+        require(src[1:] == source and error == failed)
     require(outputs == shape + ["~{" + c + "}" for c in clobbers])
-    require(all(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[i])
-                for i in pointers) and len({args[i] for i in pointers}) == 1)
+    require(all(pointer(args[i]) for i in pointers) and len({args[i] for i in pointers}) == 1)
     size = "d" if suffix == "l" else suffix
     if load:
         mov = x86(site, canonical)
@@ -1276,9 +1423,16 @@ def project(site, reason):
     if (site["triple"].partition("-")[0] != "x86_64"
             or set(site["flags"]) - {"sideeffect", "alignstack"}):
         return None
-    text = asm_text(site).strip()
-    if not (site["callbr"] or site.get("successors")) and re.search(
-            r"(?:^|[;:\n])\s*(?:rdtscp?|rdpmc)\b", re.sub(r"#[^\n]*", "", text)):
+    text = asm_text(site).strip(" \t\r\n")
+    if text != text.strip():
+        # A non-ASCII whitespace byte survived the ASCII trim. The reason
+        # was computed from a stripped spelling, so the projection must
+        # stay residual rather than re-derive a path from the trimmed text.
+        return None
+    code = uncomment(text)
+    if not (site["callbr"] or site.get("successors")) and any(
+            split_op(op)[0] in ("rdtsc", "rdtscp", "rdpmc")
+            for op in code.replace(":", ";").replace("\n", ";").split(";")):
         return counter_paths(site, text)
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
@@ -1337,22 +1491,23 @@ def project(site, reason):
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
-    if move := re.fullmatch(r"movs([bwlq])", text):
-        return string_move(site, move[1])
-    if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
-        return repeat_store(site, repeat[1])
-    if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
+    mnemonic, args = split_op(text)
+    if text[:-1] == "movs" and text[-1] in SIZES:
+        return string_move(site, text[-1])
+    if mnemonic == "rep" and args[:-1] == "stos" and args[-1] in SIZES:
+        return repeat_store(site, args[-1])
+    if {"stac", "clac"}.intersection(words(code)):
         return access_paths(site, text)
-    if wide := re.fullmatch(r"(i?mul|i?div)([lq])\s+\$2", text):
-        return wide_arithmetic(site, wide)
+    if mnemonic[:-1] in ("mul", "imul", "div", "idiv") and mnemonic[-1] in "lq" and args == "$2":
+        return wide_arithmetic(site, (mnemonic[:-1], mnemonic[-1]))
     if text in ("mfence", "sfence", "lfence", "pause"):
         return [([Case("x86_64", text, f".hintop .{text}", kind="hint")], dict(fallthrough=True))]
-    if reason == "implicit-width" and (m := re.fullmatch(r"([a-z]+)\s+(.+)", text)):
-        tokens = [SLOT.fullmatch(t.strip()) for t in m[2].split(",")]
-        if all(t and t[2] in ("b", "w", "k", "q") for t in tokens):
-            view, = {t[2] for t in tokens}
-            op = m[1] + ("l" if view == "k" else view)
-            return [([x86(site, op + " " + m[2])], dict(fallthrough=True))]
+    if reason == "implicit-width" and mnemonic.isascii() and mnemonic.isalpha() and args and "\n" not in args:
+        tokens = [placeholder(t.strip()) for t in args.split(",")]
+        if all(t and t[1] in ("b", "w", "k", "q") for t in tokens):
+            view, = {t[1] for t in tokens}
+            op = mnemonic + ("l" if view == "k" else view)
+            return [([x86(site, op + " " + args)], dict(fallthrough=True))]
     if text == "ud2":
         return [([Case("x86_64", text, ".ud2", kind="trap")], dict(trap="UD"))]
     if not text:
@@ -1368,7 +1523,7 @@ def project(site, reason):
         op, = templates.operations(section)
         case = system_case(site, op)
         return [([case], dict(platform=op, exception_delivery="external"))]
-    if reason == "cmpxchg16b" and re.fullmatch(r"lock\s+cmpxchg16b\s+\$1", text):
+    if reason == "cmpxchg16b" and text.split() == ["lock", "cmpxchg16b", "$1"]:
         cs = [c for c in site["constraints"].split(",") if not c.startswith("~")]
         require(cs == ["={@ccz}", "=*m", "={ax}", "={dx}", "{bx}", "{cx}", "*m", "2", "3"])
         args = templates.inputs(site)
@@ -1379,7 +1534,7 @@ def project(site, reason):
     if reason == "implicit-width" and ".pushsection" in text:
         section, = templates.split_sections(text)
         op, = templates.operations(section)
-        if re.fullmatch(r"mov\s+\$1,\s*\$0", op):
+        if binary(op) == ("mov", "$1", "$0"):
             require(site["signature"] in ("i64", "ptr"))
             return [([alternative(site, "movq $1,$0")], dict(fallthrough=True))]
     if reason == "call":
@@ -1394,7 +1549,7 @@ def project(site, reason):
                 paths.append(([], dict(fallthrough=True)))
                 continue
             op, = ops
-            if re.match(r"div\s", op):
+            if split_op(op)[0] == "div" and split_op(op)[1]:
                 paths.append(([divider_clear(site, op)],
                               dict(fallthrough=True, fault="DE", exception_delivery="external",
                                    register_binding="external")))
@@ -1423,42 +1578,29 @@ def encode(case, mc):
         else:
             require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
-    cmd = [mc, "-triple=" + case.arch]
+    features = []
     if case.asm == "serialize":
-        cmd.append("-mattr=+serialize")
+        features.append("-mattr=+serialize")
     if case.reason == "lse":
-        cmd.append("-mattr=+lse")
+        features.append("-mattr=+lse")
     if case.kind == "emptyRegister":
         return b""
     if case.kind in ("directCall", "jump", "conditional"):
-        # llvm-mc --show-encoding leaves symbolic fixups. Have its object
-        # writer resolve the forward label, then check both bytes and text.
+        # Let LLVM resolve a forward label and check the displacement and padding.
         op = case.asm.split()[0]
         source = f"{op} 1f\n.fill 16,1,144\n1:\n"
-        obj = subprocess.run([*cmd, "-filetype=obj", "-o", "-"], input=source.encode(),
-                             check=True, capture_output=True).stdout
-        blob = subprocess.run(["llvm-objcopy", "-O", "binary", "--only-section=.text", "-", "-"],
-                              input=obj, check=True, capture_output=True).stdout
+        blob = decoder.assemble(source, mc, case.arch)
         expected = {"callq": "e810000000", "jmp": "eb10", "jne": "7510", "je": "7410"}[op]
         if blob != bytes.fromhex(expected) + b"\x90" * 16:
             raise ValueError(f"bad relative encoding for {case.asm}")
-        encodings = [",".join(f"0x{b:02x}" for b in blob[:-16])]
+        data = blob[:-16]
     else:
-        out = subprocess.run([*cmd, "--show-encoding"], text=True, input=case.asm + "\n",
-                             check=True, capture_output=True).stdout
-        encodings = re.findall(r"encoding:\s*\[([^\]]*)\]", out)
-    if len(encodings) != 1 or not re.fullmatch(r"0x[0-9a-fA-F]{2}(?:,\s*0x[0-9a-fA-F]{2})*", encodings[0]):
-        raise ValueError(f"incomplete encoding for {case.asm}: {out}")
-    data = bytes(int(b, 16) for b in encodings[0].split(","))
+        data = decoder.assemble(case.asm, mc, case.arch, features)
     if case.arch == "aarch64":
         if len(data) != 4:
             raise ValueError(f"bad AArch64 word for {case.asm}")
     else:
-        dis = subprocess.run([*cmd, "--disassemble"], input=encodings[0].replace(",", " ") + "\n",
-                             text=True, capture_output=True, check=True)
-        decoded = " ".join(re.sub(r"# imm = 0x[0-9A-Fa-f]+", "", dis.stdout).replace(".text", "").split())
-        if dis.stderr or decoded != case.asm or not 1 <= len(data) <= 15:
-            raise ValueError(f"round trip failed for {case.asm}: {decoded}")
+        decoder.check_encoding(case.asm, data)
     return data
 
 
@@ -1654,7 +1796,7 @@ theorem {name} :
     if case.kind == "portIO":
         mnemonic, operands = case.asm.split(" ", 1)
         width = SIZES[mnemonic[-1]] // 8
-        port = 4 if "%dx" in operands else int(re.search(r"\$(\d+)", operands)[1])
+        port = 4 if "%dx" in operands else int(operands.partition("$")[2].partition(",")[0])
         event, value = ("portIn", 42) if mnemonic.startswith("in") else ("portOut", 86)
         return f"""
 open Solver.Isa in
@@ -1837,7 +1979,8 @@ theorem {name} : {decoded}let t := X86.step {name}Instr (initial {case.address o
 """
     word = int.from_bytes(data, "little")
     start = f"{{ ArmState.default with program := [(0, {name}Raw)] }}"
-    for i in sorted(set(re.findall(r"[xw](\d+)", case.asm)[1:])):
+    regs = [token[1:] for token in words(case.asm) if arm_number(token)]
+    for i in sorted(set(regs[1:])):
         start = f"write_gpr 64 {i} {int(i)+3} ({start})"
     return f"""
 def {name}Raw := 0x{word:08x}#32
@@ -1992,6 +2135,20 @@ run_cmd do
                    cwd=ROOT, check=True)
 
 
+def flat_site(record):
+    """Canonical flat site record from the flat or nested Asm.Key layout."""
+    site = record.get("site", record)
+    return dict(site, source=record["source"], function=record["function"])
+
+
+def site_digest(record):
+    """Digest of the complete canonical flat site, including operands and
+    constraints, in sorted-key compact JSON. This is provenance only; semantic
+    admission uses the structured fields."""
+    key = json.dumps(flat_site(record), sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(key).hexdigest()
+
+
 def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
@@ -2056,13 +2213,6 @@ def discharge(sites, work, mc, mapping=None):
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
             uses[name] += 1
-            if case.arch == "x86_64":
-                if case.asm.startswith("lock "):
-                    x86_groups["lock"] += 1
-                elif "%gs:" in case.asm:
-                    x86_groups["gs"] += 1
-                else:
-                    x86_groups["other"] += 1
             reason = case.reason
             category = TCB if reason else BACKEND[case.arch]
         else:
@@ -2087,11 +2237,9 @@ def discharge(sites, work, mc, mapping=None):
             prefix[category] += 1
         after_branch |= site["callbr"]
         if mapping:
+            digest_value = site_digest(row)
             row = dict(source=fn[0], function=fn[1], block=site["block"], index=site["index"])
-            # Normalize to the flat layout before hashing the complete key.
-            fields = dict(site, source=fn[0], function=fn[1])
-            key = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
-            row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
+            row.update(site_sha256=digest_value, category=category, instruction=name)
             row["binary_binding"] = "MissingBinaryBinding"
             row["compiler_barrier"] = "memory" in site["clobbers"]
             if machine:
@@ -2107,6 +2255,9 @@ def discharge(sites, work, mc, mapping=None):
     evidence, checks = {}, []
     for case, name in cases.items():
         data = encode(case, mc)
+        if case.arch == "x86_64" and name in direct:
+            family = decoder.classify(decoder.decode_one(data))
+            x86_groups[family if family in ("lock", "gs") else "other"] += direct[name]
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
@@ -2212,18 +2363,21 @@ run_cmd do
 
 def debt_kind(site, reason):
     """Primary local blocker. Binary correspondence is independent of local success."""
-    text = re.sub(r"#[^\n]*", "", asm_text(site).lower())
-    if reason in ("call", "callbr", "alternatives") or re.search(r"\b(callq?|jmpq?|retq?)\b", text):
+    text = uncomment(asm_text(site).lower())
+    tokens = set(words(text))
+    if reason in ("call", "callbr", "alternatives") or tokens & {"call", "callq", "jmp", "jmpq", "ret", "retq"}:
         return "ControlFlowLiftingDebt"
-    if re.search(r"\b(?:in|out)s?[bwl]?\b", text):
+    if any(op + width in tokens for op in ("in", "out", "ins", "outs") for width in ("", "b", "w", "l")):
         return "MissingDeviceSemantics"
-    if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
+    if tokens & {"cli", "sti", "iret", "iretq", "pushf", "pushfq", "popf", "popfq", "hlt",
+                 "int", "int3", "daifset", "daifclr"}:
         return "MissingInterruptSemantics"
     if broadcast_op(text.strip()):
         return "MissingPrivilegeSemantics"
-    if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
-            r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|[ls][ig]dtq?|wbinvd|"
-            r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
+    if reason in ("rdmsr", "wrmsr", "control-register") or tokens & {
+            "stac", "clac", "invlpg", "invpcid", "swapgs", "syscall", "sysret", "sysretq",
+            "lidt", "lidtq", "lgdt", "lgdtq", "sidt", "sidtq", "sgdt", "sgdtq", "wbinvd",
+            "mrs", "msr", "eret", "%cr", "%db", "%dr"}:
         return "MissingPrivilegeSemantics"
     return "IsaContractDebt"
 

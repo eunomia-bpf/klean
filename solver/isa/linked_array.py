@@ -19,10 +19,12 @@ from extract_asm_regions import Elf
 def initializer(ir, name):
     """Reject partial arrays, mutable definitions and ambiguous names."""
     key = "@" + name
+    defined = re.compile(rb"^@(" + indirect_targets.extract.SYMBOL.encode() + rb") =", re.M)
     candidates = []
     for path in sorted(ir.rglob("*.ll")):
         raw = path.read_bytes()
-        if (key + " =").encode() in raw:
+        # A competitor may spell the same symbol quoted or escaped.
+        if any(indirect_targets.extract.global_name(m.decode()) == name for m in defined.findall(raw)):
             candidates.append(raw)
     texts = [raw.decode() for raw in candidates]
     ambiguous = indirect_targets.ambiguous_globals(texts)

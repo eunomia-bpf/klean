@@ -176,8 +176,52 @@ def split_top(s, sep=","):
     return parts
 
 
+def split_words_top(s):
+    """Split on spaces or tabs outside quotes and brackets, preserving quoted bytes."""
+    parts, cur = [], []
+    d = 0
+    for c in (re.findall(rf'{QUOTED}|.', s) if '"' in s else s):
+        if c in ("(", "[", "{", "<"):
+            d += 1
+        elif c in (")", "]", "}", ">"):
+            d -= 1
+        if d == 0 and c in (" ", "\t"):
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(c)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
+# Quoted strings are consumed whole: an `@` inside one cannot start a name.
+GLOBAL_REF = re.compile(rf'(@{SYMBOL})|{QUOTED}')
+
+
+def global_name(symbol):
+    """The identity of a printed name without its sigil. LLVM spells one object
+    as g or "g", with hex byte escapes inside quotes."""
+    if not symbol.startswith('"'):
+        return symbol
+    raw = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                 lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                 symbol[1:-1].encode())
+    return raw.decode(errors="surrogateescape")
+
+
+def symbol_identity(symbol):
+    """A hashable key for a printed name without its sigil: (numbered, name).
+    An unquoted number is a slot of its own module, unlike the name "0"."""
+    return symbol.isdigit(), global_name(symbol)
+
+
+def global_references(line):
+    """Match every global operand of one line, with its complete name."""
+    return (m for m in GLOBAL_REF.finditer(line) if m[1])
 META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
 
 
@@ -196,11 +240,18 @@ def semantic_attachments(s):
     return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
 
 
+def skip_ws(s, i):
+    """Skip horizontal assembler whitespace (space or tab) at i."""
+    n = len(s)
+    while i < n and s[i] in " \t":
+        i += 1
+    return i
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     if i >= n:
         return "", i
     if s[i] == "{":
@@ -308,8 +359,7 @@ FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     # skip parameter attributes and type
     while i < n:
         m = re.match(r"([a-z_]+)\b", s[i:])
@@ -319,13 +369,11 @@ def read_val(s, i):
             m2 = re.match(r"\s*(\([^)]*\)|[0-9]+)", s[i:])
             if m2 and m.group(1) in ("align", "dereferenceable", "range", "allocptr", "nofpclass"):
                 i += m2.end()
-            while i < n and s[i] == " ":
-                i += 1
+            i = skip_ws(s, i)
             continue
         break
     # type (optional: a bare operand %x, @g or constant has none)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     rest = s[i:]
     looks_type = (
         rest[:1] in ("{", "[", "<")
@@ -334,8 +382,7 @@ def read_val(s, i):
     )
     if looks_type:
         ty, i = read_ty(s, i)
-        while i < n and s[i] == " ":
-            i += 1
+        i = skip_ws(s, i)
         while True:
             m = re.match(r"^([a-z_]+)\b(?:\([^)]*\))?\s*", s[i:])
             if m and m.group(1) in SKIP_PARAM_ATTRS:
@@ -378,6 +425,18 @@ def asm_text(site):
                   lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
+def asm_decoded_ok(text):
+    """True when decoded assembly uses only assembler-safe bytes.
+
+    Clang's assembler accepts only space, tab, newline and carriage return
+    as whitespace; any other decoded control byte (for example U+00A0 from
+    ``\\A0``) or byte above ``\\x7e`` is rejected. Both ``asm_kind`` and
+    ``asm_selector`` must see the same verdict, or a malformed template can
+    still be specialized by pack rules after the ISA recognizer refused it.
+    """
+    return all(ord(c) < 0x7f and (c >= " " or c in "\t\n\r") for c in text)
+
+
 def asm_global_rules(table):
     """Map exact printed LLVM global names (without @) to counter roles."""
     if not isinstance(table, dict) or not table:
@@ -396,7 +455,10 @@ def asm_selector(site):
     if (site["kind"] != "unknown" or site["triple"].partition("-")[0] != "x86_64"
             or "inteldialect" in site["flags"]):
         return fallback
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return fallback
+    text = text.strip().lower().rstrip(";").strip()
     if "%gs:" not in text:
         return fallback
     # Template slots count register outputs and labels. LLVM call arguments
@@ -410,11 +472,14 @@ def asm_selector(site):
         if "*" not in constraint or not (symbol := re.search(rf" @({SYMBOL})$", operand)):
             continue
         mem = rf"%gs:\${i}"
-        if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+        # Space or tab only: a CR, LF or CRLF ends the assembly statement,
+        # so a mnemonic and its %gs operand on separate statements are not
+        # one instruction and must not specialize.
+        if m := re.fullmatch(rf"(inc|dec)[lq][ \t]+{mem}", text):
             op = m[1]
-        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq][ \t]+[^,;\r\n]+,[ \t]*{mem}", text):
             op = m[1]
-        elif re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+        elif re.fullmatch(rf"mov[lq][ \t]+{mem},[ \t]*\$\d+", text):
             op = "read"
         else:
             continue
@@ -433,29 +498,47 @@ def selected_kind(selector, rules):
 def asm_kind(site):
     """Decode single-instruction templates in the module's target dialect."""
     arch = site["triple"].partition("-")[0]
-    if (not site["text"].strip() and "memory" in site["clobbers"]
+    # Decode byte escapes first so e.g. `\0A\09` counts as the blank
+    # template it is; a decoded literal backslash (from `\\`) stays nonblank.
+    if (not asm_text(site).strip() and "memory" in site["clobbers"]
             and "sideeffect" in site["flags"]):
         return "emptyMemoryClobber"
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return "unknown"
+    text = text.strip().lower().rstrip(";").strip()
     if arch == "x86_64":
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:
             return simple[text]
         locked = re.fullmatch(
             r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
-            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\r\n#]+", text)
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
     elif arch == "aarch64":
-        if re.fullmatch(r"(?:\.arch_extension\s+lse\s+)?"
-                        r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
-                        r"[bh]?[ \t]+[^;\n]+", text):
-            return "armLse"
-        if m := re.fullmatch(r"(dmb|dsb|isb)(?:\s+\w+)?", text):
-            return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
-        if m := re.fullmatch(r"msr\s+daif(set|clr),\s*#2", text):
-            return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
+        # CR, LF and CRLF end an assembly statement; only a supported
+        # `.arch_extension lse` directive may precede one LSE instruction.
+        statements = re.split(r"\r\n|\r|\n", text)
+        body = None
+        if len(statements) == 1:
+            body = statements[0]
+        elif (len(statements) == 2
+              and re.fullmatch(r"\.arch_extension[ \t]+lse",
+                               statements[0].strip(" \t"))):
+            body = statements[1].strip(" \t")
+        if body is not None:
+            lse = re.fullmatch(
+                r"(?:\.arch_extension[ \t]+lse[ \t]+)?"
+                r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
+                r"[bh]?[ \t]+[^;]+", body)
+            if lse:
+                return "armLse"
+            if m := re.fullmatch(r"(dmb|dsb|isb)(?:[ \t]+\w+)?", body):
+                return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
+            if m := re.fullmatch(r"msr[ \t]+daif(set|clr),[ \t]*#2", body):
+                return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
     return "unknown"
 
 
@@ -485,7 +568,12 @@ def parse_inline_asm(body, result, triple, callbr=False):
     end = closing_paren(body, match.end())
     if end is None:
         return {"result": result, "op": "extram", "raw": body}
-    operands = [a.strip() for a in split_top(body[match.end():end]) if a.strip()]
+    # An empty top-level slot is malformed IR, not a dropped operand: a
+    # genuinely empty `()` has one blank field and stays zero arguments.
+    parts = split_top(body[match.end():end])
+    if len(parts) > 1 and any(not p.strip() for p in parts):
+        return {"result": result, "op": "extram", "raw": body}
+    operands = [a.strip() for a in parts if a.strip()]
     flags = match[1].split()
     text, constraints = match[2][1:-1], match[3][1:-1]
     site = {
@@ -568,7 +656,14 @@ def parse_call(body, result, op):
             if end is None:
                 break
         direct = operand.startswith("@")
-        inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
+        # An empty top-level slot is malformed IR, not a dropped operand: a
+        # genuinely empty `()` has one blank field and stays zero arguments.
+        # This runs before the checked-intrinsic arity test, so an empty
+        # slot cannot collapse a three-field list into a two-operand call.
+        parts = split_top(body[start:end])
+        if len(parts) > 1 and any(not p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": body}
+        inputs = [a.strip() for a in parts if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,
@@ -602,9 +697,9 @@ def parse_call(body, result, op):
 
 SWITCH_HEAD = re.compile(
     r"switch\s+(i[1-9]\d?)\s+(%[A-Za-z0-9_.$-]+|-?\d+|true|false)\s*,\s*"
-    r"label\s+(%[A-Za-z0-9_.$-]+)\s*\[(.*)\]")
+    rf"label\s+(%{SYMBOL})\s*\[(.*)\]")
 SWITCH_CASE = re.compile(
-    r"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%[A-Za-z0-9_.$-]+)(?=\s|$)")
+    rf"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%{SYMBOL})(?=\s|$)")
 
 
 def parse_switch(s):
@@ -654,45 +749,115 @@ def parse_alloca(body):
     or a literal aggregate; the count is the second comma-separated operand
     (`i64 0`, `i64 %n`, `i32 4`). Anything else leaves `count` absent, so
     emission can fail closed instead of guessing a single element.
+
+    Every other part must be accounted for: a leading `inalloca`,
+    `swiftself` or `preallocated` modifier, a nonzero `addrspace(N)` or
+    any other comma-separated tail is recorded as
+    `unsupported_alloca_form`, so canonicalization and emission refuse
+    the instruction instead of dropping the distinction and allocating
+    an ordinary stack frame. `addrspace(0)` is the default space and
+    normalizes away.
     """
     body = body.strip()
+    unsupported = None
     for flag in ("inalloca", "swiftself", "preallocated"):
         if body.startswith(flag + " "):
+            unsupported = unsupported or flag
             body = body[len(flag) + 1:].strip()
     ty, i = read_ty(body, 0)
     rest = body[i:].strip()
     if rest.startswith(","):
         rest = rest[1:].strip()
+    out = {"ty": ty, "align": None}
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
     if not rest:
-        return {"ty": ty, "align": None}
-    # A bare `, align N` tail has no count operand.
-    if re.fullmatch(r"align [1-9]\d*", rest):
-        return {"ty": ty, "align": int(rest.split()[1])}
-    parts = split_top(rest)
-    if not parts or not parts[0].strip():
-        return {"ty": ty, "align": None}
-    count = parts[0].strip()
-    count_ty, k = read_ty(count, 0)
-    count = count[k:].strip()
-    align = None
-    for extra in parts[1:]:
-        if m := re.fullmatch(r"align ([1-9]\d*)", extra.strip()):
-            align = int(m[1])
-    return {"ty": ty, "count": count, "count_ty": count_ty, "align": align}
+        return out
+    parts = [part.strip() for part in split_top(rest)]
+    if not parts or not parts[0]:
+        return out
+    def is_tail(part):
+        return bool(re.fullmatch(r"align \d+", part)
+                    or re.fullmatch(r"addrspace\(\d+\)", part))
+    start = 0
+    if not is_tail(parts[0]):
+        count = parts[0]
+        count_ty, k = read_ty(count, 0)
+        out["count"] = count[k:].strip()
+        out["count_ty"] = count_ty
+        start = 1
+    for extra in parts[start:]:
+        if m := re.fullmatch(r"align ([1-9]\d*)", extra):
+            if out["align"] is None:
+                out["align"] = int(m[1])
+            else:
+                unsupported = unsupported or extra
+        elif m := re.fullmatch(r"addrspace\((\d+)\)", extra):
+            out["addrspace"] = int(m[1])
+            if m[1] != "0":
+                unsupported = unsupported or extra
+        else:
+            unsupported = unsupported or extra
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
+    return out
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
-    """Expand named elements inside arrays and records, leaving cycles unresolved."""
+    """Expand named elements inside arrays and records, leaving cycles unresolved.
+
+    Iterative so a deep named-type chain does not hit the recursion limit.
+    `active` is the chain of named types currently being expanded; a name
+    already on the chain is left unresolved, as before.
+    """
     if not isinstance(ty, str) or "%" not in ty:
         return ty
-    if ty in types and ty not in active:
-        return resolve_alloca_ty(types[ty], types, active | {ty})
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-        return f"[{m[1]} x {resolve_alloca_ty(m[2], types, active)}]"
-    if ty.startswith("{") and ty.endswith("}"):
-        fields = (resolve_alloca_ty(f.strip(), types, active) for f in split_top(ty[1:-1]))
-        return "{ " + ", ".join(fields) + " }"
-    return ty
+    # Stack of actions, evaluated last-in-first-out; each action appends
+    # exactly one result. Rebuild actions sit below their child actions
+    # so they run once every child result is on the stack.
+    stack = [("eval", ty, active)]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            results.append(f"[{action[1]} x {results.pop()}]")
+        elif action[0] == "record":
+            fields = [results.pop() for _ in range(action[1])][::-1]
+            results.append("{ " + ", ".join(fields) + " }")
+        else:
+            _, payload, act = action
+            if payload in types and payload not in act:
+                stack.append(("eval", types[payload], act | {payload}))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2], act))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1])
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip(), act))
+            else:
+                results.append(payload)
+    return results[0]
+
+
+def has_nested_name(ty, types, nested=False, active=frozenset()):
+    """Whether an array or record reaches another named type."""
+    stack = [(ty, nested, active)]
+    while stack:
+        payload, inner, act = stack.pop()
+        if payload in types:
+            if inner or payload not in act:
+                if inner:
+                    return True
+                stack.append((types[payload], False, act | {payload}))
+            continue
+        if m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+            stack.append((m[2], True, act))
+        elif payload.startswith("{") and payload.endswith("}"):
+            for f in split_top(payload[1:-1]):
+                stack.append((f.strip(), True, act))
+    return False
 
 
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
@@ -703,11 +868,20 @@ def integral_pointer(abi, space):
                            abi.pointers.get(space, abi.pointers[0])[0] == 64)
 
 
+BLOCKADDRESS = re.compile(rf"blockaddress\s*\(\s*@{SYMBOL}\s*,\s*%({SYMBOL})\s*\)")
+
+
 def pointer_operand(ty, value):
-    """Interpret the source integer before extending or truncating to 64 bits."""
+    """Interpret the source integer before extending or truncating to 64 bits.
+
+    A `blockaddress` is a function-local destination, not a plain address:
+    keep the label it names so two destinations never fingerprint alike.
+    """
+    if m := BLOCKADDRESS.fullmatch(value):
+        return "blockaddress:" + m.group(1)
     if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
         return value
-    m = re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value)
+    m = re.fullmatch(rf"inttoptr\s*\(\s*i([1-9]\d*)\s+(-?\d+)\s+to\s+{re.escape(ty)}\s*\)", value)
     if m:
         return str(int(m[2]) % (1 << min(64, int(m[1]))))
     return None
@@ -734,29 +908,64 @@ def flow_operand(piece, abi, ty=None):
 DEBUG_CALL = re.compile(r"(?:tail )?call void @llvm\.dbg\.(?:value|declare|assign|label)\(")
 
 
-# `[ "tag"(` outside a quoted string opens the operand bundles of a call.
-BUNDLES = re.compile(rf'(\[)\s*(?={QUOTED}\()|{QUOTED}')
+# A `[` outside a quoted string that follows a call's closing paren and
+# opens a quoted tag opens the operand bundles of a call, invoke or callbr.
+BUNDLES = re.compile(rf'({QUOTED})|(\[)')
 
 
 def operand_bundles(text):
-    """`[tag, operands]` for each bundle of a call, invoke or callbr."""
-    start = next((m.end(1) for m in BUNDLES.finditer(text) if m[1]), None)
+    """`[tag, operands]` for each bundle of a call, invoke or callbr.
+
+    Whitespace is allowed between the opening bracket, each tag, its
+    operand list and the separators. A bracket that opens a bundle list
+    but whose contents do not parse as complete bundles is returned as a
+    single residual entry, so the caller fails closed instead of treating
+    the unread tail as absent."""
+    start = None
+    for m in BUNDLES.finditer(text):
+        if m[2] is None:
+            continue
+        rest = text[m.end():].lstrip()
+        if re.match(rf'{QUOTED}(?!\s*\()', rest) is not None:
+            # A quoted tag with no operand list: the list cannot be read
+            # completely, so fail closed rather than drop it.
+            return [["__residual__", [text[m.start():].strip()]]]
+        if re.match(rf'{QUOTED}\s*\(', rest) is not None:
+            start = m.end()
+            break
+    if start is None:
+        return []
+    # Any malformation yields one residual entry carrying the unread tail,
+    # so the caller fails closed instead of treating it as absent.
+    residual = [["__residual__", [text[start:].strip()]]]
     bundles = []
-    head = re.compile(rf"[\s,]*({QUOTED})\(")
-    while start is not None and (m := head.match(text, start)):
+    head = re.compile(rf"[\s,]*({QUOTED})\s*\(")
+    pos = start
+    while True:
+        m = head.match(text, pos)
+        if m is None:
+            return residual
         end = closing_paren(text, m.end())
         if end is None:
-            bundles.append([text[start:].strip(), []])
-            break
+            return residual
         operands = [a.strip() for a in split_top(text[m.end():end]) if a.strip()]
         bundles.append([m[1][1:-1], operands])
-        start = end + 1
-    return bundles
+        pos = end + 1
+        tail = text[pos:].lstrip()
+        if tail.startswith("]"):
+            if text[pos + len(text[pos:]) - len(tail) + 1:].strip():
+                return residual
+            return bundles
+        if tail.startswith(","):
+            pos += len(text[pos:]) - len(tail) + 1
+            continue
+        return residual
 
 
 def with_bundles(ins, text):
     """Keep operand bundles. No consumer models their effects, so the call
-    becomes unsupported; bundles of `llvm.assume` only state facts."""
+    becomes unsupported; bundles of `llvm.assume` only state facts. A
+    residual entry marks a bundle list that did not parse completely."""
     if bundles := operand_bundles(text):
         ins["bundles"] = bundles
         if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":
@@ -766,7 +975,7 @@ def with_bundles(ins, text):
 
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
-    s = " ".join(x.strip() for x in text.split("\n"))
+    s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
     result = None
     m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
@@ -781,6 +990,15 @@ def parse_one_insn(text, triple="", *, abi=None):
         s = s[len(kw):].strip()
         kw = "call"
     if kw == "br":
+        # A terminator carries no result. A result name would smuggle a
+        # branch into the instruction stream as if it were an assignment.
+        if result is not None:
+            return {"result": result, "op": "extram", "raw": s}
+        # A conditional branch has exactly two labels. A surplus `, label`
+        # must not be absorbed into the condition group, which would shift
+        # the true/false targets and emit a different branch.
+        if s.startswith("br i1") and s.count(", label") != 2:
+            return {"result": result, "op": "extram", "raw": s}
         m = re.fullmatch(rf"br i1 (.+?), label (%{SYMBOL}), label (%{SYMBOL})", s)
         # icmp-inline conditions: rare; handle `br i1 <val>, ...`
         if m:
@@ -793,12 +1011,47 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "ret":
         rest = s[len("ret"):].strip()
         if rest == "void":
-            return {"result": result, "op": "ret", "v": None}
-        return {"result": result, "op": "ret", "v": flow_operand(rest, abi)}
+            return {"result": result, "op": "ret", "v": None, "ty": "void"}
+        # Consume exactly one typed operand: `ret i32 1, i32 2` is not a
+        # return of `1`. Metadata has already been stripped, so any
+        # top-level comma leaves a second operand behind. A pointer value
+        # (e.g. a `getelementptr` with inner commas) is one operand.
+        # A bare `ret` or a typeless `ret void` variant has no typed
+        # operand to return, and a `ret void <junk>` invents a value
+        # for a void return; both fail closed. The same holds for a
+        # result name: `ret` is a terminator, never an assignment.
+        if result is not None or len(split_top(rest)) != 1:
+            return {"result": result, "op": "extram", "raw": s}
+        ty, i = read_ty(rest, 0)
+        if not ty or not rest[i:].strip() or ty == "void":
+            return {"result": result, "op": "extram", "raw": s}
+        return {"result": result, "op": "ret", "v": flow_operand(rest, abi), "ty": ty}
     if kw == "unreachable":
+        # `unreachable` takes no operands. Trailing junk must not be
+        # dropped into an honest `Term.unreachable`.
+        if s != "unreachable" or result is not None:
+            return {"result": result, "op": "extram", "raw": s}
         return {"result": result, "op": "unreachable"}
     if kw == "switch":
         return parse_switch(s) or {"result": result, "op": "extram", "raw": s}
+    if kw == "indirectbr":
+        # Replay does not model `indirectbr`, so it stays unsupported; the
+        # address and destination list still enter the fingerprint, or two
+        # functions jumping to different blocks hash alike.
+        # The address may be a constant expression or a quoted name, both
+        # of which contain spaces and commas.
+        parts = split_top(s[len(kw):])
+        address = re.fullmatch(r"\s*ptr(?:\s+addrspace\(\d+\))?\s+(\S.*?)\s*", parts[0])
+        listed = len(parts) == 2 and re.fullmatch(r"\s*\[(.*)\]\s*", parts[1])
+        if not address or not listed:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        targets = []
+        for item in split_top(listed[1]):
+            if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
+                return {"result": result, "op": "extram", "raw": s[:200]}
+            targets.append(item.strip()[len("label "):])
+        return {"result": result, "op": "extram", "addr": address[1],
+                "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.
         transfer = next((m for m in re.finditer(rf'{QUOTED}|( to label )', s) if m[1]), None)
@@ -838,18 +1091,38 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
-        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        # getelementptr [inbounds] [nuw] [nusw] [inrange(lo, hi)] elemty,
+        # base, idx...  Flags may appear in any order and more than one
+        # may be present, and `inrange` carries its bounds in parens, so
+        # strip leading flag tokens repeatedly.  Only an `inrange` with
+        # integer bounds is a flag; any other spelling falls through to
+        # the element-type check below and degrades as an unrecognised
+        # type instead of being silently accepted.
         body = s[len("getelementptr"):].strip()
-        for f in ("inbounds", "nuw", "nusw", "inrange"):
-            if body.startswith(f + " "):
-                body = body[len(f) + 1:].strip()
+        while True:
+            m = re.match(r"(?:inbounds|nuw|nusw)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            m = re.match(r"inrange\(\s*-?\d+\s*,\s*-?\d+\s*\)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            break
         parts = split_top(body)
-        base = parts[1] if len(parts) > 1 else ""
+        # A gep needs an element type, a base and at least one index, and
+        # every index needs a value; a step-less gep is not a pointer
+        # computation, and a valueless index has no checked value.
+        if len(parts) < 3:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        base = parts[1]
         base_val = flow_operand(base, abi)
         steps = []
         for p in parts[2:]:
             v, _ = read_val(p, 0)
             ty, _ = read_ty(strip_attrs(p.strip()), 0)
+            if not v[0]:
+                return {"result": result, "op": "extram", "raw": s[:200]}
             steps.append((ty, v[0]))
         ins = {"result": result, "op": "gep", "elem": parts[0].strip(),
                "base": base_val, "steps": steps}
@@ -868,11 +1141,13 @@ def parse_one_insn(text, triple="", *, abi=None):
                 rest = rest[m.end():]
             else:
                 break
-        # type then lhs, rhs
+        # type then lhs, rhs: exactly two operands, on an integer type.
+        # A surplus operand must not be dropped silently, and an
+        # unrecognised type must not fall back to a guessed width.
         ty, i = read_ty(rest, 0)
         rest2 = rest[i:].strip()
         parts = split_top(rest2)
-        if len(parts) < 2:
+        if len(parts) != 2 or not re.fullmatch(r"i\d+|ptr|<\d+ x .+>", ty):
             return {"result": result, "op": "extram", "raw": s[:200]}
         l, _ = read_val(parts[0], 0)
         r, _ = read_val(parts[1], 0)
@@ -889,11 +1164,23 @@ def parse_one_insn(text, triple="", *, abi=None):
                 rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
         after = rest[i:].strip()
-        mto = re.match(r"^(.*)\s+to\s+(.*)$", after)
-        if not mto:
+        # Exactly one operand and one target type: a surplus operand must
+        # not be dropped and trailing tokens must not shift the target.
+        if len(split_top(after)) != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v = flow_operand(mto.group(1), abi, ty1)
-        ty2, k = read_ty(mto.group(2), 0)
+        # The separator is the only `to` outside quotes and brackets; a
+        # quoted name or a constant expression may spell another inside.
+        # Tabs outside quotes delimit words, but a literal tab inside a
+        # quoted SSA name is part of the name and must stay intact.
+        words = split_words_top(after)
+        if words.count("to") != 1:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        at = words.index("to")
+        operand, target = " ".join(words[:at]).strip(), " ".join(words[at + 1:]).strip()
+        v = flow_operand(operand, abi, ty1)
+        ty2, k = read_ty(target, 0)
+        if not operand or not ty2 or target[k:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
             cast["flags"] = flags
@@ -923,10 +1210,14 @@ def parse_one_insn(text, triple="", *, abi=None):
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
+        if len(parts) != 3 or not all(p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": s[:200]}
         c, _ = read_val(parts[0], 0)
         ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
-        if m[1] != "i1":
+        # A scalar condition may choose between whole vectors. `<{` is a
+        # packed struct, not a vector.
+        if m[1] != "i1" or re.match(r"<(?!\{)", ins["ty"]):
             ins["vector"] = True
         return ins
     if kw == "phi":
@@ -944,7 +1235,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "phi", "ty": ty, "incoming": vals}
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
-        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
+        # Exactly one typed operand: a surplus operand must not be dropped
+        # and a valueless freeze has no value for the semantics to freeze.
+        ty, i = read_ty(rest, 0)
+        if not ty or len(split_top(rest)) != 1 or not rest[i:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        return {"result": result, "op": "freeze", "ty": ty,
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
         ty, pos = read_ty(s, len(kw))
@@ -958,10 +1254,28 @@ def parse_one_insn(text, triple="", *, abi=None):
                 parts = split_top(s[pos:])
                 if len(parts) == 3:
                     field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
-                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                    if field and (index := re.fullmatch(r"\s*([01])\s*", parts[2])):
+                        # The inserted value is one whole scalar of the
+                        # selected field's type: nothing may be left unread.
+                        member = "i1" if index[1] == "1" else "i" + PAIR.fullmatch(ty)[1]
+                        value = re.fullmatch(
+                            rf"\s*{member}\s+(%{SYMBOL}|-?[0-9]+|true|false|undef|poison|zeroinitializer)\s*",
+                            parts[1])
+                        if not value:
+                            return {"result": result, "op": "extram", "raw": s[:200]}
+                        # Read the validated scalar token itself so a tab after
+                        # the member type does not split a quoted name.
                         return {"result": result, "op": kw, "ty": ty,
-                                "v": field[1], "insert": flow_operand(parts[1], abi),
-                                "idx": int(parts[2].strip())}
+                                "v": field[1], "insert": flow_operand(value[1], abi, member),
+                                "idx": int(index[1])}
+            # A pair-shaped aggregate with a surplus operand does not fit
+            # the pair grammar at all: refuse it as `extram` instead of
+            # letting it degrade to the untracked aggregate form, which
+            # would keep a stale first index and drop the surplus operand.
+            # An in-arity out-of-range index still degrades to the
+            # untracked (havoc) form below.
+            if len(split_top(s[pos:])) > (2 if kw == "extractvalue" else 3):
+                return {"result": result, "op": "extram", "raw": s[:200]}
         return {"result": result, "op": kw, "raw": s,
                 **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
@@ -972,6 +1286,23 @@ def parse_one_insn(text, triple="", *, abi=None):
     return {"result": result, "op": "extram", "raw": s[:200]}
 
 
+def bounded_decimal(text, limit):
+    """A decimal value below `limit`, or `None` when it is not one.
+
+    Leading zeros carry no magnitude, so strip them before any numeric
+    conversion: an overlong zero-padded spelling stays readable without
+    raising on Python's digit-conversion limit, and only a value with
+    more significant digits than the limit needs converting. The limit
+    itself is checked by digit count, so an out-of-domain spelling is
+    rejected without converting it.
+    """
+    digits = text.lstrip("0") or "0"
+    if len(digits) > len(str(limit - 1)):
+        return None
+    value = int(digits)
+    return value if value < limit else None
+
+
 def aggregate_operands(s, kw):
     """Read the operands and first index of an aggregate member operation.
 
@@ -980,8 +1311,13 @@ def aggregate_operands(s, kw):
     """
     parts = [part.strip() for part in split_top(s[len(kw):].strip())]
     count = 2 if kw == "extractvalue" else 3
-    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
-                                     if not p.startswith("!")):
+    # Exactly the type, operand(s) and index path: a surplus index must
+    # not be silently dropped, leaving a shorter path than the source.
+    if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
+        return None
+    # LLVM indexes are 32-bit: an out-of-domain index is unsupported,
+    # and a zero-padded one must not trip the digit-conversion limit.
+    if (member := bounded_decimal(parts[count - 1], 1 << 32)) is None:
         return None
     values = []
     for part in parts[:count - 1]:
@@ -989,7 +1325,34 @@ def aggregate_operands(s, kw):
         values.append(part[end:].strip())
     if not all(values):
         return None
-    return {"members": values, "member": int(parts[count - 1])}
+    return {"members": values, "member": member}
+
+
+def strip_comment(s):
+    """Drop the unquoted semicolon comment suffix from each line.
+
+    A semicolon inside a double-quoted string (for example a metadata
+    name) is data, not a comment; escaped quotes do not end a string.
+    """
+    out = []
+    for line in s.split("\n"):
+        inq = False
+        esc = False
+        for n, c in enumerate(line):
+            if inq:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq = True
+            elif c == ";":
+                line = line[:n]
+                break
+        out.append(line)
+    return "\n".join(out)
 
 
 def balanced(s):
@@ -997,7 +1360,7 @@ def balanced(s):
     d = []
     inq = False
     esc = False
-    for c in s:
+    for c in strip_comment(s):
         if inq:
             if esc:
                 esc = False
@@ -1017,7 +1380,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1056,14 +1420,35 @@ INSTRUCTION = re.compile(
 
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
-    code = re.sub(QUOTED, '""', buf)
-    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+    code = strip_comment(re.sub(QUOTED, '""', buf))
+    if code.rstrip().endswith(","):
         return True
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
         return False
     end = r"\bunwind\s+label\s" if head[2] == "invoke" else r"\bto label\s[^\[]*\["
     return not re.search(end, code)
+
+
+def join_comma_lines(lines):
+    """Append each comma-led line to the instruction line before it.
+
+    No LLVM instruction starts with a comma, so such a line carries operands
+    or attachments of the previous one, and an instruction has to be complete
+    before its operands are read or its position is numbered. Blank and
+    comment-only lines between the two mean nothing to LLVM.
+    """
+    out = []
+    last = None
+    for raw in lines:
+        code = strip_comment(raw).strip()
+        if code.startswith(",") and last is not None:
+            out[last] = strip_comment(out[last]).rstrip() + code
+            continue
+        if code and not code.startswith("#"):
+            last = len(out)
+        out.append(raw)
+    return out
 
 
 def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
@@ -1079,27 +1464,37 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     ended = False
 
     def place(t):
-        """Open an implicit block if needed and number this instruction."""
+        """Open an implicit block if needed and number this instruction.
+
+        Returns the result name of a value that the text leaves unnamed.
+        Calls keep none: a discarded call result is not transported.
+        """
         nonlocal slot, ended
         head = INSTRUCTION.match(t.strip())
         if not head:
             return
         result, op, rest = head.groups()
+        implicit = None
         if not blocks or ended:
             blocks.append((str(slot) if blocks else "entry", []))
             slot += 1
         if result is None:
             if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
                 slot += 1
+                if op not in ("call", "invoke", "callbr"):
+                    implicit = f"%{slot - 1}"
         elif result.isdigit():
             slot = int(result) + 1
         ended = op in TERMINATORS
+        return implicit
 
     def push_insn(t):
-        place(t)
+        implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
+        if implicit is not None:
+            ins["result"] = implicit
         if ins.get("indirect") and callees and "!callees" in t:
             refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
             if len(refs) == 1 and refs[0] in callees:
@@ -1108,10 +1503,10 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
 
-    for raw in lines:
+    for raw in join_comma_lines(lines):
         st = raw.strip()
-        # A call's trailing group or metadata may start on the next line.
-        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+        # A call's trailing attribute group may start on the next line.
+        if buf is None and st.startswith("#") and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
             if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
@@ -1129,7 +1524,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 ended = False
                 if lbl.isdigit():
                     slot = int(lbl) + 1
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if balanced(buf) and not incomplete(buf):
             push_insn(buf)
@@ -1137,6 +1534,71 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     if buf is not None:
         push_insn(buf)
     return [(l, ins) for l, ins in blocks]
+
+
+def map_block_refs(ins, ref):
+    """Apply `ref` to every block operand of a parsed instruction."""
+    op = ins["op"]
+    for key in {"br": ("target",), "cbr": ("t", "f"),
+                "switch": ("default",), "callbr": ("t",)}.get(op, ()):
+        ins[key] = ref(ins[key])
+    if op == "switch":
+        ins["cases"] = [(value, ref(to)) for value, to in ins["cases"]]
+    elif op == "callbr":
+        ins["other"] = [ref(to) for to in ins["other"]]
+    elif op == "phi":
+        ins["incoming"] = [(value, ref(pred)) for value, pred in ins["incoming"]]
+    elif "targets" in ins:  # an unsupported `indirectbr`
+        ins["targets"] = [ref(to) for to in ins["targets"]]
+
+
+def block_label(spelled):
+    """One spelling per LLVM block identity, for a definition or a reference.
+
+    `a`, `"a"` and `"\\61"` are one name. An unquoted number is a slot, which
+    differs from the quoted name with the same digits. Names take the
+    spelling LLVM prints: quotes only where the name needs them.
+    """
+    if not spelled.startswith('"'):
+        if spelled.isdigit():
+            return str(int(spelled))
+        name = spelled.encode()
+    else:
+        name = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                      lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                      spelled[1:-1].encode())
+    if re.fullmatch(rb"[A-Za-z$._-][A-Za-z0-9$._-]*", name):
+        return name.decode()
+    return '"' + "".join(chr(c) if 32 <= c < 127 and c not in b'"\\' else f"\\{c:02X}"
+                         for c in name) + '"'
+
+
+def resolve_block_labels(blocks, slot):
+    """Rewrite labels and block operands to one spelling per block identity.
+
+    `slot` is the numbered name of an unlabelled first block, else None; its
+    placeholder label is not a name that operands can refer to. An operand
+    with several definitions, or an undefined one that a label made up for
+    the first block could capture, gets a label starting with `#`, which no
+    block has, so it never becomes an edge. Other undefined operands match
+    no block as written.
+    """
+    labels = [block_label(label) for label, _ in blocks]
+    defined = [block_label(slot[1:]) if slot is not None and i == 0 else label
+               for i, label in enumerate(labels)]
+    counts = Counter(defined)
+
+    def ref(operand):
+        label = block_label(operand[1:])
+        made_up = re.fullmatch(r"entry(\.[0-9]+)?", label)
+        if counts[label] > 1 or (not counts[label] and made_up):
+            return "%#unresolved." + label
+        return "%" + label
+
+    for _, insns in blocks:
+        for ins in insns:
+            map_block_refs(ins, ref)
+    blocks[:] = [(label, insns) for label, (_, insns) in zip(labels, blocks)]
 
 
 def name_entry_block(blocks, slot):
@@ -1164,16 +1626,7 @@ def name_entry_block(blocks, slot):
                       for label, insns in blocks[1:]]
         for _, insns in blocks:
             for ins in insns:
-                op = ins["op"]
-                for key in {"br": ("target",), "cbr": ("t", "f"),
-                            "switch": ("default",), "callbr": ("t",)}.get(op, ()):
-                    ins[key] = rename(ins[key])
-                if op == "switch":
-                    ins["cases"] = [(value, rename(to)) for value, to in ins["cases"]]
-                elif op == "callbr":
-                    ins["other"] = [rename(to) for to in ins["other"]]
-                elif op == "phi":
-                    ins["incoming"] = [(value, rename(pred)) for value, pred in ins["incoming"]]
+                map_block_refs(ins, rename)
     blocks[0] = ("entry", blocks[0][1])
     return slot
 
@@ -1238,15 +1691,8 @@ class DebugFields:
         self.counts = {}
         self.records = {}
         self.context = {}
-        # LLVM's default pointer size is 64 bits unless overridden for AS0.
-        self.pointer_bits = "64"
-        layout = ""
         for line in lines:
-            if line.startswith("target datalayout"):
-                layout = line
-                if match := re.search(r'["-]p0?:(\d+):', line):
-                    self.pointer_bits = match[1]
-            elif line.startswith("%"):
+            if line.startswith("%"):
                 m = TYPE_RE.match(line)
                 if m:
                     self.types["%" + m[1]] = m[2]
@@ -1266,7 +1712,8 @@ class DebugFields:
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
 
-        self.abi = DataLayout(layout, self.types)
+        self.abi = DataLayout("\n".join(lines), self.types)
+        self.pointer_bits = str(self.abi.pointers[0][0])
 
     def node(self, ref):
         # Decode only the small subset reachable from GEP bases.
@@ -1570,6 +2017,26 @@ def parse_types(text):
     return out
 
 
+# LLVM separates tokens by any whitespace or comments.
+LLVM_GAP = r"(?:\s|;[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)"
+# Strings and comments are consumed first, so their text declares nothing.
+DATALAYOUT = re.compile(
+    r'"[^"]*"|;[^\n]*|/\*(?:[^*]|\*(?!/))*\*/'
+    rf'|(?<![\w$.%@!#-])(target{LLVM_GAP}+datalayout)(?![\w$.-])'
+    rf'(?:{LLVM_GAP}*={LLVM_GAP}*"([^"]*)")?')
+
+
+def datalayout_spec(text):
+    """The declared layout: None if absent, False if it cannot be read."""
+    spec = None
+    if "datalayout" in text:
+        for m in DATALAYOUT.finditer(text):
+            if m[1]:
+                # The last directive wins. Escapes are not decoded here.
+                spec = False if m[2] is None or "\\" in m[2] else m[2]
+    return spec
+
+
 class DataLayout:
     """Fixed-size LLVM allocation layouts, in bits, scoped to one module."""
 
@@ -1581,34 +2048,114 @@ class DataLayout:
         self.floats = {16: 16, 32: 32, 64: 64, 128: 128}
         self.pointers = {0: (64, 64)}
         self.non_integral = set()
-        self.index_bits = 64
+        self.indexes = {0: 64}
         self.aggregate = 8
-        line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
-        self.available = bool(line)
-        self.little_endian = bool(line and "e" in line[1].split("-"))
-        for part in line[1].split("-") if line else ():
+        # LLVM's default alloca address space is zero until an `A` component
+        # names another one.
+        self.alloc_space = 0
+        spec = datalayout_spec(text)
+        self.declared = spec is not None
+        self.available = isinstance(spec, str)
+        self.pointer_specs_known = spec is not False
+        parts = spec.split("-") if self.available else []
+        self.little_endian = "e" in parts
+        for part in parts:
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
-                if not int(m[1] or 0):
-                    parts = part.split(":")
-                    self.index_bits = int(parts[4] if len(parts) == 5 else m[2])
+                parts = part.split(":")
+                self.indexes[int(m[1] or 0)] = int(parts[4] if len(parts) == 5 else m[2])
             elif m := re.fullmatch(r"([if])(\d+):(\d+)(?::\d+)?", part):
                 table = self.integers if m[1] == "i" else self.floats
                 table[int(m[2])] = int(m[3])
             elif m := re.fullmatch(r"a:(\d+)(?::\d+)?", part):
                 self.aggregate = max(8, int(m[1]))
+            elif m := re.fullmatch(r"A(\d+)", part):
+                self.alloc_space = int(m[1])
             elif part.startswith("ni:"):
                 self.non_integral.update(int(n) for n in part.split(":")[1:])
-            elif part.startswith(("p", "i", "f", "a")):
+            elif part.startswith(("p", "i", "f", "a", "A")):
                 self.available = False
+                if part.startswith("p"):
+                    self.pointer_specs_known = False
+
+    def word_gep(self, space):
+        """Address arithmetic in `space` uses 64-bit pointers and indices."""
+        return (self.pointer_specs_known
+                and self.pointers.get(space, self.pointers[0])[0] == 64
+                and self.indexes.get(space, self.indexes[0]) == 64)
 
     def layout(self, ty):
         if not self.available:
             return None
-        if ty not in self.cache:
-            self.cache[ty] = None  # Unresolved or recursively embedded by value.
-            self.cache[ty] = self.compute(self.types.get(ty, ty))
+        if ty in self.cache:
+            return self.cache[ty]
+        # Iterative over the type graph so a deep chain of named records or
+        # arrays does not hit the interpreter's recursion limit. A pending
+        # type is marked `None`, so a cycle embedded by value stays
+        # unresolved as before.
+        stack = [(ty, "enter")]
+        while stack:
+            cur, stage, *rest = stack.pop()
+            if stage == "enter":
+                if cur in self.cache:
+                    continue
+                self.cache[cur] = None
+                body = self.types.get(cur, cur)
+                if m := re.fullmatch(r"\[(\d+) x (.+)\]", body):
+                    stack.append((cur, "array", int(m[1]), m[2]))
+                    stack.append((m[2], "enter"))
+                elif (body.startswith("<{") and body.endswith("}>")
+                      or body.startswith("{") and body.endswith("}")):
+                    packed = body.startswith("<{")
+                    inner = (body[2:-2] if packed else body[1:-1]).strip()
+                    slots = [item.strip() for item in split_top(inner)] if inner else []
+                    stack.append((cur, "record", packed, slots))
+                    for slot in reversed(slots):
+                        stack.append((slot, "enter"))
+                else:
+                    self.cache[cur] = self.scalar(body)
+            elif stage == "array":
+                count, elem = rest
+                child = self.cache.get(elem)
+                self.cache[cur] = (
+                    dict(size_bits=count * child["size_bits"], align_bits=child["align_bits"])
+                    if child else None)
+            else:
+                packed, slots = rest
+                end, align = 0, 8 if packed else self.aggregate
+                fields = []
+                for slot in slots:
+                    child = self.cache.get(slot)
+                    if not child:
+                        fields = None
+                        break
+                    if not packed:
+                        align = max(align, child["align_bits"])
+                        end = (end + child["align_bits"] - 1) // child["align_bits"] * child["align_bits"]
+                    fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
+                    end += child["size_bits"]
+                if fields is None:
+                    self.cache[cur] = None
+                else:
+                    self.cache[cur] = dict(
+                        size_bits=(end + align - 1) // align * align, align_bits=align,
+                        members=fields, packed=packed)
         return self.cache[ty]
+
+    def scalar(self, ty):
+        if m := re.fullmatch(r"i([1-9]\d*)", ty):
+            size = int(m[1])
+            width = min((k for k in self.integers if k >= size), default=max(self.integers))
+            align = self.integers[width]
+        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
+            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
+        else:
+            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
+                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
+            align = self.floats.get(size)
+        if not size or not align or align < 8 or align & (align - 1):
+            return None
+        return dict(size_bits=(size + align - 1) // align * align, align_bits=align)
 
     def walk(self, ty, steps):
         """Follow one type path. Return `(stride, outer, inner, root)` in bits:
@@ -1616,7 +2163,7 @@ class DataLayout:
         the constant part of the first index; the constant displacement inside
         the source element; and the size of that element. Struct members take
         constant indices. A register index on an array is not bounded."""
-        if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
+        if (not steps or self.indexes[0] != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
@@ -1683,45 +2230,6 @@ class DataLayout:
                 or stride // 8 >= 2**63 or offset // 8 >= 2**63):
             return None
         return stride // 8, offset // 8
-
-    def compute(self, ty):
-        def aligned(n, align):
-            return (n + align - 1) // align * align
-
-        if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-            elem = self.layout(m[2])
-            if elem:
-                return dict(size_bits=int(m[1]) * elem["size_bits"], align_bits=elem["align_bits"])
-            return None
-        packed = ty.startswith("<{") and ty.endswith("}>")
-        if packed or (ty.startswith("{") and ty.endswith("}")):
-            body = (ty[2:-2] if packed else ty[1:-1]).strip()
-            fields = []
-            end, align = 0, 8 if packed else self.aggregate
-            for item in split_top(body) if body else ():
-                slot = item.strip()
-                child = self.layout(slot)
-                if not child:
-                    return None
-                if not packed:
-                    align = max(align, child["align_bits"])
-                    end = aligned(end, child["align_bits"])
-                fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
-                end += child["size_bits"]
-            return dict(size_bits=aligned(end, align), align_bits=align, members=fields, packed=packed)
-        if m := re.fullmatch(r"i([1-9]\d*)", ty):
-            size = int(m[1])
-            width = min((k for k in self.integers if k >= size), default=max(self.integers))
-            align = self.integers[width]
-        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
-            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
-        else:
-            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
-                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
-            align = self.floats.get(size)
-        if not size or not align or align < 8 or align & (align - 1):
-            return None
-        return dict(size_bits=aligned(size, align), align_bits=align)
 
 
 def iter_layouts(text):
@@ -1882,7 +2390,7 @@ def explicit_addresses(lines, header, abi):
     inbounds. Keep the GEP (including its provenance), returning poison on
     wrap. An unused poisoned pointer need not terminate the block.
     """
-    if not (abi.available and integral_pointer(abi, 0) and abi.index_bits == 64):
+    if not (abi.available and integral_pointer(abi, 0) and abi.indexes[0] == 64):
         return lines
     stem = "%addr."
     source = header + "\n" + "\n".join(lines)
@@ -1972,10 +2480,17 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                     vp = strip_attrs(piece[k:].strip())
                     vm = re.match(rf"^([%@]{SYMBOL})", vp)
                     ptypes.append(str(ty))
-                    pnames.append(vm.group(1) if vm else "")
-                    if vm and vm[1][1:].isdigit():
-                        next_slot = int(vm[1][1:]) + 1
-                    elif not vp and piece != "...":
+                    if piece == "...":
+                        pnames.append("")
+                    elif vm:
+                        pnames.append(vm.group(1))
+                        if vm[1].startswith("%") and vm[1][1:].isdigit():
+                            next_slot = int(vm[1][1:]) + 1
+                    else:
+                        # An omitted fixed formal is an unnamed SSA value and
+                        # takes the next numbered slot, which is also how
+                        # references inside the body spell it.
+                        pnames.append(f"%{next_slot}")
                         next_slot += 1
             if expand_addresses:
                 body = explicit_addresses(body, line, abi)
@@ -1983,13 +2498,33 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
-                        ins["ty"] = resolve_alloca_ty(ins["ty"], module_types)
+                        source = ins["ty"]
+                        ins["ty"] = resolve_alloca_ty(source, module_types)
+                        if not alloca_extent_agrees(source, ins["ty"], module_types, abi):
+                            ins["unsupported_alloca_layout"] = True
+                        # The module's allocation address space decides where
+                        # an omitted operand allocates. Equal pointer widths
+                        # and element strides do not give a nonzero space
+                        # ordinary stack semantics; refuse every allocation
+                        # there, including an explicit `addrspace(0)`.
+                        if abi.alloc_space != 0:
+                            ins.setdefault("unsupported_alloca_form",
+                                           f"allocation space {abi.alloc_space}")
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
                         ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if found := promises.get(ins.get("callee")):
                         ins.setdefault("ret_promises", []).extend(found)
+                    if ins["op"] == "gep" and not abi.word_gep(ins.get("addrspace", 0)):
+                        ins["unsupported_index_width"] = True
+                    if (ins["op"] == "gep" and ins.get("addrspace")
+                            and (not abi.available or ins["addrspace"] in abi.non_integral)):
+                        # A nonzero, non-integral address space has no
+                        # checked word model: pointer offsets need not
+                        # be byte offsets. The scalar and aggregate
+                        # paths below must not emit a plain `Instr.gep`.
+                        ins["unsupported_addrspace"] = True
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -2017,6 +2552,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            resolve_block_labels(blocks, entry_slot)
             entry_slot = name_entry_block(blocks, entry_slot)
             if asm_rules:
                 for _, block in blocks:
@@ -2078,11 +2614,19 @@ def canon_insn(ins):
         return (f"{ins['result']} = alloca {ins.get('ty')}"
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
-                + (f", align {ins['align']}" if ins.get("align") else ""))
+                + (f", align {ins['align']}" if ins.get("align") else "")
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else "")
+                + (f", unsupported form {ins['unsupported_alloca_form']}"
+                   if ins.get("unsupported_alloca_form") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
+        if "targets" in ins:
+            # An `indirectbr` the replay cannot follow still names the
+            # address and every destination its fingerprint must record.
+            return (f"{ins.get('result')} = indirectbr {ins['addr']} "
+                    + "[" + ", ".join(f"label {t}" for t in ins["targets"]) + "]")
         d = dict(ins)
         d.pop("raw", None)
         if op in ("load", "store"):
@@ -2093,9 +2637,13 @@ def canon_insn(ins):
         return f"{ins['result']} = br {ins['target']}"
     if op == "cbr":
         return f"{ins['result']} = cbr {ins['cond']} {ins['t']} {ins['f']}"
-    if op in ("ret", "unreachable"):
-        v = ins.get("v")
-        return f"{ins['result']} = {op} {v}" if op == "ret" else "unreachable"
+    if op == "ret":
+        if ins.get("v") is None:
+            return f"{ins['result']} = ret void"
+        ty = ins.get("ty")
+        return f"{ins['result']} = ret {ty} {ins['v']}" if ty else f"{ins['result']} = ret {ins['v']}"
+    if op == "unreachable":
+        return "unreachable"
     if op == "switch":
         cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
@@ -2170,20 +2718,58 @@ def lean_alloca_ty(x):
     allocation. Vectors and float spellings fall back to `Ty.ptr` in
     `lean_ty` for loads/stores, but an allocation of them must not silently
     become one pointer element.
+
+    Iterative: the resolved form of a deep named-type chain is a deeply
+    nested string, and the recursive form overflowed the stack on it.
     """
     if not isinstance(x, str) or not x:
         return None
-    x = x.strip()
-    if x == "ptr" or re.fullmatch(r"i[1-9]\d*", x):
-        return lean_ty(x)
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", x, re.S):
-        inner = lean_alloca_ty(m[2])
-        return f"(Ty.arr {int(m[1])} {inner})" if inner else None
-    if x.startswith("{") and x.endswith("}"):
-        fields = split_top(x[1:-1]) if x[1:-1].strip() else []
-        parts = [lean_alloca_ty(f) for f in fields]
-        return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
-    return None
+    stack = [("eval", x.strip())]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            inner = results.pop()
+            results.append(f"(Ty.arr {int(action[1])} {inner})" if inner else None)
+        elif action[0] == "record":
+            parts = [results.pop() for _ in range(action[1])][::-1]
+            results.append(f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None)
+        else:
+            payload = action[1]
+            if payload == "ptr" or re.fullmatch(r"i[1-9]\d*", payload):
+                results.append(lean_ty(payload))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload, re.S):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2]))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1]) if payload[1:-1].strip() else []
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip()))
+            else:
+                results.append(None)
+    return results[0]
+
+
+# The fixed layout of `Solver.Llvm.allocSize`, written as an LLVM data layout.
+MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
+
+
+def alloca_extent_agrees(source, resolved, types, abi):
+    """Whether the model gives an allocation element the module's stride.
+
+    A declared layout that cannot be read gives no stride evidence, not even for
+    byte-sized elements: every allocation is refused. Without any declared
+    layout there is no source stride to compare, so named types nested in an
+    array or record stay unresolved.
+    """
+    if lean_alloca_ty(resolved) is None:
+        return True  # Already unresolved at emission.
+    if not abi.available:
+        return not abi.declared and not has_nested_name(source, types)
+    actual = abi.layout(resolved)
+    modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
+    return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])
 
 
 # LLVM names cannot spell this register, so reading it has no result.
@@ -2200,6 +2786,9 @@ def lean_val(x, bits=64):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"(Val.glob {json.dumps(x[1:])})"
+    # Operand splitting may drop the closing parenthesis.
+    if mconst := re.fullmatch(rf"ptrtoint \(ptr @({SYMBOL}) to i64\)?", x):
+        return f"(Val.globAddr {json.dumps(mconst[1])})"
     if x in ("null", "zeroinitializer"):
         return "Val.null"
     if x == "undef":
@@ -2213,7 +2802,26 @@ def lean_val(x, bits=64):
         return UNSIZED
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
-        return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
+        # LLVM decimal literals are base ten even with a leading zero.
+        # Strip leading zeros before conversion so a zero-padded
+        # literal does not trip Python's digit-conversion limit. A
+        # literal with more significant digits than the conversion
+        # limit folds digit by digit modulo this width's word
+        # instead of aborting extraction: `evalScalar` masks a
+        # `Val.int` with `mask bits`, so folding at any other width
+        # would drop bits the semantics keeps.
+        token = mnum.group(1)
+        sign = "-" if token.startswith("-") else ""
+        digits = token.lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 4300:
+            modulus = 1 << bits
+            value = 0
+            for digit in digits:
+                value = (value * 10 + int(digit)) % modulus
+            if sign:
+                value = (-value) % modulus
+            return f"(Val.int {bits} ({value}))"
+        return f"(Val.int {bits} ({int(sign + digits, 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"
@@ -2271,11 +2879,17 @@ def lean_arg(value, ty):
     return lean_val(value, bits)
 
 
+def asm_return(site):
+    """The return type of an inline-assembly call. It is `void` exactly when
+    the call has no output, whether or not a result name is written."""
+    return strip_attrs(site["signature"])
+
+
 def lean_asm_call(ins):
     site = ins["site"]
     args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
-    ty = strip_attrs(site["signature"])
+    ty = asm_return(site)
     if ty.startswith("{") and ty.endswith("}"):
         ret = "some (Ty.agg " + lean_list(lean_ty(t) for t in split_top(ty[1:-1])) + ")"
     else:
@@ -2287,6 +2901,22 @@ def lean_asm_call(ins):
 def assumption(ins):
     """A direct `llvm.assume` call."""
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
+
+
+MEMORY_INTRINSIC = re.compile(
+    r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
+
+
+def mistyped_memory_call(ins):
+    """A byte-modeled memory intrinsic whose declared operand types differ
+    from its overload. The emitted operands no longer carry a register's
+    type, so this is the last place to see them. The evaluator itself
+    rejects a wrong argument count."""
+    match = not ins["indirect"] and MEMORY_INTRINSIC.fullmatch(ins["callee"])
+    if not match or len(ins["arg_tys"]) != 4:
+        return False
+    types = ["ptr" if ty == "ptr addrspace(0)" else ty for ty in ins["arg_tys"]]
+    return types != ["ptr", "i8" if match[1] else "ptr", match[2], "i1"]
 
 
 def lean_call(ins):
@@ -2310,12 +2940,20 @@ def memory_operands(raw):
     kind, _, body = raw.partition(" ")
     body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
     parts = [part.strip() for part in split_top(body)]
-    if len(parts) < 2 or not parts[1].startswith("ptr "):
+    # LLVM accepts any whitespace between `ptr` and its operand.
+    ptr_match = re.match(r"ptr\s+(.+)$", parts[1]) if len(parts) >= 2 else None
+    if ptr_match is None:
         return None
-    address = parts[1][4:].strip()
+    address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
-    suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
+    # LLVM accepts the syncscope either before or after the ordering, so
+    # both spellings are the suffix; stripping only the leading one let
+    # `release syncscope("device")` leak into the address and be read as
+    # a plain store.
+    suffix = (r'(?:\s+(?:unordered|monotonic|acquire|release|seq_cst)'
+              r'(?:\s+syncscope\("[^"]*"\))?|\s+syncscope\("[^"]*"\)'
+              r'\s+(?:unordered|monotonic|acquire|release|seq_cst))$')
     if kind == "load":
         return parts[0], None, re.sub(suffix, "", address)
     if re.search(suffix, address):
@@ -2361,6 +2999,42 @@ def unresolved(definition):
 # Intrinsics may run inside the model, so their operands stay.
 EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := ')
 
+# The emitter writes an unsupported instruction as `Instr.extram "..." ...`
+# in a body slot. A register or string literal can spell the same text
+# (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
+# boundary and must not be quoted. A quoted LLVM name may itself contain
+# spaces (`%"keep Instr.extram here"`), so scan past string literals
+# instead of trusting a single preceding character.
+EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+ESCAPED_QUOTE = re.compile(r'\\"')
+
+
+def _outside_strings(text):
+    """`text` with every string literal blanked, keeping offsets."""
+    return STRING_LITERAL.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def open_operand(definition):
+    """True when a body holds an operand that only the step sweep admits.
+
+    Consumers whose checkers do not cover constant global addresses yet
+    refuse them together with unsupported operands.
+    """
+    return UNSUPPORTED in definition or "(Val.globAddr " in definition
+
+
+def has_extram(definition):
+    """True when an emitted body actually uses the `Instr.extram` constructor.
+
+    Identifiers and string literals spelling `Instr.extram` do not count.
+    """
+    # `json.dumps` escapes a quoted name's inner quotes as `\"`, which the
+    # literal regex would take for the end of the string. Unescape that
+    # pair to a bare quote, then blank every string literal as one unit.
+    definition = definition.replace('\\\\"', '"')
+    return EXTRAM.search(_outside_strings(definition)) is not None
+
 
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
@@ -2403,6 +3077,14 @@ def emit_insn(ins, entry_slot=None):
     elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
         body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
                 else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif ins.get("unsupported_index_width"):
+        # A narrower index wraps inside the low bits of the address; the word
+        # evaluator would carry into the high bits. No receipt may read this.
+        body = f'Instr.extram "unsupported index width" 0 {UNSUPPORTED} Val.poison'
+    elif ins.get("unsupported_addrspace"):
+        # A nonzero, non-integral address space has no checked word model;
+        # the base keeps its own register but no receipt may read this.
+        body = f'Instr.extram "unsupported address space" 0 {UNSUPPORTED} Val.poison'
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
@@ -2442,8 +3124,16 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
     elif op == "load":
-        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
-        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+        operands = memory_operands(ins.get("raw", ""))
+        # An unparsed load has no established width or address, so inventing
+        # an 8-byte `undef` load would model a different access. The
+        # extractor's parser accepts spellings `llvm-as` rejects (a bare
+        # `ptr`, `nontemporal`), so the unparsed case is reachable.
+        if operands is None or lean_val(operands[2]) == UNSUPPORTED:
+            body = 'Instr.extram "unparsed load" 0 Val.undef Val.undef'
+        else:
+            ty, _, ptr = operands
+            body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
         operands = memory_operands(ins.get("raw", ""))
         # Address and value `undef` give an unread store no result.
@@ -2453,24 +3143,33 @@ def emit_insn(ins, entry_slot=None):
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None:
+        if ins.get("unsupported_alloca_form"):
+            # A modifier, address space or tail the word model does not
+            # represent changes where the block lives; refuse rather
+            # than emit an ordinary stack allocation.
+            body = 'Instr.extram "unsupported alloca form" 0 Val.undef Val.undef'
+        elif (elem := lean_alloca_ty(ins.get("ty"))) is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
+            width = re.fullmatch(r"i([1-9]\d*)", ins.get("count_ty", "i64"))
+            bits = int(width[1]) if width else None
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count):
-                c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count):
+            elif bits and re.fullmatch(r"-?\d+", count):
+                n = int(count)
+                c = f"(some (Val.int {bits} {n if n >= 0 else f'({n})'}))"
+            elif bits and re.fullmatch(rf"%{SYMBOL}", count):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'
                 c = None
             if c is not None:
                 body = f"Instr.alloca {elem} {c}"
+                if count is not None and bits != 64:
+                    body += f" {bits}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"
@@ -2495,6 +3194,9 @@ def emit_insn(ins, entry_slot=None):
         # Runs no code. Dropping the condition keeps every defined execution,
         # and a result-free step keeps statement positions.
         res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+    elif op == "call" and mistyped_memory_call(ins):
+        # Not a call either: no summary or external response may continue it.
+        body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

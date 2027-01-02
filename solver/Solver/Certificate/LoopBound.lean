@@ -98,11 +98,11 @@ def successors (e : Env) (term : Term) : List String :=
   match term with
   | .cbr c yes no =>
     match constant e 1 c with
-    | some x => [if x != 0 then yes else no]
+    | some x => [if maskU 1 x != 0 then yes else no]
     | none => SSA.targets term
   | .switch v d cases =>
     match constant e 64 v with
-    | some x => [((cases.find? fun c => mask 64 c.value == x).map Case.target).getD d]
+    | some x => [((cases.find? fun c => mask 64 c.value == maskU 64 x).map Case.target).getD d]
     | none => SSA.targets term
   | _ => SSA.targets term
 
@@ -114,7 +114,7 @@ theorem successors_sound {r : Rt} {e : Env} {ty : Ty} {term : Term} {l : String}
   all_goals
     split <;> try exact all
     rename_i x known
-    simp [finish, evalVal, constant_sound h known, Scalar.concrete] at run
+    simp [finish, controlWord, evalVal, constant_sound h known, Scalar.concrete] at run
     simp [← run]
 
 structure Visit where
@@ -212,6 +212,10 @@ structure Transfer (st : Stmt) (r t : Rt) : Prop where
   address : addressOK r st.body
   frame : ∀ m, st.result ≠ some m → t.get m = r.get m
   scalar : internal r st.body = true → applyInstr r st.result st.body = some t
+  /-- An external pointer load replies through a single 64-bit word.
+  Poison need not have a concrete value. -/
+  loaded : ∀ k ptr align x, st = ⟨some k, .load .ptr ptr align⟩ →
+    t.get k = some (.word x) → blockOf x = 0
 
 inductive Run : Rt → List Stmt → Rt → Prop where
   | nil (r) : Run r [] r
@@ -257,7 +261,8 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) := by
       subst eq
       have move : Transfer ⟨name, .call c⟩ r t :=
-        ⟨trivial, keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true⟩
+        ⟨trivial, keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true,
+          by intro _ _ _ _ eq; cases eq⟩
       have none : scalarCall c = none := by
         cases h : scalarCall c <;> simp_all [Effect.localCall]
       have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
@@ -275,8 +280,10 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     · rename_i inside
       split
       · rename_i run
-        exact tail _ ⟨address_internal inside, Reduced.frame inside run, fun _ => run⟩
+        refine tail _ ⟨address_internal inside, Reduced.frame inside run, fun _ => run, ?_⟩
           (advance_sound h inside run) (Reduced.test_sound h run)
+        rintro k ptr align x rfl
+        contradiction
       · exact fun _ => stopped ..
     · rename_i outside
       obtain ⟨name, i⟩ := st
@@ -300,24 +307,35 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         split
         case _ pa w hit =>
           have addr := address_external hit
-          have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
-            refine ⟨addr, ?_, fun h => (outside h).elim⟩
+          have read (v : Scalar) (fit : ∀ x, v = .word x → blockOf x = 0) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
+            refine ⟨addr, ?_, fun h => (outside h).elim, ?_⟩
+            case refine_2 =>
+              rintro k _ _ x eq get
+              cases eq
+              simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at get
+              exact fit x get
             intro m ne
             cases name with
             | none => rfl
             | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
-          have loaded (v : Scalar) : Valid (r.bindResult name v) (advance a ⟨name, .load ty ptr al⟩) := by
+          have loaded (v : Scalar) (fit : ∀ x, v = .word x → blockOf x = 0) : Valid (r.bindResult name v) (advance a ⟨name, .load ty ptr al⟩) := by
             have eq : advance a ⟨name, .load ty ptr al⟩ = Reduced.advance a ⟨name, .load ty ptr al⟩ := by
               cases name <;> rfl
             rw [eq]
             refine ⟨Reduced.update (st := ⟨name, .load ty ptr al⟩) (t := r.bindResult name v)
-              h (read v).frame (fun _ _ => trivial), trivial⟩
+              h (read v fit).frame (fun _ _ => trivial), trivial⟩
           intro res
-          cases res <;> first | exact tail _ (read _) (loaded _) trivial | exact stopped ..
+          have resumeLoad (v : Scalar) (fit : ∀ x, v = .word x → blockOf x = 0) :=
+            tail _ (read v fit) (loaded v fit) trivial
+          cases res <;> first | exact stopped .. | apply resumeLoad
+          all_goals
+            intro x eq
+            cases eq <;> apply Nat.div_eq_of_lt
+          all_goals exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (UInt64.toNat_lt _)
         exact fun _ => stopped ..
       case store ty ptr v al =>
         have write (addr : ∃ a, evalVal r 64 ptr = some a) : Transfer ⟨name, .store ty ptr v al⟩ r r :=
-          ⟨addr, fun _ _ => rfl, fun h => (outside h).elim⟩
+          ⟨addr, fun _ _ => rfl, fun h => (outside h).elim, by intro _ _ _ _ eq; cases eq⟩
         have stored : Valid r (advance a ⟨name, .store ty ptr v al⟩) := by
           have eq : advance a ⟨name, .store ty ptr v al⟩ = Reduced.advance a ⟨name, .store ty ptr v al⟩ := by
             cases name <;> rfl
@@ -757,14 +775,15 @@ theorem Steps.bound {x y n m} (path : Steps x n y) (h : Within m x) : n ≤ m :=
     exact Nat.succ_le_succ (ih left)
 
 /-- The callee runs with arbitrary inputs. Its actual return crosses the
-effect interface. Include prefixes that end inside the callee, before pop. -/
+effect interface. A memory intrinsic is an effect of the caller, so its name
+never enters a callee body. Include prefixes that end inside the callee, before pop. -/
 inductive Prefix (leaf : Fn) : Control → Nat → Prop where
   | stop (x) : Prefix leaf x 0
   | step {x y n} : Local x y → Prefix leaf y n → Prefix leaf x (n+1)
-  | push {f k args rt x y m} (addr) :
+  | push {f k args rt x y m} (addr) : isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m y → Prefix leaf (.running f) (m+1)
-  | pop {f k args rt x v m n res} (addr) :
+  | pop {f k args rt x v m n res} (addr) : isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m (.halted v) →
       (res = .unit ∨ res = match v with
@@ -772,12 +791,43 @@ inductive Prefix (leaf : Fn) : Control → Nat → Prop where
         | .poison => .poison) →
       Prefix leaf (k res) n → Prefix leaf (.running f) (m+2+n)
 
+/-- A used result needs one integer type at the call and the callee, no wider
+than an effect reply's word. Pointer and aggregate returns share a default call
+type here, so they are rejected. A discarded result has no value to transport. -/
+def returns (leaf : Fn) (result : Option String) (c : Call) : Bool :=
+  result.isNone || match leaf.ret, c.ret with
+    | .i b, some (.i b') => b == b' && decide (b ≤ 64)
+    | _, _ => false
+
 def boundTo (fn leaf : Fn) : Bool :=
   fn.blocks.all fun b => b.body.all fun st => match st.body with
-    | .call a => localCall a || match a.callee with
-      | .fn name => name == leaf.name
+    | .call a => localCall a || (memCall a).isNone && match a.callee with
+      | .fn name => name == leaf.name && returns leaf st.result a
       | _ => false
     | _ => true
+
+
+/-- An admitted reply resumes the caller with the callee's word unchanged. -/
+theorem resume_word {leaf : Fn} {f : Frame} (resolve) {name n c rest w b}
+    (body : f.block.body = ⟨some name, .call c⟩ :: rest) (callee : c.callee = .fn n)
+    (external : localCall c = false) (ok : returns leaf (some name) c = true)
+    (ty : leaf.ret = .i b) (fits : w < 2 ^ b) :
+    ∃ k, next resolve f = .vis (.call n) k ∧
+      k (.word w.toUInt64) = resume f rest (f.rt.bindResult (some name) (.word w)) := by
+  obtain ⟨ret, wide⟩ : c.ret = some (.i b) ∧ b ≤ 64 := by
+    simp only [returns, Option.isNone_some, Bool.false_or, ty] at ok
+    cases h : c.ret with
+    | none => simp [h] at ok
+    | some t =>
+      cases t <;> simp [h] at ok
+      obtain ⟨rfl, wide⟩ := ok
+      exact ⟨rfl, wide⟩
+  have word : w < UInt64.size :=
+    Nat.lt_of_lt_of_le fits (Nat.pow_le_pow_right (by decide) wide)
+  have exactWord : w.toUInt64.toNat = w := UInt64.toNat_ofNat_of_lt' word
+  have same : maskU b w = w := Nat.mod_eq_of_lt fits
+  simp only [next, body, internal, external, callee, ret, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨_, rfl, by simp only [Ty.bits, exactWord, same]⟩
 
 def Entry (leaf : Fn) (limit : Nat) :=
   ∀ args rt, ∃ x, enter leaf args rt = some x ∧ Within limit x
@@ -791,14 +841,14 @@ theorem Prefix.bound {leaf : Fn} {x n m cost} (path : Prefix leaf x n)
     rw [Nat.succ_mul]
     have := ih left
     omega
-  | push addr eq start run =>
+  | push addr _ eq start run =>
     obtain ⟨_, entry, init⟩ := callee _ _
     cases Option.some.inj (start.symm.trans entry)
     have := run.bound init
     cases m with
     | zero => contradiction
     | succ m => rw [Nat.succ_mul]; omega
-  | pop addr eq start run _ _ ih =>
+  | pop addr _ eq start run _ _ ih =>
     obtain ⟨_, entry, init⟩ := callee _ _
     cases Option.some.inj (start.symm.trans entry)
     have := run.bound init
@@ -821,6 +871,83 @@ theorem verified {fn leaf : Fn} {limit cost : Nat} (caller : Responding fn limit
   refine ⟨caller.1, binds, inside, fun args rt => ?_⟩
   obtain ⟨x, start, init⟩ := caller.2.2 args rt
   exact ⟨x, start, fun _ path => path.bound callee init⟩
+
+
+/- Two possible direct targets. Each invocation picks its checked body by name.
+The caller can alternate between targets arbitrarily, even on a back edge. -/
+namespace Pair
+
+def binds (fn a b : Fn) : Bool :=
+  a.name != b.name && fn.blocks.all fun block => block.body.all fun st =>
+    match st.body with
+    | .call c => localCall c || (memCall c).isNone && match c.callee with
+      | .fn name => (name == a.name && returns a st.result c) ||
+                    (name == b.name && returns b st.result c)
+      | _ => false
+    | _ => true
+
+inductive Trace (a b : Fn) : Control → Nat → Prop where
+  | stop (x) : Trace a b x 0
+  | step {x y n} : Local x y → Trace a b y n → Trace a b x (n+1)
+  | push {f k args rt x y m leaf} (addr) : (leaf = a ∨ leaf = b) → isMemName leaf.name = false →
+      next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
+      Steps x m y → Trace a b (.running f) (m+1)
+  | pop {f k args rt x v m n res leaf} (addr) : (leaf = a ∨ leaf = b) → isMemName leaf.name = false →
+      next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
+      Steps x m (.halted v) →
+      (res = .unit ∨ res = match v with
+        | .word w => EffectResponse.word w.toUInt64
+        | .poison => .poison) →
+      Trace a b (k res) n → Trace a b (.running f) (m+2+n)
+
+private theorem bound {a b : Fn} {x n m u v} (path : Trace a b x n)
+    (left : Entry a u) (right : Entry b v) (h : Within m x) : n ≤ m * (max u v + 2) := by
+  have cost {leaf : Fn} {args rt x y t} (target : leaf = a ∨ leaf = b)
+      (start : enter leaf args rt = some x) (run : Steps x t y) : t ≤ max u v := by
+    rcases target with rfl | rfl
+    · obtain ⟨_, entry, init⟩ := left args rt
+      cases Option.some.inj (start.symm.trans entry)
+      exact Nat.le_trans (run.bound init) (Nat.le_max_left ..)
+    · obtain ⟨_, entry, init⟩ := right args rt
+      cases Option.some.inj (start.symm.trans entry)
+      exact Nat.le_trans (run.bound init) (Nat.le_max_right ..)
+  induction path generalizing m with
+  | stop => exact Nat.zero_le _
+  | step step _ ih =>
+    obtain ⟨_, rfl, rest⟩ := step.drop h
+    rw [Nat.succ_mul]
+    have := ih rest
+    omega
+  | push addr target _ eq start run =>
+    have := cost target start run
+    cases m with
+    | zero => contradiction
+    | succ m => rw [Nat.succ_mul]; omega
+  | pop addr target _ eq start run _ _ ih =>
+    have := cost target start run
+    cases m with
+    | zero => contradiction
+    | succ m =>
+      have out := h.1 addr
+      rw [eq] at out
+      have tail := ih (out _)
+      rw [Nat.succ_mul]
+      omega
+
+def Verified (fn a b : Fn) (limit : Nat) :=
+  directBody fn = true ∧ binds fn a b = true ∧ Cutpoint.internalBody a = true ∧
+    Cutpoint.internalBody b = true ∧
+    ∀ args rt, ∃ x, enter fn args rt = some x ∧ ∀ n, Trace a b x n → n ≤ limit
+
+theorem verified {fn a b : Fn} {limit u v : Nat} (caller : Responding fn limit)
+    (names : binds fn a b = true) (ia : Cutpoint.internalBody a = true)
+    (ib : Cutpoint.internalBody b = true) (left : Entry a u) (right : Entry b v) :
+    Verified fn a b (limit * (max u v + 2)) := by
+  refine ⟨caller.1, names, ia, ib, fun args rt => ?_⟩
+  obtain ⟨x, start, init⟩ := caller.2.2 args rt
+  exact ⟨x, start, fun _ path => bound path left right init⟩
+
+end Pair
 
 end Direct
 end Solver.Certificate.LoopBound

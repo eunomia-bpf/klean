@@ -1,0 +1,206 @@
+{
+  "scope": "Extracted LLVM Fn bodies, scalar SysV inputs, immutable text, sequential normal loads from shared entry bytes, canonical return address. Pointer results use the 64-bit address. No signature or metadata refinements. Every finite prefix through any number of cuts, or matching return. Sentinel termination is not assumed.",
+  "certificate": "Solver.Certificate.CutpointTV.validate",
+  "frame": {
+    "cfa": "rsp+8",
+    "spills": [],
+    "saved": [
+      "rbx",
+      "rbp",
+      "r12",
+      "r13",
+      "r14",
+      "r15"
+    ]
+  },
+  "notation": "@ tags an external pointer. A suffix :w denotes the low w bits. Signed offsets are in bytes.",
+  "replay": [
+    "export LAKE_JOBS=1 LEAN_NUM_THREADS=1",
+    "export VMLINUX KIR MUSL_LIBC MIR BUSYBOX BIR",
+    "python3 scripts/check_generic_only.py",
+    "lake build Solver.Certificate.CutpointTV",
+    "lake env lean -j1 -M6144 -DwarningAsError=true tests/binary/cutpoint_tv.lean",
+    "lake env lean -j1 -M6144 -DwarningAsError=true .klean/AxiomCheck.lean",
+    "python3 solver/isa/cutpoint_tv.py \"$BUSYBOX\" \"$BIR\" var_end is_prefixed_with last_char_is",
+    "python3 solver/isa/cutpoint_tv.py \"$MUSL_LIBC\" \"$MIR\" wmemchr",
+    "python3 solver/isa/cutpoint_tv.py \"$VMLINUX\" \"$KIR\" memchr strnchr strchrnul seq_hlist_start seq_hlist_start_head memscan",
+    "python3 -m unittest tests/binary/test_cutpoint_tv.py",
+    "python3 -m unittest tests/binary/test_translation.py"
+  ],
+  "images": [
+    {
+      "elf": "BUSYBOX",
+      "ir": "BIR",
+      "version": "1.37.0",
+      "build_id": "f8ab1534766944452fcd6a298c4ff16289d74e72",
+      "functions": [
+        {
+          "symbol": "var_end",
+          "entry": "0x403f42",
+          "header": "0x403f45",
+          "block": "while.cond",
+          "latch": "while.body",
+          "registers": {
+            "incdec.ptr": "@rax"
+          },
+          "pointers": "external",
+          "table": 32,
+          "slot": 56
+        },
+        {
+          "symbol": "is_prefixed_with",
+          "entry": "0x402afc",
+          "header": "0x402aff",
+          "block": "while.cond",
+          "latch": "if.end",
+          "registers": {
+            "incdec.ptr6": "@rax",
+            "incdec.ptr": "@rsi"
+          },
+          "pointers": "external",
+          "table": 32,
+          "slot": 373
+        },
+        {
+          "symbol": "last_char_is",
+          "entry": "0x402b77",
+          "header": "0x402b7f",
+          "block": "while.cond",
+          "latch": "while.cond",
+          "registers": {
+            "c": "rsi:32",
+            "arrayidx1": "@rdi+1"
+          },
+          "pointers": "external",
+          "table": 32,
+          "slot": 549
+        }
+      ]
+    },
+    {
+      "elf": "MUSL_LIBC",
+      "ir": "MIR",
+      "version": "1.2.5",
+      "build_id": "e920563c6991ce7c853042d07d41b9d4d51ad581",
+      "functions": [
+        {
+          "symbol": "wmemchr",
+          "entry": "0x68e90",
+          "header": "0x68ea0",
+          "block": "land.rhs",
+          "latch": "for.inc",
+          "registers": {
+            "c": "rsi:32",
+            "dec": "rdx",
+            "incdec.ptr": "@rax"
+          },
+          "pointers": "external",
+          "table": 30,
+          "slot": 2833
+        }
+      ]
+    },
+    {
+      "elf": "VMLINUX",
+      "ir": "KIR",
+      "version": "7.4",
+      "build_id": "39a2a2f68e739a9383b51b1dff7abaebd4005e44",
+      "functions": [
+        {
+          "symbol": "memchr",
+          "entry": "0xffffffff812f4bd0",
+          "header": "0xffffffff812f4bd7",
+          "block": "5",
+          "latch": "9",
+          "registers": {
+            "1": "rsi:32",
+            "4": "rsi:8",
+            "10": "rdx",
+            "11": "@rdi+1"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 16037
+        },
+        {
+          "symbol": "strnchr",
+          "entry": "0xffffffff812f48d0",
+          "header": "0xffffffff812f48d7",
+          "block": "5",
+          "latch": "13",
+          "registers": {
+            "2": "rdx:32",
+            "4": "rdx:8",
+            "14": "@rax",
+            "8": "rsi"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 13017
+        },
+        {
+          "symbol": "strchrnul",
+          "entry": "0xffffffff812f4860",
+          "header": "0xffffffff812f486a",
+          "block": "4",
+          "latch": "4",
+          "registers": {
+            "1": "rsi:32",
+            "3": "rsi:8",
+            "10": "@rax+1"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 20367
+        },
+        {
+          "symbol": "seq_hlist_start",
+          "entry": "0xffffffff81211d60",
+          "header": "0xffffffff81211d67",
+          "block": "3",
+          "latch": "3",
+          "registers": {
+            "10": "rsi",
+            "6": "rax"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20988
+        },
+        {
+          "symbol": "seq_hlist_start_head",
+          "entry": "0xffffffff81211d80",
+          "header": "0xffffffff81211d8f",
+          "block": "4",
+          "latch": "4",
+          "registers": {
+            "7": "rsi+1",
+            "8": "rax"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20989
+        },
+        {
+          "symbol": "memscan",
+          "entry": "0xffffffff812f4ad0",
+          "header": "0xffffffff812f4ae0",
+          "block": "8",
+          "latch": "13",
+          "registers": {
+            "1": "rsi:32",
+            "6": "rsi:8",
+            "7": "@rcx",
+            "14": "@rax",
+            "15": "rdx"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 23000
+        }
+      ]
+    }
+  ],
+  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the linked files below. Set KIR, MIR and BIR to the corresponding unmodified LLVM IR directories. B2 uses Clang 19 on x86-64.",
+  "acyclic_replay": "docs/tv-identity-ledger.json"
+}

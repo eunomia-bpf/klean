@@ -22,6 +22,11 @@ def check_range_bounds(work):
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
+        # The destination is a Jcc with one backward and one forward successor.
+        "fork": "1: inc %eax; 2: jne 1b; ret; jmp 2b",
+        "near_store": "jmp 1f; .space 160,0x90; 1: movl %eax,(%rdi); ret",
+        # The fall-through address is the symbol end.
+        "short_fork": "jmp 1f; 2: ret; 1: je 2b",
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -73,9 +78,16 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    check_jumps(work, out, summary)
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=14, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
+    # The full inventory (14) is distinct from the internal-JMP proposals (9):
+    # jump-free symbols such as `far_target` and the proposed-only `self_loop`
+    # contribute no verified bound, and the proposal count survives replay
+    # consuming `whole`. The unit must describe the inventory, not the subset.
+    assert report["internal_jump_proposals"] == 9
+    assert report["unit"] == "distinct nonempty STT_FUNC range"
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
         "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
@@ -87,6 +99,115 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
+def check_round_trips(work):
+    source, elf, out = work / "trips.S", work / "trips", work / "round-trips"
+    leaves = {
+        "good": "lea 1(%rdi),%rax; ret",
+        # Two paths to two RETs, one behind a forward jump.
+        "fork": "test %rdi,%rdi; je 1f; jmp 2f; 1: ret; 2: lea 1(%rdi),%rax; ret",
+        # A backward branch has no step bound from the addresses alone.
+        "loop": "1: dec %rdi; jne 1b; ret",
+        # Both run straight to RET and are refused by the Lean predicate.
+        "smash": "movq $0,(%rsp); ret",
+        "shift_stack": "add $8,%rsp; ret",
+    }
+    calls = "".join(f"call {name}; mov $1,%eax; " for name in leaves)
+    source.write_text(".text\n" + "".join(
+        f".globl {name}\n.type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in [("_start", calls + "ret"), *leaves.items()]))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    result = json.loads(subprocess.check_output(
+        [SOLVE, "linked", elf, "--round-trips", "--work-dir", out], cwd=ROOT, text=True))
+    report = result["round_trips"]
+    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    assert report["missed"]["rejected"] == 2, report
+    assert report["missed"]["callee_outside_fragment"] == 1, report
+    rows = [json.loads(line) for line in (out / "round-trips.jsonl").read_text().splitlines()]
+    assert [r["target_symbols"] for r in rows] == [["good"], ["fork"]], rows
+    row, fork = rows
+    assert row["resume"] == "b801000000", row
+
+    proof = (out / "RoundTrips.lean").read_text()
+    resume = str(list(bytes.fromhex(row["resume"])))
+    base = int(row["target"], 16)
+
+    def claim(*rows):
+        return "[" + ", ".join(f"({at}, {list(bytes.fromhex(b))})" for at, b in rows) + "]"
+
+    body = claim((base, "488d4701"), (base + 4, "c3"))
+    start = int(fork["target"], 16)
+    forked = claim(*((start + at, b) for at, b in fork["body"]))
+    assert resume in proof and body in proof and forked in proof
+    # The taken arm's RET, and the same callee with its JE turned backward.
+    taken = claim(*((start + at, b) for at, b in fork["body"] if at != 7))
+    backward = forked.replace("[116, 2]", "[116, 251]")
+    for old, new in (
+            # Another continuation, and a callee that overwrites the saved word.
+            (resume, str(list(bytes.fromhex("b802000000")))),
+            (body, claim((base, "48c7042400000000"), (base + 8, "c3"))),
+            # A branch with no checked destination, or one going backward.
+            (forked, taken),
+            (forked, backward)):
+        bad = work / "WrongRoundTrip.lean"
+        bad.write_text(proof.replace(old, new, 1))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
+def check_jumps(work, out, summary):
+    def rows(name):
+        return list(map(json.loads, (out / name).read_text().splitlines()))
+
+    edges, forks = rows("InternalJumps.jsonl"), rows("JumpBranches.jsonl")
+    for name, total, count, missed in (
+            ("internal_jumps", 11, 10, {"no_complete_instruction": 1}),
+            ("jump_branches", 2, 1, {"no_complete_successor": 1})):
+        assert summary[name]["tiers"] == dict(
+            Extracted=total, LocallyCertified=count, ConditionallyMachineVerified=count,
+            ClosedForProperty=count), summary[name]
+        assert summary[name]["missed"] == missed, summary[name]
+    assert any(e["symbols"] == ["near_store"] and e["first"] == "8907" for e in edges)
+    fork, = forks
+    assert fork["symbols"] == ["fork"] and int(fork["taken"], 16) < int(fork["target"], 16)
+    assert fork["taken_first"] == "ffc0" and fork["fall_first"] == "c3"
+    assert summary["jump_branches"]["missed"]["no_complete_successor"] == 1
+
+    def rejected(stem, old, new):
+        proof = (out / f"{stem}.lean").read_text()
+        assert old in proof, old
+        bad = work / f"Wrong{stem}.lean"
+        bad.write_text(proof.replace(old, new, 1))
+        result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert result.returncode and "is false" in result.stdout, result.stdout
+
+    def window(at, raw):
+        return f"⟨{int(at, 16)}, {list(bytes.fromhex(raw))}⟩"
+
+    # Windows may not start or end outside the canonical address space.
+    checks = work / "Spans.lean"
+    checks.write_text("""import Solver.EndToEnd.LinkedRange
+open Solver.EndToEnd.LinkedExit
+example : spanOk ⟨0x7fffffffffff, [0x90]⟩ = true := by decide +kernel
+example : spanOk ⟨0x7fffffffffff, [0x90, 0x90]⟩ = false := by decide +kernel
+example : spanOk ⟨0xffff7fffffffffff, [0x90, 0x90]⟩ = false := by decide +kernel
+example : spanOk ⟨0xffff800000000000, [0x90]⟩ = true := by decide +kernel
+""")
+    subprocess.run(["lake", "env", "lean", checks], cwd=ROOT, check=True)
+    # Retarget one jump to another valid instruction boundary of its symbol.
+    first, second = [e for e in edges if "backward" in e["symbols"]]
+    rejected("InternalJumps", window(first["target"], first["first"]),
+             window(second["target"], second["first"]))
+    # Exchange the two successors of the conditional branch.
+    taken = window(fork["taken"], fork["taken_first"])
+    fall = window(fork["fall"], fork["fall_first"])
+    rejected("JumpBranches", f"{taken}, {fall}", f"{fall}, {taken}")
+    # Change a byte of a successor window.
+    rejected("JumpBranches", fall, window(fork["fall"], "90"))
 
 
 def check_halt_windows(work):
@@ -118,10 +239,112 @@ example : haltCheck binary {{ text{base} with len := {pc + 1} - {base} }} {pc} =
                    env=dict(os.environ, KLEAN_ELF=str(elf), KLEAN_SPANS=str(out / "spans.txt")))
 
 
+def check_continuations(work):
+    source, elf, out = work / "resume.S", work / "resume", work / "continued"
+    cases = {
+        "callee": "ret",
+        "writer": "nop; call callee; nop; movl %eax,(%rdi); ret",
+        "tail": "call callee; push %rax; pop %rdx; jmp callee",
+        "clean": "call callee; pop %rax; ret",
+        "split": "call callee; je callee; movb %al,(%rdi); ret",
+        "indirect": "call *%rax; movl %eax,(%rdi); ret",
+        "short_body": "call callee; movl %eax,(%rdi)",
+    }
+    source.write_text(".text\n.globl writer\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()) + "ret\n.set writer_alias,writer\n")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,writer", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--continuation-writes",
+                                      "--work-dir", out], cwd=ROOT, text=True)
+    report = json.loads(result)["continuation_writes"]
+    full = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "all"],
+                                   cwd=ROOT, text=True)
+    assert json.loads(full)["continuation_writes"] == report
+    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    assert report["missed"] == {"no_straight_exit": 2, "no_checked_store_plan": 1}
+    writer, tail = map(json.loads, (out / "continuation-writes.jsonl").read_text().splitlines())
+    assert writer["symbols"] == ["writer", "writer_alias"] and writer["stores"] == [4]
+    assert tail["stores"] == [8] and tail["steps"] == 3
+    pc = int(writer["pc"], 16)
+    call = list(bytes.fromhex(writer["call"]))
+    assert int(writer["site"], 16) + len(call) == pc
+    proof = (out / "ContinuationWrites.lean").read_text()
+    # A different displacement still decodes as CALL. A shifted continuation
+    # still contains the complete store and RET. Neither claim matches this loaded call site.
+    for old, new in [(str(call), str(call[:-1] + [call[-1] ^ 1])),
+                     (f"{pc}, [[144], ", f"{pc + 1}, [")]:
+        assert proof.count(old) == 1
+        bad = work / "StaleContinuation.lean"
+        bad.write_text(proof.replace(old, new))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+def check_addresses(work):
+    source, elf, out = work / "addresses.S", work / "addresses", work / "moves"
+    source.write_text(""".text
+.globl _start
+.type _start,@function
+_start: movq $target,%rax; movabsq $target,%r9; movq $other,%r15; movq $inside,%rdx
+    movl $target,%ecx; movq $datum,%rbx; ret
+.size _start,.-_start
+.type target,@function
+target: endbr64; inside: ret
+.size target,.-target
+.type other,@function
+other: xor %eax,%eax; ret
+.size other,.-other
+.data
+datum: .quad 0
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    result = json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--addresses", elf, "--work-dir", out], cwd=ROOT, text=True))["addresses"]
+    # MOV to ECX and the data address are outside the unit.
+    assert result["tiers"] == dict(Extracted=4, LocallyCertified=3,
+                                   ConditionallyMachineVerified=3, ClosedForProperty=3), result
+    assert result["missed"] == {"no_sized_function_entry": 1} and result["targets"] == 2
+    rows = [json.loads(line) for line in (out / "addresses.jsonl").read_text().splitlines()]
+    assert [row["reg"] for row in rows] == ["rax", "r9", "r15"]
+    proof = (out / "Addresses.lean").read_text()
+
+    def rejected(text):
+        bad = work / "WrongAddress.lean"
+        bad.write_text(text)
+        stale = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "is false" in stale.stdout, stale.stdout
+
+    # A 32-bit destination leaves no function address receipt, whatever its immediate.
+    narrow = work / "NarrowMove.lean"
+    narrow.write_text("import Solver.Certificate.LinkedPointer\n"
+                      "open Solver.EndToEnd.LinkedPointer\n"
+                      "example : loads ⟨0, [0xb8, 0, 0x10, 0x40, 0], .rax, 0x401000, [], 0, 0, 0⟩ "
+                      "= false := by decide +kernel\n")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", narrow], cwd=ROOT, check=True)
+
+    # A wrong register, then a stale immediate naming the other function.
+    assert proof.count(", .r9, ") == 1
+    rejected(proof.replace(", .r9, ", ", .r10, "))
+    old, new = (int(rows[i]["pc"], 16) for i in (0, 2))
+    assert proof.count(f", .rax, {old}, ") == 1
+    rejected(proof.replace(f", .rax, {old}, ", f", .rax, {new}, "))
+    # The same receipts must fail after the entry or the operand changes on disk.
+    image = elf.read_bytes()
+    for before in (bytes.fromhex("f30f1efa"), bytes.fromhex(rows[1]["bytes"])):
+        assert image.count(before) == 1
+        elf.write_bytes(image.replace(before, before[:-1] + bytes([before[-1] ^ 1])))
+        rejected(proof)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_continuations(work)
+        check_addresses(work)
         check_range_bounds(work)
+        check_round_trips(work)
         check_halt_windows(work)
         elf = work / "image"
         source = work / "ranges.S"

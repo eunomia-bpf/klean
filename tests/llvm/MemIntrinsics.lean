@@ -19,6 +19,7 @@ private def call (name : String) (dst src len : Val) : Instr :=
 
 private def set (dst value len : Val) := call "llvm.memset.p0.i64" dst value len
 private def copy (dst src len : Val) := call "llvm.memcpy.p0.p0.i64" dst src len
+private def copyInline (dst src len : Val) := call "llvm.memcpy.inline.p0.p0.i64" dst src len
 private def move (dst src len : Val) := call "llvm.memmove.p0.p0.i64" dst src len
 
 /-- The chosen bytes of one block after the instruction; `none` is a byte that
@@ -47,6 +48,22 @@ example : after (move (.reg "a") (.reg "a1") (n 3)) 1 = some [some 2, some 3, so
 example : ran (copy (.reg "a1") (.reg "a") (n 3)) = false := rfl
 example : after (copy (.reg "a") (.reg "a") (n 4)) 1 = some [some 1, some 2, some 3, some 4] := rfl
 
+-- Inline `memcpy` has no equal-range exception: an equal or overlapping
+-- range in one block has no defined byte step, while adjacent disjoint
+-- ranges copy exactly and ordinary `memcpy` keeps the equal-range success
+-- above. `a` is block 1 offset 0, `a1` offset 1, `b` block 2 offset 0.
+example : ran (copyInline (.reg "a") (.reg "a") (n 2)) = false := rfl
+example : ran (copyInline (.reg "a1") (.reg "a") (n 3)) = false := rfl
+example : ran (copyInline (.reg "a") (.reg "a1") (n 3)) = false := rfl
+example : after (copyInline (.reg "a") (.reg "a1") (n 1)) 1 =
+    some [some 2, some 2, some 3, some 4] := rfl
+example : after (copyInline (.reg "a1") (.reg "a") (n 1)) 1 =
+    some [some 1, some 1, some 3, some 4] := rfl
+-- The `i32` inline form rejects an equal range at positive length and runs
+-- at length zero.
+example : ran (call "llvm.memcpy.inline.p0.p0.i32" (.reg "a") (.reg "a") (.int 32 2)) = false := rfl
+example : ran (call "llvm.memcpy.inline.p0.p0.i32" (.reg "a") (.reg "a") (.int 32 0)) = true := rfl
+
 -- The whole range must lie in one block.
 example : ran (set (.reg "a") (.int 8 0) (n 6)) = true := rfl
 example : ran (set (.reg "a") (.int 8 0) (n 7)) = false := rfl
@@ -69,6 +86,19 @@ example : (do
 -- The `i32` length and `inline` forms share the semantics.
 example : after (call "llvm.memset.p0.i32" (.reg "a") (.int 8 7) (.int 32 1)) 1 =
     some [some 7, some 2, some 3, some 4] := rfl
+
+-- A register length is masked to the overload width before any footprint
+-- decision: the raw word `2 ^ 32 + 2` is length 2 under `i32` but overruns
+-- the four-byte block under `i64`, and `2 ^ 32` masks to zero.
+example : after (call "llvm.memset.p0.i32" (.reg "a") (.int 8 65) (.reg "n")) 1 (.word (2 ^ 32 + 2)) =
+    some [some 65, some 65, some 3, some 4] := rfl
+example : ran (call "llvm.memset.p0.i64" (.reg "a") (.int 8 65) (.reg "n")) (.word (2 ^ 32 + 2)) = false := rfl
+example : after (call "llvm.memset.p0.i32" (.reg "a") (.int 8 65) (.reg "n")) 1 (.word (2 ^ 32)) =
+    some [some 1, some 2, some 3, some 4] := rfl
+example : after (call "llvm.memcpy.p0.p0.i32" (.reg "b") (.reg "a") (.reg "n")) 2 (.word (2 ^ 32 + 2)) =
+    some [some 1, some 2, none, none] := rfl
+example : ran (call "llvm.memcpy.inline.p0.p0.i32" (.reg "a") (.reg "a") (.reg "n")) (.word (2 ^ 32 + 2)) = false := rfl
+example : ran (call "llvm.memset.p0.i32" (.reg "a") (.int 8 65) (.reg "n")) .poison = false := rfl
 example : after (call "llvm.memcpy.inline.p0.p0.i64" (.reg "b") (.reg "a") (n 1)) 2 =
     some [some 1, none, none, none] := rfl
 

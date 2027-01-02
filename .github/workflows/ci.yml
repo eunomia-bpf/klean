@@ -26,6 +26,29 @@ jobs:
           fetch-depth: 0
       - name: Scoreboard provenance check (full git history)
         run: python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger
+      - name: Scoreboard checker unit tests
+        run: python3 -m unittest tests.extractor.test_check_scoreboard
+
+  musl-replay:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile musl 1.2.5 with Clang 19 and match the proof subject
+        env:
+          MUSL_ROOT: ${{ runner.temp }}/musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-19
+          mkdir -p "$MUSL_ROOT/src" "$MUSL_ROOT/build"
+          cd "$MUSL_ROOT"
+          curl --retry 5 --retry-all-errors -sSfLO https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz" | sha256sum -c
+          tar xzf musl-1.2.5.tar.gz -C src --strip-components=1
+          cd build
+          CC=clang-19 ../src/configure >/dev/null
+          make obj/include/bits/alltypes.h obj/include/bits/syscall.h
+          python3 "$GITHUB_WORKSPACE/tests/core/test_must_reach.py" --emit
 
   build:
     if: github.event.action != 'closed'
@@ -63,6 +86,7 @@ jobs:
             curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - run: sudo apt-get update -qq && sudo apt-get install -y python3-pyelftools python3-z3
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
@@ -84,10 +108,14 @@ jobs:
             .lake/packages
             .lake/build
           key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+      - name: Install Python ISA dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-capstone python3-pyelftools
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
-          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests
+          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests tests.scripts.test_python_suite_entrypoints
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -103,6 +131,8 @@ jobs:
           lake env lean .klean/AxiomCheck.lean
       - name: Lean test files
         run: python3 scripts/run_lean_tests.py
+      - name: Portable musl replay rejections
+        run: python3 tests/core/test_must_reach.py
       - name: Conformance cross-check (Lean models vs compiled C)
         run: |
           lake build klean
@@ -146,6 +176,7 @@ jobs:
           python3 usecases/linux/ci/smoke.py --lean
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/busybox/ci/smoke.py
+          python3 usecases/busybox/ci/test_console.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
@@ -160,6 +191,7 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+          python3 -m unittest tests/callgraph/test_field_contract.py
           python3 -m unittest tests/callgraph/test_scc_depth.py
           python3 -m unittest tests/callgraph/test_scc_order.py
           python3 tests/binary/test_linked_array.py
@@ -167,15 +199,20 @@ jobs:
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/binary/test_import_addend.py
+          python3 tests/binary/test_address_move_rex.py
+          lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean
           python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 -m unittest tests/summary/test_production_replay.py
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
+          python3 tests/extractor/test_load_whitespace.py
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
+          python3 tests/extractor/test_indirectbr.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
@@ -186,25 +223,68 @@ jobs:
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_step_admission.py
           python3 tests/extractor/test_private_slot_sweep.py
+          python3 tests/extractor/test_sweep_snapshot.py
           python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_entry_label.py
+          python3 tests/extractor/test_implicit_result.py
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
+          python3 tests/extractor/test_decimal_literal.py
+          python3 tests/extractor/test_ir_hash.py
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
+          python3 tests/extractor/test_negative_atomic_ordering.py
           python3 tests/extractor/test_negative_undef_poison.py
+          python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_vector_lanes.py
+          python3 tests/extractor/test_negative_conversion_direction.py
+          python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
+          python3 tests/extractor/test_negative_step_bound_ranks.py
           python3 tests/extractor/test_negative_calls.py
+          python3 tests/extractor/test_negative_conversions.py
+          python3 tests/extractor/test_negative_void.py
+          python3 tests/extractor/test_negative_select.py
+          python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
           python3 tests/extractor/test_replay.py
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
+          python3 tests/extractor/test_negative_ptrtoint.py
+          python3 tests/extractor/test_negative_ptr_compare.py
+          python3 tests/extractor/test_negative_gep.py
+          python3 tests/extractor/test_negative_samesign.py
+          python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_gep_flags.py
+          python3 tests/extractor/test_negative_mem_intrinsics.py
+          python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_alloca_countbits.py
+          python3 tests/extractor/test_negative_load_store_width.py
+          python3 tests/extractor/test_negative_cast_boundaries.py
+          python3 tests/extractor/test_negative_cast_flags.py
+          python3 tests/extractor/test_negative_intrinsics.py
+          python3 tests/extractor/test_negative_checked.py
+          python3 tests/extractor/test_negative_countdown.py
+          python3 tests/extractor/test_negative_unmodelled_terms.py
+          python3 tests/extractor/test_negative_phi_edge.py
+          python3 tests/extractor/test_negative_exception_shapes.py
+          python3 tests/extractor/test_negative_callbr_shape.py
+          python3 tests/extractor/test_negative_switch_widths.py
+          python3 tests/extractor/test_negative_dangling.py
+          python3 tests/extractor/test_negative_loop_bound.py
+          python3 tests/extractor/test_negative_shifts_divisions.py
+          python3 tests/extractor/test_negative_width1.py
+          python3 tests/extractor/test_negative_terminator_shape.py
+          python3 tests/extractor/test_negative_glob_addr.py
+          python3 tests/extractor/test_negative_operand_arity.py
+          python3 tests/extractor/test_has_extram.py
+          python3 tests/extractor/test_negative_arity.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -215,7 +295,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
-          python3 tests/extractor/test_linked_sites.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
@@ -233,9 +313,17 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
+          python3 tests/resource/test_linked_resource.py
+          python3 tests/resource/test_preempt_paths.py
+          python3 tests/resource/test_preemption_ledger.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
+          lake env lean -DwarningAsError=true tests/boot/alternative.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
           lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean

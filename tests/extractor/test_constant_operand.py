@@ -42,20 +42,32 @@ open Klean.Llvm
 # Each call has no result. `undef` keeps its zero replay choice.
 EXPECT = """#guard (runEntryValue fn_address 2 [5]).isNone
 #guard (runEntryValue fn_difference 2 [5]).isNone
+-- The symbolic address is tagged, so the run above refuses it. A concrete
+-- address is added; a tagged one is never truncated to its offset.
+def at_ (address : Nat) : Option (Option Word) :=
+  (runEntryValue fn_address 2 [5] { mem := Mem.empty, globalAddr := fun _ => address }).map
+    Scalar.concrete
+#guard at_ 64 == some (some 69)
+#guard (at_ (2 ^ 64)).isNone
+#guard (at_ (2 ^ 64 + 64)).isNone
 #guard (runEntryValue fn_undefined 2 [5]).map Scalar.concrete == some (some 5)
 """
 
 
 class ConstantOperandTest(unittest.TestCase):
     def test_operands(self):
-        for spelling in ("ptrtoint (ptr @g to i64", "getelementptr inbounds (i8",
+        for spelling in ("ptrtoint (ptr @g to i32", "getelementptr inbounds (i8",
+                         "ptrtoint (ptr addrspace(1) @g to i64", "ptrtoint (ptr @g to i64), i64 8",
                          "<i8 1, i8 2>"):
             self.assertEqual(K.lean_val(spelling), K.UNSUPPORTED, spelling)
         self.assertEqual(K.lean_val("0x10"), K.UNSIZED)
         self.assertFalse(forward.known(set(), "0x10"))
         self.assertEqual(K.lean_val("undef"), "Val.undef")
         self.assertEqual(K.lean_val("metadata !7"), "Val.undef")
-        self.assertFalse(forward.known(set(), "ptrtoint (ptr @g to i64"))
+        # Operand splitting may or may not keep the closing parenthesis.
+        for spelling in ("ptrtoint (ptr @g to i64", "ptrtoint (ptr @g to i64)"):
+            self.assertEqual(K.lean_val(spelling), '(Val.globAddr "g")')
+            self.assertFalse(forward.known(set(), spelling))
 
     def test_replay(self):
         out = StringIO()

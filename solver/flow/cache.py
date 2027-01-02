@@ -49,6 +49,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import fcntl
 
 import summary
 import pack
@@ -112,7 +113,7 @@ def index(db, inputs, stats, rules=None):
         else:
             selectors = set()
             records = list(summary.summarize(data.decode(), rules, selectors))
-            if len({r["name"] for r in records}) != len(records):
+            if len({summary.extract.symbol_identity(r["name"]) for r in records}) != len(records):
                 raise ValueError(f"duplicate function in {unit}")
             with db:
                 names = sorted(selectors)
@@ -122,8 +123,10 @@ def index(db, inputs, stats, rules=None):
         units[unit] = key
         stats["units"] += 1
         for row in records:
-            if not row["local"]:
-                public[row["name"]].append(
+            # A numbered slot belongs to its own unit; it never competes publicly.
+            identity = summary.extract.symbol_identity(row["name"])
+            if not row["local"] and not identity[0]:
+                public[identity].append(
                     (unit, row["spec_hash"], row.get("contract_origin", "assumed")))
         del records, data, hit
     if not units:
@@ -133,7 +136,10 @@ def index(db, inputs, stats, rules=None):
 
 def dependencies(calls, local, public, specs):
     def resolve(name):
-        targets = local.get(name) or public.get(name, [])
+        # `local` and `public` are keyed by symbol identity; keep the call's
+        # original spelling in the report.
+        identity = summary.extract.symbol_identity(name)
+        targets = local.get(identity) or public.get(identity, [])
         if not targets:
             kind = "external"
         elif len(targets) > 1:
@@ -147,7 +153,9 @@ def dependencies(calls, local, public, specs):
         return dict(callee=name, kind=kind, targets=[unit for unit, *_ in targets],
                     contract_origin=origin,
                     spec_hash=digest([kind, targets, origin,
-                                      specs.get(name) if not targets else None]))
+                                      next((v for k, v in specs.items()
+                                            if summary.extract.symbol_identity(k) == identity), None)
+                                      if not targets else None]))
 
     for (name, operand, names), count in calls:
         if name is not None:
@@ -164,7 +172,7 @@ def dependencies(calls, local, public, specs):
 def misses(db, units, public, specs, checker, graph, stats):
     for unit, key in units.items():
         records = json.loads(db.execute("SELECT records FROM units WHERE id=?", (key,)).fetchone()[0])
-        local = {r["name"]: [(unit, r["spec_hash"], r.get("contract_origin", "assumed"))]
+        local = {summary.extract.symbol_identity(r["name"]): [(unit, r["spec_hash"], r.get("contract_origin", "assumed"))]
                  for r in records if r["local"]}
         for row in records:
             proof = row.pop("proof")
@@ -231,6 +239,17 @@ def run_lean(code, count, memory, libs=()):
     subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=audited, text=True,
                    stdout=sys.stderr, env=dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, (LIB, *libs)))),
                    cwd=ROOT, check=True)
+
+
+def run_locked(code, count, memory, guard=None, libs=()):
+    """Run one Lean batch under the shared process lock, if one is given."""
+    if guard is None:
+        return run_lean(code, count, memory, libs)
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    try:
+        return run_lean(code, count, memory, libs)
+    finally:
+        fcntl.flock(guard, fcntl.LOCK_UN)
 
 
 AUDIT_IMPORT = "import Klean.AxiomGate\n"

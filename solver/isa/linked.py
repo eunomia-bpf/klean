@@ -359,8 +359,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
-              "import Solver.EndToEnd.LinkedInterleave\n"
+        print("import Solver.EndToEnd.LinkedInterleave\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():

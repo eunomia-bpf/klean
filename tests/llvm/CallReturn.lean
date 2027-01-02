@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Dispatch
+import Solver.Flow.Dispatch
 
 open Klean.Llvm Klean.Llvm.Effect Solver.Core Solver.Machine Solver.EndToEnd.Dispatch
 

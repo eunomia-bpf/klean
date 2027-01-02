@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Layers
+import Solver.EndToEnd.RelyGuarantee
 
 /-! Two layers in one theorem. A counter is proved even on a specification
 machine that adds two in one step. The implementation takes two instructions

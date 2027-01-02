@@ -8,13 +8,18 @@ namespace Solver.Certificate.LinkedStack
 open Solver.Core Solver.Machine Solver.CallGraph Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware
 
+/-- Both byte-frame and value certificates start from the emitted entry
+block with actual arguments. A missing entry never satisfies the claim. -/
+def AtEntry (f : Fn) (args : List Word) (rt : Rt) (claim : Control → Prop) : Prop :=
+  ∃ x, enter f args rt = some x ∧ claim x
+
 def Paired (img : ReadOnly.Image) (index : Nat) (symbol : String)
     (addr bias : Nat) (g : Graph) (peak : Nat) : Prop :=
   Verified addr bias g peak false ∧
   ∃ body, img.lookup index = some body ∧ body.fn.name = symbol ∧
   ∀ (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
     (s : ReadOnly.State p d) (args : List Word) (rt : Rt),
-    ∃ x, enter body.fn args rt = some x ∧
+    AtEntry body.fn args rt fun x =>
     ∀ (a z : ReadOnly.State p d) l,
       Reachable (ReadOnly.machine img p d b c) (ReadOnly.switch s c ⟨index, []⟩ x) a →
       (Solver.EndToEnd.SSA.selected (p := ReadOnly.stacked p) (d := d) b c a l z ∨

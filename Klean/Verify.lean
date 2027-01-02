@@ -258,7 +258,9 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   | other =>
     IO.println s!"verify: unsupported backend {other}"
     return 1
-  let packs ← match Frontend.Contracts.select cfg.envPacks with
+  let kroot ← IO.FS.realPath (← kleanRoot root)
+  let packs ← match ← Frontend.Contracts.selectWithManifests cfg.envPacks
+      (kroot / "usecases") with
     | .ok packs => pure packs
     | .error msg =>
       IO.eprintln s!"verify: {msg}"
@@ -288,7 +290,6 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if ← lakeDir.pathExists then IO.FS.removeDirAll lakeDir
   IO.FS.createDirAll astDir
   IO.FS.createDirAll lakeDir
-  let kroot ← IO.FS.realPath (← kleanRoot root)
   let pc ← match (← Klean.Frontend.proofcertDir kroot) with
     | some d => pure d
     | none => match (← Klean.Frontend.proofcertDir root) with

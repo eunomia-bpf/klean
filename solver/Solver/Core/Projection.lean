@@ -1,5 +1,5 @@
 import Solver.Core
-import Solver.EndToEnd.Semantic
+import Solver.Core.Semantic
 
 /-! Machine-level replay. A graph receipt alone supplies neither a simulation
 nor an implementation proof for a contract. -/

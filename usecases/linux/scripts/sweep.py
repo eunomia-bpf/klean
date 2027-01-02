@@ -187,7 +187,7 @@ def machine_replay(work, build, pack, lock):
                     yield unit, row["name"], row["proof"]
 
     verified = set()
-    header = "import Solver.EndToEnd.Flow\n" + flow_cache.SCAN_HEADER
+    header = "import Solver.Flow.Balance\n" + flow_cache.SCAN_HEADER
     with lock.open("a") as guard:
         for batch in flow_cache.shards(candidates(), 64):
             code = header + "".join(machine_certificate(i, proof)

@@ -21,6 +21,25 @@ entry:
     return fn
 
 
+DIAMOND = """
+  br label %head
+head:
+  %i = phi i8 [ 7, %entry ], [ %next, %join ]
+  %more = icmp ne i8 %i, 0
+  br i1 %more, label %fork, label %exit
+fork:
+  br i1 %cond, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %next = sub i8 %i, 1
+  br label %head
+exit:
+  ret void"""
+
+
 class Forward(unittest.TestCase):
     def test_inductive_bound(self):
         text = """define i8 @digits(i64 %input) {
@@ -73,6 +92,10 @@ exit:
         inverted = text.replace("icmp ne", "icmp eq").replace(
             "label %head, label %exit", "label %exit, label %head")
         wrap = up.replace("nuw ", "").replace("%i, 1", "%i, 2").replace("ult i8 %next, 20", "ne i8 %next, 9")
+        signed = up.replace("nuw", "nsw").replace("ult", "slt")
+        self.assertIn(".signed true", plan(signed)["rows"])
+        self.assertIn(".signed false", plan(signed.replace("%i, 1", "%i, -2"))["rows"])
+        self.assertIsNone(plan(signed.replace("nsw ", "")))
         for source in (text, up, stride, inverted):
             step = plan(source)
             self.assertEqual((step["induction"], step["ranking"]), (1, "linear"))
@@ -149,7 +172,8 @@ exit:
         self.assertEqual(step(nested)["induction"], 2)
         for bad in (nested.replace("%inc, %latch", "%i, %latch"),
                     nested.replace("%dec, %inner", "%j, %inner"),
-                    nested.replace("sub i8 %j, 1", "sub i8 %j, 0")):
+                    nested.replace("sub i8 %j, 1", "sub i8 %j, 0"),
+                    nested.replace("i8 [ 4,", "i8 [ 3,").replace("sub i8 %j, 1", "sub i8 %j, 2")):
             self.assertTrue(forward.cyclic(function(bad)))
             self.assertIsNone(step(bad))
 
@@ -203,9 +227,79 @@ exit:
   ret void"""
         plans = forward.search(function(body))
         self.assertIn("cuts", plans["Dispatch"])
-        self.assertNotIn("StepBound", plans)
+        self.assertEqual(plans["StepBound"]["ranking"], "linear")
         bad = body.replace("%inc, %body", "poison, %body")
         self.assertNotIn("Dispatch", forward.search(function(bad)))
+
+    def test_distance_to_derived_end(self):
+        body = """
+  %end = getelementptr i8, ptr %p, i64 %n
+  br label %head
+head:
+  %cur = phi ptr [ %p, %entry ], [ %next, %body ]
+  %done = icmp eq ptr %cur, %end
+  br i1 %done, label %exit, label %body
+body:
+  %next = getelementptr i8, ptr %cur, i64 1
+  br label %head
+exit:
+  ret void"""
+        def plan(source):
+            return forward.solve(function(source), loop_visits=0).get("StepBound")
+
+        self.assertEqual(plan(body)["ranking"], "pointer-distance")
+        inverted = body.replace("icmp eq", "icmp ne").replace(
+            "label %exit, label %body", "label %body, label %exit")
+        self.assertEqual(plan(inverted)["ranking"], "pointer-distance")
+        for bad in (body.replace("i64 1", "i64 2"),  # odd lengths may never be hit
+                    body.replace("i64 1", "i64 0"),
+                    body.replace("ptr %p, i64 %n", "ptr null, i64 %n"),
+                    body.replace("ptr %cur, i64 1", "ptr %p, i64 1"),
+                    body.replace("icmp eq", "icmp ult"),
+                    body.replace("%next, %body", "%cur, %body")):
+            self.assertIsNone(plan(bad))
+
+    def test_diamond_and_preupdate_guard(self):
+        body = DIAMOND
+
+        def plan(source):
+            return forward.solve(function(source), loop_visits=0).get("StepBound")
+
+        self.assertEqual(plan(body)["ranking"], "linear")
+        bypass = body.replace("right:\n  br label %join", "right:\n  br label %head")
+        bypass = bypass.replace("[ %next, %join ]", "[ %next, %join ], [ %i, %right ]")
+        wrapped = body.replace("sub i8 %i, 1", "sub i8 %i, 2")
+        selected = body.replace("  br i1 %more,", "  %go = select i1 %cond, i1 %more, i1 false\n  br i1 %go,")
+        self.assertEqual(plan(selected)["ranking"], "linear")
+        conjunction = selected.replace("br i1 %go,",
+                                       "%ok = and i1 %cond, %go\n  br i1 %ok,")
+        self.assertEqual(plan(conjunction)["ranking"], "linear")
+        self.assertIsNone(plan(conjunction.replace("and i1", "or i1")))
+        disjunction = body.replace("icmp ne", "icmp eq").replace(
+            "br i1 %more, label %fork, label %exit",
+            "%ok = or i1 %cond, %more\n  br i1 %ok, label %exit, label %fork")
+        self.assertEqual(plan(disjunction)["ranking"], "linear")
+        self.assertIsNone(plan(disjunction.replace("or i1", "and i1")))
+        rising = body.replace("sub i8", "add nuw i8")
+        self.assertIn(".live", plan(rising)["rows"])
+        self.assertIsNone(plan(rising.replace("nuw ", "").replace("%i, 1", "%i, 2")))
+        for bad in (bypass, wrapped, selected.replace("i1 false", "i1 true"),
+                    body.replace("icmp ne", "icmp eq")):
+            self.assertIsNone(plan(bad))
+
+        switch = body.replace("br i1 %cond, label %left, label %right",
+                              "switch i8 %i, label %right [ i8 1, label %left ]")
+        self.assertEqual(plan(switch)["ranking"], "linear")
+        self.assertIsNone(plan(switch.replace("label %right [", "label %fork [")))
+
+    def test_cycle_locality(self):
+        body = DIAMOND
+        outside = function("  call void @visit()\n" + body)
+        inside = function(body.replace("left:", "left:\n  call void @visit()"))
+        for fn in (inside, outside):
+            self.assertEqual(set(forward.solve(fn)), {"CallerBound"})
+        self.assertIsNotNone(forward.local_cycles(outside))
+        self.assertIsNone(forward.local_cycles(inside))
 
     def test_back_edge_changes_order(self):
         body = """

@@ -656,12 +656,19 @@ def recursion_plan(fn, cfg):
             cmp = defs.get(term["cond"], {})
             if cmp.get("pred") != "eq" or not cmp["rhs"].isdigit() or int(cmp["rhs"]) == 0:
                 continue
+            # The checker requires one width for the test, increment and
+            # phi, in 1..64, with the bound below 2^w.
+            if not re.fullmatch(r"i\d+", cmp.get("ty", "")):
+                continue
+            width = int(cmp["ty"][1:])
+            if not 1 <= width <= 64 or int(cmp["rhs"]) >= 1 << width:
+                continue
             inc = defs.get(cmp["lhs"], {})
-            if inc.get("op") != "add" or inc["rhs"] != "1" or inc not in block:
+            if inc.get("op") != "add" or inc["rhs"] != "1" or inc.get("ty") != cmp["ty"] or inc not in block:
                 continue
             header = term["f"].lstrip("%")
             phi = defs.get(inc["lhs"], {})
-            if (phi.get("op") == "phi" and phi in blocks[header] and header != "entry"
+            if (phi.get("op") == "phi" and phi.get("ty") == cmp["ty"] and phi in blocks[header] and header != "entry"
                     and term["t"] != term["f"] and len(phi["incoming"]) == 2
                     and (cmp["lhs"], "%" + latch) in phi["incoming"]
                     and any(v == "0" and p != "%" + latch for v, p in phi["incoming"])

@@ -67,7 +67,8 @@ class LinkedSites(unittest.TestCase):
                 site = dict(site, index=i)
                 key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
                 print(json.dumps(site), file=raw)
-                print(json.dumps(dict(category=tcb, debt="isa", compiler_barrier=False,
+                identity = {k: site[k] for k in ("source", "function", "block", "index")}
+                print(json.dumps(dict(**identity, category=tcb, debt="isa", compiler_barrier=False,
                                       site_sha256=sha256(key).hexdigest())), file=index)
         assembly = dict(sites=n, counts=Counter({tcb: n}), primary_debt=Counter(isa=n),
                         tiers=Counter(), after_first_callbr_counts=Counter(),

@@ -775,14 +775,15 @@ theorem Steps.bound {x y n m} (path : Steps x n y) (h : Within m x) : n ≤ m :=
     exact Nat.succ_le_succ (ih left)
 
 /-- The callee runs with arbitrary inputs. Its actual return crosses the
-effect interface. Include prefixes that end inside the callee, before pop. -/
+effect interface. A memory intrinsic is an effect of the caller, so its name
+never enters a callee body. Include prefixes that end inside the callee, before pop. -/
 inductive Prefix (leaf : Fn) : Control → Nat → Prop where
   | stop (x) : Prefix leaf x 0
   | step {x y n} : Local x y → Prefix leaf y n → Prefix leaf x (n+1)
-  | push {f k args rt x y m} (addr) :
+  | push {f k args rt x y m} (addr) : isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m y → Prefix leaf (.running f) (m+1)
-  | pop {f k args rt x v m n res} (addr) :
+  | pop {f k args rt x v m n res} (addr) : isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m (.halted v) →
       (res = .unit ∨ res = match v with
@@ -800,7 +801,7 @@ def returns (leaf : Fn) (result : Option String) (c : Call) : Bool :=
 
 def boundTo (fn leaf : Fn) : Bool :=
   fn.blocks.all fun b => b.body.all fun st => match st.body with
-    | .call a => localCall a || match a.callee with
+    | .call a => localCall a || (memCall a).isNone && match a.callee with
       | .fn name => name == leaf.name && returns leaf st.result a
       | _ => false
     | _ => true
@@ -840,14 +841,14 @@ theorem Prefix.bound {leaf : Fn} {x n m cost} (path : Prefix leaf x n)
     rw [Nat.succ_mul]
     have := ih left
     omega
-  | push addr eq start run =>
+  | push addr _ eq start run =>
     obtain ⟨_, entry, init⟩ := callee _ _
     cases Option.some.inj (start.symm.trans entry)
     have := run.bound init
     cases m with
     | zero => contradiction
     | succ m => rw [Nat.succ_mul]; omega
-  | pop addr eq start run _ _ ih =>
+  | pop addr _ eq start run _ _ ih =>
     obtain ⟨_, entry, init⟩ := callee _ _
     cases Option.some.inj (start.symm.trans entry)
     have := run.bound init
@@ -879,7 +880,7 @@ namespace Pair
 def binds (fn a b : Fn) : Bool :=
   a.name != b.name && fn.blocks.all fun block => block.body.all fun st =>
     match st.body with
-    | .call c => localCall c || match c.callee with
+    | .call c => localCall c || (memCall c).isNone && match c.callee with
       | .fn name => (name == a.name && returns a st.result c) ||
                     (name == b.name && returns b st.result c)
       | _ => false
@@ -888,10 +889,10 @@ def binds (fn a b : Fn) : Bool :=
 inductive Trace (a b : Fn) : Control → Nat → Prop where
   | stop (x) : Trace a b x 0
   | step {x y n} : Local x y → Trace a b y n → Trace a b x (n+1)
-  | push {f k args rt x y m leaf} (addr) : (leaf = a ∨ leaf = b) →
+  | push {f k args rt x y m leaf} (addr) : (leaf = a ∨ leaf = b) → isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m y → Trace a b (.running f) (m+1)
-  | pop {f k args rt x v m n res leaf} (addr) : (leaf = a ∨ leaf = b) →
+  | pop {f k args rt x v m n res leaf} (addr) : (leaf = a ∨ leaf = b) → isMemName leaf.name = false →
       next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
       Steps x m (.halted v) →
       (res = .unit ∨ res = match v with
@@ -917,12 +918,12 @@ private theorem bound {a b : Fn} {x n m u v} (path : Trace a b x n)
     rw [Nat.succ_mul]
     have := ih rest
     omega
-  | push addr target eq start run =>
+  | push addr target _ eq start run =>
     have := cost target start run
     cases m with
     | zero => contradiction
     | succ m => rw [Nat.succ_mul]; omega
-  | pop addr target eq start run _ _ ih =>
+  | pop addr target _ eq start run _ _ ih =>
     have := cost target start run
     cases m with
     | zero => contradiction

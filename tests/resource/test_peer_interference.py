@@ -34,10 +34,8 @@ class PeerInterference(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         errors = [item["data"] for item in map(json.loads, result.stdout.splitlines())
                   if item["severity"] == "error"]
-        self.assertTrue(errors, result.stdout)
-        for message in errors:
-            self.assertRegex(message, r"(?s)^(Application type mismatch:|"
-                             r"Tactic .decide. proved that the proposition.*is false$)")
+        self.assertEqual(len(errors), 1, result.stdout)
+        self.assertRegex(errors[0], r"(?s)^Tactic `decide` proved that the proposition.*is false$")
         self.assertIn(expected, errors[0])
 
     def test_counter(self):

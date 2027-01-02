@@ -29,6 +29,27 @@ jobs:
       - name: Scoreboard checker unit tests
         run: python3 -m unittest tests.extractor.test_check_scoreboard
 
+  musl-replay:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile musl 1.2.5 with Clang 19 and match the proof subject
+        env:
+          MUSL_ROOT: ${{ runner.temp }}/musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-19
+          mkdir -p "$MUSL_ROOT/src" "$MUSL_ROOT/build"
+          cd "$MUSL_ROOT"
+          curl --retry 5 --retry-all-errors -sSfLO https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz" | sha256sum -c
+          tar xzf musl-1.2.5.tar.gz -C src --strip-components=1
+          cd build
+          CC=clang-19 ../src/configure >/dev/null
+          make obj/include/bits/alltypes.h obj/include/bits/syscall.h
+          python3 "$GITHUB_WORKSPACE/tests/core/test_must_reach.py" --emit
+
   build:
     if: github.event.action != 'closed'
     needs: pick-runner
@@ -104,6 +125,8 @@ jobs:
           lake env lean .klean/AxiomCheck.lean
       - name: Lean test files
         run: python3 scripts/run_lean_tests.py
+      - name: Portable musl replay rejections
+        run: python3 tests/core/test_must_reach.py
       - name: Conformance cross-check (Lean models vs compiled C)
         run: |
           lake build klean
@@ -170,6 +193,8 @@ jobs:
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/binary/test_import_addend.py
+          python3 tests/binary/test_address_move_rex.py
+          lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean
           python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
@@ -180,6 +205,7 @@ jobs:
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
+          python3 tests/extractor/test_indirectbr.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
@@ -276,6 +302,12 @@ jobs:
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
           python3 tests/resource/test_linked_resource.py
+          python3 tests/resource/test_preempt_paths.py
+          python3 tests/resource/test_preemption_ledger.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

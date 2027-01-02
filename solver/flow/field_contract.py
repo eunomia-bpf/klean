@@ -352,13 +352,15 @@ def verify_runtime(ir, image, labels):
         for site in row["sites"]:
             if a := site.get("installation"):
                 indices.update((i, a["writer"], *site["footprint"]["bodies"]))
+    if not indices:
+        return []
     ledger = []
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         scc.check_module(out, "GraphProof", scc.render(rows))
         definitions = [f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}" for i in sorted(indices)]
         scc.check_module(out, "Inputs", "import GraphProof\nopen Klean.Llvm\n" + "\n".join(definitions))
-        scc.check_module(out, *next(replay.linked_proofs(rows, elf, "Inputs")))
+        scc.check_module(out, *scc.installation_images(elf))
         scc.check_module(out, *next(scc.installed_modules(rows, "Inputs")))
         for module, code in runtime_modules(rows, bodies, labels, ledger):
             scc.check_module(out, module, code)

@@ -2,6 +2,7 @@ import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
+import Solver.Certificate.CutpointTV
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.ByteEffects
@@ -17,6 +18,8 @@ import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
+import Solver.Core.MustReach
+import Solver.Certificate.FrameContract
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedFlow
 import Solver.Certificate.LinkedFrame
@@ -198,6 +201,7 @@ run_meta do
     ``Solver.Certificate.ModuleSafe.changed_owned,
     ``Solver.Certificate.ModuleSafe.release_held,
     ``Solver.Certificate.ModuleCert.check_sound,
+    ``Solver.Certificate.ModuleCert.callback_safe,
     ``Solver.Certificate.module_link_safe,
     ``Solver.Certificate.SafeWorld.call_safe,
     ``Solver.Certificate.WorldExtension.induction,
@@ -531,6 +535,13 @@ run_meta do
     ``Solver.Core.View.sound_reachable,
     ``Solver.Core.View.sound_certificate,
     ``Solver.Core.View.frameLift_sound,
+    ``Solver.Core.MustReach.of_step,
+    ``Solver.Core.MustReach.bind,
+    ``Solver.Core.MustReach.mono,
+    ``Solver.Core.CutpointSim.total,
+    ``Solver.Certificate.FrameContract.preserve,
+    ``Solver.Certificate.syscall_compose,
+    ``Solver.Certificate.CutpointCert.check_sound,
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,
@@ -967,6 +978,26 @@ run_meta do
     ``Solver.Certificate.LinkedValue.issue_of_fetch,
     ``Solver.Certificate.LinkedValue.unique,
     ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.CutpointTV.stable_read,
+    ``Solver.Certificate.CutpointTV.Path.trans,
+    ``Solver.Certificate.CutpointTV.sound,
+    ``Solver.Certificate.CutpointTV.walk_sound,
+    ``Solver.Certificate.CutpointTV.scaled,
+    ``Solver.Certificate.CutpointTV.next_eq,
+    ``Solver.Certificate.CutpointTV.read_sound,
+    ``Solver.Certificate.CutpointTV.sameRegs_eq,
+    ``Solver.Certificate.CutpointTV.frame_trans,
+    ``Solver.Certificate.CutpointTV.round_checked,
+    ``Solver.Certificate.CutpointTV.align,
+    ``Solver.Certificate.CutpointTV.Path.forward_sim,
+    ``Solver.Certificate.CutpointTV.frame_map,
+    ``Solver.Certificate.CutpointTV.mergedByte,
+    ``Solver.Certificate.CutpointTV.decTwo,
+    ``Solver.Certificate.CutpointTV.incDec,
+    ``Solver.Certificate.CutpointTV.incTwo,
+    ``Solver.Certificate.CutpointTV.fourAdd,
+    ``Solver.Certificate.CutpointTV.oneAdd,
+    ``Solver.Certificate.CutpointTV.validate,
     ``Solver.Certificate.Translation.SSA.deterministic,
     ``Solver.Certificate.Translation.SSA.valid,
     ``Solver.Certificate.Translation.SSA.advance_sound,

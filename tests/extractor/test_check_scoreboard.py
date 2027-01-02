@@ -787,9 +787,17 @@ class ConsolidationAudit(unittest.TestCase):
         self.assertEqual(self.audit(rows=rows), [])
 
     def test_tracked_table_passes_at_pin(self):
-        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(encoding="utf-8")
+        # Derive the pin from the doc's own consolidation declarations
+        # so this stays true when the ledger is refreshed to a new
+        # origin/main revision.
+        path = ROOT / "docs" / "whole-kernel-scoreboard.md"
+        text = path.read_text(encoding="utf-8")
+        declarations = cs.find_consolidation_declarations(text)
+        self.assertTrue(declarations)
+        pins = {sha for _form, sha, _lineno in declarations}
+        self.assertEqual(len(pins), 1, declarations)
         self.assertEqual(cs.check_consolidation_audit(
-            ROOT / "docs" / "whole-kernel-scoreboard.md", text, "31be82b9"), [])
+            path, text, declarations[0][1]), [])
 
     def test_stale_count_fails_naming_row_and_field(self):
         rows = [r if r[0] != "Solver Lean" else

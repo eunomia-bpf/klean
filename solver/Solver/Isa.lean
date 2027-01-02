@@ -18,6 +18,7 @@ import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
 import Solver.Isa.FaultMove
+import Solver.Isa.FaultUpdate
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 

@@ -1206,6 +1206,60 @@ def fault_move(site, record):
                           compiler_barrier="memory" in clobbers))]
 
 
+def fault_access(site, record):
+    """A faultable access that resumes at the next instruction either way."""
+    op, section, tag, error = record
+    load = re.fullmatch(r"mov([bwlq]?)\s+\$1,\s*\$0", op)
+    rmw = re.fullmatch(r"(xchg|lock\s+xadd|lock\s+cmpxchg)([lq])\s+\$([03]),\s*\$2", op)
+    if not (load or rmw):
+        return None
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    args = templates.inputs(site)
+    outputs = site["constraints"].split(",")
+    if load:
+        suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}.get(site["signature"])
+        require(suffix and load[1] in ("", suffix) and error is None)
+        shape, pointers = ["=q" if suffix == "b" else "=r", "*m"], (1,)
+        canonical = f"mov{suffix} $1, $0"
+    else:
+        kind, suffix = rmw[1].split()[-1], rmw[2]
+        width = f"i{SIZES[suffix]}"
+        require(site["signature"] == f"{{ {width}, {width} }}")
+        if kind == "cmpxchg":
+            shape, pointers = ["=r", "={ax}", "=*m", "r", "1", "0", "*m"], (2, 6)
+            source, failed, values = "3", 0, (3, 4)
+        else:
+            shape, pointers = ["=r", "=r", "=*m", "0", "1", "*m"], (2, 5)
+            source, failed, values = "0", 1, (3,)
+        require(rmw[3] == source and error == failed)
+    require(outputs == shape + ["~{" + c + "}" for c in clobbers])
+    require(all(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[i])
+                for i in pointers) and len({args[i] for i in pointers}) == 1)
+    size = "d" if suffix == "l" else suffix
+    if load:
+        mov = x86(site, canonical)
+        case = Case(mov.arch, mov.asm, f"⟨.load, .{size}⟩", mov.post, kind="faultMove")
+        platform, access = "faultMove", "load"
+    else:
+        require(all(args[i].startswith(width + " ") for i in values))
+        accumulator = f"%{'e' if suffix == 'l' else 'r'}cx, (%rsi)"
+        asm = f"{'' if kind == 'xchg' else 'lock '}{kind}{suffix} {accumulator}"
+        case = Case("x86_64", asm, f"⟨.{kind}, .{size}⟩", kind="faultUpdate")
+        platform, access = "faultUpdate", "update"
+    edge = dict(platform=platform, access=access, width_bytes=SIZES[suffix] // 8,
+                fallthrough=True, section=section, tag=tag, permissions="external",
+                recovery="external", register_binding="external",
+                compiler_barrier="memory" in clobbers)
+    if error is not None:
+        edge["error_operand"] = error
+    if not load:
+        edge.update(operation=kind, atomicity="external")
+    return [([case], edge)]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -1257,6 +1311,9 @@ def project(site, reason):
             if special.op == ".serialize":
                 edge["order"] = "hwFence"
         return [([special], edge)]
+    if not (site["callbr"] or site.get("successors")) and (record := templates.local_fixup(text)):
+        if paths := fault_access(site, record):
+            return paths
     if site["callbr"] or site.get("successors"):
         if record := templates.relative_fixup(text):
             return fault_move(site, record)
@@ -1500,6 +1557,7 @@ ENCODED_EFFECTS = {
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "faultUpdate": ("Solver.Isa.FaultUpdate", "Update"),
     "platformRegister": ("Solver.Isa.PlatformRegister",
                          "Solver.Machine.Arch.X86.PlatformRegister.Op"),
     "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),

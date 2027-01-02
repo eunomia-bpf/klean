@@ -41,8 +41,11 @@ ledger's canonical sequential-effects row, and validates the #1015
 source-line audit table against a fresh measurement from the
 baseline `ddef730c` to the agreed consolidation revision (not the
 moving HEAD): all eight scopes exactly once, with matching file
-counts, physical lines, signed deltas and reduction percentages, and
-the vendored eDieSeL row keeping its `100% externalized` annotation.
+counts, physical lines, signed deltas and reduction percentages, the
+vendored eDieSeL row keeping its `100% externalized` annotation, and
+the prose relocation subtotal (relocated-source count, source lines
+and head host lines) matching the relocation records measured from
+the same baseline to the same pin.
 A non-canonical layout is
 a fixture: the anchor, supersession, companion-report, and
 consolidation checks do not apply to it, and that exemption is
@@ -152,6 +155,14 @@ AUDIT_SCOPES = (
     ("Solver Lean excluding eDieSeL", "solver_ex_edsl", True),
 )
 AUDIT_BASE_RE = "ddef730c"
+# Prose subtotal under the #1015 audit table: the audit follows N
+# relocated sources (S lines) into hosts now containing H lines.
+# Validated against the `relocations` records measured from the same
+# baseline to the agreed consolidation revision.
+RELOCATION_SUBTOTAL_RE = re.compile(
+    r"follows\s+(\d[\d,]*)\s+relocated\s+sources\s*\((\d[\d,]*)\s+lines\)"
+    r"\s+into\s+hosts\s+now\s+containing\s+(\d[\d,]*)\s+lines",
+    re.IGNORECASE)
 
 
 def _fence_run(line):
@@ -578,27 +589,30 @@ def _inline_asm_current(text):
 
 
 def _report_current_machine_tier(report):
-    """Current ``ConditionallyMachineVerified`` value from the companion report.
+    """Newest ``ConditionallyMachineVerified`` value from the companion report.
 
     Returns ``(value, lineno)`` when a table with a ``Current`` column
-    carries a ``ConditionallyMachineVerified`` row, ``None`` when the
-    report uses no such table (the cross-check does not apply), or a
-    line-specific diagnostic string when the table format is present
-    but the row is missing, ambiguous, or unparseable. Only the
-    ``Current`` column is read: historical columns legitimately hold
-    superseded totals.
+    (or, when the report publishes a fresher replay, a ``This replay``
+    column) carries a ``ConditionallyMachineVerified`` row, ``None``
+    when the report uses no such table (the cross-check does not
+    apply), or a line-specific diagnostic string when the table
+    format is present but the row is missing, ambiguous, or
+    unparseable. Only the newest column is read: historical columns
+    legitimately hold superseded totals. A ``This replay`` column
+    supersedes the ``Current`` column when both are present.
     """
     lines = list(prose_lines(report))
     for i, (lineno, line) in enumerate(lines):
         if not line.startswith("|"):
             continue
         header = _cells(line)
-        if "Current" not in header:
+        if "Current" not in header and "This replay" not in header:
             continue
         if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
             return (f"line {lineno}: table with a `Current` column has no "
                     "separator row")
-        current_idx = header.index("Current")
+        current_idx = header.index("This replay") \
+            if "This replay" in header else header.index("Current")
         matches = []
         j = i + 2
         while j < len(lines) and lines[j][1].startswith("|"):
@@ -755,6 +769,27 @@ def _audit_pair(cell, what, lineno):
         return f"line {lineno}: audit {what} cell {cell!r}: {exc}"
 
 
+def _parse_relocation_subtotal(text):
+    """Return ``(lineno, count, source_loc, host_loc)`` for the prose
+    relocation subtotal, or None when it is absent.
+
+    The subtotal sits immediately below the #1015 audit table and
+    may wrap across lines, so it is matched on the prose stream
+    joined with newlines (``\\s+`` spans the wrap). An absent
+    subtotal returns None; a present one is parsed from prose
+    outside fenced code only, so a quoted example cannot hide a
+    stale figure. The reported line is the prose line carrying
+    ``follows``.
+    """
+    lines = list(prose_lines(text))
+    match = RELOCATION_SUBTOTAL_RE.search("\n".join(line for _no, line in lines))
+    if not match:
+        return None
+    lineno = next(no for no, line in lines
+                  if re.search(r"follows\s+\d", line, re.IGNORECASE))
+    return lineno, *(int(g.replace(",", "")) for g in match.groups())
+
+
 def _parse_audit_table(text):
     """Parse the #1015 audit table, or return None if it is absent.
 
@@ -821,8 +856,12 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
     must keep its `100% externalized` annotation and its measured
     100% reduction). A stale count, a signed delta or percentage that
     no longer follows from the measured endpoints, or a missing or
-    duplicated scope fails, naming the row and field. The check is
-    independent of whether the 25% deletion target is met.
+    duplicated scope fails, naming the row and field. The prose
+    relocation subtotal below the table must likewise match the
+    relocation records measured from the same baseline to the same
+    pin: relocated-source count, source physical lines and head host
+    physical lines. The check is independent of whether the 25%
+    deletion target is met.
     """
     if text is None:
         try:
@@ -914,6 +953,27 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
                           "annotation and the measured 100% reduction, "
                           f"got {row[5]!r} / measured "
                           f"{want['reduction_pct']}%")
+    subtotal = _parse_relocation_subtotal(text)
+    if subtotal is None:
+        errors.append(f"{path}: #1015 audit prose is missing the "
+                      "relocation subtotal (`follows N relocated sources "
+                      "(S lines) into hosts now containing H lines`): "
+                      "the canonical ledger must publish it")
+    else:
+        lineno, count, source_loc, host_loc = subtotal
+        moves = measured.get("relocated", {})
+        expected = (len(moves),
+                    sum(m["source_loc"] for m in moves.values()),
+                    sum(m["host_loc"][1] for m in moves.values()))
+        for what, got, want_value in (("relocated sources", count,
+                                       expected[0]),
+                                      ("source lines", source_loc,
+                                       expected[1]),
+                                      ("host lines", host_loc, expected[2])):
+            if got != want_value:
+                errors.append(f"{path} line {lineno}: #1015 relocation "
+                              f"subtotal {what} {got:,} contradicts the "
+                              f"measurement at `{pin}`: {want_value:,}")
     return errors
 
 

@@ -1,4 +1,6 @@
 import Solver.Isa.AsmDischarge
+import Solver.Isa.Transfer
+import Solver.Isa.RepeatStore
 
 /-! Canonical sequential effects. Allocation, fault delivery and changes to
 embedded immediates after loading are separate obligations. -/
@@ -324,5 +326,103 @@ theorem copy_finishes (n : Nat) (c : Cpu) (live : c.stopped = false)
     rw [List.replicate_succ, show run (repeatMove :: List.replicate (n+1) repeatMove) c =
       run (List.replicate (n+1) repeatMove) (run [repeatMove] c) from rfl, (copy_checked c live).1]
     simpa only [pc] using ih (copyByte c) (copy_checked c live).2 dec
+
+/-! Faultable byte strings in a five-byte patch site. The access predicate
+includes translation and permission checks. A precise fault redirects the
+saved PC past the padding, preserving the successfully completed prefix.
+The alternative is a call, whose callee and return are separate obligations. -/
+
+abbrev fillByte := RepeatStore.update .b
+abbrev repeatStore := RepeatStore.instr .b
+
+def repeated (fill : Bool) := if fill then repeatStore else repeatMove
+
+def accessible (fill : Bool) (readable writable : Val → Bool) (c : Cpu) : Bool :=
+  (fill || readable (c.regs.get .rsi)) && writable (c.regs.get .rdi)
+
+inductive Outcome where
+  | restart (c : Cpu)
+  | complete (c : Cpu)
+  | fault (c : Cpu)
+
+/-- An exhausted count performs no access, even for invalid pointers.
+The three NOP bytes belong to the old path only. -/
+def attempt (fill : Bool) (readable writable : Val → Bool) (c : Cpu) : Outcome :=
+  if c.regs.get .rcx == 0 then
+    .complete (run (repeated fill :: List.replicate 3 ⟨.nop none, 1⟩) c)
+  else if accessible fill readable writable c then .restart (step (repeated fill) c)
+  else .fault (c.setRip (c.rip + 5))
+
+theorem attempt_checked (fill : Bool) (rd wr : Val → Bool) (c : Cpu)
+    (live : c.stopped = false) :
+    attempt fill rd wr c =
+      if c.regs.get .rcx == 0 then .complete (c.advance 5)
+      else if accessible fill rd wr c then .restart (if fill then fillByte c else copyByte c)
+      else .fault (c.advance 5) := by
+  have h : step (repeated fill) c = (if fill then fillByte c else copyByte c) := by
+    cases fill
+    · exact (copy_checked c live).1
+    · exact (RepeatStore.checked .b c live).1
+  by_cases z : c.regs.get .rcx = 0#64
+  · have done : step (repeated fill) c = c.advance 2 := by
+      rw [h]
+      simp [fillByte, RepeatStore.update, Solver.Machine.Arch.X86.RepeatStore.bytes, copyByte, z]
+    simp only [attempt, z, run_cons, done, (nop_run 3 (c.advance 2) live).1]
+    simp [Cpu.advance, BitVec.add_assoc]
+  · simp [attempt, z, h, Cpu.setRip, Cpu.advance]
+
+/-- After k completed bytes, faults preserve the exact residual count,
+all registers and all prefix writes. Count exhaustion advances normally. -/
+theorem prefix_outcome (fill : Bool) (rd wr : Val → Bool) (k : Nat) (c : Cpu)
+    (live : c.stopped = false) (bound : k ≤ (c.regs.get .rcx).toNat) :
+    let t := run (List.replicate k (repeated fill)) c
+    t.rip = c.rip ∧ t.stopped = false ∧
+    (t.regs.get .rcx).toNat = (c.regs.get .rcx).toNat - k ∧
+    (t.regs.get .rcx = 0 → attempt fill rd wr t = .complete (t.advance 5)) ∧
+    (t.regs.get .rcx ≠ 0#64 → accessible fill rd wr t = false →
+      attempt fill rd wr t = .fault { t with rip := c.rip + 5 }) := by
+  have progress : ∀ (n : Nat) (s : Cpu), s.stopped = false → n ≤ (s.regs.get .rcx).toNat →
+      let u := run (List.replicate n (repeated fill)) s
+      u.rip = s.rip ∧ u.stopped = false ∧
+      (u.regs.get .rcx).toNat = (s.regs.get .rcx).toNat - n := by
+    intro n
+    induction n with
+    | zero => exact fun s h _ => ⟨rfl, h, rfl⟩
+    | succ n ih =>
+      intro s h le
+      have nz : s.regs.get .rcx ≠ 0#64 := by intro z; simp [z] at le
+      have dec : (1 : Val) ≤ s.regs.get .rcx := BitVec.le_def.mpr (by simp; omega)
+      let u := step (repeated fill) s
+      have next : u.rip = s.rip ∧ u.stopped = false ∧
+          u.regs.get .rcx = s.regs.get .rcx - 1 := by
+        have eq : u = (if fill then fillByte s else copyByte s) := by
+          cases fill
+          · exact (copy_checked s h).1
+          · exact (RepeatStore.checked .b s h).1
+        rw [eq]
+        cases fill <;> simp [fillByte, RepeatStore.update, Solver.Machine.Arch.X86.RepeatStore.store, copyByte, nz] <;> exact ⟨h, rfl⟩
+      have cnt : (u.regs.get .rcx).toNat = (s.regs.get .rcx).toNat - 1 := by
+        rw [next.2.2, BitVec.toNat_sub_of_le dec]; rfl
+      rw [List.replicate_succ, run_cons]
+      simpa only [u, next.1, cnt, Nat.sub_sub, Nat.add_comm 1 n] using
+        ih u next.2.1 (by omega)
+  intro t
+  obtain ⟨pc, running, count⟩ := progress k c live bound
+  refine ⟨pc, running, count, ?_, ?_⟩
+  · intro z
+    simp [attempt_checked fill rd wr t running, z]
+  · intro nz fault
+    have pc' : t.rip = c.rip := pc
+    simp [attempt_checked fill rd wr t running, nz, fault, Cpu.advance, pc']
+
+theorem replacement_call (s : Cpu) (d : Val) (live : s.stopped = false)
+    (target : canonical (s.rip + 5 + d)) :
+    step ⟨.call (.rel d), 5⟩ s =
+      { s with
+        rip := s.rip + 5 + d
+        regs := s.regs.set .rsp (s.regs.get .rsp - 8)
+        mem := s.mem.writeSize .q (s.regs.get .rsp - 8) (s.rip + 5) } := by
+  rw [Klean.Isa.Transfer.directCall s d (by simpa [Cpu.stopped] using live)]
+  exact ite_eq_left target
 
 end Solver.Isa.ScalarTemplate

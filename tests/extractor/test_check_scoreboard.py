@@ -567,7 +567,7 @@ class SubsystemConsistency(unittest.TestCase):
         self.path.write_text(
             "# T\n\n"
             + table("| Canonical sequential effects, inline assembly sites "
-                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n"), encoding="utf-8")
+                    "| 22,069 | 21,851 | 17,722 | 15,174 |\n"), encoding="utf-8")
 
     def check(self, report_text):
         self.report.write_text(report_text, encoding="utf-8")
@@ -579,7 +579,7 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertIn("superseded", errors[0])
 
     def test_missing_historical_priv_asm_count_fails(self):
-        errors = self.check("10,732 closed, superseded by 300 / 12,427.\n")
+        errors = self.check("10,732 closed, superseded by 218 / 15,174.\n")
         self.assertEqual(len(errors), 1)
         self.assertIn("334", errors[0])
 
@@ -587,21 +587,21 @@ class SubsystemConsistency(unittest.TestCase):
         errors = self.check(
             "334 PrivAsmTCB, 10,732 closed. An old note was superseded.\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("current 300", errors[0])
+        self.assertIn("current 218", errors[0])
 
     def test_wrong_current_totals_fail(self):
         errors = self.check(
-            "334 PrivAsmTCB, 10,732 closed, superseded by 301 / 12,426.\n")
+            "334 PrivAsmTCB, 10,732 closed, superseded by 219 / 15,173.\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("current 300", errors[0])
+        self.assertIn("current 218", errors[0])
 
     def test_correct_notice_passes(self):
         self.assertEqual(self.check(
-            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
-            "PrivAsmTCB and 12,427 closed.\n"), [])
+            "334 PrivAsmTCB, 10,732 closed, superseded by 218 remaining "
+            "PrivAsmTCB and 15,174 closed.\n"), [])
 
     def test_retired_totals_and_missing_report_pass(self):
-        self.assertEqual(self.check("Current: 300 PrivAsmTCB, 12,427 closed.\n"), [])
+        self.assertEqual(self.check("Current: 218 PrivAsmTCB, 15,174 closed.\n"), [])
         self.report.unlink()
         self.assertEqual(cs.check_subsystem_consistency(self.path), [])
 
@@ -612,34 +612,34 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertEqual(cs.check_subsystem_consistency(plain), [])
 
     # -- Machine-tier Current cross-check (#1735): the fixture ledger's
-    # canonical row is 22,069 | 21,769 | 15,818 | 12,427.
+    # canonical row is 22,069 | 21,851 | 17,722 | 15,174.
 
     CURRENT_TABLE = (
         "| Measure | Earlier report | After #1430 | Current |\n"
         "| --- | ---: | ---: | ---: |\n"
-        "| LocallyCertified | 21,735 | 21,769 | 21,769 |\n"
+        "| LocallyCertified | 21,735 | 21,769 | 21,851 |\n"
         "| ConditionallyMachineVerified | 15,818 | 15,818 | {current} |\n"
-        "| ClosedForProperty | 10,732 | 12,427 | 12,427 |\n")
+        "| ClosedForProperty | 10,732 | 12,427 | 15,174 |\n")
 
-    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
-              "PrivAsmTCB and 12,427 closed.\n")
+    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 218 remaining "
+              "PrivAsmTCB and 15,174 closed.\n")
 
     def test_matching_current_machine_tier_passes(self):
         self.assertEqual(
-            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            self.check(self.CURRENT_TABLE.format(current="17,722") + self.NOTICE),
             [])
 
     def test_stale_current_machine_tier_fails(self):
         errors = self.check(self.CURRENT_TABLE.format(current="14,000") + self.NOTICE)
         self.assertEqual(len(errors), 1)
         self.assertIn("line 4", errors[0])
-        self.assertIn("15,818", errors[0])
+        self.assertIn("17,722", errors[0])
 
     def test_historical_columns_do_not_matter(self):
         # A historical column holding the ledger's value (or any stale
         # total) is fine; only Current is cross-checked.
         self.assertEqual(
-            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            self.check(self.CURRENT_TABLE.format(current="17,722") + self.NOTICE),
             [])
 
     def test_current_table_without_machine_row_fails(self):
@@ -666,10 +666,21 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertEqual(self.check(self.NOTICE), [])
 
     def test_tracked_current_machine_tier_matches(self):
-        # Real report: Current 17,086 against the real ledger row.
+        # Real report: newest (This replay) 17,722 against the ledger row.
         self.assertEqual(
             cs.check_subsystem_consistency(
                 ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
+    def test_this_replay_supersedes_current(self):
+        # A fresher `This replay` column wins over the older `Current`
+        # one: the ledger row carries the replay value, not `Current`.
+        table = (
+            "| Measure | Current | This replay |\n"
+            "| --- | ---: | ---: |\n"
+            "| LocallyCertified | 21,820 | 21,851 |\n"
+            "| ConditionallyMachineVerified | 17,086 | 17,722 |\n"
+            "| ClosedForProperty | 14,278 | 15,174 |\n")
+        self.assertEqual(self.check(table + self.NOTICE), [])
 
     def test_tracked_report_is_marked(self):
         self.assertEqual(
@@ -746,23 +757,59 @@ class ConsolidationAudit(unittest.TestCase):
                   for label, files, loc, delta, red in rows]
         return "\n".join(lines) + "\n"
 
-    def write(self, pin, rows=None, declaration_pin=None):
+    def write(self, pin, rows=None, declaration_pin=None, subtotal="measured"):
         decl = (declaration_pin or pin)[:8]
-        self.path.write_text(
-            "# T\n\n"
+        if subtotal == "measured":
+            subtotal = self.measured_subtotal(pin)
+        text = ("# T\n\n"
             f"This scoreboard is consolidated at `{decl}`.\n\n"
             + table("| Row | 10 | 5 | 5 | 1 |\n")
             + f"\nThis refresh consolidates `origin/main` at revision `{decl}`.\n\n"
             + "| Consolidated area | Commit | Headline result |\n"
             + "| --- | --- | --- |\n"
             + f"| Current `origin/main` HEAD | `{decl}` (PR #1) | S |\n\n"
-            + self.table(pin, rows), encoding="utf-8")
+            + self.table(pin, rows))
+        if subtotal is not None:
+            text += (f"The audit follows {subtotal[0]} relocated sources "
+                     f"({subtotal[1]:,} lines) into hosts now containing "
+                     f"{subtotal[2]:,} lines.\n")
+        self.path.write_text(text, encoding="utf-8")
         return self.path
 
-    def audit(self, pin=None, rows=None, declaration_pin=None):
-        self.write(pin or self.pin, rows, declaration_pin)
+    def measured_subtotal(self, pin):
+        """The (count, source lines, head host lines) triple measured
+        from the fixture baseline to `pin`, via the audit's own
+        relocation records."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        moves = audit_mod.audit(self.base, pin, root=str(self.root))["relocated"]
+        return (len(moves),
+                sum(m["source_loc"] for m in moves.values()),
+                sum(m["host_loc"][1] for m in moves.values()))
+
+    def audit(self, pin=None, rows=None, declaration_pin=None, subtotal="measured"):
+        self.write(pin or self.pin, rows, declaration_pin, subtotal)
         return cs.check_consolidation_audit(self.path, pin=(pin or self.pin)[:8],
                                        base=self.base[:8])
+
+    def measured_rows(self, pin=None):
+        """Table rows derived from the fixture's actual measurement
+        (baseline -> pin), so only the subtotal under test can fail."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        measured = audit_mod.audit(self.base, pin or self.pin,
+                                   root=str(self.root))
+        labels = {label: (key, has_red) for label, key, has_red in cs.AUDIT_SCOPES}
+        rows = []
+        for label, _files, _loc, _delta, _red in self.BASE_ROWS:
+            key, has_red = labels[label.replace("`", "")]
+            m = measured[key]
+            rows.append((label, f"{m['files'][0]} → {m['files'][1]}",
+                         f"{m['loc'][0]:,} → {m['loc'][1]:,}",
+                         f"{m['delta']:+d}".replace("-", "−"),
+                         (f"{m['reduction_pct']:.6f}%".replace("-", "−")
+                          if has_red else "100% externalized")))
+        return rows
 
     def test_measured_table_passes_and_survives_main_advancing(self):
         # Build the table from the fixture's actual measurement
@@ -841,6 +888,33 @@ class ConsolidationAudit(unittest.TestCase):
         errors = cs.check_consolidation_audit(self.path, pin=self.base[:8],
                                               base=self.base[:8])
         self.assertTrue(any("measured at" in e and "consolidation revision" in e
+                            for e in errors), errors)
+
+    def test_relocation_subtotal_passes_and_survives_main_advancing(self):
+        # The fixture moves one 10-line source into a 12-line host;
+        # the subtotal (1 / 10 / 12) must be accepted from the pin,
+        # and stay accepted after a later commit grows the host.
+        self.assertEqual(self.measured_subtotal(self.pin), (1, 10, 12))
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+        self.commit({"solver/Solver/Certificate/LinkedBlock.lean": "x\n" * 99})
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+
+    def test_stale_relocation_subtotal_fails_naming_field(self):
+        # All eight table rows still match the measurement; only the
+        # prose subtotal is stale, and each wrong field must fail
+        # naming that field and the expected value.
+        for bad, field, want in (((2, 10, 12), "relocated sources", "1"),
+                                 ((1, 11, 12), "source lines", "10"),
+                                 ((1, 10, 11), "host lines", "12")):
+            with self.subTest(bad=bad):
+                errors = self.audit(rows=self.measured_rows(), subtotal=bad)
+                self.assertTrue(any("relocation subtotal" in e and field in e
+                                    and f": {want}" in e for e in errors),
+                                (bad, errors))
+
+    def test_missing_relocation_subtotal_fails(self):
+        errors = self.audit(rows=self.measured_rows(), subtotal=None)
+        self.assertTrue(any("missing the relocation subtotal" in e
                             for e in errors), errors)
 
     def test_absent_table_fails(self):

@@ -1,52 +1,56 @@
 # Linux 7.4 subsystem verification
 
-The unmodified x86-64 minimal build contains **22,069** inline assembly
-occurrences in **5,457** source-qualified functions. The Lean kernel checked
-**14,278** linked effects (**64.70%**), including **9,965** distinct nonempty
-instruction addresses. All 12,427 earlier receipts retain their source
-identity, PC, bytes, family and width. All **1,851** additions have bytes.
+The Lean kernel checked **15,174 / 22,069** canonical sequential effects
+(**68.76%**) across the unmodified x86-64 minimal build. The inventory
+covers **5,457** source-qualified functions. **10,861** linked sites have
+nonempty bytes at distinct PCs. The 896 additions preserve every earlier
+source key, function, PC, width, family and byte sequence.
 
-| Measure | Earlier report | After #1430 | Current |
-| --- | ---: | ---: | ---: |
-| Extracted | 22,069 | 22,069 | 22,069 |
-| LocallyCertified | 21,735 | 21,769 | 21,820 |
-| PrivAsmTCB | 334 | 300 | 249 |
-| ConditionallyMachineVerified | 15,818 | 15,818 | 17,086 |
-| ClosedForProperty | 10,732 | 12,427 | 14,278 |
-| Nonempty linked | 6,419 | 8,114 | 9,965 |
-| Empty linked barriers | 4,313 | 4,313 | 4,313 |
+The Current column records the project-wide reference at #1705.
+The last column gives the results of this replay.
 
-PR #1430 superseded the 334 remaining and 10,732 closed sites from
-PR #1266 with 300 remaining and 12,427 closed. The current replay reduces
-the remaining count to 249 and closes 14,278 sites.
+| Measure | #1266 | #1430 | Current | This replay |
+| --- | ---: | ---: | ---: | ---: |
+| Extracted | 22,069 | 22,069 | 22,069 | 22,069 |
+| LocallyCertified | 21,735 | 21,769 | 21,820 | 21,851 |
+| PrivAsmTCB | 334 | 300 | 249 | 218 |
+| ConditionallyMachineVerified | 15,818 | 15,818 | 17,086 | 17,722 |
+| ClosedForProperty | 10,732 | 12,427 | 14,278 | 15,174 |
+| Nonempty linked | 6,419 | 8,114 | 9,965 | 10,861 |
+| Empty linked barriers | 4,313 | 4,313 | 4,313 | 4,313 |
+
+PR #1430 superseded the 334 remaining and 10,732 closed sites of #1266
+with 300 remaining and 12,427 closed. PR #1705 brought those figures to
+249 remaining and 14,278 closed. The present replay leaves **218** and
+closes **15,174**. Local certificates and residuals partition the full
+inventory, **21,851 + 218 = 22,069**.
 
 The property is **the canonical sequential effect at instruction entry**.
-The machine tier includes 15,818 direct proofs and 1,268 linked call
-transfers. Of the 7,791 occurrences outside the closed tier, 2,808 have a
-machine proof, 4,734 have only a local certificate and 249 retain a local
-obligation. Sites after the first `callbr` count in the same inventory.
-Standalone assembly, LLVM atomic opcodes and Flow graphs have separate counts.
+The machine tier comprises 15,818 direct proofs, 1,268 linked calls,
+403 invalid-opcode traps and 233 pause steps. Of the 6,895 sites outside
+the closed tier, 2,548 have a machine proof, 4,129 have only a local
+certificate and 218 retain a local obligation. The inventory includes
+sites after the first `callbr`. Standalone assembly, LLVM atomic opcodes
+and Flow graphs have separate counts.
 
 ## Subsystem inventory
 
-The three debt columns count `PrivAsmTCB` at the same checkpoints as above.
-The first reduction removed 12 in `fs` and 22 in Other. All 51 subsequent
-discharges are in Other. Each row's current local certificates and remaining
-debt sum to the extracted total.
+The four debt columns track `PrivAsmTCB`. Each row's local certificates
+plus final debt equal its extracted count.
 
-| Source prefix | Extracted | Earlier debt | #1430 debt | Current debt | Local | Machine | Closed | Nonempty |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `mm` | 2,947 | 14 | 14 | 14 | 2,933 | 2,510 | 2,208 | 1,632 |
-| `fs` | 3,255 | 18 | 6 | 6 | 3,249 | 2,924 | 2,715 | 1,690 |
-| `kernel/locking` | 561 | 1 | 1 | 1 | 560 | 505 | 481 | 342 |
-| `kernel/sched` | 1,285 | 1 | 1 | 1 | 1,284 | 1,110 | 949 | 694 |
-| `drivers` | 1,171 | 0 | 0 | 0 | 1,171 | 704 | 506 | 413 |
-| `kernel/bpf` | 2,901 | 10 | 10 | 10 | 2,891 | 2,559 | 2,181 | 1,432 |
-| `ipc` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `net` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `crypto` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Other | 9,949 | 290 | 268 | 217 | 9,732 | 6,774 | 5,238 | 3,762 |
-| **Total** | **22,069** | **334** | **300** | **249** | **21,820** | **17,086** | **14,278** | **9,965** |
+| Source prefix | Extracted | #1266 debt | #1430 debt | #1705 debt | Final debt | Local | Machine | Closed | Nonempty |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mm` | 2,947 | 14 | 14 | 14 | 9 | 2,938 | 2,590 | 2,293 | 1,717 |
+| `fs` | 3,255 | 18 | 6 | 6 | 0 | 3,255 | 3,037 | 2,846 | 1,821 |
+| `kernel/locking` | 561 | 1 | 1 | 1 | 1 | 560 | 542 | 518 | 379 |
+| `kernel/sched` | 1,285 | 1 | 1 | 1 | 0 | 1,285 | 1,143 | 1,014 | 759 |
+| `drivers` | 1,171 | 0 | 0 | 0 | 0 | 1,171 | 787 | 640 | 547 |
+| `kernel/bpf` | 2,901 | 10 | 10 | 10 | 10 | 2,891 | 2,577 | 2,251 | 1,502 |
+| `ipc` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `net` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `crypto` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Other | 9,949 | 290 | 268 | 217 | 198 | 9,751 | 7,046 | 5,612 | 4,136 |
+| **Total** | **22,069** | **334** | **300** | **249** | **218** | **21,851** | **17,722** | **15,174** | **10,861** |
 
 ## Nonempty linked families
 
@@ -77,7 +81,13 @@ receipts are zero-length cuts and appear only in the overall closed count.
 | `store` | Register to segment-relative memory | 22 |
 | `lea` | RIP-relative address calculation | 14 |
 | `bsf` | Forward bit scan | 6 |
-| **Nonempty** | | **9,965** |
+| `ud2` | Invalid opcode, stopped at the faulting RIP | 403 |
+| `pause` | Spin hint, advance RIP by two | 233 |
+| `bts_reg` | Signed bit offset, set and return old bit in carry | 98 |
+| `lock_bts_reg` | Locked register-indexed bit set | 84 |
+| `btr_reg` | Signed bit offset, reset and return old bit in carry | 42 |
+| `lock_btr_reg` | Locked register-indexed bit reset | 36 |
+| **Nonempty** | | **10,861** |
 
 [LinkedInline](../../solver/Solver/EndToEnd/LinkedInline.lean) checks file
 slices, enclosing function symbols and operand contracts. Repeated families
@@ -95,12 +105,20 @@ relates the store to an interleaved word-level execution given agreement on
 the accessed cell. Mixed-width overlap, translation, faults and whole-program
 concurrency remain separate obligations.
 
+Register-indexed BTS and BTR use the signed byte displacement and the
+low three index bits. On a canonical byte address they update that byte,
+set carry from its old value and advance RIP. A noncanonical address stops
+before changing memory or flags. LOCK is checked in the byte stream.
+UD2 stops at its own RIP with the ISA's invalid-opcode result. Delivery to
+a handler, page permissions and recovery are outside these linked claims.
+
 ## Local certificates and residual responsibilities
 
-The regenerated instruction mapping leaves 316 local obligations. The
-[scalar checks](../../solver/Solver/Isa/ScalarTemplate.lean) retain the earlier
-16 refinements (six shifts, six carry chains, three comparisons and one mask)
-and prove 51 more. These local proofs add no linked addresses.
+The instruction mapping leaves 316 obligations before
+[scalar checks](../../solver/Solver/Isa/ScalarTemplate.lean).
+The earlier 16 refinements cover six shifts, six carry chains, three
+comparisons and one mask. The following 82 local certificates include
+the 51 from #1705 and 31 new faultable byte strings. None adds a linked PC.
 
 | Additional local effect | Sites |
 | --- | ---: |
@@ -112,7 +130,9 @@ and prove 51 more. These local proofs add no linked addresses.
 | Empty tied register or memory operand | 2 |
 | Register move / RIP, RSP and RBP capture | 1 / 1 |
 | REP MOVSB with restart and count exhaustion | 1 |
-| **Additional local certificates** | **51** |
+| REP MOVSB with exception fixup and replacement call | 21 |
+| REP STOSB with exception fixup and replacement call | 10 |
+| **Additional local certificates** | **82** |
 
 The 16-bit projection assumes permitted linear accesses, loaded segment
 bases and visible selectors. It does not load selectors or prove descriptor
@@ -121,14 +141,26 @@ NOPs. Patch selection and actual emitted padding remain unbound. A tied
 empty template preserves an input already in its allocated register or
 memory location. It cannot create a missing store.
 
-**249 sites remain, with zero unclassified.** Each site has one primary
+For faultable strings the parser checks the original opcode, the three
+NOPs implied by the patch lengths, the replacement call, both exception
+labels and the type-3 entry. Given precise access decisions, MOVSB needs
+a readable source and writable destination, STOSB only a writable
+destination. A successful byte restarts at the same PC with RCX decremented.
+Zero count skips all accesses and retires through the padding. A fault
+redirects the saved PC past the five-byte site with the completed prefix,
+remaining count and registers intact. The alternative proof checks the
+call transfer and stack write for a canonical target. Patch installation,
+symbol relocation, callee execution, permission decisions and exception
+delivery remain external.
+
+**218 sites remain, with zero unclassified.** Each site has one primary
 responsibility. Exception records take precedence over the operation they
-protect. The separate primary debt totals are 122 ISA contracts, 98 control
+protect. The separate primary debt totals are 122 ISA contracts, 67 control
 flow, 11 device, 10 privilege and 8 interrupt obligations.
 
 | Responsibility | Remaining effect | Sites |
 | --- | --- | ---: |
-| `exception-fixup` | Fault paths for 31 repeated copies or fills, 17 selector loads, 19 floating-point or extended-state operations, 9 encoded operations, 9 indirect calls and 3 atomic retry loops | 88 |
+| `exception-fixup` | Fault paths for 17 selector loads, 19 floating-point or extended-state operations, 9 encoded operations, 9 indirect calls and 3 atomic retry loops | 57 |
 | `segment-descriptor` | Segment access, descriptor checks and task or table registers | 34 |
 | `cache-tlb` | Cache maintenance, prefetch, invalidation and non-temporal stores | 26 |
 | `string-transfer` | Patched clears, copy tails and 16-bit string operations | 20 |
@@ -142,7 +174,7 @@ flow, 11 device, 10 privilege and 8 interrupt obligations.
 | `integer-arithmetic` | Multiply and divide | 2 |
 | `call-branch` | Patched call and conditional loop | 2 |
 | `crypto-instruction` | Byte-encoded operation | 1 |
-| **Total** | | **249** |
+| **Total** | | **218** |
 
 ## Replay
 
@@ -157,17 +189,30 @@ regenerate the local mapping and run the full linked check with Lean 4.35.0.
 ```sh
 export LAKE_JOBS=1 LEAN_NUM_THREADS=1
 VMLINUX="$BUILD/vmlinux"
-lake build Solver.EndToEnd.LinkedInline Solver.Isa.LockedAtomic Solver.Isa.ScalarTemplate
+lake build Solver.Isa.LockedAtomic Solver.Isa.ScalarTemplate Solver.EndToEnd.LinkedInline
+lake build Solver.EndToEnd.AsmReadOnly
 python3 solver/isa/discharge.py "$OUT/sites.jsonl" --json "$OUT/asm.json" --mapping "$OUT/asm-index.jsonl" --lean-dir "$OUT"
-python3 usecases/linux/scripts/linked_sites.py "$VMLINUX" "$OUT"
+python3 usecases/linux/scripts/linked_sites.py "$VMLINUX" "$OUT" --ledgers "$OUT/portable"
+cmp "$OUT/portable/inline-linked.jsonl" usecases/linux/inline-linked.jsonl
+cmp "$OUT/portable/inline-residual.jsonl" usecases/linux/inline-residual.jsonl
+VMLINUX="$VMLINUX" python3 tests/binary/test_linked_inline.py
+python3 tests/extractor/test_linked_sites.py
 ```
 
-Lean subprocesses ran with `-j1 -M6144 -DwarningAsError=true`.
-The replay uses 29 Lean files with 1,525 linked theorem batches.
-`inline-summary.json` contains the tiers, scopes and family counts.
-`inline-linked.jsonl` records each symbol, PC, byte sequence, binding and
-theorem. `inline-residual.jsonl` gives the source key and responsibility for
-each remaining obligation.
+The 31 linked proof files contain 1,659 theorem batches checked with
+`-j1 -M6144 -DwarningAsError=true`. The detailed receipts and
+`inline-summary.json` stay in `OUT`. Both portable ledgers use paths
+relative to the kernel source directory.
+
+* [Linked sites](inline-linked.jsonl) contains 15,174 JSON arrays in
+  replay order. Columns are source, function, block, index, hexadecimal
+  PC, hexadecimal bytes, family, operand width in bits (zero for no
+  explicit data operand), proof file, binding and theorem. An empty byte
+  string denotes a barrier.
+* [Residual sites](inline-residual.jsonl) contains 218 objects with
+  source, function, block, index, decoded assembly text, responsibility
+  and primary debt. The first four fields form the same site key in
+  both ledgers.
 
 ## Earlier Flow sample
 

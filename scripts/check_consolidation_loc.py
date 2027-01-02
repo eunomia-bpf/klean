@@ -105,15 +105,21 @@ def relocations(old, new):
 def audit(base_rev, head_rev, root=None):
     """Measure `base_rev` -> `head_rev` in `root` (default: this repo).
 
-    Returns the `compare` report over both snapshots. Raises
-    `subprocess.CalledProcessError` when a revision does not resolve
-    or `base_rev` is not an ancestor of `head_rev`.
+    Returns the `compare` report over both snapshots, plus a
+    ``"relocated"`` entry: the `relocations` records for the two
+    snapshots, keyed by source path with ``destination``,
+    ``source_loc`` and ``host_loc`` (``[baseline, head]`` host
+    physical lines). Callers that publish a relocation subtotal can
+    derive it from these records instead of re-measuring the moves.
+    Raises `subprocess.CalledProcessError` when a revision does not
+    resolve or `base_rev` is not an ancestor of `head_rev`.
     """
     base, head = (git("rev-parse", "--verify", "--end-of-options",
                       rev + "^{commit}", root=root).decode().strip()
                   for rev in (base_rev, head_rev))
     git("merge-base", "--is-ancestor", base, head, root=root)
-    return compare(snapshot(base, root=root), snapshot(head, root=root))
+    old, new = snapshot(base, root=root), snapshot(head, root=root)
+    return {**compare(old, new), "relocated": relocations(old, new)}
 
 
 def main():
@@ -132,7 +138,7 @@ def main():
     print(json.dumps(dict(base=base, head=head, measures=result, relocated=moves,
                           shared_cfg_commit=SHARING, shared_cfg_diff=sharing),
                      indent=2, sort_keys=True))
-    if result["end_to_end"]["files"][1] > 26 or result["linked_lean"]["files"][1] > 22:
+    if result["end_to_end"]["files"][1] > 18 or result["linked_lean"]["files"][1] > 22:
         raise SystemExit("module count exceeds the consolidation ceiling")
 
 

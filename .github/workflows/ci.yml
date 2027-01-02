@@ -189,6 +189,7 @@ jobs:
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_step_admission.py
           python3 tests/extractor/test_private_slot_sweep.py
+          python3 tests/extractor/test_sweep_snapshot.py
           python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
@@ -220,22 +221,27 @@ jobs:
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_gep_flags.py
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
           python3 tests/extractor/test_negative_alloca_countbits.py
+          python3 tests/extractor/test_negative_load_store_width.py
           python3 tests/extractor/test_negative_cast_boundaries.py
+          python3 tests/extractor/test_negative_cast_flags.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py
           python3 tests/extractor/test_negative_countdown.py
           python3 tests/extractor/test_negative_unmodelled_terms.py
           python3 tests/extractor/test_negative_phi_edge.py
           python3 tests/extractor/test_negative_exception_shapes.py
+          python3 tests/extractor/test_negative_callbr_shape.py
           python3 tests/extractor/test_negative_switch_widths.py
           python3 tests/extractor/test_negative_dangling.py
           python3 tests/extractor/test_negative_loop_bound.py
           python3 tests/extractor/test_negative_shifts_divisions.py
           python3 tests/extractor/test_negative_width1.py
           python3 tests/extractor/test_negative_terminator_shape.py
+          python3 tests/extractor/test_negative_glob_addr.py
           python3 tests/extractor/test_negative_operand_arity.py
           python3 tests/extractor/test_has_extram.py
           python3 tests/extractor/test_negative_arity.py

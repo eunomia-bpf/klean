@@ -144,6 +144,40 @@ def atomic_family(site):
     return "lock_" + op, width
 
 
+def fixed_family(site, row):
+    """Single-edge templates with no inputs, outputs or continuation labels."""
+    if (row["category"] != "x86lean" or not row.get("instruction")
+            or not site["triple"].startswith("x86_64-") or site["kind"] != "unknown"
+            or site["callbr"] or site["successors"] or site["flags"] != ["sideeffect"]
+            or site["signature"] != "void" or site["result"] is not None or site["operands"]):
+        return None
+    cc = ["dirflag", "fpsr", "flags"]
+    if site["text"] == "pause":
+        cc.insert(0, "memory")
+        edge = dict(fallthrough=True)
+    elif site["text"] == " ud2 ":
+        edge = dict(trap="UD")
+    else:
+        return None
+    if (site["clobbers"] == cc and site["constraints"] == ",".join("~{" + c + "}" for c in cc)
+            and row.get("cfg") == [dict(edge, instructions=[row["instruction"]])]):
+        return site["text"].strip(), None
+
+
+def bit_family(site):
+    m = re.fullmatch(r"(lock )? (bts|btr)q  \$1,\$0", site["text"])
+    if (m and site["triple"].startswith("x86_64-") and site["flags"] == ["sideeffect"]
+            and site["kind"] == ("x86LockRmw" if m[1] else "unknown")
+            and not site["callbr"] and not site["successors"]
+            and site["signature"] == "void" and site["result"] is None
+            and site["constraints"] == "*m,Ir,~{memory},~{dirflag},~{fpsr},~{flags}"
+            and site["clobbers"] == ["memory", "dirflag", "fpsr", "flags"]
+            and len(site["operands"]) == 2
+            and re.fullmatch(r"ptr (?:nonnull )?elementtype\(i64\) %[-\w.$]+", site["operands"][0])
+            and re.fullmatch(r"i64 %[-\w.$]+", site["operands"][1])):
+        return ("lock_" if m[1] else "") + m[2] + "_reg", "q"
+
+
 def call_family(site, row):
     """Only a complete single-edge direct call with its tied stack register."""
     if (row["category"] != "x86lean" or not row.get("instruction")
@@ -176,8 +210,8 @@ def candidates(work):
             name = site["function"]
             family = (discharge.BARRIER if ssa.linked_barrier(site) else
                       discharge.segment_family(site) or read_family(site) or write_family(site)
-                      or atomic_family(site))
-            call = call_family(site, row)
+                      or atomic_family(site) or bit_family(site))
+            call = call_family(site, row) or fixed_family(site, row)
             family = family or call
             if family and units[name] == [site["source"]] and (call or instructions.direct(site, row)):
                 groups[name, family].append((site, row["site_sha256"]))
@@ -229,6 +263,7 @@ def instructions_by_operand(path):
     call = re.compile(r"callq?\s+([0-9a-f]+) <([^>]+)>")
     store = re.compile(r"mov\s+%(\w+),%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?")
     scan = re.compile(r"(bsr|bsf|tzcnt|lzcnt|popcnt)\s+%(\w+),%(\w+)")
+    update = re.compile(r"(lock )?(bts|btr)\s+%(\w+),(?:-?0x[0-9a-f]+)?\(%(\w+)(?:,%\w+,[1248])?\)")
     bt = re.compile(r"bt\s+%(\w+),[^%]*\(.*\)")
     lea = re.compile(r"lea\s+0x0\(%rip\),%(\w+)")
     with subprocess.Popen(["objdump", "-dw", path], stdout=subprocess.PIPE, text=True) as proc:
@@ -237,7 +272,13 @@ def instructions_by_operand(path):
             if len(parts) < 3 or not parts[0].endswith(":"):
                 continue
             text = parts[2].partition("#")[0].strip()
-            if m := call.fullmatch(text):
+            if text in ("pause", "ud2"):
+                key = text, None
+            elif m := update.fullmatch(text):
+                if m[3] not in regs or regs[m[3]][0] != "q" or m[4] == "rip":
+                    continue
+                key = ("lock_" if m[1] else "") + m[2] + "_reg", "q"
+            elif m := call.fullmatch(text):
                 key = "call", "q", int(m[1], 16)
             elif m := swap.fullmatch(text):
                 if m[1] not in regs or m[2] == "rip":
@@ -360,7 +401,7 @@ def proposals(elf, selected):
             if len(matches) == len(group) and len({pc for pc, _ in matches}) == len(group):
                 for (pc, raw), (site, digest) in zip(matches, group, strict=True):
                     yield dict(site_sha256=digest, pc=pc, function=fn, instruction=family[0], **extra,
-                               width=discharge.SIZES[family[1]], bytes=raw, multiplicity=len(group),
+                               width=discharge.SIZES[family[1]] if family[1] else 0, bytes=raw, multiplicity=len(group),
                                block=site["block"], index=site["index"]), [s for s, _ in group]
             continue
         obj = symbols.get(family.symbol)
@@ -481,6 +522,8 @@ def emit_groups(proof, groups, header, segments, counts, rows, closed):
                     ns = ("Solver.EndToEnd.LinkedBarrier." if barrier else
                           "Solver.EndToEnd.LinkedMask." if "mask" in row else
                           "Solver.EndToEnd.LinkedCall." if "callee" in row else
+                          "Solver.EndToEnd.LinkedSpecial." if row["instruction"].endswith("_reg")
+                          or row["instruction"] in ("pause", "ud2") else
                           "Solver.EndToEnd.LinkedAtomic." if row["instruction"].startswith(("lock_", "xchg")) else
                           "" if "operand" in row else "Solver.EndToEnd.LinkedReadTemplate.")
                     print(f"def binding{slot} : {ns}Binding := {literal(row, name)}", file=out)
@@ -547,6 +590,64 @@ def short_family(site):
         return "short-pause", [("pause", ".pause")]
 
 
+def faultable_string(site, text):
+    """Check both patch paths and the precise restart and fixup labels."""
+    if len(site["operands"]) != 4 or site["flags"] != ["sideeffect"] or not site["result"]:
+        return None
+    cc = ["dirflag", "fpsr", "flags"]
+    tail = ",~{dirflag},~{fpsr},~{flags}"
+    name = r"%[-\w.$]+"
+    ptr = r"ptr (?:nonnull )?" + name
+    count = r"i64 (?:" + name + r"|0|[1-9]\d*)"
+    if site["signature"] == "{ i64, ptr, ptr, i64 }":
+        op, feature = "movs", "18*32+ 4"
+        form = "={cx},={di},={si},={rsp},0,1,2,{rsp},~{memory},~{rax}"
+        cc = ["memory", "rax", *cc]
+        types = [count, ptr, ptr, "i64 " + name]
+    elif site["signature"] == "{ i64, ptr, i64 }":
+        op, feature = "stos", "12*32+11"
+        form = "={cx},={di},={rsp},{ax},0,1,{rsp}"
+        types = ["i32 0", count, ptr, "i64 " + name]
+    else:
+        return None
+    if (site["constraints"] != form + tail or site["clobbers"] != cc or
+            not all(re.fullmatch(t, a) for t, a in zip(types, site["operands"], strict=True))):
+        return None
+    # The old instruction occupies two bytes. The replacement occupies five.
+    # Type 3 redirects the saved PC without clearing any registers.
+    expected = f"""1:
+771:
+rep {op}b
+772:
+.skip -(((775f-774f)-(772b-771b)) > 0) * ((775f-774f)-(772b-771b)),0x90
+773:
+.pushsection .altinstructions, "aM", @progbits, 14
+.long 771b - .
+.long 774f - .
+.4byte (((1 << 0) << 16) $| (({feature})))
+.byte 773b-771b
+.byte 775f-774f
+.popsection
+.pushsection .altinstr_replacement, "ax"
+912: .pushsection .discard.annotate_data, "M", @progbits, 8; .long 912b - ., 1; .popsection
+774:
+call rep_{op}_alternative
+775:
+.popsection
+2:
+.pushsection __ex_table, "aM", @progbits, 12
+.balign 4
+.long (1b) - .
+.long (2b) - .
+.long 3
+.popsection"""
+    if [x.strip() for x in text.splitlines() if not x.lstrip().startswith("#")] != expected.splitlines():
+        return None
+    if op == "movs":
+        return "fixup-copy", [("rep movsb (%rsi), %es:(%rdi)", "false")]
+    return "fixup-fill", [("rep stosb %al, %es:(%rdi)", "true")]
+
+
 def scalar_family(site):
     """Canonical operands only. Metadata directives have no instruction bytes."""
     if site["triple"] == "i386-unknown-linux-code16":
@@ -560,6 +661,8 @@ def scalar_family(site):
     args, ty, form = site["operands"], site["signature"], site["constraints"]
     name = r"%[-\w.$]+"
     side = site["flags"] == ["sideeffect"]
+    if "__ex_table" in text:
+        return faultable_string(site, text)
     if ty == "void" and site["result"] is None:
         if (side and not args and site["clobbers"] == cc and form == tail[1:]
                 and (m := re.fullmatch(r"\.p2align ([0-9]|[12][0-9]|3[01])", text))):
@@ -673,6 +776,20 @@ def check_scalar(work, cases):
                 print(f"theorem {name}Ok (c : Cpu) (r : GPR) (a v : Val) : "
                       "run [] c = c ∧ (c.getReg .q r = v → (run [] c).getReg .q r = v) ∧ "
                       "(c.readMem .q a = v → (run [] c).readMem .q a = v) := tied c r a v", file=out)
+            elif family in ("fixup-copy", "fixup-fill"):
+                fill = parts[0][1]
+                call = list(discharge.encode(discharge.transfer("callq"), "llvm-mc"))
+                print(f"theorem {name}Ok : decode {raw[0]} = some (.user (repeated {fill})) ∧ "
+                      "decode [0x90] = some (.user ⟨.nop none, 1⟩) ∧ "
+                      f"decode {call} = some (.user ⟨.call (.rel 16), 5⟩) ∧ "
+                      "∀ (rd wr : Val → Bool) (c : Cpu), c.stopped = false → "
+                      f"attempt {fill} rd wr c = (if c.regs.get .rcx == 0 then .complete (c.advance 5) "
+                      f"else if accessible {fill} rd wr c then .restart (if {fill} then fillByte c else copyByte c) "
+                      "else .fault (c.advance 5)) := "
+                      f"⟨by decide +kernel, by decide +kernel, by decide +kernel, attempt_checked {fill}⟩",
+                      "run_cmd for n in [``prefix_outcome, ``replacement_call] do",
+                      '  unless Klean.constantOk (← Lean.getEnv) n do throwError "transfer proof failed"',
+                      sep="\n", file=out)
             elif family == "copy":
                 print(f"theorem {name}Ok : decode {raw[0]} = some (.user repeatMove) ∧ "
                       "x86 [repeatMove] copyByte ∧ ∀ (n : Nat) (c : Cpu), c.stopped = false → "
@@ -762,7 +879,7 @@ def refine_local(work, assembly, units):
             else:
                 label = responsibility(site)
                 scope.setdefault("responsibilities", Counter())[label] += 1
-                residual.append(dict(row, responsibility=label))
+                residual.append(dict(row, responsibility=label, asm=discharge.asm_text(site)))
     if len(residual) + len(proved) != assembly["counts"][discharge.TCB]:
         raise ValueError("inconsistent local inventory")
     if cases:
@@ -818,11 +935,41 @@ def summarize(work, binary, replayed):
     return report
 
 
+def export_ledgers(work, binary, dest):
+    """Keep full receipts in the replay directory and publish portable source keys."""
+    root = (binary.parent / "source").resolve()
+    with (work / "asm-index.jsonl").open() as index:
+        sources = {r["site_sha256"]: str(Path(r["source"]).relative_to(root))
+                   for r in map(json.loads, index)}
+    if dest.resolve() == work.resolve():
+        raise ValueError("keep detailed receipts separate")
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("inline-linked.jsonl", "inline-residual.jsonl"):
+        lines = []
+        with (work / name).open() as stream:
+            for row in map(json.loads, stream):
+                if "pc" in row:
+                    fn = row["function"]["name"]
+                    source = sources[row["site_sha256"]]
+                    record = [source, fn, row["block"], row["index"], hex(row["pc"]),
+                              bytes(row["bytes"]).hex(), row["instruction"], row["width"],
+                              row["proof"], row["binding"], row["theorem"]]
+                else:
+                    record = {k: row[k] for k in ("function", "block", "index", "asm",
+                                                  "responsibility", "debt")}
+                    record["source"] = sources[row["site_sha256"]]
+                lines.append(json.dumps(record, separators=(",", ":")) + "\n")
+        (dest / name).write_text("".join(lines))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--ledgers", type=Path, help="export compact per-site JSON Lines here")
     args = parser.parse_args()
     work, binary = args.work.resolve(), args.binary.resolve()
     summary = summarize(work, binary, replay(work, binary))
+    if args.ledgers:
+        export_ledgers(work, binary, args.ledgers)
     print(json.dumps(summary["assembly"]["tiers"]))

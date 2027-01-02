@@ -164,7 +164,7 @@ def projections(work, build, lock, contracts, properties):
                     residual = receipt["residual"] if receipt else None
                     if residual == []:
                         # An explicit-address body differs from the SCC's by design.
-                        local[key][unit, name] = (EXPLICIT_BODY if receipt.get("explicit_addresses")
+                        local[key][unit, name] = (EXPLICIT_BODY if receipt.get("explicit_addresses") is True
                                                   else receipt["definition_sha256"])
                         continue
                     reason = ("residual " + ", ".join(residual) if residual

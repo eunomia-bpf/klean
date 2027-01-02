@@ -783,7 +783,7 @@ def functions(work, build, pack, inventory):
         def lowered(name, source=source, explicit=explicit):
             if not explicit:
                 explicit.update((f["name"], f) for f in extract.iter_functions(
-                    source, asm_rules=rules, expand_addresses=True))
+                    source, asm_rules=rules, expand_addresses=True, constants_only=True))
             return explicit[name]
 
         for fn in extract.iter_functions(source, asm_rules=rules):

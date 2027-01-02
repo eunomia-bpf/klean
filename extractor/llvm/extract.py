@@ -2341,13 +2341,16 @@ def scalar_copies(lines, stem):
     return [op for n, line in enumerate(lines) for op in replacements.get(n, [line])]
 
 
-def explicit_addresses(lines, header, abi):
+def explicit_addresses(lines, header, abi, *, constants_only=False):
     """Expose constant address operands and positive inbounds strides in SSA.
 
     Only integral default-space pointers with a 64-bit index are eligible.
     For one positive signed displacement, unsigned offset wrap violates
     inbounds. Keep the GEP (including its provenance), returning poison on
     wrap. An unused poisoned pointer need not terminate the block.
+
+    `constants_only` lowers constant expressions and rewrites no other
+    instruction: no vector splitting and no stride guards.
     """
     if not (abi.available and integral_pointer(abi, 0) and abi.indexes[0] == 64):
         return lines
@@ -2355,7 +2358,7 @@ def explicit_addresses(lines, header, abi):
     source = header + "\n" + "\n".join(lines)
     while stem in source:
         stem += "."
-    if abi.little_endian and " x i" in source:
+    if not constants_only and abi.little_endian and " x i" in source:
         lines = scalar_copies(lines, stem)
     out = []
     for line in lines:
@@ -2375,7 +2378,7 @@ def explicit_addresses(lines, header, abi):
                 if match:
                     out.append(f"  {tmp} = ptrtoint {match[2]}")
                     line = line.replace(match[1], tmp)
-        if " = getelementptr inbounds " in text and not text.startswith(";"):
+        if not constants_only and " = getelementptr inbounds " in text and not text.startswith(";"):
             ins = parse_one_insn(text, abi=abi)
             if (ins and ins["op"] == "gep" and not ins.get("addrspace") and not ins.get("vector")
                     and ins["base"].startswith("%") and ins["result"] and len(ins["steps"]) == 1
@@ -2393,7 +2396,7 @@ def explicit_addresses(lines, header, abi):
     return out
 
 
-def iter_functions(text, *, asm_rules=None, expand_addresses=False):
+def iter_functions(text, *, asm_rules=None, expand_addresses=False, constants_only=False):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
     triple = target[1] if target else ""
@@ -2452,7 +2455,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         pnames.append(f"%{next_slot}")
                         next_slot += 1
             if expand_addresses:
-                body = explicit_addresses(body, line, abi)
+                body = explicit_addresses(body, line, abi, constants_only=constants_only)
             blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
             for _, block in blocks:
                 for ins in block:

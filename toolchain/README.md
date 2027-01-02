@@ -4,8 +4,8 @@
 LLVM fork at:
 
 - Repository: <https://github.com/eunomia-bpf/llvm-project.git>
-- Branch: `leancc-llvm-19`
-- Commit: `cd708029e0b2869e80abe31ddb175f7c35361f90` (`llvmorg-19.1.7`)
+- Branch: `main`
+- Commit: `c241e3801682a3e6efbdb664dd446c6e369ebc62` (upstream `main` tip, 2027-01-02)
 
 The submodule is registered with `shallow = true` and `update = none`, so
 a normal checkout and the standard CI build never fetch it. Fetch it only
@@ -23,7 +23,11 @@ it verifies:
 
 Pinning both sides to one commit SHA guarantees they cannot drift apart:
 a target built by one LLVM version is never extracted through a different
-one. It also supports a zero trusted-computing-base design for lowering
+one. The pin tracks upstream `main` at the tip above, and all upstream
+targets — LLVM `main`, torvalds/linux `master`, musl `master`, and
+BusyBox `master` — are built from the latest upstream source, so compiler
+defects discovered through extraction and verification are live upstream
+defects rather than artifacts of a stale release snapshot. It also supports a zero trusted-computing-base design for lowering
 hints — hints produced by this compiler are treated as untrusted
 suggestions and re-checked against the Lean kernel proofs — and it makes
 upstream LLVM compiler bugs reproducible and patchable against the exact
@@ -41,7 +45,7 @@ Verify the pin before building:
 
 ```bash
 git ls-files --stage toolchain/llvm-project
-# 160000 cd708029e0b2869e80abe31ddb175f7c35361f90 0 toolchain/llvm-project
+# 160000 c241e3801682a3e6efbdb664dd446c6e369ebc62 0 toolchain/llvm-project
 ```
 
 ## Build
@@ -67,7 +71,7 @@ result keyed by the exact submodule SHA — for example, publish the build
 under a cache directory named after the SHA:
 
 ```text
-<cache-root>/cd708029e0b2869e80abe31ddb175f7c35361f90/
+<cache-root>/c241e3801682a3e6efbdb664dd446c6e369ebc62/
 ```
 
 A cache entry is valid only for its recorded SHA. Never reuse a build

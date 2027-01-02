@@ -137,13 +137,14 @@ example : route.check [{ interface route with post := Reduced.exactWord 1 }] = f
 example : route.check [interface { route with register := "other" }] = false := by decide +kernel
 
 -- A successful callee return really resumes the caller with that response.
-example {rows fn n f resolve k j a m v}
+example {rows fn n f resolve k j a m v res}
     (run : Reduced.Execution rows (replies imports) fn n (.running f))
     (step : Effect.next resolve f = .vis (.call (portFor "fp")) k)
     (mem : j ∈ both.slots.targets) (found : both.lookup j = some a)
-    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
-    Reduced.Execution rows (replies imports) fn (n + 1) (k (Reduced.response v)) :=
-  accepts (route := route) List.mem_cons_self run step mem found child
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v))
+    (fit : Reduced.answer a.root.fn.ret f v = some res) :
+    Reduced.Execution rows (replies imports) fn (n + 1) (k res) :=
+  accepts (route := route) List.mem_cons_self run step mem found child fit
 
 private def caller : Fn :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 8) }

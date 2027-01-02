@@ -3004,11 +3004,49 @@ private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
   · rw [empty.2.2.1]
     trivial
 
-/-- A separately checked implementation may supply a successful return.
-The relation describes actual returns independently of any proposed range. -/
-abbrev Imports := String → Scalar → Prop
+/-- Whether a call site can receive a normal return of type `ret`. The
+frontend spells every result other than `i1` through `i64` as `i64`,
+including a discarded `void` result. -/
+def compatible (ret : Ty) (result : Option String) : Option Ty → Bool
+  | none => match ret with
+    | .void => true
+    | _ => false
+  | some (.i n) => match ret with
+    | .void => n == 64 && result.isNone
+    | .i w => n == w || (n == 64 && decide (64 < w))
+    | _ => n == 64
+  | some .ptr => match ret with
+    | .ptr => true
+    | _ => false
+  | _ => false
 
-def noImports : Imports := fun _ _ => False
+/-- The response of a callee with return type `ret` that halts with `v`, at
+the call heading the current block. The numeric halt value cannot tell
+`ret void` from a scalar zero, so the types decide. -/
+def answer (ret : Ty) (f : Frame) (v : Scalar) : Option EffectResponse :=
+  match f.block.body with
+  | ⟨result, .call c⟩ :: _ =>
+    if compatible ret result c.ret then some (if c.ret.isNone then .unit else response v) else none
+  | _ => none
+
+theorem answer_cases {ret : Ty} {f : Frame} {v : Scalar} {res : EffectResponse}
+    (h : answer ret f v = some res) : res = .unit ∨ res = response v := by
+  unfold answer at h
+  split at h
+  · split at h
+    · cases h
+      split
+      · exact .inl rfl
+      · exact .inr rfl
+    · contradiction
+  · contradiction
+
+/-- A separately checked implementation may supply a successful return, with
+its declared return type. The relation describes actual returns independently
+of any proposed range. -/
+abbrev Imports := String → Ty → Scalar → Prop
+
+def noImports : Imports := fun _ _ _ => False
 
 inductive Execution (table : Table) (imports : Imports) : Fn → Nat → Control → Prop where
   | start {fn : Fn} {f : Frame} : Dispatch.entry fn (.running f) → Execution table imports fn 0 (.running f)
@@ -3025,15 +3063,17 @@ inductive Execution (table : Table) (imports : Imports) : Fn → Nat → Control
       Execution table imports fn n (.running f) →
       next resolve f = .vis req k → external table req → Execution table imports fn (n+1) (k res)
   | call {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
-      {name : String} {k : EffectResponse → Control} {row : Row} {m : Nat} {v : Scalar} :
+      {name : String} {k : EffectResponse → Control} {row : Row} {m : Nat} {v : Scalar}
+      {res : EffectResponse} :
       Execution table imports fn n (.running f) →
       next resolve f = .vis (.call name) k → target table name = some row →
-      Execution table imports row.fn m (.halted v) → Execution table imports fn (n+m+1) (k (response v))
+      Execution table imports row.fn m (.halted v) → answer row.fn.ret f v = some res →
+      Execution table imports fn (n+m+1) (k res)
   | imported {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
-      {name : String} {k : EffectResponse → Control} {v : Scalar} :
+      {name : String} {k : EffectResponse → Control} {ret : Ty} {v : Scalar} {res : EffectResponse} :
       Execution table imports fn n (.running f) →
-      next resolve f = .vis (.call name) k → imports name v →
-      Execution table imports fn (n+1) (k (response v))
+      next resolve f = .vis (.call name) k → imports name ret v → answer ret f v = some res →
+      Execution table imports fn (n+1) (k res)
 
 /-- The ordinary prefix relation has no separately supplied calls. -/
 abbrev Prefix (table : Table) := Execution table noImports
@@ -3043,7 +3083,7 @@ export Execution (start arbitrary tau ret vis call)
 end Prefix
 
 def Implements (table : Table) (imports : Imports) : Prop :=
-  ∀ name v, imports name v → ∃ row, target table name = some row ∧ satisfies (some v) row.post
+  ∀ name ret v, imports name ret v → ∃ row, target table name = some row ∧ satisfies (some v) row.post
 
 def checkTable (table : Table) : Bool :=
   table.all fun row => checkPlan row.fn (row.plan table)
@@ -3096,12 +3136,14 @@ theorem executions {imports : Imports} (ok : checkTable table = true)
     have out := progress (by omega) path resolve
     rw [step] at out
     exact out res (externalFits free res)
-  | @imported _ m f resolve name k v path step result =>
+  | @imported _ m f resolve name k ret v res path step result fit =>
     have out := progress (by omega) path resolve
     rw [step] at out
-    obtain ⟨callee, found, fits⟩ := impl name v result
+    rcases answer_cases fit with rfl | rfl
+    · exact out _ trivial
+    obtain ⟨callee, found, fits⟩ := impl name ret v result
     exact out _ (callFits found (fun _ => fits))
-  | @call _ m f resolve name k callee j v path step found child =>
+  | @call _ m f resolve name k callee j v res path step found child fit =>
     have out := progress (by omega) path resolve
     rw [step] at out
     have result : callee.rank ≤ row.rank → satisfies (some v) callee.post := by
@@ -3110,11 +3152,13 @@ theorem executions {imports : Imports} (ok : checkTable table = true)
       rcases Nat.lt_or_eq_of_le le with lt | eq
       · exact (prior callee lt j inside _ child)
       · exact (shorter callee eq j (by omega) inside _ child)
+    rcases answer_cases fit with rfl | rfl
+    · exact out _ trivial
     exact out _ (callFits found result)
 
 theorem prefixes (ok : checkTable table = true) :
     ∀ row n, row ∈ table → ∀ u, Prefix table row.fn n u → Inv row.fn (row.plan table) u :=
-  executions ok (fun _ _ h => False.elim h)
+  executions ok (fun _ _ _ h => False.elim h)
 
 /-- Same selector contract on the hardware machine, plus a second proof
 covering returning calls on the supplied SSA bodies and arbitrary replies
@@ -3134,6 +3178,6 @@ theorem composeWith {root : Row} {rest : Table} {imports : Imports}
 theorem compose {root : Row} {rest : Table}
     (checked : (root.selectors && checkTable (root :: rest)) = true) :
     Certified root.fn (root :: rest) :=
-  composeWith checked (fun _ _ h => False.elim h)
+  composeWith checked (fun _ _ _ h => False.elim h)
 
 end Klean.Llvm.Reduced

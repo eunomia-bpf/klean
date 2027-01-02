@@ -8,6 +8,24 @@ open Solver.Core Solver.Machine Solver.Machine.Privilege
 open TranslatedBlock (tlb)
 open LinkedBlock (cpu)
 
+theorem read_written (m : X86.Mem) (a v : X86.Val) :
+    (m.writeSize .q a v).readSize .q a = v := by
+  have apart (x y : X86.Val) (h : x ≠ y) : a + x ≠ a + y :=
+    fun e => h ((BitVec.add_right_inj _).mp e)
+  have first (y : X86.Val) (h : 0 ≠ y) : a ≠ a + y := by
+    exact fun e => apart 0 y h ((BitVec.add_zero a).trans e)
+  simp only [X86.Mem.readSize, X86.Mem.writeSize, show X86.Size.q.bytes = 8 by rfl,
+    X86.Mem.readN, X86.Mem.writeN, BitVec.add_assoc]
+  simp (disch := (first | apply apart; decide | apply first; decide)) only
+    [X86.Mem.read_write_same, X86.Mem.read_write_ne]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth]
+  have range : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) ∨
+      (32 ≤ i ∧ i < 40) ∨ (40 ≤ i ∧ i < 48) ∨ (48 ≤ i ∧ i < 56) ∨ 56 ≤ i := by omega
+  rcases range with h | h | h | h | h | h | h | h <;>
+    simp (disch := omega) [decide_eq_true, decide_eq_false] <;> congr 1 <;> omega
+
 def machine (p : Platform) (space : Space) (i : CpuId) (cuts : List Binary.Slice) :
     MachineSemantics (LinkedBlock.platform p) where
   step s l t := ∃ op : _root_.X86.Instr,
@@ -183,6 +201,24 @@ def follow (i : CpuId) : List Binary.Slice → LinkedBlock.State p → Option (L
       | _ => none
     else none
 
+theorem follow_append (xs ys : List Binary.Slice) (s : LinkedBlock.State p) :
+    follow i (xs ++ ys) s = (follow i xs s).bind (follow i ys) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.cons_append, follow]
+    split <;> try rfl
+    split <;> try rfl
+    apply ih
+
+/-- A successful replay starts at its first proposed PC. -/
+theorem follow_head {x : Binary.Slice} {xs : List Binary.Slice} {s t : LinkedBlock.State p}
+    (path : follow i (x :: xs) s = some t) : (cpu s i).rip.toNat = x.pc := by
+  rw [follow] at path
+  split at path
+  · rename_i ok; exact ok.1
+  · contradiction
+
 /-- Project away only RIP between cuts, retaining the effects of calls,
 loads and stores. A conditional jump can be skipped in this projection
 when its taken target is canonical. -/
@@ -202,6 +238,26 @@ def project (c : _root_.X86.Cpu) (x : Binary.Slice) : _root_.X86.Cpu :=
       | _ => next
     { out with rip := 0 }
   | _ => c
+
+/-- A jump writes no register, even when its target comes from memory and
+the projection cannot decide whether that target is canonical. -/
+theorem project_jmp (c : _root_.X86.Cpu) {x : Binary.Slice}
+    (jump : ∃ op target, Binary.decode x.bytes = some (.user op) ∧ op.op = .jmp target) :
+    (project c x).regs = c.regs := by
+  obtain ⟨op, target, dec, kind⟩ := jump
+  have keep : (_root_.X86.step op { c with rip := BitVec.ofNat 64 x.pc, ms := none }).regs =
+      c.regs := by
+    unfold _root_.X86.step
+    rw [kind]
+    cases target <;>
+      simp only [_root_.X86.Cpu.setRipChecked] <;>
+      repeat' (first | rfl | split)
+  simp only [project, dec]
+  split
+  · rename_i h; cases kind.symm.trans h
+  · split <;> first | rfl | exact keep
+  · rename_i h; cases kind.symm.trans h
+  · exact keep
 
 private theorem project_step {x : Binary.Slice} {op : _root_.X86.Instr} {c : _root_.X86.Cpu}
     (dec : Binary.decode x.bytes = some (.user op))

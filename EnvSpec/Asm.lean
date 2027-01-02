@@ -1,11 +1,7 @@
 import CompCert.Cfrontend.Csyntax
 
-/-! Inline assembly obligations and trust boundaries. Import Klean.Isa for
-proof-bearing contracts. Extraction needs only the site representation. -/
 namespace EnvSpec
-
-/-- Assumptions that require a separate audit. An unresolved entry is an
-open obligation, never evidence of an instruction effect. -/
+/-- Open obligations, never evidence of an instruction effect. -/
 inductive PrivAsm where
   | cli | sti | mfence | rdmsr | wrmsr | x86TSO
   | dmb | dsb | isb | irqMask | irqUnmask | armLse
@@ -13,28 +9,21 @@ inductive PrivAsm where
   deriving Repr, BEq, DecidableEq
 
 namespace Asm
-
-/-- Syntactic classes of LLVM inline assembly. Classification alone does
-not discharge an ISA contract. -/
 inductive Kind where
-  | unknown | emptyMemoryClobber
-  | x86LockXadd | x86LockCmpxchg | x86LockRmw
+  | unknown | emptyMemoryClobber | x86LockXadd | x86LockCmpxchg | x86LockRmw
   | x86Cli | x86Sti | x86Mfence
   | preemptInc | preemptDec | preemptAdd | preemptSub | preemptRead
   | preemptXadd | preemptCmpxchg | preemptAnd | preemptOr
   | armLse | armDmb | armDsb | armIsb | armIrqMask | armIrqUnmask
   deriving Repr, BEq, DecidableEq
 
-/-- An extracted contract obligation, located by block and zero-based instruction
-index within a function. Keep LLVM spellings, including escapes in the text key,
-the full constraint string and typed operands even for unrecognized templates. -/
+/-- Zero-based instruction position and exact LLVM spellings, including escapes. -/
 structure Site where
   block : String
   index : Nat
   result : Option String
   callbr : Bool
-  /-- Fallthrough followed by every indirect destination of a callbr. -/
-  successors : List String
+  successors : List String -- fallthrough first
   triple : String
   kind : Kind
   text : String
@@ -45,15 +34,13 @@ structure Site where
   operands : List String
   deriving Repr, BEq, DecidableEq
 
-/-- Two translation units can contain identical block labels and templates. -/
 structure Key where
   source : String
   function : String
   site : Site
   deriving Repr, BEq, DecidableEq
 
-/-- An empty side-effecting LLVM statement without any input or result.
-Only clobber constraints are permitted. This asserts no hardware fence. -/
+/-- Clobbers only. This asserts no hardware fence. -/
 def Site.isBarrier (s : Site) : Bool :=
   s.kind == .emptyMemoryClobber && s.text.toList.all Char.isWhitespace &&
   !s.callbr && s.successors.isEmpty && s.operands.isEmpty &&
@@ -61,22 +48,18 @@ def Site.isBarrier (s : Site) : Bool :=
   s.clobbers.contains "memory" &&
   s.constraints == String.intercalate "," (s.clobbers.map fun c => "~{" ++ c ++ "}")
 
-inductive Boundary where
-  | barrier | x86 | arm64 | trusted (reason : PrivAsm)
+inductive Boundary where | barrier | x86 | arm64 | trusted (reason : PrivAsm)
   deriving Repr, BEq, DecidableEq
 
--- Character-list operations also reduce when proving a concrete lookup in Lean.
-private def mnemonic (text : String) : String :=
-  let cs := text.toList.dropWhile Char.isWhitespace
-  String.ofList ((cs.takeWhile fun c => !c.isWhitespace && c != ';').map Char.toLower)
-
-/-- Route an extracted site before consulting the reviewed instruction
-bindings. A recognized template by itself never provides an ISA proof. -/
+/-- Explicit extraction tags take precedence over the target's mnemonic fallback. -/
 def Site.boundary (s : Site) : Boundary :=
   if s.callbr || !s.successors.isEmpty then .trusted .controlTransfer
   else if s.isBarrier then .barrier
-  else if s.text.toList.all Char.isWhitespace then .trusted .unresolved
+  else if s.text.toList.all Char.isWhitespace || s.kind == .emptyMemoryClobber then .trusted .unresolved
   else
+    let arch := String.ofList (s.triple.toList.takeWhile (· != '-'))
+    let cs := s.text.toList.dropWhile Char.isWhitespace
+    let op := String.ofList ((cs.takeWhile fun c => !c.isWhitespace && c != ';').map Char.toLower)
     match s.kind with
     | .x86Cli => .trusted .cli
     | .x86Sti => .trusted .sti
@@ -87,33 +70,22 @@ def Site.boundary (s : Site) : Boundary :=
     | .armIrqMask => .trusted .irqMask
     | .armIrqUnmask => .trusted .irqUnmask
     | .armLse => .trusted .armLse
-    | .emptyMemoryClobber => .trusted .unresolved
-    | _ =>
-      match String.ofList (s.triple.toList.takeWhile (· != '-')) with
-      | "x86_64" =>
-        match mnemonic s.text with
-        | "rdmsr" => .trusted .rdmsr
-        | "wrmsr" => .trusted .wrmsr
-        | "cli" => .trusted .cli
-        | "sti" => .trusted .sti
-        | "mfence" => .trusted .mfence
-        | _ => .x86
-      | "aarch64" =>
-        match mnemonic s.text with
-        | "dmb" => .trusted .dmb
-        | "dsb" => .trusted .dsb
-        | "isb" => .trusted .isb
-        | _ => if s.kind == .unknown then .arm64 else .trusted .unresolved
-      | _ => .trusted .unsupportedTarget
-
+    | _ => match arch, op with
+      | "x86_64", "rdmsr" => .trusted .rdmsr
+      | "x86_64", "wrmsr" => .trusted .wrmsr
+      | "x86_64", "cli" => .trusted .cli
+      | "x86_64", "sti" => .trusted .sti
+      | "x86_64", "mfence" => .trusted .mfence
+      | "x86_64", _ => .x86
+      | "aarch64", "dmb" => .trusted .dmb
+      | "aarch64", "dsb" => .trusted .dsb
+      | "aarch64", "isb" => .trusted .isb
+      | "aarch64", _ => if s.kind == .unknown then .arm64 else .trusted .unresolved
+      | _, _ => .trusted .unsupportedTarget
 end Asm
 
-/-- Byte view of a CompCert machine word: 64-bit word to 8 little-endian bytes. -/
 def wordBytes (w : BitVec 64) : List (BitVec 8) :=
   (List.range 8).map (fun i => BitVec.ofNat 8 ((w >>> (8 * i)).toNat % 256))
 
-/-- `wordBytes` has exactly 8 bytes. -/
-theorem wordBytes_length (w : BitVec 64) : (wordBytes w).length = 8 := by
-  simp [wordBytes]
-
+theorem wordBytes_length (w : BitVec 64) : (wordBytes w).length = 8 := by simp [wordBytes]
 end EnvSpec

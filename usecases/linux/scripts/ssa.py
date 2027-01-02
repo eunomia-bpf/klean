@@ -28,6 +28,9 @@ TEMPLATES = "template_read_only"
 # Cyclic functions, so no row overlaps the acyclic step-bound search.
 LOOPS = "loop_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
+# Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
+TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
+                 cache.ROOT / ".lake/packages/compcertlean/compcert-port/.lake/build/lib/lean")
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
@@ -52,13 +55,16 @@ def lowered(fn):
     """
     pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
              if i["op"] == "call" and "checked" in i}
+    pairs |= {i["result"] for _, ins in fn["blocks"] for i in ins
+             if i["op"] == "insertvalue" and "idx" in i and i["v"] in pairs}
 
     def accepts(ins):
         if "pointer_bits" in ins:
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+        return (ins["op"] in ("extractvalue", "insertvalue")
+                and "idx" in ins and ins["v"] in pairs)
 
     return accepts
 
@@ -102,18 +108,42 @@ READ_SCANS = {m + s for m in ("tzcnt", "lzcnt", "popcnt", "bsf", "bsr") for s in
 SLOT = re.compile(r"\$(?:\d|\{\d:[A-Za-z]\})")
 
 
+GPR = re.compile(r"%(?:[re]?(?:[abcd]x|[sd]i|[bs]p)|[abcd]l|[sd]il|[bs]pl|r(?:[89]|1[0-5]))")
+CC = "o no b c nae ae nb nc e z ne nz be na a nbe s ns p pe np po l nge ge nl le ng g nle".split()
+
+
+def read_instruction(text):
+    words = [w for w in re.split(r"[ ,\t]", text) if w]
+    if len(words) == 1:
+        return words[0] in {"pause", "nop", "endbr64", "ud2", "cbw", "cwde", "cdqe", "cwd",
+                            "cdq", "cqo", "cltd", "cqto", "cltq"}
+    if len(words) == 2:
+        op, dst = words
+        return bool(GPR.fullmatch(dst) and (re.fullmatch(r"(neg|not|inc|dec)[bwlq]?", op)
+                                            or op.startswith("set") and op[3:] in CC))
+    if len(words) != 3:
+        return False
+    op, src, dst = words
+    reg = GPR.fullmatch(dst)
+    if not (reg or SLOT.fullmatch(dst)):
+        return False
+    if op in READ_LOADS and src[:4] in ("%fs:", "%gs:") and SLOT.fullmatch(src[4:]):
+        return True
+    value = SLOT.fullmatch(src) or GPR.fullmatch(src)
+    if op in {"lea", "leal", "leaq"}:
+        return bool(value or src in {"0(%rip)", "(%rip)", "${1:c}(%rip)"})
+    return bool(value and (op in READ_SCANS or re.fullmatch(r"(cmp|test)[bwlq]?|bt[wlq]?", op)
+                           or op.startswith("cmov") and op[4:] in CC
+                           or re.fullmatch(r"mov[zs](b[wlq]|w[lq])|movslq", op)
+                           or reg and re.fullmatch(r"(mov[bwlq]|(and|or|xor|add|sub|adc|sbb)[bwlq]?)", op)))
+
+
 def read_template(ins):
     """Mirror Isa.ReadTemplate.kind. Lean decides; this only selects proposals."""
     if ins["op"] != "call_asm":
         return False
-    words = [w for w in re.split(r"[ ,\t]", ins["text"]) if w]
-    if words == ["pause"]:
-        return True
-    if len(words) != 3 or not SLOT.fullmatch(words[2]):
-        return False
-    op, src, _ = words
-    return bool(op in READ_LOADS and src[:4] in ("%fs:", "%gs:") and SLOT.fullmatch(src[4:])
-                or op in READ_SCANS and SLOT.fullmatch(src))
+    text = ins["text"].replace("\\09", "\t")
+    return all(map(read_instruction, re.split(r";|\n|\\0[Aa]", text)))
 
 
 def template_candidate(fn):
@@ -402,11 +432,12 @@ def check(batch, guard=None):
         for key, plan in proposed.items():
             code.append(certificate(count, name, key, plan))
             count += 1
+    libs = TEMPLATE_LIBS if templates else ()
     if guard is None:
-        return cache.run_lean("".join(code), count, cache.MEMORY_MIB)
+        return cache.run_lean("".join(code), count, cache.MEMORY_MIB, libs)
     fcntl.flock(guard, fcntl.LOCK_EX)
     try:
-        cache.run_lean("".join(code), count, cache.MEMORY_MIB, (X86_LIB,) if templates else ())
+        cache.run_lean("".join(code), count, cache.MEMORY_MIB, libs)
     finally:
         fcntl.flock(guard, fcntl.LOCK_UN)
 

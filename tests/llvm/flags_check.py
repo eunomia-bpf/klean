@@ -26,7 +26,7 @@ open Klean.Llvm Klean.Llvm.Symbolic.Store
 
 
 def canonical(text):
-    return K.canon_insn(K.parse_one_insn("%v = " + text), str)
+    return K.canon_insn(K.parse_one_insn("%v = " + text))
 
 
 def families(w):

@@ -325,6 +325,7 @@ run_meta do
     ``Solver.Machine.PageWalk.walk_page,
     ``Solver.EndToEnd.LinkedBackedge.backedge_header,
     ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
+    ``Solver.EndToEnd.TranslatedBlock.next_replay,
     ``Solver.Core.Chain.tail,
     ``Solver.Core.Movers.reduced_reachable,
     ``Solver.Core.Movers.reduction,

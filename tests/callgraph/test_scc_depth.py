@@ -22,6 +22,10 @@ class RankEligibilityTest(unittest.TestCase):
         alias = row([{"indirect": False, "operand": "@other", "targets": [0]}])
         self.assertFalse(scc.rank_eligible([alias], 0))
         self.assertEqual(scc.filter_ranked([indirect], {0: {"measure": "structural"}}), {})
+        # A direct alias to self stays open in resolve(), but records
+        # alias_target so rank_eligible declines the hidden self-edge.
+        aliased = row([{"indirect": False, "operand": "@other", "targets": [], "alias_target": 0}])
+        self.assertFalse(scc.rank_eligible([aliased], 0))
 
 
 class ContinuationDepthTest(unittest.TestCase):

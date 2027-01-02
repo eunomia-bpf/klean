@@ -68,8 +68,9 @@ def rank_eligible(rows, i):
 
     Indirect resolution (or a direct alias) that finds another way back into
     the implementation must decline the rank, on every rank-producing path."""
-    return all(not s["indirect"] and self_call(rows[i]["name"], s["operand"][1:])
-               for s in rows[i]["sites"] if i in s["targets"])
+    return all(s.get("alias_target") != i for s in rows[i]["sites"]) and all(
+        not s["indirect"] and self_call(rows[i]["name"], s["operand"][1:])
+        for s in rows[i]["sites"] if i in s["targets"])
 
 
 def filter_ranked(rows, ranked):
@@ -350,6 +351,15 @@ def resolve(rows, rules, frames, *, symbols=None):
                     else:
                         unit, name = row["unit"], ref
                     alias_key = unit, extract.symbol_identity(name)
+                    if symbols and not site["indirect"] and alias_key in symbols.aliases:
+                        # Direct aliases stay open (callers cannot substitute
+                        # a different name), but record a local alias target
+                        # so rank eligibility sees the hidden self-edge.
+                        _, (ret, _), *args = sig[1]
+                        binding = symbols.alias_chain(unit, name, f"{ret} ({', '.join(ty for ty, _ in args)})")
+                        if binding and (unit, extract.symbol_identity(binding[0])) in local:
+                            site["alias_target"] = local[(unit, extract.symbol_identity(binding[0]))]
+                        break
                     if symbols and site["indirect"] and alias_key in symbols.aliases:
                         _, (ret, _), *args = sig[1]
                         types = f"{ret} ({', '.join(ty for ty, _ in args)})"

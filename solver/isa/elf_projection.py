@@ -4,32 +4,30 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "extractor/elf"))
+from pyelf import ELF64
 
 
 def entries(path):
-    data = subprocess.check_output(["readelf", "-WSs", path], text=True, env=dict(os.environ, LC_ALL="C"))
-    section = re.search(r"\[\s*(\d+)\]\s+\.text\s+PROGBITS\s+(\w+)\s+\w+\s+(\w+)\s", data)
-    if not section:
+    elf = ELF64(path)
+    section = next(elf.sections(name=".text", kind="SHT_PROGBITS"), None)
+    if section is None:
         raise ValueError("missing .text")
-    index, start, size = section.groups()
-    first = int(start, 16)
-    end = first + int(size, 16)
+    index, text = section
+    first = text["sh_addr"]
+    end = first + text["sh_size"]
     symbols = defaultdict(set)
     sizes = defaultdict(set)
-    for line in data.splitlines():
-        row = line.split()
-        if len(row) < 8 or row[3] != "FUNC" or row[6] != index:
-            continue
-        pc = int(row[1], 16)
-        if first <= pc < end:
-            symbols[pc].add(row[7])
-            if length := int(row[2], 0):
-                sizes[pc].add(length)
+    for sym, name in elf.named_functions():
+        if sym.section == index and first <= sym.value < end:
+            symbols[sym.value].add(name)
+            if sym.size:
+                sizes[sym.value].add(sym.size)
     addresses = sorted(symbols)
     for pc, limit in zip(addresses, addresses[1:] + [end]):
         # Zero-sized assembly symbols have no declared end. Never cross
@@ -375,7 +373,6 @@ def copy_entries(report, entries):
 
 def pair(report, work, build):
     """Check memory correspondence only for unambiguous symbol matches."""
-    import sys
     sys.path.insert(0, str(ROOT / "solver/flow"))
     import cache
     import linked_stack

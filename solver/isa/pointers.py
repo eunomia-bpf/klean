@@ -3,61 +3,51 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
-import struct
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "extractor/elf"))
+from pyelf import ELF64
+
 LANDING = bytes.fromhex("f30f1efa")
 GPRS = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15".split()
 
 
 def inventory(raw, entries):
     """Section membership and symbol discovery only propose slot addresses."""
-    off, = struct.unpack_from("<Q", raw, 40)
-    stride, count = struct.unpack_from("<HH", raw, 58)
-    if not off:
-        return {}, {}
-    if stride < 64:
-        raise ValueError("invalid section table")
-    if not count:
-        count, = struct.unpack_from("<Q", raw, off + 32)
-    if off + count * stride > len(raw):
-        raise ValueError("truncated section table")
+    elf = ELF64(raw)
     slots, symbols = {}, {}
-    for i in range(count):
-        kind, flags, va, start, size = struct.unpack_from("<IQQQQ", raw, off + stride*i + 4)
-        if kind in (2, 11):  # SYMTAB or DYNSYM
-            width, = struct.unpack_from("<Q", raw, off + stride*i + 56)
-            if width != 24 or size % width or start + size > len(raw):
-                raise ValueError("invalid symbol table")
-            for j in range(size // width):
-                info, section, pc, extent = struct.unpack_from("<BxHQQ", raw, start + j*width + 4)
-                if info & 15 == 2 and 0 < section < min(count, 0xff00) and extent:
-                    symbols.setdefault((pc, extent), (i, j))
-        if kind != 1 or flags & 6 != 2:  # allocated, non-instruction PROGBITS
+    count = elf.num_sections()
+    for sym in elf.functions():
+        if 0 < sym.section < min(count, 0xff00) and sym.size:
+            symbols.setdefault((sym.value, sym.size), (sym.table, sym.slot))
+    for _, section in elf.sections(kind="SHT_PROGBITS", flags=2):
+        if section["sh_flags"] & 4:  # skip instructions
             continue
+        va, start, size = section["sh_addr"], section["sh_offset"], section["sh_size"]
         if start + size > len(raw):
             raise ValueError("truncated data section")
         for j in range(-va % 8, size - 7, 8):
-            pc, = struct.unpack_from("<Q", raw, start + j)
+            pc = int.from_bytes(raw[start + j:start + j + 8], "little")
             if pc in entries and slots.setdefault(va + j, pc) != pc:
                 raise ValueError("conflicting slot proposals")
     return slots, symbols
 
 
 def load_map(raw, elf, *, physical=False):
-    entry, off = struct.unpack_from("<QQ", raw, 24)
-    stride, count = struct.unpack_from("<HH", raw, 54)
+    image = ELF64(raw)
+    entry, off = image.entry, image["e_phoff"]
+    stride, count = image["e_phentsize"], image["e_phnum"]
     loads = {}
     lines = [f"def binary : File := load_map% {json.dumps(str(elf), ensure_ascii=False)}"]
-    for i in range(count):
-        kind, flags, start, va, pa, size, mem = struct.unpack_from("<II5Q", raw, off + i*stride)
-        base = pa if physical else va
-        if kind == 1:
-            loads[i] = (base, start, size, flags)
-            fields = f"{start}, {size}, {base}, {mem}, {str(bool(flags & 2)).lower()}"
-            lines.append(f"def seg{i} : Mapping := ⟨{fields}⟩")
+    for i, segment in image.loads():
+        base = segment["p_paddr" if physical else "p_vaddr"]
+        start, size = segment["p_offset"], segment["p_filesz"]
+        flags, mem = segment["p_flags"], segment["p_memsz"]
+        loads[i] = (base, start, size, flags)
+        fields = f"{start}, {size}, {base}, {mem}, {str(bool(flags & 2)).lower()}"
+        lines.append(f"def seg{i} : Mapping := ⟨{fields}⟩")
     if not loads:
         raise ValueError("missing load segments")
     def segment(i):

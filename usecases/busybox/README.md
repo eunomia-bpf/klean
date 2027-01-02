@@ -372,9 +372,22 @@ translated user steps preserve physical RAM and the TLB, so the same
 bytes reach the stub. Lean checks the return address against the captured
 write PC and verifies its canonicality. The translated entry
 block, physical copy, synchronous device execution and SYSRET share RAM at
-their boundaries. The handler must connect the sites, route the bytes,
-restore the frame and report the copy count. Under those premises the
-caller reads all 12 bytes and receives 12 in RAX. Given a continuation
+their boundaries.
+
+Lean also replays the register save and restore in `entry_SYSCALL_64`.
+The 21 pushes build the frame and the exit pops it, switches to the second
+stack and reloads the user's RSI, RDI and RSP. Their bytes, the two GS
+exchanges and the padding before SYSRETQ match the loaded kernel image.
+Every register except RAX therefore has its value from the trap. The
+generated proof also exhibits a kernel state which meets the premise below.
+
+The handler body between those two sequences is not executed. It must
+return with the same frame pointer and a nonzero success byte, leave the
+saved slots alone and write the copy count into the RAX slot. It must also
+connect the sites and route the bytes. The kernel data and GS base are
+arbitrary, subject to the disjointness of the entry words from the frame.
+The image is the unpatched ELF file. Under those premises the caller reads
+all 12 bytes and receives 12 in RAX. Given a continuation
 that compares that count with the request and reaches the exit stub, the
 next trap carries status zero. Runtime loading, the intervening control
 paths, coherence of stack operands, actual device readiness, physical

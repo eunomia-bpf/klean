@@ -228,6 +228,7 @@ jobs:
           python3 tests/extractor/test_negative_load_store_width.py
           python3 tests/extractor/test_negative_cast_boundaries.py
           python3 tests/extractor/test_negative_cast_flags.py
+          python3 tests/extractor/test_negative_cast_types.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py
           python3 tests/extractor/test_negative_countdown.py

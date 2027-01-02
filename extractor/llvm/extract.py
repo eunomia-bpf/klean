@@ -2944,13 +2944,20 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
     elif op in ("zext", "sext", "trunc"):
-        body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
-                f"{lean_val(ins.get('v'), iw(ins.get('from'), 32))}")
-        if op == "zext" and ins.get("flags", {}).get("nneg"):
-            body += " true"
-        if op == "trunc" and ins.get("flags"):
-            flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
-            body += f" {{ {flags} }}"
+        # Only an integer-to-integer cast has a word semantics. A float
+        # or pointer side would fall through `iw`'s default width and
+        # read the operand as an integer word, so refuse it outright.
+        if (not re.fullmatch(r"i\d+", str(ins.get("from") or ""))
+                or not re.fullmatch(r"i\d+", str(ins.get("to") or ""))):
+            body = 'Instr.extram "non-integer cast" 0 Val.undef Val.undef'
+        else:
+            body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
+                    f"{lean_val(ins.get('v'), iw(ins.get('from'), 32))}")
+            if op == "zext" and ins.get("flags", {}).get("nneg"):
+                body += " true"
+            if op == "trunc" and ins.get("flags"):
+                flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
+                body += f" {{ {flags} }}"
     elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
         body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
                 else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")

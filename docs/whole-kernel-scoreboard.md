@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `1d94edaf`. Two connected BusyBox
+This scoreboard is consolidated at `245261b4`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The thirty-seven commits after `e9e15772` are negative-soundness tests for
+The thirty-nine commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -47,8 +47,11 @@ moves the translation-validation counts below, and `bcfcf5a3` (#1908),
 which verifies recursive SSA returns and relocated-callback footprints,
 `6b8dc3be` (#1949), which adds the internal-direct-jump rows below,
 and `1d94edaf` (#1971), a negative-soundness test for `callbr`,
-`switch` and resource entries. The other two commits move no count
-cited here.
+`switch` and resource entries, `90ec706e` (#1955), which adds
+interleaved counter-schedule certificates and the compact
+preemption-identities ledger below, and `245261b4` (#1941), which
+splits LLVM casts at the top-level `to` separator. The other two
+commits move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -121,7 +124,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `1d94edaf`.
+This refresh consolidates `origin/main` at revision `245261b4`.
 The first eight rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -137,7 +140,7 @@ snapshot. Check citations, ancestry and coverage with
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 direct jumps; 3 / 3 conditional successors |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `1d94edaf` | #1971 negative-soundness tests for `callbr`, `switch` and resource entries, #1949 internal direct jumps and conditional successors (25,710 / 27,318, 3 / 3 successors), #1908 recursive SSA returns and relocated-callback footprints, #1936 ordered memory effects and global indirect calls with linked witnesses (2,229 strict and 2,374 body translation proofs, 276 strict and 209 body gained, zero lost), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `245261b4` | #1941 LLVM cast split at the top-level `to` separator, #1955 interleaved counter-schedule certificates and preemption-identities ledger (433 / 645 closed, 352 baseline retained plus 81 added), #1971 negative-soundness tests for `callbr`, `switch` and resource entries, #1949 internal direct jumps and conditional successors (25,710 / 27,318, 3 / 3 successors), #1908 recursive SSA returns and relocated-callback footprints, #1936 ordered memory effects and global indirect calls with linked witnesses (2,229 strict and 2,374 body translation proofs, 276 strict and 209 body gained, zero lost), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -259,6 +262,28 @@ above (two ownership dependencies and one machine-lift path), five
 property-specific soundness proofs and the other five paths to
 `Solver.Core.Reachable.invariant_induction`. The wrapper fold at
 `53483070` preserves these checks.
+
+**Interleaved extension at `90ec706e` (#1955).** The compact
+[preemption-identities ledger](../tests/resource/preemption-identities.json)
+reports **433 / 645 (67.13%)** closed: the 352 baseline receipts
+are retained exactly and 81 are added. Its class breakdown over
+all 433 is 190 direct calls, 137 calls while held, 49 balanced
+nested updates, 64 locked paths, 34 switches, four repeated
+conditions and 327 walks across more than two SSA blocks. The 81
+additions are interleaved counter-schedule certificates: the sweep
+emits them with contract `interleaved` through
+`Solver.Certificate.CounterSchedule.replay`, which replays a
+concrete linked receipt into `CounterSchedule.interleaved`, a
+statement quantified over platforms, CPU pairs, loaded states and
+counter domains, asserting the interleaved `Overlap` property and
+the routed bound. The baseline 352 keep their `324db143` contracts
+(351 sequential, one preempted); only the additions claim
+interleaving. The 433 / 645 extension is separate from the
+352 / 645 baseline snapshot. `90ec706e` does not touch
+`preempt_deps.lean`, so the 22/22 path check and the eight
+`324db143` root–target pairs stand unchanged; the new certificates
+check their own chain through `CounterSchedule.interleaved` to
+`CounterTransfer.transfer` and its MoverLogic targets.
 
 #### Universal SSA-to-binary translation validation
 
@@ -411,8 +436,8 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `1d94edaf` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 1d94edaf`.
+at `245261b4` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 245261b4`.
 The intervening `fc2a1d7e` commit touches only the extractor and its
 tests, so every row is unchanged from the `2d495ee8` measurement;
 `f4086968` touches only `Solver.Certificate.Translation`, its
@@ -423,18 +448,23 @@ two Solver Lean rows move (by the 480 lines added to
 `f4086968` move only `LinkedRange.lean` and the linked sweep
 (`6b8dc3be`), `CallGraph` and `flow` code (`bcfcf5a3`), and
 negative-soundness tests (`1d94edaf`); every row is re-measured
-at `1d94edaf` below.
+at `1d94edaf` below. The next two commits move only
+`Solver.Certificate.CounterSchedule`, its replay, the sweep and
+its tests (`90ec706e`) and the extractor (`245261b4`); only the
+two Solver Lean rows move again (by the 418 lines added to
+`Solver.Certificate.CounterSchedule`, 278 → 279 files). Every
+other row is unchanged from the `1d94edaf` measurement.
 
-| Scope at `1d94edaf` | Files | Physical lines | Delta | Reduction |
+| Scope at `245261b4` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,407 | +3,478 | −35.028704% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
-| Solver Lean | 417 → 278 | 94,199 → 91,165 | −3,034 | 3.220841% |
+| Solver Lean | 417 → 279 | 94,199 → 91,583 | −2,616 | 2.7771% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 91,165 | +20,514 | −29.035682% |
+| Solver Lean excluding eDieSeL | 295 → 279 | 70,651 → 91,583 | +20,932 | −29.627323% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

@@ -299,6 +299,10 @@ jobs:
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
           python3 tests/resource/test_linked_resource.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

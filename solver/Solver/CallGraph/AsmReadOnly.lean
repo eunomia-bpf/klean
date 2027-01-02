@@ -1,5 +1,5 @@
 import Solver.CallGraph.ReadOnly
-import Solver.EndToEnd.AsmReadOnly
+import Solver.Flow.AsmReadOnly
 
 /-! Write exclusion across call trees that contain quiet inline assembly.
 
@@ -14,8 +14,8 @@ open Solver.Core Solver.Machine Solver.Isa Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware
 open Solver.EndToEnd.SSA
 
-/-- `some none` is a blank template, `some (some k)` a read template. -/
-def quietAsm (a : Call) : Option (Option ReadTemplate.Kind) :=
+/-- `some none` is a blank template, `some (some ks)` a read template. -/
+def quietAsm (a : Call) : Option (Option (List ReadTemplate.Kind)) :=
   match a.callee with
   | .asm text _ =>
     if text.toList.all Char.isWhitespace then some none else (ReadTemplate.kind text).map some
@@ -75,7 +75,7 @@ theorem acceptsAsm_quiet (img : Image) : Quiet (acceptsAsm img) := by
   cases body : st.body <;> simp_all [acceptsAsm, accepts]
 
 /-- The selected CPU is about to execute a quiet template. -/
-def Pending (c : CpuId) (s : State p d) (k : Option ReadTemplate.Kind) : Prop :=
+def Pending (c : CpuId) (s : State p d) (k : Option (List ReadTemplate.Kind)) : Prop :=
   ∃ f name a rest, (s.cpus c).control = .running f ∧ f.block.body = ⟨name, .call a⟩ :: rest ∧
     quietAsm a = some k
 
@@ -83,7 +83,7 @@ def Pending (c : CpuId) (s : State p d) (k : Option ReadTemplate.Kind) : Prop :=
 the call stack stays. Other state comes from `u`. -/
 inductive TemplateReturn (c : CpuId) : State p d → Label → State p d → Prop where
   | resume (s u : State p d) (f : Frame) (name : Option String) (a : Call)
-      (k : Option ReadTemplate.Kind) (rest : List Stmt) (rt : Rt)
+      (k : Option (List ReadTemplate.Kind)) (rest : List Stmt) (rt : Rt)
       (pc : (s.cpus c).control = .running f)
       (body : f.block.body = ⟨name, .call a⟩ :: rest)
       (quiet : quietAsm a = some k)
@@ -99,19 +99,20 @@ def templated (img : Image) (p : Platform) (d : DeviceSpec) (bind : Hardware.Bin
     (Transfer img c s l t ∧ ∀ k, ¬Pending c s k) ∨
     (TemplateReturn c s l t ∧ Solver.EndToEnd.ReadOnly.Preserves s t)
 
-/-- What a template of kind `k` does to system memory: nothing for a blank
-template, and the step of one encoding for a read template. -/
+/-- What a template of kinds `ks` does to system memory: nothing for a blank
+template, and the steps of encodings for a read template. -/
 def Runs (commit : Solver.EndToEnd.ReadOnly.Commit (stacked p) d)
-    (s t : State p d) : Option ReadTemplate.Kind → Prop
+    (s t : State p d) : Option (List ReadTemplate.Kind) → Prop
   | none => Solver.EndToEnd.ReadOnly.Preserves s t
-  | some k => ∃ x, ReadTemplate.Encodes k x ∧ Solver.EndToEnd.ReadOnly.Executes commit x s t
+  | some ks => ∃ is, ReadTemplate.EncodesList ks is ∧
+      Solver.EndToEnd.ReadOnly.ExecutesList commit is s t
 
 theorem Runs.preserves {commit : Solver.EndToEnd.ReadOnly.Commit (stacked p) d}
-    {k : Option ReadTemplate.Kind} (run : Runs commit s t k) :
+    {k : Option (List ReadTemplate.Kind)} (run : Runs commit s t k) :
     Solver.EndToEnd.ReadOnly.Preserves s t := by
   cases k with
   | none => exact run
-  | some k =>
+  | some ks =>
     obtain ⟨_, encoded, executed⟩ := run
     exact executed.preserves encoded
 
@@ -135,6 +136,15 @@ theorem binding_steps {commit : Solver.EndToEnd.ReadOnly.Commit (stacked p) d}
   · exact .inr (.inl call)
   · exact .inr (.inr ⟨returned, run.preserves⟩)
 
+/-- Witness executions for `Commit.none` from any memory-preserving pair. -/
+private theorem executesList_witness {ks : List ReadTemplate.Kind} {s t : State p d}
+    (h : Solver.EndToEnd.ReadOnly.Preserves s t) :
+    Solver.EndToEnd.ReadOnly.ExecutesList Solver.EndToEnd.ReadOnly.Commit.none
+      (ks.map ReadTemplate.witness) s t := by
+  induction ks generalizing s with
+  | nil => exact h
+  | cons k ks ih => exact ⟨s, ⟨{}, ⟨rfl, rfl⟩⟩, ih h⟩
+
 /-- The binding premise is satisfiable on every platform. -/
 theorem templated_binds :
     (templateBinding Solver.EndToEnd.ReadOnly.Commit.none (templated img p d bind c)
@@ -144,16 +154,13 @@ theorem templated_binds :
   · exact .inl hw
   · exact .inr (.inl call)
   refine .inr (.inr ⟨returned, ?_⟩)
-  have run : ∀ x, Solver.EndToEnd.ReadOnly.Executes Solver.EndToEnd.ReadOnly.Commit.none x s t :=
-    fun _ => ⟨{}, same⟩
   cases returned with
   | resume u f name a k rest rt pc body quiet =>
     refine ⟨k, ⟨f, name, a, rest, pc, body, quiet⟩, ?_⟩
-    match k with
+    cases k with
     | none => exact same
-    | some .load => exact ⟨⟨.mov .q (.reg .rax) (.reg .rax), 0⟩, ⟨_, _, _, _, rfl⟩, run _⟩
-    | some .scan => exact ⟨⟨.bitcnt .bsf .q .rax (.reg .rax), 0⟩, ⟨_, _, _, _, _, rfl⟩, run _⟩
-    | some .relax => exact ⟨⟨.hintop .pause, 0⟩, ⟨_, rfl⟩, run _⟩
+    | some ks => exact ⟨ks.map ReadTemplate.witness, ReadTemplate.EncodesList_witness ks,
+        executesList_witness same⟩
 
 private theorem keeps (graph : check g = true) (ok : checkAsmPart g img img = true)
     (h : inv g (acceptsAsm img) c s) (step : (templated img p d bind c).step s l t) :

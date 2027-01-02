@@ -1,7 +1,7 @@
 """No step bound or caller budget covers a function the model cannot follow."""
 
 from collections import Counter
-from hashlib import sha1
+from hashlib import sha1, sha256
 import json
 from pathlib import Path
 import sys
@@ -171,8 +171,11 @@ class StepAdmission(unittest.TestCase):
                     plans, _ = self.forward_plans(source, step_only)
                     self.assertFalse({"StepBound", "CallerBound"} & plans)
 
-    def test_replay_counts_shape_bounds_apart_from_closed_ones(self):
-        source = straight(SCALAR, "  store atomic i32 1, ptr %p seq_cst, align 4\n")
+    def test_replay_names_each_theorem_form_of_a_mixed_stream(self):
+        store = "  store atomic i32 1, ptr %p seq_cst, align 4\n"
+        plain = straight(SCALAR)
+        unread = straight(SCALAR, store).replace("@f(", "@g3(")[len(HEADER):]
+        source = plain + unread
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             (work / "ir").mkdir()
@@ -182,14 +185,21 @@ class StepAdmission(unittest.TestCase):
                          sha1(K.canon_fn(fn).encode()).hexdigest()[:16]
                          for fn in K.iter_functions(source)}
             result = ssa.replay(work, None, work / "pack.toml", work / "lock",
-                                dict(function_hashes=inventory, functions_extracted=1),
+                                dict(function_hashes=inventory, functions_extracted=2),
                                 {"unit.ll": {}})
-            [receipt] = map(json.loads, (work / "step-bounds.jsonl").read_text().splitlines())
-        self.assertEqual((receipt["form"], receipt["residual"]), ("block_shape", ["sourceShape"]))
+            stream = (work / "step-bounds.jsonl").read_bytes()
+        receipts = {r["name"]: (r.get("form"), r["residual"])
+                    for r in map(json.loads, stream.decode().splitlines())}
+        self.assertEqual(receipts, {"f": (None, []),
+                                    "g3": ("block_shape", ["sourceShape"])})
         bounds = result["step_bounds"]
-        self.assertEqual(bounds["block_shape"]["checked"], 1)
-        self.assertEqual(bounds["block_shape"]["theorem"], "Solver.EndToEnd.StepBound.forShape")
-        self.assertEqual(bounds["tiers"]["ClosedForProperty"], 0)
+        self.assertEqual(bounds["theorem"], "Solver.EndToEnd.StepBound.verified")
+        self.assertEqual(bounds["block_shape"],
+                         dict(theorem="Solver.EndToEnd.StepBound.forShape",
+                              residual=["sourceShape"], checked=1))
+        self.assertEqual(bounds["tiers"]["ConditionallyMachineVerified"], 2)
+        self.assertEqual(bounds["tiers"]["ClosedForProperty"], 1)
+        self.assertEqual(bounds["receipts_sha256"], sha256(stream).hexdigest())
 
     def test_read_operands_close_the_bound(self):
         [(row, definition, proposed)] = self.ssa_rows(straight(SCALAR))

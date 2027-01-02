@@ -78,6 +78,8 @@ class CounterTest(unittest.TestCase):
             receipt, routed = report["receipts"]
             self.assertEqual(receipt["symbol"], "invoke_pair")
             self.assertEqual(receipt["counter"], "depth")
+            # The checked proof also carries the two counter actions under preemption.
+            self.assertIn("LinkedCounter.preempt ", (work / "Counter.lean").read_text())
 
             self.assertEqual(routed["symbol"], "read_pair")
             self.assertEqual(routed["blocks"], [[0, 2], [4]])

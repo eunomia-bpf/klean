@@ -165,9 +165,44 @@ with tempfile.TemporaryDirectory() as tmp:
                     "--ir", src, "--json", report], cwd=ROOT, check=True)
     raw = json.loads(report.read_text())
 raw_status = {row["name"]: row["status"] for row in raw["functions"]}
+# The merged return-type guard runs first and reports the same three
+# functions; their shape alone would also reject them.
 assert raw_status == {"void_ok": "closed", "int_ok": "closed",
-                      "void_in_int": "return-shape", "value_in_void": "return-shape",
-                      "mixed_return": "return-shape", "calls_bad": "not-closed"}, raw_status
+                      "void_in_int": "return-type", "value_in_void": "return-type",
+                      "mixed_return": "return-type", "calls_bad": "not-closed"}, raw_status
 assert raw["coverage"]["ClosedForProperty"] == 2, raw["coverage"]
+
+
+# Raw controls for #1606: the explicit `ret` operand type is part of the
+# definition. Only the matching function may contribute to LinkedReturn
+# coverage; a caller relying on the mismatched definition must remain open.
+IR = """
+define i32 @match() {
+entry:
+  ret i32 1
+}
+
+define i32 @mismatch() {
+entry:
+  ret i8 1
+}
+
+define i32 @uses_match() {
+entry:
+  %v = call i32 @match()
+  ret i32 %v
+}
+
+define i32 @uses_mismatch() {
+entry:
+  %v = call i32 @mismatch()
+  ret i32 %v
+}
+"""
+
+data, status = run_ir(IR)
+assert status == {"match": "closed", "mismatch": "return-type",
+                  "uses_match": "closed", "uses_mismatch": "not-closed"}, status
+assert data["coverage"]["ClosedForProperty"] == 2, data["coverage"]
 
 print("call closure ok")

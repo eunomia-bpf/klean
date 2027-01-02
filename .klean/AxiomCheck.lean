@@ -1395,6 +1395,8 @@ run_meta do
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.compareInt_signed_of_sameSign,
+    ``Klean.Llvm.Poison.sameSign_below_icmp,
     ``Klean.Llvm.Poison.apply_below,
     ``Klean.Llvm.Poison.run_below,
     ``Klean.Llvm.Poison.result_independent,

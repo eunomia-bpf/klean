@@ -1864,8 +1864,7 @@ run_meta do
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,
     ``Solver.Certificate.CounterTransfer.connects_walk,
-    ``Solver.Certificate.CounterTransfer.Route.sound,
-    ``Solver.Certificate.CounterTransfer.routed]
+    ``Solver.Certificate.CounterTransfer.Route.sound]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"

@@ -32,11 +32,15 @@ For a canonical ledger (one located at ``docs/whole-kernel-scoreboard.md``
 in a tree with ``usecases/linux/SUBSYSTEM_REPORT.md``), it also
 requires exactly one recognized inductive SSA loop-bound provenance
 anchor, validates the companion report's supersession notice
-against the ledger's current inline-assembly totals, and cross-checks
-the report's ``ConditionallyMachineVerified`` ``Current`` value
-against the ledger's canonical sequential-effects row. A non-canonical
-layout is a fixture: the anchor and companion-report checks do not
-apply to it, and that exemption is stated in the diagnostic-free path
+against the ledger's current inline-assembly totals, requires the
+three consolidation declarations (opening, Provenance refresh, and
+the ``Current `origin/main` HEAD`` provenance row) to resolve to the
+same commit, and cross-checks the report's
+``ConditionallyMachineVerified`` ``Current`` value against the
+ledger's canonical sequential-effects row. A non-canonical layout is
+a fixture: the anchor, supersession, companion-report, and
+consolidation checks do not apply to it, and that exemption is
+stated in the diagnostic-free path
 rather than silently disabling the checks.
 
 The loop-bound counts live on two separate series: the comparable
@@ -106,6 +110,21 @@ SERIES_LABEL_FIRST_RE = re.compile(
 INLINE_ASM_LABEL = "Canonical sequential effects"
 HISTORICAL_PRIV_ASM_TCB = 334
 HISTORICAL_INLINE_ASM_CLOSED = "10,732"
+# The one consolidation revision, published three ways: the opening
+# "consolidated at `X`", the Provenance refresh "consolidates
+# `origin/main` at revision `X`", and the provenance table's
+# "Current `origin/main` HEAD" row (commit cell). The current doc
+# keeps all three at the same commit; a check that only resolves
+# each id in history accepts a ledger whose declarations disagree.
+# The row form captures the label and the next backticked id on the
+# same table row.
+CONSOLIDATION_OPENING_RE = re.compile(r"consolidated at `([0-9a-f]{7,12})`",
+                                      re.IGNORECASE)
+CONSOLIDATION_REFRESH_RE = re.compile(
+    r"consolidates\s+`origin/main`\s+at revision `([0-9a-f]{7,12})`",
+    re.IGNORECASE)
+CONSOLIDATION_ROW_RE = re.compile(
+    r"Current `origin/main` HEAD[^\n|]*\|\s*`([0-9a-f]{7,12})`")
 
 
 def _fence_run(line):
@@ -576,6 +595,121 @@ def _report_current_machine_tier(report):
     return None
 
 
+def find_consolidation_declarations(text):
+    """``(form, sha, lineno)`` for each consolidation declaration in prose.
+
+    The three forms are the opening citation, the Provenance refresh
+    paragraph, and the ``Current `origin/main` HEAD`` provenance row.
+    Fenced examples and HTML comments are not prose, so a declaration
+    quoted there does not count.
+    """
+    declarations = []
+    for lineno, line in prose_lines(text):
+        for pattern, form in (
+                (CONSOLIDATION_OPENING_RE, "opening"),
+                (CONSOLIDATION_REFRESH_RE, "provenance refresh"),
+                (CONSOLIDATION_ROW_RE, "Current `origin/main` HEAD row")):
+            for match in pattern.finditer(line):
+                declarations.append((form, match.group(1), lineno))
+    return declarations
+
+
+def _resolve_commit(path, sha):
+    """Full commit id for `sha` in the file's repo, or None when absent.
+
+    Returns None when git cannot consult history at all (not a repo,
+    shallow clone, or a failed probe), matching :func:`check_git`'s
+    skip semantics: the resolution comparison is then deferred to
+    the git check, which reports the skip under --require-git-ok.
+    An id absent from a consultable history is unresolvable.
+    """
+    parent = str(Path(path).parent)
+
+    def run(*args):
+        return subprocess.run(["git", "-C", parent, *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True)
+
+    try:
+        probe = run("rev-parse", "--git-dir")
+    except OSError:
+        return None
+    if probe.returncode != 0:
+        return None
+    shallow = run("rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        return None
+    run = run("rev-parse", f"{sha}^{{commit}}")
+    return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else None
+
+
+def _history_consultable(path):
+    """True when git can resolve commits for the file's repository."""
+    return _resolve_commit(path, "HEAD") is not None
+
+
+def check_consolidation_revision(path, text=None):
+    """All consolidation declarations must name one and the same commit.
+
+    ``--require-ledger`` for a canonical layout: exactly one opening
+    declaration, one provenance-refresh declaration, and one
+    ``Current `origin/main` HEAD`` row, all resolving to the same
+    full commit. A missing, duplicated, or contradictory declaration
+    fails with a diagnostic naming the form and line. A valid
+    snapshot keeps passing after `main` advances: the check compares
+    declarations to each other, never to HEAD, so an old snapshot
+    stays consistent (and is refreshed by the next provenance
+    refresh, which moves all three together). A declaration that
+    does not resolve to a commit in history is ambiguous and fails.
+    """
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return [f"cannot read {path}: {exc}"]
+    declarations = find_consolidation_declarations(text)
+    by_form = {}
+    for form, sha, lineno in declarations:
+        by_form.setdefault(form, []).append((sha, lineno))
+    errors = []
+    for form in ("opening", "provenance refresh",
+                 "Current `origin/main` HEAD row"):
+        found = by_form.get(form, [])
+        if not found:
+            errors.append(f"missing consolidation {form} declaration: "
+                          "canonical ledger requires exactly one")
+        elif len(found) > 1:
+            lines = ", ".join(str(lineno) for _sha, lineno in found)
+            errors.append(f"ambiguous consolidation {form} declaration: "
+                          f"{len(found)} found at lines {lines}, "
+                          "canonical ledger requires exactly one")
+    if errors:
+        return errors
+    resolved = {}
+    unresolvable = []
+    for form, sha, lineno in declarations:
+        full = _resolve_commit(path, sha)
+        if full is None:
+            unresolvable.append((form, sha, lineno))
+        else:
+            resolved[form] = full
+    if unresolvable and _history_consultable(path):
+        # A consultable history means an unresolvable declaration
+        # names no commit: ambiguous, and fails here. When history
+        # cannot be consulted at all, defer to check_git, which
+        # reports the skip (failing only under --require-git-ok).
+        for form, sha, lineno in unresolvable:
+            errors.append(f"line {lineno}: consolidation {form} "
+                          f"declaration `{sha}` does not resolve to a "
+                          "commit in git history")
+    if len(set(resolved.values())) > 1:
+        detail = "; ".join(f"{form} `{sha}` at line {lineno}"
+                           for form, sha, lineno in declarations)
+        errors.append(f"contradictory consolidation revisions: {detail} "
+                      "do not resolve to the same commit")
+    return errors
+
+
 def check_subsystem_consistency(path):
     """Check SUBSYSTEM_REPORT.md against the ledger.
 
@@ -659,13 +793,15 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
     errors = row_errors + link_errors + check_loop_bound_series(text)
     if require_ledger:
         errors += check_subsystem_consistency(path)
-        # The anchor is a canonical-ledger requirement: only enforce
-        # it for the canonical layout (docs/ beside usecases/linux/),
-        # the same layout gate check_subsystem_consistency uses.
-        # A fixture in any other layout is exempt, explicitly.
+        # Canonical-only requirements (anchor, consolidation revision)
+        # apply only to the canonical layout (docs/ beside
+        # usecases/linux/), the same layout gate
+        # check_subsystem_consistency uses. A fixture in any other
+        # layout is exempt, explicitly.
         if Path(path).parent.name == "docs" \
                 and (Path(path).parent.parent / "usecases" / "linux").is_dir():
             errors += check_loop_bound_anchor(text)
+            errors += check_consolidation_revision(path, text)
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

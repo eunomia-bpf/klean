@@ -2,12 +2,22 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `d270d80e` (PR #1797, the current
-`origin/main` HEAD), superseding the `de38df78` (PR #1759)
+This scoreboard is consolidated at `d689e406` (PR #1819, the current
+`origin/main` HEAD), superseding the `d270d80e` (PR #1797)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
-earlier property-specific measurements. The commit after
+earlier property-specific measurements. The commits after
+`d270d80e` are a scoreboard subsystem-report machine-tier
+cross-check in `check_scoreboard.py` (`87b9646c`, PR #1815), Nat
+flag-mask lemmas bounded to the counter word width (`6272a0ae`,
+PR #1781), a scoreboard provenance refresh (`5ed829cf`, PR #1811),
+eight thin EndToEnd wrappers folded into shared hosts
+(`53483070`, PR #1767; `EndToEnd/*.lean` now 18), ELF inventory
+distinguished from internal-JMP proposals in range_bound reports
+(`6334cab1`, PR #1805) and scoreboard consolidation revisions
+checked to agree (`d689e406`, PR #1819); none changes a count
+cited here. The commit after
 `de38df78` proves the BusyBox echo real task-comm write and the
 `do_group_exit` to `do_exit` transition from linked ELF bytes
 (`d270d80e`, PR #1797): a new `OutputRoute` checkpoint chain ends
@@ -159,9 +169,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `d270d80e`
-(PR #1797) as the provenance index, superseding the `de38df78`
-(PR #1759) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `d689e406`
+(PR #1819) as the provenance index, superseding the `d270d80e`
+(PR #1797) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -184,7 +194,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
 | Echo task-comm write and `do_group_exit` → `do_exit` transition | `d270d80e` (PR #1797) | `LinkedWrite.closedOutput` ends at `do_exit + 0x148` after the exit-code store; extends the 1,052-instruction execution without changing its headline count |
-| Current `origin/main` HEAD (loop bounds updated at `66962af2`; no other count changed since `aee449b2`) | `d270d80e` (PR #1797) | Echo task-comm write and `do_group_exit` → `do_exit` transition; no scoreboard count re-measured since `66962af2` (PR #1762) |
+| Current `origin/main` HEAD (loop bounds updated at `66962af2`; no other count changed since `aee449b2`) | `d689e406` (PR #1819) | Scoreboard consolidation revisions checked to agree; no scoreboard count re-measured since `66962af2` (PR #1762) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -661,7 +671,7 @@ requirement, peak and net change. Aliases count once. These results use a
 different property and unit from the source Flow row.
 
 Lean checks the complete function symbol and executable load window again.
-The [binding proof](../solver/Solver/EndToEnd/PreemptionClosure.lean)
+The [binding proof](../solver/Solver/EndToEnd/LinkedInterleave.lean)
 projects each selected instruction onto the checked resource stack.
 Intermediate steps leave it unchanged and RET pops it. Every 32-bit word
 in the entry store is covered, including a counter at any fixed per-CPU
@@ -1172,7 +1182,7 @@ access a port or hold more than one instruction remain rejected.
 
 ### Step bounds across straight-line inline assembly
 
-[StepBound.verifiedTemplates](../solver/Solver/EndToEnd/StepBound.lean)
+[StepBound.verifiedTemplates](../solver/Solver/Flow/StepBound.lean)
 bounds the own steps of a function on the returning-call machine, counting
 each assembly statement once, when every template passes
 [StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
@@ -1349,7 +1359,7 @@ not prove the branch selector itself defined. The separate returning-call
 row allows arbitrary return values and memory changes and excludes callee
 writes. Its coverage may overlap the reduced product below.
 
-[LoadFrame](../solver/Solver/EndToEnd/LoadFrame.lean) connects both load
+[LoadFrame](../solver/Solver/EndToEnd/PrivateSlot.lean) connects both load
 contracts to private and translated RAM bytes at the read. A defined
 store covers a private subrange. A non-escaping slot supports exact
 forwarding on the private-slot machine. On the ordinary hardware machine,

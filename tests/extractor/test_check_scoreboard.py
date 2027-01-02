@@ -695,8 +695,14 @@ class RequireLedgerCanonical(unittest.TestCase):
     def write_ledger(self, body):
         self.path.write_text(
             "# T\n\n"
+            "This scoreboard is consolidated at `abc1234`.\n\n"
             + table("| Canonical sequential effects, inline assembly sites "
                     "| 22,069 | 21,769 | 15,818 | 12,427 |\n")
+            + "\nThis refresh consolidates `origin/main` at revision "
+              "`abc1234`.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            "| Current `origin/main` HEAD | `abc1234` (PR #1) | S |\n"
             + "\nCited `abc1234`.\n" + body, encoding="utf-8")
         return self.path
 
@@ -789,6 +795,177 @@ class RequireLedger(unittest.TestCase):
         self.assertEqual(cs.main(
             [str(self.write("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
                             + "\nCited `abc1234`.\n")), "--require-ledger"]), 0)
+
+
+class ConsolidationRevision(unittest.TestCase):
+    """The three consolidation declarations must name one commit.
+
+    Builds a canonical-layout fixture inside a real repo so each
+    declaration resolves (or not) against actual history; the
+    two-commit repo makes a stale opening distinguishable from a
+    current one. The metric table, loop-bound anchor, and
+    supersession notice are all valid, so only the consolidation
+    check can fail.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "f.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "init"], check=True)
+        self.first = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+        (self.repo / "docs").mkdir()
+        (self.repo / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.repo / "docs" / "whole-kernel-scoreboard.md"
+        (self.repo / "usecases" / "linux" / "SUBSYSTEM_REPORT.md").write_text(
+            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+            "PrivAsmTCB and 12,427 closed.\n", encoding="utf-8")
+
+    def make_second(self):
+        (self.repo / "f.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "second"], check=True)
+        return subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+
+    def anchor(self):
+        # The loop-bound anchor must cite a commit in this fixture
+        # repo, or --require-git-ok fails for an unrelated reason.
+        return ("| Inductive SSA loop bounds | `" + self.first[:8] +
+                "` (PR #1) | 871 / 5,011 combined comparable; "
+                "1,219 expanded |\n")
+
+    def write(self, opening, refresh, row):
+        self.path.write_text(
+            "# Whole-kernel scoreboard\n\n"
+            f"This scoreboard is consolidated at `{opening}` (PR #1, "
+            "the current `origin/main` HEAD).\n\n"
+            + table("| Canonical sequential effects, inline assembly sites "
+                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n")
+            + "\n### Provenance refresh\n\n"
+            f"This refresh consolidates `origin/main` at revision `{refresh}` "
+            "(PR #1) as the provenance index.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            f"| Current `origin/main` HEAD (no count changed) | `{row}` "
+            "(PR #1) | Snapshot |\n"
+            + self.anchor(), encoding="utf-8")
+        return self.path
+
+    def check(self, opening, refresh, row):
+        return cs.check_scoreboard(
+            self.write(opening, refresh, row),
+            check_git_flag=True, require_git_ok=True, require_ledger=True)
+
+    def test_all_declarations_agree_passes(self):
+        report = self.check(self.first[:8], self.first[:8], self.first[:8])
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_agreement_survives_main_advancing(self):
+        # A snapshot at the first commit stays consistent after a
+        # second commit lands on main: the check compares the
+        # declarations to each other, never to HEAD.
+        second = self.make_second()
+        report = self.check(self.first[:8], self.first[:8], self.first[:8])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertNotEqual(second, self.first)
+
+    def test_stale_opening_fails_naming_both(self):
+        second = self.make_second()
+        report = self.check(self.first[:8], second[:8], second[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("contradictory consolidation revisions" in e
+                            and f"`{self.first[:8]}`" in e
+                            and f"`{second[:8]}`" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_stale_provenance_row_fails(self):
+        second = self.make_second()
+        report = self.check(second[:8], second[:8], self.first[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("contradictory consolidation revisions" in e
+                            and "Current `origin/main` HEAD row" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_different_abbreviation_lengths_agree(self):
+        report = self.check(self.first[:7], self.first[:8], self.first[:12])
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_unknown_declaration_fails(self):
+        report = self.check("0000000", self.first[:8], self.first[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("does not resolve" in e and "`0000000`" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_missing_declaration_fails(self):
+        # No provenance-refresh paragraph: only opening + row.
+        self.path.write_text(
+            "# T\n\n"
+            f"This scoreboard is consolidated at `{self.first[:8]}`.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            f"| Current `origin/main` HEAD | `{self.first[:8]}` (PR #1) | S |\n",
+            encoding="utf-8")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("missing consolidation provenance refresh"
+                            in e for e in report["errors"]), report["errors"])
+
+    def test_duplicate_declaration_fails(self):
+        self.write(self.first[:8], self.first[:8], self.first[:8])
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\nAlso consolidated at `{self.first[:8]}`.\n")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("ambiguous consolidation opening" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_declaration_in_fence_or_comment_does_not_count(self):
+        second = self.make_second()
+        self.write(self.first[:8], self.first[:8], self.first[:8])
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n```\nconsolidated at `{second[:8]}`\n```\n"
+                         f"<!-- consolidated at `{second[:8]}` -->\n")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_find_declarations_reports_forms_and_lines(self):
+        text = ("# T\n\nThis scoreboard is consolidated at `aaaa111`.\n\n"
+                "This refresh consolidates `origin/main` at revision "
+                "`bbbb222`.\n\n"
+                "| Current `origin/main` HEAD (x) | `cccc333` (PR #1) | S |\n")
+        self.assertEqual(cs.find_consolidation_declarations(text), [
+            ("opening", "aaaa111", 3),
+            ("provenance refresh", "bbbb222", 5),
+            ("Current `origin/main` HEAD row", "cccc333", 7),
+        ])
+
+    def test_non_canonical_layout_is_exempt(self):
+        plain = self.root / "scoreboard.md"
+        plain.write_text("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
+                         + "\nCited `abc1234`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(plain, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertFalse(any("consolidation" in e
+                             for e in report["errors"]), report["errors"])
+
+    def test_tracked_ledger_passes(self):
+        report = cs.check_scoreboard(
+            ROOT / "docs" / "whole-kernel-scoreboard.md",
+            check_git_flag=True, require_git_ok=True, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
 
 
 class CheckScoreboard(unittest.TestCase):

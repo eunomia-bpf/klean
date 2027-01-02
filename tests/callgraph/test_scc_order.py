@@ -24,8 +24,8 @@ class TarjanOrderTest(unittest.TestCase):
         for good, bad in [
             ("ordered [(2, 8, 1), (1, 8, 0)] [0, 1, 2]",
              "ordered [(2, 8, 1), (1, 8, 2)] [0, 1, 2]"),
-            ('check [⟨"entry", [8], ["done"]⟩] ["done", "entry"]',
-             'check [⟨"entry", [8], ["entry"]⟩] ["done", "entry"]'),
+            ('check [⟨"entry", [8], ["done"], []⟩] ["done", "entry"]',
+             'check [⟨"entry", [8], ["entry"], []⟩] ["done", "entry"]'),
         ]:
             for term, status in [(good, 0), (bad, 1)]:
                 result = subprocess.run(

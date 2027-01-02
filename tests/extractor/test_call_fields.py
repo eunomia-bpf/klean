@@ -57,7 +57,11 @@ class CallFields(unittest.TestCase):
         ssa.returning_plans(fn)
         self.assertEqual(K.canon_fn(fn), identity)
 
-    def test_other_aggregates_are_rejected(self):
+    def test_other_aggregates_are_unmodelled_members(self):
+        # Untracked members emit as arbitrary values, so these bodies plan.
+        # Only a direct two-word call result gets the field annotation; a
+        # read through a phi or select, or of a wider or three-word result,
+        # is left as a plain member read.
         joined = """  %s = call { i64, i64 } @out()
   br i1 %c, label %l, label %r
 l:
@@ -70,7 +74,12 @@ r:
         wide = FIELDS.replace("{ i64, ptr }", "{ i128, ptr }")
         three = FIELDS.replace("{ i64, ptr }", "{ i64, ptr, i64 }")
         for body in (joined, wide, three):
-            self.assertEqual(sorted(ssa.returning_plans(parse(body))), [])
+            fn = parse(body)
+            self.assertEqual(sorted(ssa.returning_plans(fn)),
+                             ["returning_read_only", "returning_step_bounds"])
+            annotated = ssa.call_fields(fn)
+            self.assertFalse(any(i.get("call_field")
+                                 for _, ins in annotated["blocks"] for i in ins))
 
 
 if __name__ == "__main__":

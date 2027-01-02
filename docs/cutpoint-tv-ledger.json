@@ -32,6 +32,7 @@
     "python3 solver/isa/cutpoint_tv.py \"$BUSYBOX\" \"$BIR\" var_end is_prefixed_with last_char_is",
     "python3 solver/isa/cutpoint_tv.py \"$MUSL_LIBC\" \"$MIR\" wmemchr __memrchr",
     "python3 solver/isa/cutpoint_tv.py \"$VMLINUX\" \"$KIR\" memchr strnchr strchrnul seq_hlist_start seq_hlist_start_head memscan seq_hlist_start_rcu seq_hlist_start_head_rcu strnchrnul seq_list_start seq_list_start_rcu seq_list_start_head seq_list_start_head_rcu d_ancestor irqd_cfg strrchr strchr btf_nr_types bpf_pad_plan touch_overlay_mapped_touchscreen process_shares_mm strnlen btf_name_by_offset btf_str_by_offset btf_type_by_id",
+    "python3 tests/binary/test_cutpoint_sources.py",
     "python3 -m unittest tests/binary/test_cutpoint_tv.py",
     "python3 -m unittest tests/binary/test_translation.py"
   ],
@@ -512,6 +513,6 @@
       ]
     }
   ],
-  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
+  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). For duplicate definitions (strchr and strnlen), llvm-dwarfdump must identify the matching subprogram name and extent and a unique absolute compilation unit matching the IR source_filename. Both resolve to lib/string.c. This checks unit identity, not reproducibility of the compilation. Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
   "acyclic_replay": "docs/tv-identity-ledger.json"
 }

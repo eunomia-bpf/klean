@@ -29,6 +29,29 @@ def cycle(fn):
     return paths[0]
 
 
+def linked_definition(path, pc, size, name, definitions):
+    """Disambiguate only by the linked subprogram's compilation unit."""
+    if len(definitions) > 1:
+        dump = subprocess.check_output(
+            ["llvm-dwarfdump", f"--lookup={pc:#x}", path], text=True)
+        unit, _, sub = dump.partition("DW_TAG_subprogram")
+        sources = re.findall(r'DW_AT_name\s+\("(/[^"]*)"\)', unit)
+        starts = re.findall(r"DW_AT_low_pc\s+\((0x[0-9a-fA-F]+)\)", sub)
+        ends = re.findall(r"DW_AT_high_pc\s+\((0x[0-9a-fA-F]+)\)", sub)
+        names = re.findall(r'DW_AT_(?:name|abstract_origin)\s+\((?:0x\w+ )?"([^"]+)"\)', sub)
+        if ("DW_TAG_compile_unit" not in unit or len(sources) != 1 or names != [name]
+                or [int(x, 16) for x in starts] != [pc]
+                or [int(x, 16) for x in ends] != [pc + size]):
+            raise ValueError(f"missing linked unit for {name}")
+        definitions = [(src, fn) for src, fn in definitions if src == sources[0]]
+    if len(definitions) != 1:
+        raise ValueError(f"expected one source definition for {name}")
+    _, fn = definitions[0]
+    if not tv.positional_abi(fn):
+        raise ValueError(f"unsupported argument placement for {name}")
+    return fn
+
+
 def extract_rows(path, ir, names):
     elf = tv.Elf(path)
     _, loads, _ = tv.translated.layout(elf.data)
@@ -42,19 +65,15 @@ def extract_rows(path, ir, names):
     for _, file in tv.cache.inputs(ir, None):
         text = file.read_text()
         if pat.search(text):
+            source = re.search(r'^source_filename = "([^"]+)"$', text, re.M)
+            unit = tv.extract.decode_hex_escapes(source[1]) if source else None
             for fn in tv.extract.iter_functions(text):
                 if fn["name"] in sources:
-                    sources[fn["name"]].append(fn)
+                    sources[fn["name"]].append((unit, fn))
     rows = []
     for name in names:
         ((pc, size), (table, slot)), = found[name].items()
-        definitions = sources[name]
-        if len(definitions) > 1:
-            # Separate hidden and non-SysV boot definitions from a public
-            # definition with the same name. Ambiguity still fails closed.
-            definitions = [f for f in definitions if " hidden " not in f["header"]
-                           and tv.positional_abi(f)]
-        fn, = definitions
+        fn = linked_definition(path, pc, size, name, sources[name])
         seg = tv.translated.executable(loads, pc, size)
         if seg is None:
             raise ValueError("missing executable segment")

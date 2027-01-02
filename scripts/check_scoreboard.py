@@ -66,7 +66,11 @@ METRICS = ("Extracted", "LocallyCertified",
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*```")
+# Fenced code blocks (CommonMark): a run of 3+ backticks or tildes, up to
+# 3 leading spaces, optionally followed by an info string. A closer must
+# use the same character and a run at least as long as the opener, and
+# (for backticks) carry no info string.
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
@@ -102,15 +106,39 @@ HISTORICAL_PRIV_ASM_TCB = 334
 HISTORICAL_INLINE_ASM_CLOSED = "10,732"
 
 
+def _fence_run(line):
+    """(char, length) if `line` is a fence delimiter, else None.
+
+    The info string is stripped; for a backtick fence it must be
+    space-free in the delimiter itself (a closing backtick fence may
+    not carry one -- enforced by the caller).
+    """
+    match = FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    info = match.group(2).strip()
+    if match.group(1)[0] == "`" and "`" in info:
+        return None  # a backtick info string may not contain backticks
+    return match.group(1)[0], len(match.group(1)), info
+
+
 def prose_lines(text):
     """Yield (lineno, line) outside fenced code blocks."""
-    in_fence = False
+    fence = None  # (char, length) of the opening delimiter
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        run = _fence_run(line)
+        if fence is None:
+            if run is not None:
+                fence = run[:2]
+                continue
             yield lineno, line
+            continue
+        # Inside a fence: only a matching closer ends it.
+        if run is not None and run[0] == fence[0] and run[1] >= fence[1] \
+                and not run[2]:
+            fence = None
+        # Fence lines and contents are never prose.
+        continue
 
 
 def github_slug(heading):

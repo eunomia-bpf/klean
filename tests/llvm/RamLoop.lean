@@ -174,7 +174,7 @@ private theorem from_head {n byte left : Nat} (bound : n < 2 ^ 32) (small : byte
       intro s2
       refine .jump (f := ⟨fill, { head with body := [] }, _⟩) (dest := "body") (blk := body)
         (by rfl) (by rfl) (by rfl) ?_ (by rfl) ?_
-      · simp (config := {zetaDelta := true}) [head, frame, regs, finish, evalVal, evalScalar,
+      · simp (config := {zetaDelta := true}) [head, frame, regs, finish, controlWord, evalVal, evalScalar,
           Rt.get, Rt.set, Rt.bindResult, Rt.phiSource, maskU, mask, Ty.bits, Scalar.concrete,
           Nat.mod_eq_of_lt, word, bound, more]
       · refine iterate bound small count more emitted _ _ ?_ table cached
@@ -193,7 +193,7 @@ private theorem from_head {n byte left : Nat} (bound : n < 2 ^ 32) (small : byte
       intro s2
       refine .jump (f := ⟨fill, { head with body := [] }, _⟩) (dest := "done") (blk := done)
         (by rfl) (by rfl) (by rfl) ?_ (by rfl) ?_
-      · simp (config := {zetaDelta := true}) [head, frame, regs, finish, evalVal, evalScalar,
+      · simp (config := {zetaDelta := true}) [head, frame, regs, finish, controlWord, evalVal, evalScalar,
           Rt.get, Rt.set, Rt.bindResult, Rt.phiSource, maskU, mask, Ty.bits, Scalar.concrete,
           Nat.mod_eq_of_lt, word, bound, more]
       · refine .advance (by rfl) (by rfl) ?_

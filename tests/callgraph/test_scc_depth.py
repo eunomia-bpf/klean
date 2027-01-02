@@ -10,6 +10,97 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ContinuationDepthTest(unittest.TestCase):
+    def test_structural_argument_must_be_a_field(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @descend(ptr %root) {
+entry:
+  %empty = icmp eq ptr %root, null
+  br i1 %empty, label %done, label %visit
+visit:
+  %p = getelementptr i8, ptr %root, i64 8
+  %child = load ptr, ptr %p
+  call void @descend(ptr %child)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"tree.ll": ir}, None)
+        self.assertEqual(ranked[0]["fields"], [8])
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        body = bodies[0][0]
+        forged = body.replace('args := [(Val.reg "child")]', 'args := [(Val.reg "root")]')
+        self.assertNotEqual(body, forged)
+        for source, status in ((body, 0), (forged, 1)):
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                input=head + f"namespace Input0\n{source}\nend Input0\n" + proof,
+                text=True, capture_output=True, cwd=ROOT)
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, status, log)
+            if status:
+                self.assertIn("recursive proof failed", log)
+                self.assertIn("decide", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
+    def test_guarded_and_argument_resets_need_the_same_field(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @copy(ptr %p, ptr %q) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 8
+  %b = getelementptr i8, ptr %p, i64 16
+  %x = load ptr, ptr %a
+  %y = load ptr, ptr %b
+  %stop = icmp eq ptr %p, null
+  br i1 %stop, label %done, label %test
+test:
+  %eq = icmp eq ptr %x, %y
+  br i1 %eq, label %done, label %reset
+reset:
+  store ptr %y, ptr %a
+  call void @copy(ptr %p, ptr %q)
+  br label %done
+done:
+  ret void
+}
+
+define void @pass(ptr %p, ptr %q) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 8
+  %x = load ptr, ptr %a
+  %eq = icmp eq ptr %x, %q
+  br i1 %eq, label %done, label %reset
+reset:
+  call void @pass(ptr %p, ptr %x)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, _, ranked = replay.propose({"input.ll": ir}, None)
+        self.assertEqual({r["measure"] for r in ranked.values()}, {"fieldArgument 0", "guardedGap"})
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        for source in (ir, ir.replace("store ptr %y", "store ptr %x"),
+                       ir.replace("label %done, label %test", "label %reset, label %test"),
+                       ir.replace("call void @pass(ptr %p, ptr %x)", "call void @pass(ptr %p, ptr %q)")):
+            inputs = replay.propose({"input.ll": source}, None)[2]
+            code = "".join(f"namespace Input{i}\n{fn}\nend Input{i}\n" for i, (fn, _) in inputs.items())
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                input=head + code + proof, text=True, capture_output=True, cwd=ROOT)
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, int(source != ir), log)
+            if source != ir:
+                self.assertIn("recursive proof failed", log)
+                self.assertIn("decide", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
     def test_ranked_reset_and_variable_latch(self):
         sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
         import replay
@@ -55,7 +146,7 @@ end:
         def check(inputs):
             head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
             code = "".join(f"namespace Input{i}\n{fn}\nend Input{i}\n" for i, (fn, _) in inputs.items())
-            return subprocess.run(["lake", "env", "lean", "-j1", "-M3200", "-DwarningAsError=true", "--stdin"],
+            return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
                                   cwd=ROOT, input=head + code + proof, text=True, capture_output=True)
 
         ok = check(bodies)
@@ -95,7 +186,7 @@ done:
             # must each reject their own forgery, not merely one of them.
             import re as _re
             code = proof.read_text()
-            accepted = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+            accepted = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
                                       cwd=ROOT, input=code, text=True, capture_output=True)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
             for name in ("down", "spin"):
@@ -107,7 +198,7 @@ done:
                 self.assertEqual(segment.count('args := [(Val.reg "smaller")]'), 1, name)
                 parts[int(match.group(1)) + 1] = segment.replace(
                     'args := [(Val.reg "smaller")]', 'args := [(Val.reg "n")]', 1)
-                rejected = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+                rejected = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
                                           cwd=ROOT, input="\nnamespace Input".join(parts),
                                           text=True, capture_output=True)
                 self.assertNotEqual(rejected.returncode, 0, name)

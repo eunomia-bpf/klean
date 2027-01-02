@@ -131,6 +131,19 @@ entry:
 }
 """
 
+# Instructions share a line with their labels, with and without a space. The
+# last block label needs quoting and contains a colon.
+COMPACT = """define i32 @compact(ptr %p) {
+start: store i32 1, ptr %p
+  br label %next
+next:; a comment only
+  br label %"a:b"
+"a:b":switch i32 0, label %done [
+  ]
+done:ret i32 7
+}
+"""
+
 
 def parse(text):
     fn, = K.parse_ll(text)
@@ -185,9 +198,19 @@ class EntryLabelTest(unittest.TestCase):
                              (CALLS, ["entry", "5", "6"])):
             self.assertEqual([label for label, _ in parse(text)["blocks"]], labels)
 
+    def test_instructions_after_labels_are_kept(self):
+        split = COMPACT
+        for label in ("start:", "next:", '"a:b":', "done:"):
+            split = split.replace("\n" + label, "\n" + label + "\n ")
+        fn = parse(COMPACT)
+        self.assertEqual(fn["blocks"], parse(split)["blocks"])
+        self.assertEqual([[i["op"] for i in body] for _, body in fn["blocks"]],
+                         [["store", "br"], ["br"], ["switch"], ["ret"]])
+
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
-        for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS).items():
+        for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS,
+                               compact=COMPACT).items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")

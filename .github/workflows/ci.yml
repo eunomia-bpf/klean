@@ -221,6 +221,13 @@ jobs:
           python3 tests/extractor/test_negative_cast_boundaries.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py
+          python3 tests/extractor/test_negative_countdown.py
+          python3 tests/extractor/test_negative_unmodelled_terms.py
+          python3 tests/extractor/test_negative_switch_widths.py
+          python3 tests/extractor/test_negative_dangling.py
+          python3 tests/extractor/test_negative_loop_bound.py
+          python3 tests/extractor/test_negative_shifts_divisions.py
+          python3 tests/extractor/test_negative_width1.py
       - name: Spacer proposal checks
         run: |
           d=$(mktemp -d)
@@ -258,6 +265,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
+          python3 tests/resource/test_linked_resource.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

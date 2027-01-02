@@ -485,6 +485,111 @@ entry:
             self.assertEqual(self._run_scc({**units, "a.ll": units["a.ll"].replace(
                 "i64 24", "i64 " + offset)})[1]["resolved_indirect"], 0)
 
+    def test_signed_installation_binds_every_phi_arm_and_receiver(self):
+        ir = self._header + """
+define internal void @left(ptr %p) {
+entry:
+  ret void
+}
+define internal void @right(ptr %p) {
+entry:
+  ret void
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define void @invoke(ptr %p) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  call void %fn(ptr %p)
+  ret void
+}
+"""
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
+            self.assertEqual(stats["elf_bound_sites"], 1)
+            self.assertEqual(stats["indirect_properties"]["installed"]["read_only"], 1)
+            site, = result["identities"]["indirect"]["sites"]
+            self.assertEqual(site["targets"], [0, 1])
+            self.assertEqual(site["family"], "install+8")
+            self.assertTrue(site["own_steps"])
+            self.assertTrue(site["write_frame"])
+            records = result["rows"][site["row"]]["sites"][0]["installation"]["records"]
+            self.assertEqual(len(records), 2)
+            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+            import replay
+            data = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+            # Keep the original certificate and change only the linked word.
+            # Combine the tiny fixture's modules for the negative replay.
+            imports, body = set(), []
+            for name, code in replay.scc.snapshot_modules(*data, (obj, image)):
+                if name in ("GraphProof", "Images", "InstallProof") or name.startswith(("Inputs", "UseProof")):
+                    for line in code.splitlines():
+                        if line.startswith("import Solver."):
+                            imports.add(line)
+                        elif not line.startswith("import "):
+                            body.append(line)
+            proof = "\n".join([*sorted(imports), *body])
+
+            def check(code, expected=None):
+                result = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                                         "--stdin"], cwd=ROOT, input=code, text=True, capture_output=True)
+                log = result.stdout + result.stderr
+                self.assertEqual(result.returncode, int(expected is not None), log)
+                if expected:
+                    self.assertIn(expected, log)
+                    self.assertIn("decide", log)
+                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
+            check(proof)
+            receiver = 'args := [(Val.reg "p")]'
+            self.assertEqual(proof.count(receiver), 1)
+            check(proof.replace(receiver, 'args := [(Val.reg "slot")]'), "Use.check")
+            arm = 'Val.glob "right"'
+            self.assertIn(arm, proof)
+            check(proof.replace(arm, 'Val.glob "left"'), "Installation.check")
+            changed = bytearray(image.read_bytes())
+            changed[records[1]["file_offset"]] ^= 1
+            image.write_bytes(changed)
+            check(proof, "Installation.check")
+            rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+            self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
+
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"
@@ -524,6 +629,7 @@ entry:
         # twice. The second site reads a different column in the same caller.
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"
+@pad = internal constant [1 x ptr] [ptr @left]
 @ops = internal constant [3 x ptr] [ptr @left, ptr @right, ptr @left]
 @alt = internal constant [2 x ptr] [ptr @right, ptr @right]
 @twin = internal constant [2 x ptr] [ptr @right, ptr @right]
@@ -564,12 +670,30 @@ entry:
             self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
 
             def check():
-                return subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", replay], cwd=ROOT,
+                return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", replay], cwd=ROOT,
                                       capture_output=True, text=True)
 
             good = check()
             self.assertEqual(good.returncode, 0, good.stdout)
+
+            def kernel_rejects():
+                result = check()
+                log = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, log)
+                self.assertIn("decide", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
             original, code = obj.read_bytes(), replay.read_text()
+            with self.subTest("extra ABI-compatible target not backed by any entry"):
+                alt = caller["sites"][1]
+                old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
+                extra = caller["sites"][0]["targets"]
+                forged = old.replace(f', [], {alt["targets"]}⟩', f', [], {extra}⟩')
+                self.assertIn(old, code)
+                self.assertNotEqual(old, forged)
+                replay.write_text(code.replace(old, forged, 1))
+                kernel_rejects()
+                replay.write_text(code)
             shoff, = struct.unpack_from("<Q", original, 40)
             header = shoff + 64 * first["rela"]
             start, = struct.unpack_from("<Q", original, header + 24)
@@ -580,7 +704,7 @@ entry:
                     changed = bytearray(original)
                     changed[offset:offset + width] = value.to_bytes(width, "little")
                     obj.write_bytes(changed)
-                    self.assertNotEqual(check().returncode, 0)
+                    kernel_rejects()
             with self.subTest("swap two complete relocation records"):
                 changed = bytearray(original)
                 second = start + 24 * caller["sites"][0]["relocations"][1]["index"]
@@ -594,11 +718,72 @@ entry:
                 changed = bytearray(original)
                 size, = struct.unpack_from("<Q", original, header + 32)
                 spare = start + size - 24
-                self.assertEqual(size // 24, 8)
+                self.assertEqual(size // 24, 9)
                 changed[spare:spare + 8] = original[record:record + 8]
                 obj.write_bytes(changed)
                 self.assertNotEqual(check().returncode, 0)
+            # Both premises of the ordered-section proof reject a kind of
+            # unknown width: `sole` for the trailing record, which has no
+            # right neighbour, and `spacing` for the others.
+            size, = struct.unpack_from("<Q", original, header + 32)
+            spare = start + size - 24
+            slot, = struct.unpack_from("<Q", original, record)
             obj.write_bytes(original)
+
+            def probe(sole, spaced):
+                replay.write_text(code.split("theorem bound")[0] +
+                    f"example : sole obj {first['rela']} {start} 9 = {sole} := by decide +kernel\n"
+                    f"example : spacing obj {start} 0 8 = {spaced} := by decide +kernel\n"
+                    "end SlotReplay\n")
+                result = check()
+                self.assertEqual(result.returncode, 0, result.stdout)
+
+            probe("true", "true")
+            for position, sole, spaced in [(spare, "false", "true"), (record, "true", "false")]:
+                with self.subTest("unsupported kind in the ordered section", record=position):
+                    changed = bytearray(original)
+                    changed[position + 8:position + 12] = (36).to_bytes(4, "little")  # TLSDESC
+                    obj.write_bytes(changed)
+                    probe(sole, spaced)
+            with self.subTest("unsupported trailing kind"):
+                changed = bytearray(original)
+                changed[spare + 8:spare + 12] = (36).to_bytes(4, "little")
+                obj.write_bytes(changed)
+                replay.write_text(code)
+                self.assertNotEqual(check().returncode, 0)
+
+            # A second RELA section applied to the same data section.
+            def second(offset, kind, entsize=24):
+                changed = bytearray(original)
+                changed += bytes(-len(changed) % 8)
+                records = len(changed)
+                changed += struct.pack("<QQq", offset, kind, 0)
+                count, = struct.unpack_from("<H", original, 60)
+                extra = bytearray(original[header:header + 64])
+                struct.pack_into("<QQ", extra, 24, records, 24)
+                struct.pack_into("<Q", extra, 56, entsize)
+                table = len(changed)
+                changed += original[shoff:shoff + 64 * count] + extra
+                struct.pack_into("<Q", changed, 40, table)
+                struct.pack_into("<H", changed, 60, count + 1)
+                obj.write_bytes(changed)
+
+            # The bytes just below the first slot belong to no column.
+            self.assertEqual(slot, 16)  # 16-byte alignment leaves a gap
+            replay.write_text(code)
+            with self.subTest("second section, four bytes ending at the slot"):
+                second(slot - 4, 10)  # R_X86_64_32
+                accepted = check()
+                self.assertEqual(accepted.returncode, 0, accepted.stdout)
+            for name, args in [("one byte into the slot", (slot - 3, 10)),
+                               ("eight bytes from the same place", (slot - 4, 1)),
+                               ("unsupported kind", (slot - 4, 36)),
+                               ("entry size", (slot - 4, 10, 16))]:
+                with self.subTest("second section", case=name):
+                    second(*args)
+                    self.assertNotEqual(check().returncode, 0)
+            obj.write_bytes(original)
+            replay.write_text(code)
             with self.subTest("missing read binding"):
                 replay.write_text(re.sub(r"^def reads : .*", "def reads : List Read := []", code, flags=re.M))
                 self.assertNotEqual(check().returncode, 0)
@@ -1128,6 +1313,144 @@ entry:
         self.assertIn("@ops", amb)
         _, slots, _ = indirect.initializers(unit_a, set(), ambiguous=amb)
         self.assertEqual(slots, {})
+
+
+class SymbolSpellingTest(unittest.TestCase):
+    """LLVM names one symbol x, "x" or with byte escapes inside quotes."""
+    _header = IndirectTargetsLinkageTest._header
+
+    def _spellings(self, name):
+        return ['@"' + name + '"', '@"\\%02x%s"' % (ord(name[0]), name[1:])]
+
+    def _propose(self, units):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        rows, *_ = replay.propose(units, None)
+        caller = next(r for r in rows if r["name"] == "caller")
+        site, = caller["sites"]
+        return [(rows[j]["unit"], rows[j]["name"]) for j in site["targets"]], caller
+
+    def _table_units(self, spelling, kind):
+        def producer(table, target):
+            return self._header + f"""
+{table} = dso_local {kind} [1 x ptr] [ptr @{target}]
+define internal i32 @{target}() {{
+entry:
+  ret i32 0
+}}
+"""
+        consumer = self._header + f"""
+{spelling} = external {kind} [1 x ptr]
+define i32 @caller() {{
+entry:
+  %fn = load ptr, ptr {spelling}
+  %r = call i32 %fn()
+  ret i32 %r
+}}
+"""
+        return producer, consumer
+
+    def test_equivalent_table_spellings_compete(self):
+        for kind in ("constant", "global"):
+            for other in self._spellings("ops"):
+                producer, consumer = self._table_units("@ops", kind)
+                units = {"a.ll": producer("@ops", "first"), "b.ll": producer(other, "second"),
+                         "c.ll": consumer}
+                for order in (list(units), list(reversed(units))):
+                    with self.subTest(kind=kind, other=other, order=order):
+                        targets, caller = self._propose({u: units[u] for u in order})
+                        self.assertEqual(targets, [])
+                        self.assertIn("write", caller["effects"])
+
+    def test_unique_table_resolves_at_the_consumer_spelling(self):
+        for kind in ("constant", "global"):
+            for other in self._spellings("ops"):
+                for defined, used in (("@ops", other), (other, "@ops")):
+                    producer, consumer = self._table_units(used, kind)
+                    with self.subTest(kind=kind, defined=defined, used=used):
+                        targets, _ = self._propose(
+                            {"a.ll": producer(defined, "first"), "c.ll": consumer})
+                        self.assertEqual(targets, [("a.ll", "first")])
+
+    def test_alias_and_interposable_competitors(self):
+        strong = '@ops = dso_local constant [1 x ptr] [ptr @f]\n'
+        for other in self._spellings("ops"):
+            for competitor in (f"{other} = weak constant [1 x ptr] [ptr @g]\n",
+                               f"{other} = alias i32, ptr @g\n",
+                               f"{other} = global i64 0\n"):
+                with self.subTest(competitor=competitor):
+                    self.assertEqual(indirect.ambiguous_globals([strong, competitor]),
+                                     frozenset(["@ops", other]))
+
+    def test_named_array_import_sees_other_spellings(self):
+        sys.path.insert(0, str(ROOT / "solver/isa"))
+        import linked_array
+
+        table = "{} = constant [1 x ptr] [ptr @{}]\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            ir = Path(tmp)
+            (ir / "a.ll").write_text(table.format("@ops", "f"))
+            self.assertEqual(linked_array.initializer(ir, "ops")[1], ["f"])
+            for other in self._spellings("ops"):
+                with self.subTest(other=other):
+                    (ir / "b.ll").write_text(table.format(other, "g"))
+                    with self.assertRaisesRegex(ValueError, "one immutable definition"):
+                        linked_array.initializer(ir, "ops")
+
+    def test_numbered_slot_is_not_the_quoted_number(self):
+        slot = "@0 = dso_local constant [1 x ptr] [ptr @f]\n"
+        quoted = '@"0" = dso_local constant [1 x ptr] [ptr @g]\n'
+        self.assertEqual(indirect.ambiguous_globals([slot, quoted]), frozenset())
+        self.assertEqual(indirect.ambiguous_globals([slot, slot]), frozenset())
+
+    def _function_units(self, first, second, local=""):
+        quiet = self._header + f"""
+define void {first}() {{
+entry:
+  ret void
+}}
+"""
+        writer = self._header + f"""
+@g = global i32 0
+define {local}void {second}() {{
+entry:
+  store i32 1, ptr @g
+  ret void
+}}
+"""
+        caller = self._header + """
+declare void @quiet()
+define void @caller() {
+entry:
+  call void @quiet()
+  ret void
+}
+"""
+        return {"a.ll": quiet, "b.ll": writer, "c.ll": caller}
+
+    def test_equivalent_function_spellings_compete(self):
+        for other in self._spellings("quiet"):
+            units = self._function_units("@quiet", other)
+            for order in (list(units), list(reversed(units))):
+                with self.subTest(other=other, order=order):
+                    targets, caller = self._propose({u: units[u] for u in order})
+                    self.assertEqual(targets, [])
+                    self.assertIn("write", caller["effects"])
+
+    def test_unique_function_and_local_namesake(self):
+        for other in self._spellings("quiet"):
+            with self.subTest(other=other):
+                targets, caller = self._propose(
+                    self._function_units(other, "@quiet", local="internal "))
+                (unit, name), = targets
+                self.assertEqual((unit, name), ("a.ll", other[1:]))
+                self.assertNotIn("write", caller["effects"])
+        units = self._function_units('@"quiet"', "@other")
+        units["a.ll"] = units["a.ll"].replace('void @"quiet"()', 'i32 @"quiet"()').replace(
+            "ret void", "ret i32 0")
+        with self.subTest("ABI guard"):
+            self.assertEqual(self._propose(units)[0], [])
 
 
 class ReturnStoresTest(unittest.TestCase):

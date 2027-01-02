@@ -796,7 +796,7 @@ def functions(work, build, pack, inventory):
 
 
 def admitted(key, product, returns_twice):
-    """The emitted body, the proposals it admits, and what it leaves unread.
+    """The emitted body and the proposals it admits.
 
     An extra-model instruction admits no proposal. An unread operand admits
     no step bound.
@@ -822,9 +822,8 @@ def admitted(key, product, returns_twice):
             for _, _, i in extract.instructions(fn)))):
         raise ValueError("unexpected assembly in SSA replay: " + key)
     if extract.has_extram(definition):
-        return definition, {}, "extram"
-    unread = extract.unresolved(definition)
-    if unread:
+        return definition, {}
+    if extract.unresolved(definition):
         for name in STEP_BOUNDS:
             proposed.pop(name, None)
     if "Val.undef" in definition:
@@ -832,7 +831,7 @@ def admitted(key, product, returns_twice):
         proposed.pop("returning_access_order", None)
         proposed.pop("private_access_order", None)
         proposed.pop("private_returning_access_order", None)
-    return definition, proposed, "operand" if unread else None
+    return definition, proposed
 
 
 def candidates(work, build, pack, inventory, selectors=None):
@@ -840,22 +839,19 @@ def candidates(work, build, pack, inventory, selectors=None):
         fn = product.fn
         if selectors:
             selectors(unit, ir_hash, returns_twice, product)
-        definition, proposed, opening = admitted(key, product, returns_twice)
+        definition, proposed = admitted(key, product, returns_twice)
         bodies = [(fn, definition, proposed, {})]
-        # Keep every proof of the compact body, and its digest. Where that body
-        # is open, add what it lacks from the same function with constant
-        # addresses made explicit at their use sites.
-        if opening and (lower := getattr(product, "explicit", None)):
+        # A compact body with an extra-model instruction admits nothing. Retry
+        # with constant addresses made explicit at their use sites.
+        if extract.has_extram(definition) and (lower := getattr(product, "explicit", None)):
             alt = lower()
             if alt["blocks"] != fn["blocks"]:
-                code, extra, still = admitted(key, rp.ReducedProduct(alt), returns_twice)
-                if not still:
-                    # Loop proposals are left out: the kernel rejects some on
-                    # explicit bodies, and one rejection stops the replay.
-                    extra = {k: v for k, v in extra.items()
-                             if k not in (LOOPS, RETURNING_LOOPS)
-                             and (opening == "extram" or k in STEP_BOUNDS)}
-                    bodies.append((alt, code, extra, dict(explicit_addresses=True)))
+                code, claims = admitted(key, rp.ReducedProduct(alt), returns_twice)
+                # Loop proposals are left out: the kernel rejects some on
+                # explicit bodies, and one rejection stops the replay.
+                claims.pop(LOOPS, None)
+                claims.pop(RETURNING_LOOPS, None)
+                bodies.append((alt, code, claims, dict(explicit_addresses=True)))
         for body, code, claims, extra in bodies:
             if claims:
                 row = dict(unit=unit, name=fn["name"], blocks=len(body["blocks"]),

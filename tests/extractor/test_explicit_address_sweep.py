@@ -42,23 +42,15 @@ class ExplicitAddressSweep(unittest.TestCase):
         self.assertIn("step_bounds", plans)
         ssa.check(checked)
 
-    def test_open_operand_gains_only_step_bounds(self):
-        body = ("  %v = load i64, ptr %p, align 8\n"
-                "  %s = add i64 %v, ptrtoint (ptr @g to i64)\n  ret i64 %s\n")
-        compact = rows(body, explicit=False)
-        (_, _, before), = compact
-        checked = rows(body)
-        self.assertEqual(compact[0], checked[0])
-        _, (row, _, after) = checked
-        self.assertTrue(row["explicit_addresses"])
-        self.assertEqual({"step_bounds"}, set(after))
-        self.assertNotIn("step_bounds", before)
-        ssa.check(checked)
-
-    def test_still_open_body_adds_nothing(self):
-        # Floating-point operands stay unread in either body.
-        body = "  store double 1.0, ptr %p, align 8\n  ret i64 0\n"
+    def test_compact_proofs_are_not_replaced(self):
+        body = "  %v = load i64, ptr %p, align 8\n  ret i64 %v\n"
         self.assertEqual(rows(body, explicit=False), rows(body))
+
+    def test_still_extra_body_adds_nothing(self):
+        # An address in another space has no explicit lowering.
+        body = ("  %v = load i64, ptr addrspace(256) getelementptr "
+                "(i8, ptr addrspace(256) @g, i64 8), align 8\n  ret i64 %v\n")
+        self.assertEqual([], rows(body))
 
 
 if __name__ == "__main__":

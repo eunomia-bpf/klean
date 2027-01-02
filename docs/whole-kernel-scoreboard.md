@@ -29,6 +29,7 @@ inline assembly inventories.
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
 | [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly | 16,979 | 1,788 | 1,788 | 0 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
@@ -870,6 +871,25 @@ functions, so the counts do not overlap. The sweep reports them as
 `read_only.read_templates`. Templates that store, lock a read-modify-write,
 access a port or hold more than one instruction remain rejected.
 
+### Step bounds across straight-line inline assembly
+
+[StepBound.verifiedTemplates](../solver/Solver/EndToEnd/StepBound.lean)
+bounds the own steps of a function on the returning-call machine, counting
+each assembly statement once, when every template passes
+[StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
+That check admits only listed mnemonics, optionally after `lock`, and so
+rejects jumps, calls, returns, `rep`, labels and assembler directives. It also
+rejects a trailing `lock`, quotes, block comments and unread escapes. The
+result is a text check paired with a bound on the abstract SSA machine. No
+theorem relates it to the linked image: that each statement executes just those
+instructions is the residual `binaryBinding` premise, so none of these
+certificates is closed. Callee steps are excluded.
+
+A replay over 16,979 emitted functions proposed 1,788 functions with
+assembly, and the kernel accepted all of them. The sweep reports them as
+`step_bounds.straight_templates`. The replay did not repeat the inventory
+identity check of the full sweep.
+
 ### Write exclusion and access order across returning calls
 
 [ReadOnly.verifiedReturning](../solver/Solver/Flow/ReadOnly.lean) and
@@ -930,6 +950,27 @@ unmodelled member, whose value is likewise arbitrary.
 Replayed over the emitted functions of the minimal build, this adds **63** step
 bound, **10** write exclusion and **11** access order certificates, all
 accepted by the kernel. These too are outside the tables above.
+
+### Functions that access their own stack slots
+
+[PrivateSlot](../solver/Solver/EndToEnd/PrivateSlot.lean) runs integer
+accesses and lifetime markers on a non-escaping `alloca` slot on the frame's
+own memory. Its machines differ from `Hardware.machine`, so the sweep reports
+these rows apart, as `private_slots` and `private_slots_returning`, and only
+for functions that no ordinary search proposes for the same property.
+
+A replay over 16,979 emitted functions had the kernel accept every proposal.
+It did not repeat the inventory identity check of the full sweep.
+
+| Property | Without external calls | Across returning calls |
+| --- | ---: | ---: |
+| Write exclusion outside the slots | 3 | 3 |
+| Access order outside the slots | 9 | 4 |
+
+The yield is small because few slots stay private: of 4,834 slots, 305 are
+used only as the address of an integer access or lifetime marker, and most of
+the others are passed to a call. The certificates do not show that a lowered
+binary keeps a slot apart from shared memory.
 
 ### Write, progress and order contracts for emitted SSA
 

@@ -159,6 +159,8 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+          python3 -m unittest tests/callgraph/test_scc_depth.py
+          python3 -m unittest tests/callgraph/test_scc_order.py
           python3 tests/binary/test_linked_array.py
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
@@ -175,8 +177,11 @@ jobs:
           python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
           lake env lean -DwarningAsError=true tests/llvm/ReadTemplates.lean
+          python3 tests/extractor/test_step_templates.py
+          lake env lean -DwarningAsError=true tests/llvm/StraightTemplates.lean
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
+          python3 tests/extractor/test_private_slot_sweep.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_access_type.py

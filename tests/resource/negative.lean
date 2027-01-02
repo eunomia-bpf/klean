@@ -223,3 +223,21 @@ example : check (.fork 1 (.leaf 0 (saveFn [.save, .restore, .restore] [] true [0
 -- A successor that lists the plain height but no marked saved height is rejected.
 example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
     ⟨[.restore], [], true, [1], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide
+
+/-- Absolute (`fixed`) arrivals: a successor reached after a `set` must
+list the written constant as a `fixed` arrival, not a relative or absent
+height, and the arrival must fit the summary. -/
+private def setFixed (arr : Height) (saved : Option Height) : Fn :=
+  ⟨⟨0, 1, [], [0]⟩, [⟨[.set 1], [1], false, [0], [], []⟩,
+    ⟨[.rel 1], [], true, [], [], [(arr, saved)]⟩]⟩
+-- The written constant 1, listed as a fixed arrival, is accepted.
+example : check (.fork 1 (.leaf 0 (setFixed (.abs 1) none)) (.leaf 1 goodLock)) = true := by decide
+-- A fixed arrival naming a different constant than the `set` wrote is rejected.
+example : check (.fork 1 (.leaf 0 (setFixed (.abs 2) none)) (.leaf 1 goodLock)) = false := by decide
+-- A relative arrival where the `set` fixed a constant is rejected.
+example : check (.fork 1 (.leaf 0 (setFixed (.rel 0) none)) (.leaf 1 goodLock)) = false := by decide
+-- A fixed arrival claiming a saved height the function never saved is rejected.
+example : check (.fork 1 (.leaf 0 (setFixed (.abs 1) (some (.rel 0)))) (.leaf 1 goodLock)) = false := by decide
+-- A `set` whose fixed arrival does not fit the summary peak is rejected.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [], [0]⟩, [⟨[.set 1], [1], false, [0], [], []⟩,
+    ⟨[.set 2], [], true, [], [], [(Height.abs 1, none)]⟩]⟩) (.leaf 1 goodLock)) = false := by decide

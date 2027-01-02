@@ -261,6 +261,13 @@ exit:
         self.assertFalse(forward.solve(function(body)))
         self.assertIn("StepBound", forward.solve(function(body.replace("@unknown", "@llvm.bswap.i64"))))
 
+    def test_lifetime_markers_are_local(self):
+        body = ("  call void @llvm.lifetime.start.p0(i64 8, ptr %p)\n"
+                "  call void @llvm.lifetime.end.p0(i64 8, ptr %p)\n  ret void")
+        self.assertIn("StepBound", forward.solve(function(body)))
+        # A marker has no result, so it never enters store definitions.
+        self.assertEqual(forward.store_definitions(function(body)), [])
+
     def test_scalar_overloads(self):
         call = dict(op="call", callee="llvm.bswap.i32", indirect=False)
         for op in ("ctlz", "cttz", "ctpop", "bitreverse", "bswap", "fshl", "fshr",

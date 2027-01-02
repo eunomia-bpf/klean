@@ -224,6 +224,7 @@ jobs:
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
           python3 tests/extractor/test_negative_alloca_countbits.py
+          python3 tests/extractor/test_negative_load_store_width.py
           python3 tests/extractor/test_negative_cast_boundaries.py
           python3 tests/extractor/test_negative_cast_flags.py
           python3 tests/extractor/test_negative_intrinsics.py

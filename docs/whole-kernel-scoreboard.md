@@ -951,6 +951,27 @@ Replayed over the emitted functions of the minimal build, this adds **63** step
 bound, **10** write exclusion and **11** access order certificates, all
 accepted by the kernel. These too are outside the tables above.
 
+### Functions that access their own stack slots
+
+[PrivateSlot](../solver/Solver/EndToEnd/PrivateSlot.lean) runs integer
+accesses and lifetime markers on a non-escaping `alloca` slot on the frame's
+own memory. Its machines differ from `Hardware.machine`, so the sweep reports
+these rows apart, as `private_slots` and `private_slots_returning`, and only
+for functions that no ordinary search proposes for the same property.
+
+A replay over 16,979 emitted functions had the kernel accept every proposal.
+It did not repeat the inventory identity check of the full sweep.
+
+| Property | Without external calls | Across returning calls |
+| --- | ---: | ---: |
+| Write exclusion outside the slots | 3 | 3 |
+| Access order outside the slots | 9 | 4 |
+
+The yield is small because few slots stay private: of 4,834 slots, 305 are
+used only as the address of an integer access or lifetime marker, and most of
+the others are passed to a call. The certificates do not show that a lowered
+binary keeps a slot apart from shared memory.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

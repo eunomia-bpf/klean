@@ -1148,7 +1148,8 @@ def boolean_branches(fn):
             cond = body[-1]["cond"]
             if not (len(body) >= 5 and linked_counter.guarded(body, body[-5])):
                 # A fresh key cannot alias an SSA name in the original unit.
-                key = ("nonzero", label)
+                # It carries the tested value so repeated tests normalize to it.
+                key = ("nonzero", cond)
                 test = dict(op="icmp", result=key, pred="ne", ty="i1", lhs=cond, rhs="0")
                 body = [*body[:-1], test, dict(body[-1], cond=key)]
         blocks.append((label, body))

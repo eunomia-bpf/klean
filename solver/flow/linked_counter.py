@@ -117,6 +117,23 @@ def branch_arms(defs, cond, jump):
     return ()
 
 
+def condition_key(defs, cond):
+    """Normalize a synthetic per-block test to the SSA value it tests."""
+    test = defs.get(cond)
+    if (isinstance(cond, tuple) and cond[:1] == ("nonzero",) and test
+            and test.get("op") == "icmp" and test.get("pred") == "ne"
+            and test.get("rhs") == "0" and test.get("lhs") == cond[1]):
+        return cond[1]
+    return cond
+
+
+def assign(facts, cond, value):
+    """Record one branch outcome, or reject a conflicting repeated test."""
+    if (cond, not value) in facts:
+        return None
+    return facts | {(cond, value)}
+
+
 def route(fn, row, obj, key, events, stores, spills=0):
     """Match a lowered switch or flag-producing operation on the original CFG.
 
@@ -129,11 +146,11 @@ def route(fn, row, obj, key, events, stores, spills=0):
     blocks = fn["blocks"]
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
-    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0)])
+    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
     while queue:
-        b, pos, path, split, writes, copies = queue.popleft()
-        state = b, pos, writes, copies, split is not None
+        b, pos, path, split, writes, copies, facts = queue.popleft()
+        state = b, pos, writes, copies, split is not None, facts
         if state in seen or b in path:
             continue
         seen.add(state)
@@ -182,8 +199,9 @@ def route(fn, row, obj, key, events, stores, spills=0):
                 continue
             term = body[-1]
 
-            def push(label, end):
-                queue.append((labels[label], end, path, split, writes, copies))
+            def push(label, end, nf=None):
+                queue.append((labels[label], end, path, split, writes, copies,
+                              facts if nf is None else nf))
 
             if term["op"] == "ret":
                 if split and pos == len(events) and writes <= stores <= writes + copies + spills:
@@ -191,7 +209,9 @@ def route(fn, row, obj, key, events, stores, spills=0):
             elif term["op"] == "br":
                 push(term["target"], pos)
             elif split == len(path):
-                push(term["f"], pos)
+                nf = assign(facts, condition_key(defs, term["cond"]), False)
+                if nf is not None:
+                    push(term["f"], pos, nf)
             elif term["op"] == "switch":
                 # A switch can lower to a sequence of conditional jumps.
                 for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
@@ -200,8 +220,10 @@ def route(fn, row, obj, key, events, stores, spills=0):
                     for label in [term["default"], *(dst for _, dst in term["cases"])]:
                         push(label, end + 1)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
+                cond = condition_key(defs, term["cond"])
                 for arm in branch_arms(defs, term["cond"], events[pos]):
-                    push(term[arm], pos + 1)
+                    if (nf := assign(facts, cond, arm == "t")) is not None:
+                        push(term[arm], pos + 1, nf)
 
 
 def pair(fn, row, rules):

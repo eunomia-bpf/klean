@@ -118,30 +118,27 @@ class StepAdmission(unittest.TestCase):
         # So is a later access to the address the external call was given.
         later = call.replace(SCALAR, "load volatile i32, " + address)
         for source in (swap, later):
-            [(_, definition, _)] = self.ssa_rows(source)
-            self.assertIn("\ndef open_", definition)
+            [(_, definition, proposed)] = self.ssa_rows(source)
+            self.assertTrue(K.unresolved(definition))
+            self.assertLessEqual(set(proposed) & set(ssa.STEP_BOUNDS), set(ssa.SHAPED))
 
-    def test_unread_operands_become_parameters(self):
+    def test_unread_operands_are_bounded_by_shape(self):
         address = "ptr getelementptr (i32, ptr @g, i64 1)"
         for entry in (f"load volatile i32, {address}\n  store i32 1, {address}",
-                      "store ptr @g, ptr %p\n  %x = add i64 0, ptrtoint (ptr @g to i64)"):
+                      "store ptr @g, ptr %p\n  %x = add i64 0, ptrtoint (ptr @g to i64)",
+                      "store atomic i32 1, ptr %p seq_cst, align 4"):
             with self.subTest(entry=entry):
-                rows = self.ssa_rows(straight(entry))
-                [(row, definition, proposed)] = rows
-                closed, _, opened = definition.partition("\ndef open_")
-                self.assertIn('("<open0>", Ty.i 64), ("<open1>", Ty.i 64)', opened)
-                self.assertFalse(K.unresolved(opened))
-                # Other properties keep the definition that stops there.
-                self.assertTrue(K.unresolved(closed))
-                ssa.check([(row, definition, {k: v for k, v in proposed.items()
-                                              if k in ssa.STEP_BOUNDS})])
-
-    def test_unopened_operands_have_no_step_bound(self):
-        # An ordered store is not modelled, whatever its operands are.
-        for entry in ("store atomic i32 1, ptr %p seq_cst, align 4",
-                      "store atomic i32 1, ptr %p release, align 4"):
-            with self.subTest(entry=entry):
-                self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(straight(entry)))
+                [(row, definition, proposed)] = self.ssa_rows(straight(entry))
+                # The definition, and so its receipt identity, is not restated.
+                self.assertTrue(K.unresolved(definition))
+                self.assertEqual(definition.count("\ndef "), 0)
+                bounds = {k: v for k, v in proposed.items() if k in ssa.STEP_BOUNDS}
+                self.assertTrue(bounds)
+                for key, plan in bounds.items():
+                    self.assertIn("StepBound.ForShape",
+                                  ssa.certificate(0, "f", key, plan, unread=True))
+                ssa.check([(row, definition, bounds)])
+                # The forward sweep still withholds its bounds.
                 for step_only in (False, True):
                     plans, _ = self.forward_plans(straight(entry), step_only)
                     self.assertFalse({"StepBound", "CallerBound"} & plans)

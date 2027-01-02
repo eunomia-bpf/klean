@@ -2221,6 +2221,16 @@ def unresolved(definition):
             or UNREAD_STORE.search(text) is not None)
 
 
+def unshaped(definition):
+    """Whether the blocks may not account for one statement per instruction.
+
+    An unread scalar operand or store leaves that count and the successors
+    intact, so a property of the block shape alone still applies.
+    """
+    text = EXTERNAL_CALL.sub("", definition)
+    return any(marker in text for marker in (UNSIZED, VECTOR))
+
+
 # A store the lowering could not read: the model has no address to write.
 UNREAD_STORE = re.compile(r"body := Instr\.store [^{}]*? Val\.undef Val\.undef ")
 
@@ -2229,7 +2239,7 @@ UNREAD_STORE = re.compile(r"body := Instr\.store [^{}]*? Val\.undef Val\.undef "
 EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := ')
 
 
-def emit_insn(ins, entry_slot=None, open_stores=False):
+def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
     op = ins.get("op")
@@ -2314,13 +2324,11 @@ def emit_insn(ins, entry_slot=None, open_stores=False):
     elif op == "store":
         operands = memory_operands(ins.get("raw", ""))
         # Address and value `undef` give an unread store no result.
-        unread = (operands is not None and not re.fullmatch(STORED, operands[1]),
-                  operands is not None and lean_val(operands[2]) == UNSUPPORTED)
-        if operands is None or (any(unread) and not open_stores):
-            operands, unread = ("i64", "undef", "undef"), (False, False)
+        if (operands is None or not re.fullmatch(STORED, operands[1])
+                or lean_val(operands[2]) == UNSUPPORTED):
+            operands = "i64", "undef", "undef"
         ty, value, ptr = operands
-        value = UNSUPPORTED if unread[0] else lean_val(value)
-        body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {value} 0"
+        body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         elem = lean_alloca_ty(ins.get("ty"))
         if elem is None:
@@ -2377,7 +2385,7 @@ tables = []
 phi_marker = None
 
 
-def emit_block(blk, fn, open_stores=False):
+def emit_block(blk, fn):
     lbl, insns = blk
     terms = {"br", "cbr", "ret", "switch", "callbr", "unreachable"}
     stmts = []
@@ -2419,7 +2427,7 @@ def emit_block(blk, fn, open_stores=False):
             else:
                 term = "Term.unreachable"
             continue
-        stmts.append(emit_insn(ins, fn.get("entry_slot"), open_stores))
+        stmts.append(emit_insn(ins, fn.get("entry_slot")))
     return (f"{{ label := {json.dumps(lbl)}, body := {lean_list(stmts)}, "
             f"term := {term} }}")
 
@@ -2431,13 +2439,9 @@ def lean_symbol(name):
     return "encoded_" + name.encode().hex()
 
 
-def emit_lean_fn(out, fn, open_stores=False):
-    """Emit the SSA function and its separately inspectable asm obligations.
-
-    With open_stores, a store whose value or address is unread keeps the
-    operand that was read and marks the other, so a caller can open it.
-    """
-    blocks = ", ".join(emit_block(b, fn, open_stores) for b in fn["blocks"])
+def emit_lean_fn(out, fn):
+    """Emit the SSA function and its separately inspectable asm obligations."""
+    blocks = ", ".join(emit_block(b, fn) for b in fn["blocks"])
     name = lean_symbol(fn["name"])
     ps = ", ".join(f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {lean_ty(pt)})"
                    for pt, pn in zip(fn["ptypes"], fn["pnames"]))

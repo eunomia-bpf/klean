@@ -38,11 +38,12 @@ LOOPS = "loop_step_bounds"
 RETURNING_LOOPS = "returning_loop_step_bounds"
 # Functions with `asm goto`, on the machine that also takes its branches.
 GOTOS = "goto_step_bounds"
-# Every row that bounds steps. None is proved over an unresolved operand.
-STEP_BOUNDS = ("step_bounds", "returning_step_bounds", STEP_TEMPLATES, LOOPS,
-               RETURNING_LOOPS, GOTOS)
-# Names the definition those rows use when an operand is opened as a parameter.
-OPEN = "open_"
+# Rank rows that read only the block shape, so they can be stated for every
+# function of that shape, and the machine theorem each one instantiates.
+SHAPED = {"step_bounds": "Verified", "returning_step_bounds": "VerifiedReturning",
+          GOTOS: "VerifiedBranching"}
+# Every row that bounds steps. Only a shaped one survives an unread operand.
+STEP_BOUNDS = (*SHAPED, STEP_TEMPLATES, LOOPS, RETURNING_LOOPS)
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
@@ -567,31 +568,6 @@ def private_plans(fn, proposed, returns_twice):
     return result
 
 
-def open_operands(definition):
-    """Restate an emitted function with each unread operand as a parameter.
-
-    A theorem over every argument list then covers whatever word the operand
-    denotes. Occurrences stay independent, which only adds executions. Returns
-    None when an operand of another kind is still unread.
-    """
-    body = definition.partition("\ndef asmSites_")[0]
-    head, split, tail = body.partition("], ret := ")
-    count = 0
-
-    def fresh(_):
-        nonlocal count
-        count += 1
-        return f'(Val.reg "<open{count - 1}>")'
-
-    tail = re.sub(re.escape(extract.UNSUPPORTED), fresh, tail)
-    if not split or not count or extract.unresolved(tail):
-        return None
-    params = ", ".join(f'("<open{i}>", Ty.i 64)' for i in range(count))
-    if not head.endswith("params := ["):
-        params = ", " + params
-    return "\n" + (head + params + split + tail).replace("def fn_", "def " + OPEN, 1)
-
-
 def functions(work, build, pack, inventory):
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
@@ -623,8 +599,7 @@ def candidates(work, build, pack, inventory, selectors=None):
             continue
         out = StringIO()
         # The identity above hashes the parsed body; field reads are for replay.
-        replayed = call_fields(fn) if RETURNING.keys() & proposed else fn
-        extract.emit_lean_fn(out, replayed)
+        extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
         definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
         # The step bound and the reduced store proof make no claim about
         # effects inside arbitrary assembly calls. Every other proposal
@@ -641,14 +616,10 @@ def candidates(work, build, pack, inventory, selectors=None):
             raise ValueError("unexpected assembly in SSA replay: " + key)
         if "Instr.extram " in definition:
             continue
-        opened = None
         if extract.unresolved(definition):
-            restated = StringIO()
-            extract.emit_lean_fn(restated, replayed, open_stores=True)
-            opened = open_operands(restated.getvalue())
-            # The ranked loop rules read their registers from the source body.
+            kept = () if extract.unshaped(definition) else SHAPED
             for key in STEP_BOUNDS:
-                if opened is None or key in (LOOPS, RETURNING_LOOPS):
+                if key not in kept:
                     proposed.pop(key, None)
         if "Val.undef" in definition:
             proposed.pop("access_order", None)
@@ -656,14 +627,22 @@ def candidates(work, build, pack, inventory, selectors=None):
             proposed.pop("private_access_order", None)
             proposed.pop("private_returning_access_order", None)
         if proposed:
-            if opened and proposed.keys() & set(STEP_BOUNDS):
-                definition += opened
             row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
                        definition_sha256=sha256(definition.encode()).hexdigest())
             yield row, definition, proposed
 
 
-def certificate(i, name, key, plan):
+def certificate(i, name, key, plan, unread=False):
+    """State one proposal. With unread operands, quantify over the shape."""
+    if unread and key in SHAPED:
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        verified = SHAPED[key]
+        theorem = verified[0].lower() + verified[1:]
+        bound = f"[{ranks}] {plan['limit']}"
+        return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.ForShape\n"
+                f"    (fun g => Solver.EndToEnd.StepBound.{verified} g {bound}) {name} :=\n"
+                f"  Solver.EndToEnd.StepBound.forShape (r := [{ranks}]) (limit := {plan['limit']})\n"
+                f"    (fun _ => Solver.EndToEnd.StepBound.{theorem}) (by decide +kernel)\n")
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
@@ -722,7 +701,8 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
+    if any(STEP_TEMPLATES in proposed or (SHAPED.keys() & proposed.keys()
+           and extract.unresolved(definition)) for _, definition, proposed in batch):
         code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
@@ -731,13 +711,10 @@ def check(batch, guard=None):
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
-        symbol = extract.lean_symbol(row["name"])
-        name = f"Input{i}.fn_{symbol}"
-        opened = f"Input{i}.{OPEN}{symbol}"
-        bounded = f"\ndef {OPEN}{symbol} : Fn :=" in definition
+        name = f'Input{i}.fn_{extract.lean_symbol(row["name"])}'
+        unread = extract.unresolved(definition)
         for key, plan in proposed.items():
-            target = opened if bounded and key in STEP_BOUNDS else name
-            code.append(certificate(count, target, key, plan))
+            code.append(certificate(count, name, key, plan, unread))
             count += 1
     libs = TEMPLATE_LIBS if templates else ()
     if guard is None:

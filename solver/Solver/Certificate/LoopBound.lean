@@ -228,7 +228,10 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c =>
         have ext : scalarCall c = none := by
-          cases h : scalarCall c <;> simp_all only [Option.isSome_some, not_true_eq_false]
+          have both := outside
+          simp only [Bool.or_eq_true, not_or, Bool.not_eq_true,
+            Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at both
+          exact both.1
         have reply (t : Rt) (same : ∀ m, name ≠ some m → t.get m = r.get m) :=
           tail t ⟨same, fun h => (outside h).elim⟩ (by
             have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
@@ -285,7 +288,6 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
@@ -296,13 +298,12 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
     Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
-  exact block_run h hg localCalls (fun t _ => go t)
+  exact block_run h hg (fun t _ => go t)
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
   ∀ b, fn.blocks.find? (·.label == v.label) = some b →
@@ -336,9 +337,6 @@ private theorem explore_sound {fn : Fn} {fuel peak limit : Nat} {pending : List 
         rw [show limit - u.spent = limit - cost u b + b.body.length + 1 by
           unfold cost at *; omega]
         apply block_sound (g := none) valid trivial
-        · intro st mem c eq
-          have hs := List.all_eq_true.mp body st mem
-          rwa [eq] at hs
         · intro t holds _ l run blk hit
           have live := successors_sound holds run
           exact all ⟨b.label, l, _, cost u b⟩ (List.mem_append_left _

@@ -53,7 +53,8 @@ private theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r
 
 /-- A call that only a callee can resume. Intrinsics and assembly are effects
 of the caller, so no callee contract covers their results. -/
-def answered (a : Call) : Bool := (scalarCall a).isNone && SSA.external a
+def answered (a : Call) : Bool :=
+  (scalarCall a).isNone && (lifetimeMarker a).isNone && SSA.external a
 
 def produces (xs : Names) (reads : Bool) (i : Instr) (results : Bool := false) : Bool :=
   match i with
@@ -207,7 +208,11 @@ private theorem result {i : Instr} {n : String}
   case load => exact load _ _ _ rfl
   case call a =>
     cases sc : scalarCall a with
-    | none => simp [internal, sc] at inside
+    | none =>
+      simp only [internal, sc, Option.isSome_none, Bool.false_or] at inside
+      simp only [produces, sc, answered, Bool.and_eq_true, Option.isNone_iff_eq_none] at ok
+      rw [ok.2.1.2] at inside
+      contradiction
     | some _ => exact scalarResult (reads := reads) h (by simpa [produces, sc] using ok) step
   case binop op fl w a b =>
     let m := if w == 0 then 32 else w
@@ -697,7 +702,7 @@ private theorem frame {s u : Hardware.System p d} {l : Label}
           simp only [answered, Bool.and_eq_true, Option.isNone_iff_eq_none] at ext
           unfold next at move
           rw [body] at move
-          simp only [internal, ext.1, Option.isSome_none, Bool.false_eq_true,
+          simp only [internal, ext.1.1, ext.1.2, Option.isSome_none, Bool.or_self, Bool.false_eq_true,
             ↓reduceIte] at move
           split at move <;> cases move
         intro load
@@ -800,7 +805,7 @@ inductive CallReturn (c : CpuId) :
       (rest : List Stmt) (t : Rt)
       (pc : (s.cpus c).control = .running f)
       (body : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : ((scalarCall a).isSome || (lifetimeMarker a).isSome) = false)
       (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
       CallReturn c s .tau (setControl u c (Effect.resume f rest t))
 
@@ -879,7 +884,7 @@ private theorem refined (checked : check fn facts reads results joins slice = tr
         simp only [setControl, ↓reduceIte, Effect.resume, pc, Control.running.injEq] at stuck
         have len := congrArg (fun g : Frame => g.block.body.length) stuck
         simp [body] at len
-      simpa [proj, setControl] using returned same regs ok wait body external keeps answer
+      simpa [proj, setControl] using returned same regs ok wait body (Bool.or_eq_false_iff.mp external).1 keeps answer
 
 theorem verifiedReturningJoins (checked : check fn facts reads false joins slice = true) :
     VerifiedReturning fn reads slice := by
@@ -964,7 +969,7 @@ theorem answering_answers (init : Hardware.System p d) :
 theorem answering_returns {s : Hardware.System p d} {f : Frame} {name : Option String}
     {a : Call} {rest : List Stmt} (pc : (s.cpus c).control = .running f)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
-    (external : (scalarCall a).isSome = false) :
+    (external : ((scalarCall a).isSome || (lifetimeMarker a).isSome) = false) :
     ∃ u, (answering p d b c).step s .tau u := by
   refine ⟨setControl s c (Effect.resume f rest (f.rt.bindResult name (.word 0))),
     .inr (.resume s s f name a rest _ pc body external ?_), ?_⟩

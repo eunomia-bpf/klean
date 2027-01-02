@@ -120,6 +120,11 @@ def definitions(text):
                          local=bool(LOCAL.search(head)), calls=graph.call_info(fn, attrs))
 
 
+def marker(ins):
+    """A lifetime marker, which `Klean.Llvm.lifetimeMarker` steps locally."""
+    return str(ins.get("callee")).startswith(("llvm.lifetime.start", "llvm.lifetime.end"))
+
+
 def screen(row, resolve):
     """Return the reason a definition cannot be offered, or its call sites.
     `resolve` maps a callee name to the identity and row of its definition."""
@@ -142,7 +147,7 @@ def screen(row, resolve):
     sites = []
     for ins, (operand, signature, _) in zip(calls, row["calls"]):
         # The semantics evaluates these itself. There is no callee to bind.
-        if forward.intrinsic(ins):
+        if forward.intrinsic(ins) or marker(ins):
             if not values(*ins["args"]):
                 return "unsupported-instruction", None
             continue
@@ -331,7 +336,7 @@ def reader_plan(fn):
                 base = ptr
                 fields.add((offset, int(ty[1:])))
             elif op == "call":
-                if "site" in ins:
+                if "site" in ins or marker(ins):
                     return None
             elif not supported(ins):
                 return None

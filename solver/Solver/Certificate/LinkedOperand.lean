@@ -118,7 +118,7 @@ def calls (f : Fn) (index : Nat) (name : String) : Bool :=
   match callSite f index with
   | some ⟨_, ⟨_, .call c⟩ :: _, _⟩ =>
     match c.callee with
-    | .fn n => n == name && (scalarCall c).isNone
+    | .fn n => n == name && (scalarCall c).isNone && (lifetimeMarker c).isNone
     | _ => false
   | _ => false
 
@@ -143,8 +143,8 @@ theorem pairedTail {f : Fn} {symbol callee : String} {index addr bias destinatio
     split at call <;> try contradiction
     next n target =>
       simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at call
-      obtain ⟨rfl, ext⟩ := call
+      obtain ⟨⟨rfl, ext⟩, unmarked⟩ := call
       refine ⟨_, eq, fun rt resolve => ?_⟩
-      simp [Effect.next, Effect.internal, ext, target]
+      simp [Effect.next, Effect.internal, ext, unmarked, target]
 
 end Solver.Certificate.LinkedValue

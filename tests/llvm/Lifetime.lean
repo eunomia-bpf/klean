@@ -1,6 +1,8 @@
 import Solver.Llvm.Lifetime
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
+import Solver.Certificate.LoopBound
+import Solver.Llvm.Symbolic.Closed
 
 /-!
 A lifetime marker keeps registers and other objects, and leaves the marked
@@ -51,5 +53,23 @@ example : Solver.EndToEnd.ReadOnly.checkReturning quiet = true := by decide +ker
 example : Solver.EndToEnd.StepBound.check quiet [] 4 = true := by decide +kernel
 -- Other intrinsics stay effects of the caller.
 example : Solver.EndToEnd.SSA.external ⟨.fn "llvm.memset.p0.i64", [], none, false⟩ = false := by decide +kernel
+
+-- The leaf bound counts a marker as one local step.
+#guard Solver.Certificate.LoopBound.bound (marked "llvm.lifetime.end.p0" [.reg "a"] loadB) 4 = some 7
+example : Solver.Certificate.LoopBound.Verified
+    (marked "llvm.lifetime.end.p0" [.reg "a"] loadB) 7 :=
+  Solver.Certificate.LoopBound.verified (fuel := 4) (by decide +kernel)
+
+/-- Closure selection passes a marker on a pointer which nothing reads. -/
+def passes (ptr : Val) : Fn :=
+  { name := "passes", params := [("p", .ptr), ("x", .i 64)], ret := .i 64, blocks := [
+      ⟨"entry", [⟨none, .call ⟨.fn "llvm.lifetime.start.p0", [ptr], some (.i 64), false⟩⟩,
+                 marker "llvm.lifetime.end.p0" [ptr]], .ret (some (.reg "x"))⟩] }
+
+open Klean.Llvm.Symbolic in
+example : (Closed.select [passes (.reg "p")]).map (·.name) = ["passes"] := by decide +kernel
+-- A pointer with no known value stays open.
+open Klean.Llvm.Symbolic in
+example : (Closed.select [passes (.reg "q")]).map (·.name) = [] := by decide +kernel
 
 end Klean.Tests.LlvmLifetime

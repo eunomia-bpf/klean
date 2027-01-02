@@ -135,9 +135,6 @@ private theorem visit_sound {e : Env} {back : Env → Bool}
   suffices Within (m + blk.body.length + 1) (.running ⟨fn, blk, r.arrive d.cut.pred⟩) by
     simpa only [show m + blk.body.length + 1 = n by unfold m; omega] using this
   apply block_sound (g := none) valid trivial
-  · intro st mem c eq
-    have hs := List.all_eq_true.mp localBody st mem
-    rwa [eq] at hs
   · intro t ht hg l run dst target
     obtain ⟨i, out, go, kept⟩ := branches_sound branchesOK ht hg run
     split at go

@@ -15,7 +15,8 @@ shift amount wherever no operand value can make the result poison. It follows
 every branch and switch case, so it covers acyclic control flow over integers,
 and pointers which are compared or passed on. Scalar intrinsics are accepted
 when their operands are defined and no operand can request poison, and `freeze`
-when its operand is defined. Memory, assembly, indirect calls, recursion and
+when its operand is defined. A lifetime marker on a defined pointer is passed
+over, since the walk keeps no memory. Memory, assembly, indirect calls, recursion and
 operations which can trap or produce poison are rejected.
 
 The statement is about the emitted SSA. Parameter and return attributes are
@@ -177,7 +178,9 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
     | .fn _, some (op, w) =>
       if scalar a.regs op w c.args then some (bind a s.result (full w)) else none
     | .fn n, none =>
-      match env n with
+      if let some ptr := lifetimeMarker c then
+        if operand a.regs 64 ptr && !writesVarList n then some a else none
+      else match env n with
       | none => none
       | some g =>
         if arguments a.regs g.params c.args && ((c.ret.getD .void).bits == g.ret.bits) then
@@ -851,6 +854,24 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
         exact local_ _ (by simp [site, kind, intrinsic]) (by simp [internal, kind, intrinsic])
           (by simp [applyInstr, kind, intrinsic, inputs, value]) (holds.bind _ (within_full small))
     next n target intrinsic =>
+      split at ok
+      next ptr marker =>
+        split at ok <;> try contradiction
+        next h =>
+          cases ok
+          simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+          obtain ⟨x, got, _⟩ := operand_sound holds.regs h.1
+          have value : evalVal r 64 ptr = some x := by simp [evalVal, got, Scalar.concrete]
+          exact local_ { r with mem := r.mem.forget (blockOf x) }
+            (by simp [site, kind, target, intrinsic, marker])
+            (by simp [internal, kind, marker])
+            (by simp [applyInstr, kind, intrinsic, target, h.2, marker, value, guard])
+            ⟨holds.pred, holds.regs, holds.phi⟩
+      next none_ =>
+      have marker : lifetimeMarker c = none := by
+        cases found : lifetimeMarker c with
+        | none => rfl
+        | some ptr => exact (none_ ptr found).elim
       split at ok <;> try contradiction
       next g found =>
         split at ok <;> try contradiction
@@ -859,7 +880,7 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
           obtain ⟨passed, width⟩ := h
           obtain ⟨linked, use⟩ := provides n g found
           obtain ⟨length, xs, values, fits⟩ := arguments_sound holds.regs passed
-          have direct : site s.body = some (n, c) := by simp [site, kind, target, intrinsic]
+          have direct : site s.body = some (n, c) := by simp [site, kind, target, intrinsic, marker]
           simp only [Body, direct]
           refine ⟨g, xs, linked, by simp [argWords, length, values], width,
             use xs _ fits fun v ⟨x, word, small⟩ => ?_⟩

@@ -159,9 +159,15 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : valid goal g code b 
       split
       · cases i <;> simp only [scan, Bool.and_eq_true] at suffix
         case call =>
-          simp only [internal] at localStep
-          rw [ite_eq_left localStep] at suffix
-          exact cont suffix after _
+          cases scalar : scalarCall ‹Call› with
+          | some _ =>
+            simp only [scalar, Option.isSome_some, ↓reduceIte] at suffix
+            exact cont suffix after _
+          | none =>
+            simp only [internal, scalar, Option.isSome_none, Bool.false_or] at localStep
+            simp only [scalar, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, localStep,
+              Bool.and_eq_true] at suffix
+            exact cont suffix.2 after _
         all_goals first
           | contradiction
           | exact cont suffix after _

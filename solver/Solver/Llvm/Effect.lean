@@ -40,7 +40,8 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (scalarCall c).isSome
+  -- A lifetime marker only forgets a block of this frame.
+  | .call c => (scalarCall c).isSome || (lifetimeMarker c).isSome
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :

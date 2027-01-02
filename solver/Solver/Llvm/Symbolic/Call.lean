@@ -36,7 +36,7 @@ place. -/
 def site : Instr → Option (String × Call)
   | .call c =>
     match c.callee, scalarCall c with
-    | .fn n, none => some (n, c)
+    | .fn n, none => if (lifetimeMarker c).isSome then none else some (n, c)
     | _, _ => none
   | _ => none
 
@@ -131,9 +131,11 @@ theorem Body.of_run {body : List Stmt} :
       cases e : st.body with
       | call c =>
         rw [e] at priv
-        simp only [internal, Option.isSome_iff_exists] at priv
-        obtain ⟨op, known⟩ := priv
-        cases target : c.callee <;> simp [site, target, known]
+        simp only [internal, Bool.or_eq_true, Option.isSome_iff_exists] at priv
+        rcases priv with ⟨op, known⟩ | ⟨ptr, marker⟩
+        · cases target : c.callee <;> simp [site, target, known]
+        · cases target : c.callee <;> cases plain : scalarCall c <;>
+            simp [site, target, plain, marker]
       | _ => rfl
     simp only [Body, direct]
     exact ⟨priv, u, step, ih tail h⟩
@@ -384,12 +386,12 @@ def answer (p : Platform) (prog : String → Option Fn) (calls : Calls) : Handle
       res = response call.ret v
 
 theorem site_some {i : Instr} {n : String} {c : Call} (h : site i = some (n, c)) :
-    i = .call c ∧ c.callee = .fn n ∧ scalarCall c = none := by
+    i = .call c ∧ c.callee = .fn n ∧ scalarCall c = none ∧ lifetimeMarker c = none := by
   cases i with
   | call c' =>
     cases target : c'.callee <;> cases plain : scalarCall c' <;> simp [site, target, plain] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact ⟨rfl, target, plain⟩
+    obtain ⟨marker, rfl, rfl⟩ := h
+    exact ⟨rfl, target, plain, marker⟩
   | _ => simp [site] at h
 
 variable {p : Platform} {resolve : Resolve}
@@ -440,8 +442,8 @@ private theorem body_steps (exact_calls : Exact calls) (c : CpuId)
     next n call direct =>
       obtain ⟨g, args, found, passed, _, ret⟩ := ok
       obtain ⟨v, ⟨u, got, tail⟩, result⟩ := exact_calls _ _ _ ret
-      obtain ⟨instr, target, plain⟩ := site_some direct
-      have priv : internal r st.body = false := by simp [instr, internal, plain]
+      obtain ⟨instr, target, plain, marker⟩ := site_some direct
+      have priv : internal r st.body = false := by simp [instr, internal, plain, marker]
       have pending : ∃ k, next resolve ⟨f, { blk with body := st :: rest }, r⟩ = .vis (.call n) k ∧
           k (response call.ret v) = .running ⟨f, { blk with body := rest }, u⟩ := by
         simp only [next, priv, Bool.false_eq_true, ↓reduceIte]

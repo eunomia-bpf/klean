@@ -1,4 +1,5 @@
 import Solver.CallGraph.Memory
+import Solver.Llvm.Lifetime
 
 /-! Defined shared stores with return-sensitive symbolic imports. Each
 activation gets arbitrary word arguments and its own private state. A pop
@@ -28,7 +29,8 @@ def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :
     match scalarCall a with
     | some (op, _) => !tracked || (op.preservesWords && a.args.all (source (sources b)))
     | none => Memory.importOK g code r b false a &&
-      (!tracked || (a.ret.isSome && (b.targets a).all fun j => (code.lookup j).any returnsWord))
+      (!tracked || (a.ret.isSome && (lifetimeMarker a).isNone &&
+        (b.targets a).all fun j => (code.lookup j).any returnsWord))
   | _ => checkStmt (sources b) st
 
 def blockOK (g : Graph) (code : Code) (r : Row) (b : Entry) (blk : Block) :=
@@ -182,15 +184,26 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
         apply cont
         cases i with
         | call a =>
-          simp only [internal, Option.isSome_iff_exists] at localStep
-          obtain ⟨⟨op, w⟩, found⟩ := localStep
-          simp only [applyInstr, found, Option.bind_eq_bind, Option.bind_eq_some_iff,
-            Option.pure_def, Option.some.injEq] at step
-          obtain ⟨_, inputs, _, run, rfl⟩ := step
-          apply bindClean clean
-          intro tracked
-          simp [accepts, found, tracked] at ok
-          exact scalarDefined clean ok.1 (List.all_eq_true.mpr ok.2) inputs run
+          cases found : scalarCall a with
+          | none =>
+            simp only [internal, found, Option.isSome_none, Bool.false_or] at localStep
+            obtain ⟨ptr, isMarker⟩ := Option.isSome_iff_exists.mp localStep
+            have untracked : name.any (sources b).keys.contains = false := by
+              cases seen : name.any (sources b).keys.contains
+              · rfl
+              · simp [accepts, found, isMarker, seen] at ok
+            obtain ⟨_, -, rfl⟩ := applyInstr_lifetime isMarker found step
+            intro key member
+            exact clean key member
+          | some pair =>
+            obtain ⟨op, w⟩ := pair
+            simp only [applyInstr, found, Option.bind_eq_bind, Option.bind_eq_some_iff,
+              Option.pure_def, Option.some.injEq] at step
+            obtain ⟨_, inputs, _, run, rfl⟩ := step
+            apply bindClean clean
+            intro tracked
+            simp [accepts, found, tracked] at ok
+            exact scalarDefined clean ok.1 (List.all_eq_true.mpr ok.2) inputs run
         | _ =>
           apply internalClean (st := ⟨name, _⟩) clean _ step
           all_goals first | exact ok | cases name <;> simp [Solver.EndToEnd.DefinedStores.LoadResult, sources]

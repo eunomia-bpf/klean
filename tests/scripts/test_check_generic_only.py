@@ -40,12 +40,13 @@ class LayerTest(unittest.TestCase):
                          "import all\n Solver.EndToEnd.LinkedPointer"):
                 self.assertTrue(list(check_generic_only.check_layer(f"{layer}/New", code)))
 
-    def test_legacy_edge_cannot_expand(self):
+    def test_no_endtoend_import_allowlist(self):
         check = check_generic_only.check_layer
         edge = "import Solver.EndToEnd.ReadOnly"
-        self.assertFalse(list(check("CallGraph/ReadOnly", edge)))
-        self.assertTrue(list(check("CallGraph/ReadOnly", edge + "\n" + edge)))
-        self.assertTrue(list(check("CallGraph/ReadOnly", edge + ".Other")))
+        self.assertTrue(list(check("CallGraph/ReadOnly", edge)))
+        self.assertTrue(list(check("Llvm/ReducedProduct", "import Solver.EndToEnd.SSA")))
+        self.assertTrue(list(check("CallGraph/Linked", "import Solver.EndToEnd.LinkedPointer")))
+        self.assertFalse(list(check("CallGraph/ReadOnly", "import Solver.Flow.ReadOnly")))
 
 
 class LeanCodeLinesTest(unittest.TestCase):

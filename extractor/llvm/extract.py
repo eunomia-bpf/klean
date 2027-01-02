@@ -1102,6 +1102,11 @@ def parse_one_insn(text, triple="", *, abi=None):
                 flags[mf.group(1)] = True
                 rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
+        # A flag word (`nneg`/`nsw`/`nuw`) where the source type belongs
+        # is not a type: reading it as one would guess a 32-bit width and
+        # silently drop the flag, so the instruction is unmodelled.
+        if ty1 in ("nneg", "nsw", "nuw"):
+            return {"result": result, "op": "extram", "raw": s[:200]}
         after = rest[i:].strip()
         # Exactly one operand and one target type: a surplus operand must
         # not be dropped and trailing tokens must not shift the target.
@@ -1109,6 +1114,10 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
         if not mto:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        # A flag word before the operand is not an operand spelling:
+        # it would be read as a literal and the flag silently dropped.
+        if mto.group(1).strip().startswith(("nneg ", "nsw ", "nuw ")):
             return {"result": result, "op": "extram", "raw": s[:200]}
         v = flow_operand(mto.group(1), abi, ty1)
         ty2, k = read_ty(mto.group(2), 0)

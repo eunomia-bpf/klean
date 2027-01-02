@@ -135,7 +135,7 @@ def prose_lines(text):
             continue
         # Inside a fence: only a matching closer ends it.
         if run is not None and run[0] == fence[0] and run[1] >= fence[1] \
-                and not (fence[0] == "`" and run[2]):
+                and not run[2]:
             fence = None
         # Fence lines and contents are never prose.
         continue

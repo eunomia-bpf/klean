@@ -228,6 +228,16 @@ class FindEdges(unittest.TestCase):
                           "`cccc333` → `dddd444`\n"),
             [("cccc333", "dddd444")])
 
+    def test_closer_with_info_string_does_not_close(self):
+        # A closing delimiter may not carry an info string, for either
+        # fence character; the fence runs until a bare closer.
+        text = ("~~~rust\n`aaaa111` → `bbbb222`\n~~~ rust\n"
+                "`cccc333` → `dddd444`\n~~~\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+        text = ("```python\n`aaaa111` → `bbbb222`\n``` python\n"
+                "`cccc333` → `dddd444`\n```\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+
     def test_unclosed_fence_hides_remainder(self):
         self.assertEqual(
             cs.find_edges("`aaaa111` → `bbbb222`\n```\n`cccc333` → `dddd444`\n"),

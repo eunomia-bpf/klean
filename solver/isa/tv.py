@@ -215,8 +215,9 @@ def effect_candidate(fn, symbols, chunks, ops, callback_target=None):
     if call.get("indirect"):
         if (ops == ["gep", "load", "call", "ret"] and not call["args"] and not call["result"]
                 and insns[1]["result"] == call["operand"] and insns[1]["raw"].startswith("load ptr,")
-                and chunks[0] == list(pointers.LANDING) and chunks[1][0] == 0xff
-                and len(chunks[1]) > 1 and chunks[1][1] & 0x38 == 0x10):
+                and len(chunks) >= 3 and chunks[0] == list(pointers.LANDING)
+                and len(chunks[1]) > 1 and chunks[1][0] == 0xff
+                and chunks[1][1] & 0x38 == 0x10):
             return callback_target
         return None
     if name not in symbols or name.startswith("llvm."):

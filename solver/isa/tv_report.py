@@ -132,6 +132,7 @@ def reconcile(image, prefixes):
             with open(prefix + "." + scope + ".jsonl") as source:
                 receipts = list(map(json.loads, source))
             if any(identity(r) not in eligible or (scope == "strict" and r.get("body_only"))
+                   or (scope == "body" and "bounds" in r)
                    for r in receipts):
                 raise ValueError(f"{image} out-of-scope receipt in {tag}")
             proved = {identity(r) for r in receipts if r["kind"] != "specific_input"}

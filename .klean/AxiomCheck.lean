@@ -1188,6 +1188,9 @@ run_meta do
     ``Solver.CallGraph.relocatedSlot,
     ``Solver.CallGraph.ObjectFrame.separate,
     ``Solver.CallGraph.ObjectFrame.preserve,
+    ``Solver.CallGraph.ObjectFrame.initialized,
+    ``Solver.CallGraph.ObjectFrame.reader,
+    ``Solver.CallGraph.ObjectFrame.invoke,
     ``Solver.CallGraph.ObjectFrame.frameRule,
     ``Solver.CallGraph.ObjectFrame.guarded,
     ``Solver.CallGraph.ObjectFrame.loaded,
@@ -1570,7 +1573,10 @@ run_cmd do
   let cs : List Name := [
     ``Klean.Llvm.Symbolic.Closed.scalar_sound,
     ``Klean.Llvm.Symbolic.Closed.transfer_sound,
+    ``Klean.Llvm.Symbolic.Closed.walkWith_sound,
+    ``Klean.Llvm.Symbolic.Reader.verified,
     ``Klean.Llvm.Symbolic.Closed.walk_sound,
+    ``Klean.Llvm.Symbolic.Closed.Ordered.dischargesIn,
     ``Klean.Llvm.Symbolic.Closed.Ordered.discharges,
     ``Klean.Llvm.Symbolic.Closed.Ordered.returns,
     ``Klean.Llvm.Symbolic.Closed.verified]

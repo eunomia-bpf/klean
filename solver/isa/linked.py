@@ -55,35 +55,69 @@ def split_mnemonic(words):
     return words[i:]
 
 
+def _is_prefix_only(words):
+    """True when a row decodes to a lone prefix (e.g. ``48`` printed as
+    ``rex.W``), with no opcode. GNU objdump 2.40 emits such rows; the
+    instruction continues on the next row."""
+    return len(words) == 1 and split_mnemonic(words) == []
+
+
 def disassemble(elf, *, entries_only=False):
     # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
+    # Prefix-only rows are merged into the following row so a span keeps its
+    # first byte. Classification uses the raw mnemonic for entry proposals:
+    # Lean's Binary.decode rejects prefixed PUSH/CALL encodings (e.g.
+    # ``67 50``, ``48 67 e8``), so stripped mnemonics must not admit them.
+    # Prefixed direct CALLs are still inventoried (as residuals) with the
+    # merged span; ``callw`` (``66 e8``) is not admitted: GNU objdump's
+    # default splits it after four bytes while ``-M intel64`` consumes six,
+    # and the checked decoder rejects ``66 e8`` outright. ``lock call``
+    # (``f0 e8``) likewise stays a residual, never a checked call.
     insns = {}
     calls, stops = set(), set()
     ports = {}
     jumps = {}
     branches = {}
+    pending = None  # (addr, bytearray) of an unmerged prefix-only row
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
-                words = split_mnemonic(cols[2].split())
-                if words and words[0].startswith(("call", "ret", "j", "loop")):
-                    stops.add(addr)
-                    if len(words) > 1 and words[0] in ("call", "callq", "callw") and not words[1].startswith("*"):
-                        calls.add(addr)
-                if entries_only:
-                    if words and words[0] in ("push", "sub", "endbr64"):
-                        insns[addr] = bytes.fromhex(cols[1]), words
+                raw = bytes.fromhex(cols[1])
+                raw_words = cols[2].split()
+                if _is_prefix_only(raw_words):
+                    if pending is None:
+                        pending = (addr, bytearray(raw))
+                    else:
+                        pending[1] += raw
                     continue
-                insns[addr] = bytes.fromhex(cols[1])
-                if len(words) > 1 and words[0].startswith("j"):
+                if pending is not None:
+                    addr, prefix_bytes = pending
+                    raw = bytes(prefix_bytes) + raw
+                    pending = None
+                words = split_mnemonic(raw_words)
+                prefixed = words != raw_words
+                if not prefixed and words and words[0].startswith(("call", "ret", "j", "loop")):
+                    stops.add(addr)
+                    if len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
+                        calls.add(addr)
+                elif prefixed and "lock" not in raw_words and len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
+                    # Inventory prefixed direct calls with the merged span;
+                    # Lean rechecking rejects them, so they remain residuals.
+                    calls.add(addr)
+                if entries_only:
+                    if raw_words and raw_words[0] in ("push", "sub", "endbr64"):
+                        insns[addr] = raw, raw_words
+                    continue
+                insns[addr] = raw
+                if not prefixed and len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
                         targets[addr] = int(words[1], 16)
                     except ValueError:
                         pass  # Indirect operand.
-                if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
+                if not prefixed and words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
                     ports[addr] = insns[addr]
         if proc.wait():
             raise ValueError("disassembly failed")

@@ -29,25 +29,32 @@ def result (s : State) : Option Nat :=
   | .halted (.word n) => some n
   | _ => none
 
-def summary : Solver.CallGraph.Summary (platform port) Nat where
-  rely n s := ∃ z, Reachable source s z ∧ control z = .halted (.word n)
+def summaryFor (src : MachineSemantics (platform port)) : Solver.CallGraph.Summary (platform port) Nat where
+  rely n s := ∃ z, Reachable src s z ∧ control z = .halted (.word n)
   contract n _ := observed result (fun _ => True) (fun x => ∀ v, x = some v → v = n)
     (fun _ _ => True) (fun _ => True)
 
-theorem valid : summary.Valid (silent source) := by
+abbrev summary := summaryFor source
+
+theorem validFor {r : Resolve} {h : Handler port}
+    (det : ∀ a l b k c, (Effect.machine port r h 0).step a l b →
+      (Effect.machine port r h 0).step a k c → b = c) :
+    (summaryFor (Effect.machine port r h 0)).Valid (silent (Effect.machine port r h 0)) := by
   rintro n s _ ⟨z, ⟨_, run⟩, halt⟩
-  have stop (a : State) (h : result a = some n) : ∀ l t, ¬source.step a l t := by
+  have stop (a : State) (res : result a = some n) : ∀ l t, ¬(Effect.machine port r h 0).step a l t := by
     intro l t edge
     cases edge <;> simp_all [result, control]
   refine ⟨trivial, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
   intro t path v value
   obtain ⟨_, pre⟩ := silent_reachable path
-  obtain ⟨_, rest⟩ := suffix deterministic (stop z (by simp [result, halt])) run pre
+  obtain ⟨_, rest⟩ := suffix det (stop z (by simp [result, halt])) run pre
   change result t = some v at value
   cases rest with
   | refl => simpa [result, halt] using value.symm
   | step first _ =>
     cases first <;> simp_all [result, control]
+
+theorem valid : summary.Valid (silent source) := validFor deterministic
 
 /-- The bit is the value of the live SSA selector. Unconditional jumps
 (including a jump into a phi block) are internal to a segment. -/
@@ -250,6 +257,16 @@ def Transferred (w n v : Nat) (guardAt : System → SSA.State → SSA.State → 
     returned ((arch s).isa.regs.get .rsp) (target (arch s)) z
 
 /-- Transfer any observable SSA contract that tolerates internal stutters. -/
+theorem transfer_observed {src : MachineSemantics (Effect.platform port)} {w guardAt s u pre post guarantee safe}
+    (start : (cutpoints machine src (agree w) guardAt).rel s u)
+    (stutter : ∀ x, guarantee x x)
+    (impl : ContractSatisfied (silent src) u
+      (observed SSA.result pre post guarantee safe)) :
+    ContractSatisfied machine s
+      (observed (output w) pre post guarantee fun tr => safe (mapTrace some tr)) :=
+  satisfied_observed (cutpoints machine src (agree w) guardAt) start
+    (observe := output w) (view := SSA.result) (fun _ _ r => Alignment.agrees r) stutter impl
+
 theorem transfer_return_contract {w guardAt s u pre post guarantee safe}
     (start : (cutpoints machine SSA.source (agree w) guardAt).rel s u)
     (stutter : ∀ x, guarantee x x)
@@ -257,8 +274,7 @@ theorem transfer_return_contract {w guardAt s u pre post guarantee safe}
       (observed SSA.result pre post guarantee safe)) :
     ContractSatisfied machine s
       (observed (output w) pre post guarantee fun tr => safe (mapTrace some tr)) :=
-  satisfied_observed (cutpoints machine SSA.source (agree w) guardAt) start
-    (observe := output w) (view := SSA.result) (fun _ _ r => Alignment.agrees r) stutter impl
+  transfer_observed (src := SSA.source) (w := w) (guardAt := guardAt) start stutter impl
 
 theorem transfer {w n v guardAt s u}
     (h : Witness ((arch s).isa.regs.get .rsp) (target (arch s)) w n v guardAt s u) :
@@ -349,11 +365,11 @@ theorem closed {file f pc xs fuel a ns v} (link : Installed file f pc xs)
 
 /-- Straight-line constant returns need no concrete data-state sample.
 Keep the SSA entry until the final instruction, then match its RET. -/
-theorem align_return {w s z u t n}
+theorem align_return {src : MachineSemantics (Effect.platform port)} {w s z u t n}
     (run : Run s (List.replicate (n+1) .tau) z)
     (before : SSA.result u = none) (after : agree w z t)
-    (path : (silent SSA.source).step u .tau t) :
-    Alignment machine SSA.source (agree w) (fun _ _ _ => True) s u := by
+    (path : (silent src).step u .tau t) :
+    Alignment machine src (agree w) (fun _ _ _ => True) s u := by
   induction n generalizing s with
   | zero =>
     cases run with
@@ -455,6 +471,63 @@ private theorem localStep_eq (f : Effect.Frame) : localStep f = Effect.next SSA.
     · rfl
   · rfl
 
+/-- Split deferred overflow before it can block reduction of a later
+selector. A poison arm still has to reach a defined return. -/
+def guarded (f : Effect.Frame) : Option (Bool × Control × Control) :=
+  match f.block.body with
+  | ⟨dst, .binop op ⟨false, true, false, false⟩ w lhs rhs⟩ :: rest =>
+    let m := if w == 0 then 32 else w
+    match evalScalar f.rt m lhs, evalScalar f.rt m rhs with
+    | some (.word x), some (.word y) =>
+      let a := (BitVec.ofNat m x).toNat
+      let b := (BitVec.ofNat m y).toNat
+      let go := fun v => Effect.resume f rest (f.rt.bindResult dst v)
+      let check := fun n => some (decide (n < 2^m), go (.word (maskU m n)), go .poison)
+      match op with
+      | .mul => check (a * b)
+      | .shl => if b < m then check (a * 2^b) else none
+      | _ => none
+    | _, _ => none
+  | ⟨dst, .select cond ty t e⟩ :: rest =>
+    match evalScalar f.rt 1 cond, evalScalar f.rt ty.bits t, evalScalar f.rt ty.bits e with
+    | some (.word c), some a, some b =>
+      match a, b with
+      | .word _, .word _ => none
+      | _, _ => some (c != 0, Effect.resume f rest (f.rt.bindResult dst a),
+                     Effect.resume f rest (f.rt.bindResult dst b))
+    | _, _, _ => none
+  | _ => none
+
+theorem guarded_sound {f : Effect.Frame} {c t e} (ok : guarded f = some (c,t,e)) :
+    Effect.next SSA.resolve f = .tau (if c then t else e) := by
+  unfold guarded at ok
+  split at ok <;> try contradiction
+  · next dst op w lhs rhs rest body =>
+    dsimp only at ok
+    split at ok <;> try contradiction
+    next x y hx hy =>
+      generalize hm : (if w == 0 then 32 else w) = m at ok hx hy
+      split at ok <;> try contradiction
+      · cases ok
+        simp only [Effect.next, body, Effect.internal, applyInstr, hm, hx, hy]
+        simp [evalBinary, deferred, evalBinop]
+        split <;> rename_i h <;> simp [← Nat.not_le, h]
+      · split at ok <;> try contradiction
+        rename_i small
+        simp only [BitVec.toNat_ofNat] at small
+        cases ok
+        simp only [Effect.next, body, Effect.internal, applyInstr, hm, hx, hy]
+        simp [evalBinary, deferred, evalBinop, Nat.not_le.mpr small]
+        split <;> rename_i h <;> simp [← Nat.not_le, h]
+  · next dst cond ty lhs rhs rest body =>
+    split at ok <;> try contradiction
+    next v a b hv ha hb =>
+      cases a <;> cases b <;> try contradiction
+      all_goals
+        cases ok
+        simp only [Effect.next, body, Effect.internal, applyInstr, hv, ha, hb]
+        by_cases h : v = 0 <;> simp [h]
+
 def source (k : Nat → Prop) : Nat → Control → Prop
   | fuel+1, .running f =>
     match f.block.body, f.block.term with
@@ -463,10 +536,13 @@ def source (k : Nat → Prop) : Nat → Control → Prop
       | some v => fork (v != 0) (source k fuel (jump f t)) (source k fuel (jump f e))
       | none => False
     | _, _ =>
-      match localStep f with
-      | .tau y => source k fuel y
-      | .ret (.word v) => k v
-      | _ => False
+      match guarded f with
+      | some (c, t, e) => fork c (source k fuel t) (source k fuel e)
+      | none =>
+        match localStep f with
+        | .tau y => source k fuel y
+        | .ret (.word v) => k v
+        | _ => False
   | _, _ => False
 
 private theorem source_sound {k fuel x} (ok : source k fuel x)
@@ -500,13 +576,34 @@ private theorem source_sound {k fuel x} (ok : source k fuel x)
           · exact follow _ (go e (by simp [h]) (ok.2 h)) (ok.2 h)
           · exact follow _ (go t (by simp [h]) (ok.1 h)) (ok.1 h)
         · contradiction
-      · rw [localStep_eq] at ok
-        split at ok
-        · next y edge => exact follow y edge ok
-        · next v edge =>
-          exact ⟨v, _, ok, by simp [SSA.control, Effect.setControl], rfl, 1,
-            Steps.single (.ret u f (.word v) ctrl edge)⟩
-        · contradiction
+      · split at ok
+        · next c t e hit =>
+          have step := guarded_sound hit
+          cases h : c
+          · exact follow _ (by simpa [h] using step) (ok.2 h)
+          · exact follow _ (by simpa [h] using step) (ok.1 h)
+        · rw [localStep_eq] at ok
+          split at ok
+          · next y edge => exact follow y edge ok
+          · next v edge =>
+            exact ⟨v, _, ok, by simp [SSA.control, Effect.setControl], rfl, 1,
+              Steps.single (.ret u f (.word v) ctrl edge)⟩
+          · contradiction
+
+/-- The low half of a signed product is independent of signedness. -/
+theorem lowProduct (x y : X86.Val) : (X86.Value.imulPair .q x y).1 = x * y := by
+  have signed (v : X86.Val) : X86.Value.sval .q v = v.toInt := by
+    simp only [X86.Value.sval, X86.Value.uval, X86.Value.trunc_q, BitVec.toInt_eq_msb_cond]
+    rfl
+  have low (p : Int) :
+      BitVec.ofNat 64 ((p % 2^128).toNat % 2^64) = BitVec.ofInt 64 p := by
+    rw [BitVec.toNat_eq, BitVec.toNat_ofNat, Nat.mod_mod, BitVec.toNat_ofInt]
+    have h := Int.toNat_emod (Int.emod_nonneg p (by decide : (2:Int)^128 ≠ 0))
+      (by decide : (0:Int) ≤ 2^64)
+    rw [Int.emod_emod_of_dvd _ (by decide : (2:Int)^64 ∣ 2^128)] at h
+    exact h.symm
+  simp only [X86.Value.imulPair, signed]
+  exact (low _).trans (by rw [BitVec.ofInt_mul, BitVec.ofInt_toInt, BitVec.ofInt_toInt])
 
 def machineStep (i : X86.Instr) (a : X86.Cpu) : X86.Cpu :=
   match i.op with
@@ -515,6 +612,8 @@ def machineStep (i : X86.Instr) (a : X86.Cpu) : X86.Cpu :=
     let y := X86.Value.trunc z k
     let t := a.setFlags (X86.Flags.add z x y a.flags)
     (t.setReg z r (X86.Value.trunc z (y + x)) h).setRip (a.rip + BitVec.ofNat 64 i.len)
+  | .imulr .q dst (.reg r false) (some k) =>
+    { X86.step i a with regs := a.regs.set dst (a.regs.get r * k) }
   | .lea z r ea =>
     if ea.lock then X86.step i a else
     let nr := a.rip + BitVec.ofNat 64 i.len
@@ -534,6 +633,12 @@ private theorem machineStep_eq (i : X86.Instr) (a : X86.Cpu) (live : a.stopped =
     subst o
     simp [X86.step, live, X86.wellFormed2, X86.Operand.isMem, X86.Cpu.readOperand, X86.Cpu.writeOperand,
       X86.Flags.addResult, BitVec.add_comm]
+  · next dst r k op =>
+    rcases i with ⟨o, n⟩
+    change o = _ at op
+    subst o
+    simp [X86.step, live, show X86.imulrEncodable .q = true from rfl, X86.Cpu.readOperand, X86.Cpu.getReg,
+      X86.Cpu.undefBit, X86.Cpu.setFlags, X86.Cpu.setReg, X86.Cpu.setRip, lowProduct]
   · next z r ea op =>
     rcases i with ⟨o, n⟩
     change o = _ at op
@@ -706,6 +811,297 @@ theorem sound {file f pc xs fuel g} (link : Installed file f pc xs)
     rw [← Nat.sub_add_cancel pos] at run
     exact align_return run empty (by simp [agree, out, SSA.result, halt]) path
 
+/-- A matched return with a concrete execution and a transferred scalar
+contract. The data frame is stated separately for each memory discipline. -/
+def ObservedReturn (src : MachineSemantics (Effect.platform port))
+    (w v : Nat) (s : System) (u : SSA.State) : Prop :=
+  Alignment machine src (agree w) (fun _ _ _ => True) s u ∧
+  ContractSatisfied (silent src) u ((SSA.summaryFor src).contract v u) ∧
+  ContractSatisfied machine s (observed (output w) (fun _ => True)
+    (fun x => ∀ y, x = some y → y = v) (fun _ _ => True) (fun _ => True))
+
+theorem observed_return {src : MachineSemantics (Effect.platform port)} {w v s u}
+    (rel : Alignment machine src (agree w) (fun _ _ _ => True) s u)
+    (sat : ContractSatisfied (silent src) u ((SSA.summaryFor src).contract v u)) :
+    ObservedReturn src w v s u :=
+  ⟨rel, sat, transfer_observed (src := src) (w := w) (guardAt := fun _ _ _ => True)
+    (pre := fun _ => True) (post := fun x => ∀ y, x = some y → y = v)
+    (guarantee := fun _ _ => True) (safe := fun _ => True) rel (fun _ => trivial) sat⟩
+
+namespace Load
+
+/-- Sequential flat data memory. Only normal reads are internal here.
+The handler uses the entry CPU's bytes at the address requested by SSA. -/
+def resolve : Effect.Resolve := fun _ p _ => some p.toUInt64
+
+def reply (m : X86.Mem) (p : PhysAddr) (n : Nat) : EffectResponse :=
+  .word (UInt64.ofBitVec (m.readN p.toBitVec n))
+
+def handle (m : X86.Mem) : Effect.Handler port := fun s _ req res l t =>
+  ∃ p n, req = .load .normal p n .none ∧ res = reply m p n ∧ l = .tau ∧ t = s
+
+def src (m : X86.Mem) := Effect.machine port resolve (handle m) 0
+
+theorem deterministic (m : X86.Mem) (a : SSA.State) (l : Label) (b : SSA.State)
+    (k : Label) (c : SSA.State) (x : (src m).step a l b) (y : (src m).step a k c) : b = c := by
+  cases x <;> cases y <;> simp_all [handle] <;> grind
+
+structure Object where
+  name : String
+  addr : Nat
+  size : Nat
+  table : Nat
+  slot : Nat
+
+def linked (file : File) (f : Fn) (obj : Option Object) : Bool :=
+  match f.blocks, obj with
+  | [⟨_, [⟨_, .load _ (.reg _) _⟩], _⟩], none => true
+  | [⟨_, [⟨_, .load ty (.glob name) _⟩], _⟩], some o =>
+    name == o.name && typeSize ty ≤ o.size &&
+      file.symbol o.table o.slot o.addr o.size false (some name.toUTF8.data.toList)
+  | _, _ => false
+
+def runtime (obj : Option Object) : Rt :=
+  { mem := Mem.empty, globalAddr := fun name =>
+      match obj with
+      | some o => if o.name == name then o.addr else symbolicGlobal name
+      | none => symbolicGlobal name }
+
+/-- Resolve the request before branching on a symbolic address. In a
+runtime with no private blocks this is exactly the shared load rule. -/
+def request (f : Effect.Frame) : Effect.Outcome :=
+  match f.block.body with
+  | ⟨dst, .load ty ptr _⟩ :: rest =>
+    if f.rt.privateBlocks.isEmpty then
+      match evalVal f.rt 64 ptr with
+      | some p =>
+        let n := typeSize ty
+        if 0 < n && n ≤ 8 then
+          .vis (.load .normal p.toUInt64 n .none) fun
+            | .word v => Effect.resume f rest (f.rt.bindResult dst (.word (maskU ty.bits v.toNat)))
+            | .poison => Effect.resume f rest (f.rt.bindResult dst .poison)
+            | .faulted why => .faulted why
+            | .unit => .faulted "missing word"
+        else Effect.next resolve f
+      | none => Effect.next resolve f
+    else Effect.next resolve f
+  | _ => Effect.next resolve f
+
+theorem request_eq (f : Effect.Frame) : request f = Effect.next resolve f := by
+  unfold request
+  split <;> try rfl
+  next dst ty ptr align rest body =>
+    split <;> try rfl
+    next empty =>
+      split <;> try rfl
+      next p val =>
+        dsimp only
+        split <;> try rfl
+        next width =>
+          have shared : Effect.privatePtr f.rt ptr = false := by
+            simp [Effect.privatePtr, val, List.isEmpty_iff.mp empty]
+          have external : Effect.internal f.rt (.load ty ptr align) = false := by
+            cases ty <;> simp [Effect.internal, shared]
+          simp [Effect.next, body, external, Effect.access, shared, val, width, resolve, guard]
+          <;> first | rfl | (funext v; cases v <;> rfl)
+
+/-- Execute the emitted load and return, rejecting other effects and faults. -/
+def readReturn (m : X86.Mem) (x : Control) : Option Nat := do
+  let .running f := x | none
+  let .vis (.load .normal p n .none) k := request f | none
+  let .running b := k (reply m p n) | none
+  let .ret (.word v) := Effect.next resolve b | none
+  return v
+
+theorem readReturn_sound {m x v} (ok : readReturn m x = some v) (u : SSA.State)
+    (ctrl : SSA.control u = x) :
+    SSA.result u = none ∧ ∃ t, SSA.control t = .halted (.word v) ∧
+      (silent (src m)).step u .tau t := by
+  unfold readReturn at ok
+  simp only [request_eq] at ok
+  split at ok <;> try contradiction
+  next f run =>
+    split at ok <;> try contradiction
+    next p n k req =>
+      split at ok <;> try contradiction
+      next b res =>
+        split at ok <;> try contradiction
+        next r ret =>
+          cases ok
+          let y := SSA.set u (.running b)
+          have edge : (src m).step u .tau y := by
+            unfold y
+            rw [← res]
+            exact .vis u u run _ k _ _ ctrl req ⟨p, n, rfl, rfl, rfl, rfl⟩
+          exact ⟨by simp [SSA.result, ctrl], _, by simp [SSA.control, Effect.setControl],
+            rfl, 2, .step edge (Steps.single (.ret y b (.word v)
+              (by simp [y, SSA.set, Effect.setControl]) ret))⟩
+
+def Check (f : Fn) (pc : Nat) (xs : Chunks) (obj : Option Object) (g : Solver.Binary.Graph) : Prop :=
+  ∀ cpu : X86.Cpu,
+    let a := { cpu with ms := none, rip := BitVec.ofNat 64 pc }
+    match Effect.enter f (arguments f a) (runtime obj) with
+    | some x =>
+      match readReturn a.mem x with
+      | some v => binary g f.ret.bits v (a.regs.get .rsp) xs.length a
+      | none => False
+    | none => False
+
+def Universal (file : File) (f : Fn) (pc : Nat) (xs : Chunks) (obj : Option Object) : Prop :=
+  Installed file f pc xs ∧ linked file f obj = true ∧
+  ∃ img, parse file.bytes false = some img ∧
+  ∀ a : X86.Cpu, a.stopped = false → a.rip.toNat = pc →
+    X86.canonical (a.readMem .q (a.regs.get .rsp)) = true →
+    LinkedStack.AtEntry f (arguments f a) (runtime obj) fun x =>
+      ∀ before u, ∃ (ns : List Nat) (v : Nat) (z : System), ns.length ≤ xs.length ∧
+        let s := initial (load img before) a ns
+        ObservedReturn (src a.mem) f.ret.bits v s (SSA.set u x) ∧
+        Run s (List.replicate ns.length .tau) z ∧ returned (a.regs.get .rsp) (target (arch s)) z
+
+theorem sound {file f pc xs obj g} (link : Installed file f pc xs)
+    (data : linked file f obj = true)
+    (lift : Solver.Binary.lift (Solver.Binary.layout pc xs) = some g)
+    (valid : Check f pc xs obj g) : Universal file f pc xs obj := by
+  obtain ⟨img, parsed, raw⟩ := link.2
+  refine ⟨link, data, img, parsed, fun a live rip canon => ?_⟩
+  have ok := valid a
+  have eq : { a with ms := none, rip := BitVec.ofNat 64 pc } = a := by
+    have run : a.ms = none := by simpa [X86.Cpu.stopped] using live
+    rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← run]
+  dsimp only at ok
+  rw [eq] at ok
+  split at ok <;> try contradiction
+  next x enter =>
+    split at ok <;> try contradiction
+    next v read =>
+      refine ⟨x, enter, fun before u => ?_⟩
+      obtain ⟨empty, t, halt, path⟩ := readReturn_sound read (SSA.set u x)
+        (by simp [SSA.control, SSA.set, Effect.setControl])
+      obtain ⟨ns, pos, len, exec⟩ := binary_sound lift
+        (Solver.Binary.Control.bound_chunks (raw before)) live canon ok
+      obtain ⟨z, run, ret, out⟩ := exec (initial (load img before) a ns) rfl rfl rfl
+      refine ⟨ns, v, z, len, observed_return ?_ ?_, run, ret⟩
+      · rw [← Nat.sub_add_cancel pos] at run
+        exact align_return run empty (by simp [agree, out, SSA.result, halt]) path
+      · exact SSA.validFor (deterministic a.mem) v _ trivial ⟨t, ⟨_, path.2.choose_spec⟩, halt⟩
+
+end Load
+
+namespace Spill
+
+/-- One eight-byte push, then an arbitrary read-only suffix. The suffix
+has to restore RSP and consume the original return address. -/
+def pushed (a : X86.Cpu) (x : X86.Operand) (n : Nat) : X86.Cpu :=
+  let pc := a.rip + BitVec.ofNat 64 n
+  (a.push .q (a.readOperand .q pc x)).setRip pc
+
+def Check (f : Fn) (pc : Nat) (xs : Chunks) (fuel : Nat) (g : Solver.Binary.Graph)
+    (x : X86.Operand) : Prop :=
+  ∀ (cpu : X86.Cpu) (rt : Rt),
+    let a := { cpu with ms := none, rip := BitVec.ofNat 64 pc }
+    match Effect.enter f (arguments f a) rt with
+    | none => False
+    | some c => source (fun v => binary g f.ret.bits v (a.regs.get .rsp)
+        xs.tail.length (pushed a x (xs.headD []).length)) fuel c
+
+def frame (s t : System) : Prop :=
+  t.memory = s.memory ∧ LinkedStack.preserves ((arch s).isa.regs.get .rsp) 8
+    (arch s).isa.mem (arch t).isa.mem
+
+theorem frame_prefix {s t z tr} (edge : issue s = some (.tau, t))
+    (slot : frame s t) (run : Run t tr z) :
+    ∀ y, Reachable machine s y → frame s y := by
+  rintro y ⟨ts, path⟩
+  cases path with
+  | refl => exact ⟨rfl, fun _ _ => rfl⟩
+  | step first rest =>
+    obtain ⟨_, rfl⟩ := unique edge _ _ first
+    obtain ⟨⟨mem, data⟩, _⟩ := run.prefix_run rest
+    exact ⟨mem.trans slot.1, data.symm ▸ slot.2⟩
+
+def Universal (file : File) (f : Fn) (pc : Nat) (xs : Chunks) : Prop :=
+  Installed file f pc xs ∧
+  ∃ img, parse file.bytes false = some img ∧
+  ∀ a : X86.Cpu, a.stopped = false → a.rip.toNat = pc →
+    X86.canonical (a.readMem .q (a.regs.get .rsp)) = true →
+    ∀ rt, LinkedStack.AtEntry f (arguments f a) rt fun x =>
+      ∀ before u, ∃ (ns : List Nat) (v : Nat) (z : System), ns.length ≤ xs.length ∧
+        let s := initial (load img before) a ns
+        ObservedReturn SSA.source f.ret.bits v s (SSA.set u x) ∧
+        (∀ y, Reachable machine s y → frame s y) ∧
+        Steps machine s (List.replicate ns.length .tau) z ∧ widths z = [] ∧
+        returned (a.regs.get .rsp) (target (arch s)) z
+
+theorem sound {file f pc xs fuel g x} (link : Installed file f pc xs)
+    (lift : Solver.Binary.lift (Solver.Binary.layout pc xs) = some g)
+    (first : Solver.Binary.decode (xs.headD []) =
+      some (.user ⟨.push .q x, (xs.headD []).length⟩) ∧
+      (X86.Op.push .q x).lockIllegal = false)
+    (valid : Check f pc xs fuel g x) : Universal file f pc xs := by
+  cases xs with
+  | nil => have := first.1; contradiction
+  | cons bs rest =>
+    obtain ⟨img, parsed, raw⟩ := link.2
+    refine ⟨link, img, parsed, fun a live rip canon rt => ?_⟩
+    have ok := valid a rt
+    have eq : { a with ms := none, rip := BitVec.ofNat 64 pc } = a := by
+      have run : a.ms = none := by simpa [X86.Cpu.stopped] using live
+      rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← run]
+    dsimp only at ok
+    rw [eq] at ok
+    split at ok <;> try contradiction
+    next c enter =>
+      refine ⟨c, enter, fun before u => ?_⟩
+      obtain ⟨v, t, code, halt, path⟩ := source_sound ok (SSA.set u c)
+        (by simp [SSA.control, SSA.set, Effect.setControl])
+      let b := pushed a x bs.length
+      have keep : LinkedStack.preserves (a.regs.get .rsp) 8 a.mem b.mem := by
+        have h := LinkedStack.spill (base := a.regs.get .rsp) (off := -8) (z := .q)
+          (slots := []) (peak := 8) (m := a.mem)
+          (a.readOperand .q (a.rip + BitVec.ofNat 64 bs.length) x)
+          (by decide +kernel) (by simp [LinkedStack.intact])
+        simpa only [b, pushed, X86.Cpu.push, X86.Cpu.writeMem, X86.Cpu.setReg, X86.Cpu.setRip,
+          show BitVec.ofNat 64 X86.Size.q.bytes = 8 from rfl, BitVec.sub_eq_add_neg] using h.1
+      have saved : b.readMem .q (a.regs.get .rsp) = a.readMem .q (a.regs.get .rsp) :=
+        LinkedStack.callerWord (by decide) keep
+      obtain ⟨ns, pos, len, exec⟩ := binary_sound (a := b) lift
+        (Solver.Binary.Control.bound_chunks (raw before)) live (saved.symm ▸ canon) code
+      let s := initial (load img before) a (bs.length :: ns)
+      let y := put s (retire (arch s) b) ns
+      have cpu : (arch y).isa = b := rfl
+      have edge : issue s = some (.tau, y) := by
+        have fetched : fetch s.memory a.rip.toNat bs.length = bs := by
+          rw [rip]
+          have h := raw before
+          simp only [List.flatten_cons, List.length_append] at h
+          rw [← fetch_take _ _ _ (bs.length + rest.flatten.length) (by omega)]
+          change (fetch (load img before) pc _).take _ = _
+          rw [h, List.take_left]
+        have e := issue_of_fetch (s := s) (ns := ns) rfl live fetched first.1 (.inl (by simp))
+        have step : X86.step ⟨.push .q x, bs.length⟩ a = b := by
+          simp only [X86.step, live, first.2, Bool.false_eq_true, ite_false]; rfl
+        change issue s = some (.tau, put s (retire (arch s) (X86.step ⟨.push .q x, bs.length⟩ a)) ns) at e
+        rwa [step] at e
+      obtain ⟨z, run, ret, out⟩ := exec y rfl cpu rfl
+      rw [saved] at ret
+      have empty : SSA.result (SSA.set u c) = none := by
+        unfold Effect.enter at enter
+        simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, pure] at enter
+        obtain ⟨_, _, hx⟩ := enter
+        cases hx
+        simp [SSA.result, SSA.control, SSA.set, Effect.setControl]
+      refine ⟨bs.length :: ns, v, z, Nat.succ_le_succ len, observed_return ?_ ?_,
+        frame_prefix edge ⟨rfl, keep⟩ run, ?_, run.terminal, ret⟩
+      · refine .move ?_ trivial edge (unique edge) ⟨rfl, 0, .refl _⟩ ?_
+        · simp [agree, empty, output, initial, widths]
+        rw [← Nat.sub_add_cancel pos] at run
+        exact align_return run empty (by simp [agree, out, SSA.result, halt]) path
+      · exact SSA.valid v _ trivial ⟨t, ⟨_, path.2.choose_spec⟩, halt⟩
+      · rw [List.length_cons, List.replicate_succ]
+        exact .step edge run.steps
+
+end Spill
+
 open Lean Meta Elab Tactic
 
 /-- Expose arithmetic on free register projections without unfolding
@@ -738,7 +1134,7 @@ private def normalize : Nat → Expr → MetaM Expr
       if ty.isConstOf ``Bool || ty.isConstOf ``X86.Size then return ← whnf e
     let fn := e.getAppFn
     if e.isAppOfArity ``decide 2 then return ← mkDecide (← normalize n e.appFn!.appArg!)
-    if [``maskU, ``BitVec.toNat, ``X86.Value.trunc, ``X86.Value.isZero, ``BitVec.ofNat,
+    if [``X86.Mem.readN, ``X86.Mem.readSize, ``X86.Mem.writeSize, ``maskU, ``BitVec.toNat, ``X86.Value.trunc, ``X86.Value.isZero, ``BitVec.ofNat,
         ``HAdd.hAdd, ``HSub.hSub, ``HMul.hMul, ``HAnd.hAnd, ``HOr.hOr, ``HXor.hXor,
         ``HShiftRight.hShiftRight, ``HShiftLeft.hShiftLeft, ``ite, ``decide, ``BEq.beq,
         ``OfNat.ofNat, ``HPow.hPow, ``LT.lt, ``LE.le, ``HDiv.hDiv, ``mask,
@@ -765,12 +1161,15 @@ private def discharge (ctx : LocalContext) (hs : Array Expr) : Nat → Expr → 
       let guard ← normalize 512 test
       return ← withLocalDeclD `branch guard fun h => do
         mkLambdaFVars #[h] (← discharge ctx (hs.push h) n body)
+    if t.isConstOf ``False && !hs.isEmpty then
+      let obligation ← mkForallFVars hs t
+      let proof ← withLCtx ctx (← getLocalInstances) (mkFreshExprSyntheticOpaqueMVar obligation)
+      return mkAppN proof hs
     let some (ty, x, y) := t.eq? | throwError "unsupported path"
     if !(← whnf ty).isConstOf ``Nat then
-      unless ← observing? (isDefEq x y) <&> (· == some true) do
-        let .ok true := Kernel.isDefEq (← getEnv) (← getLCtx) x y | throwError "invalid frame or control edge"
-        pure ()
-      return ← mkEqRefl (← whnf y)
+      if ← observing? (isDefEq x y) <&> (· == some true) then return ← mkEqRefl (← whnf y)
+      if let .ok true := Kernel.isDefEq (← getEnv) (← getLCtx) x y then return ← mkEqRefl (← whnf y)
+      unless (← whnf ty).isAppOf ``BitVec do throwError "invalid frame or control edge"
     let conclusion ← mkEq (← normalize 512 x) (← normalize 512 y)
     let obligation ← mkForallFVars hs conclusion
     let proof ← withLCtx ctx (← getLocalInstances) (mkFreshExprSyntheticOpaqueMVar obligation)
@@ -868,14 +1267,18 @@ theorem reduceOffset (x k m : Nat) (_h : m ≤ k) (_pos : 0 < m) :
     (k + x) % m = (k % m + x) % m := by
   exact (Nat.mod_add_mod ..).symm
 
+theorem pointerWord (x : X86.Val) : BitVec.ofNat 64 (maskU 64 x.toNat) = x := by
+  rw [maskU, Nat.mod_eq_of_lt x.isLt, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
 macro "tv_simp" : tactic => `(tactic|
-  (simp (config := { failIfUnchanged := false }) only [↓ lowSub, offsetBV, ↓ signExtension]
-   simp (config := { failIfUnchanged := false }) (disch := decide) only [subOffset, xorOnes]
-   simp (config := { failIfUnchanged := false }) only [↓ maskBound, arithmeticShift,
-     zeroTest, maskU, signBit, extend, signedOf, BitVec.toNat_signExtend,
+  (simp (config := { failIfUnchanged := false }) only [BitVec.reduceAdd]
+   <;> simp (config := { failIfUnchanged := false }) only [↓ lowSub, ↓ BitVec.sub_add_cancel, offsetBV, ↓ signExtension, readBack, pointerWord]
+   <;> simp (config := { failIfUnchanged := false }) (disch := decide) only [subOffset, xorOnes]
+   <;> simp (config := { failIfUnchanged := false }) only [↓ maskBound, arithmeticShift,
+     X86.Mem.readSize, X86.Size.bytes, zeroTest, maskU, signBit, extend, signedOf, BitVec.toNat_signExtend,
      BitVec.toNat_setWidth, BitVec.msb_eq_decide, BitVec.toNat_sub, BitVec.toNat_not,
      BitVec.xor_self, BitVec.and_self, BitVec.zero_and, BitVec.zero_or, BitVec.add_zero,
-     BitVec.zero_add, BitVec.mul_one, truncNat, BitVec.toNat_and, BitVec.toNat_or,
+     BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.zero_add, BitVec.mul_one, truncNat, BitVec.toNat_and, BitVec.toNat_or,
      BitVec.toNat_xor, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ushiftRight,
      BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, X86.Size.bits, Nat.mod_mod,
      Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq, Nat.and_mod_two_pow, Nat.or_mod_two_pow,
@@ -889,7 +1292,8 @@ macro "tv_simp" : tactic => `(tactic|
 /-- Check each pair of feasible paths. Equality is a kernel obligation
 on the original semantics, including any poison and width checks. -/
 macro "tv_symbolic" : tactic => `(tactic|
-  (intro cpu rt
+  (intro cpu
+   try intro rt
    tv_reduce
    all_goals intros
    all_goals tv_simp

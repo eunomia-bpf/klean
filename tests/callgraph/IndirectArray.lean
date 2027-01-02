@@ -55,6 +55,19 @@ private def file : File :=
     (segment 4 184 0x100002000 24 <<< (8 * 120)) +
     (0xfa1e0ff3fa1e0ff3 <<< (8 * 176)) + (entries <<< (8 * 184)))⟩
 
+private def linked : List LinkedSlot :=
+  [⟨184, leftPC, leftPC⟩, ⟨192, rightPC, rightPC⟩, ⟨200, leftPC, leftPC⟩]
+
+example (i : Nat) (s : LinkedSlot) (h : linked[i]? = some s) :
+    file.field s.offset 8 = some s.pc ∧ table.initial[i]? = some s.implementation ∧
+      s.implementation ∈ table.targets :=
+  Table.boundSlot (read := fun o => file.field o 8) (by decide +kernel) (by decide +kernel) i s h
+
+-- Valid targets in the wrong positions do not bind a linked column.
+example : table.matches linked (fun o => file.field (o + 8) 8) = false := by decide +kernel
+example : table.matches [⟨192, rightPC, rightPC⟩, ⟨184, leftPC, leftPC⟩, ⟨200, leftPC, leftPC⟩]
+    (fun o => file.field o 8) = false := by decide +kernel
+
 private def text : Mapping := ⟨176, 8, leftPC, 8, false⟩
 private def data : Mapping := ⟨184, 24, 0x100002000, 24, false⟩
 private def img : Image := ⟨leftPC, [text.segment file, data.segment file false]⟩

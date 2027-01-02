@@ -11,9 +11,6 @@ license texts):
    - MoverLogicLeanProof (MIT License)
      Copyright (c) 2024 Cormac Flanagan and Stephen N. Freund
      Source: https://github.com/stephenfreund/MoverLogicLeanProof (commit 316ecc9)
-   - eDieSeL (Apache License 2.0)
-     Copyright 2026 Irvinwop
-     Source: https://github.com/Irvinwop/eDieSeL (commit da86efb)
    - MachCSL (MIT License, reproduced below)
      Copyright (c) 2026 Massachusetts Institute of Technology
      Source: https://github.com/mit-pdos/xv6iris
@@ -27,6 +24,9 @@ license texts):
      Lake git dependency with its own license boundary (`compcert-port/` is
      LGPL-2.1-or-later; `verifier/` is Apache-2.0 except six LGPL modules
      listed in upstream NOTICE).
+   - eDieSeL (Apache License 2.0)
+     Copyright 2026 Irvinwop
+     Source: https://github.com/Irvinwop/eDieSeL (commit da86efb8e46b1a78561cefb7a13b2809fe1723cb)
    - bpflean (eunomia-bpf/bpflean), x86lean (jyh/x86lean), LNSym
      (leanprover/LNSym, Apache-2.0), and transitive ELFSage
      (GaloisInc/ELFSage, MIT License).

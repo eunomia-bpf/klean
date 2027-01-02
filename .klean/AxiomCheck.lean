@@ -148,6 +148,13 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import EDSL.Concurrency.C23Atomic.OrderCoherence
+import EDSL.Concurrency.C23Atomic.ReleaseSequence
+import EDSL.Concurrency.C23Atomic.Check.Soundness
+import EDSL.Concurrency.TSOWord
+import EDSL.Concurrency.Linearizability
+import EDSL.ELF.Loader
+import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Move
@@ -1255,6 +1262,12 @@ run_meta do
     ``Solver.CallGraph.instantiate,
     ``Solver.CallGraph.compose,
     ``Solver.CallGraph.included,
+    ``Solver.CallGraph.Table.boundSlot,
+    ``Solver.CallGraph.Ranked.decrease,
+    ``Solver.CallGraph.Ranked.depth,
+    ``Solver.CallGraph.Ranked.wellFounded,
+    ``Solver.CallGraph.Ranked.bound,
+    ``Solver.CallGraph.Ranked.verified,
     ``Solver.CallGraph.relocatedSlot,
     ``Solver.CallGraph.ObjectFrame.separate,
     ``Solver.CallGraph.ObjectFrame.preserve,

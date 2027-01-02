@@ -15,6 +15,30 @@ structure Table where
 def Table.check (t : Table) : Bool :=
   !t.initial.isEmpty && (t.initial ++ t.updates).all (fun j => decide (j ∈ t.targets))
 
+/-- Keep indexed imports separate from linked addresses. In particular
+repeated entries must agree at each position, even for a sparse column. -/
+structure LinkedSlot where
+  offset : Nat
+  pc : Nat
+  implementation : Nat
+
+def Table.matches (t : Table) (slots : List LinkedSlot) (read : Nat → Option Nat) : Bool :=
+  slots.map LinkedSlot.implementation == t.initial &&
+    slots.all fun s => read s.offset == some s.pc
+
+theorem Table.boundSlot {t : Table} {slots : List LinkedSlot} {read : Nat → Option Nat}
+    (ok : t.check = true) (matched : t.matches slots read = true)
+    (i : Nat) (s : LinkedSlot) (hit : slots[i]? = some s) :
+    read s.offset = some s.pc ∧ t.initial[i]? = some s.implementation ∧
+      s.implementation ∈ t.targets := by
+  obtain ⟨ordered, values⟩ := Bool.and_eq_true_iff.mp matched
+  have slot : t.initial[i]? = some s.implementation := by
+    rw [← beq_iff_eq.mp ordered, List.getElem?_map, hit]
+    rfl
+  have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+  exact ⟨beq_iff_eq.mp (List.all_eq_true.mp values s (List.mem_of_getElem? hit)), slot,
+    of_decide_eq_true (all _ (List.mem_append_left _ (List.mem_of_getElem? slot)))⟩
+
 variable {P : Platform} {M : MachineSemantics P} {init : MachineState P} {t : Table}
 
 /-- Binding obligations cover interference as well as program stores. A

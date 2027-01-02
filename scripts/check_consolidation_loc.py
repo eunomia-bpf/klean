@@ -138,7 +138,7 @@ def main():
     print(json.dumps(dict(base=base, head=head, measures=result, relocated=moves,
                           shared_cfg_commit=SHARING, shared_cfg_diff=sharing),
                      indent=2, sort_keys=True))
-    if result["end_to_end"]["files"][1] > 26 or result["linked_lean"]["files"][1] > 22:
+    if result["end_to_end"]["files"][1] > 18 or result["linked_lean"]["files"][1] > 22:
         raise SystemExit("module count exceeds the consolidation ceiling")
 
 

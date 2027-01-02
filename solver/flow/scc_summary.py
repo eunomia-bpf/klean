@@ -404,7 +404,6 @@ class MemoryInput:
     definitions: list
     stores: list
     returns: list
-    forgets: bool
 
 
 def memory_input(fn, row, lowered):
@@ -432,12 +431,10 @@ def memory_input(fn, row, lowered):
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
     definitions = forward.store_definitions(lowered)
-    # Lean allows no register source claim across a lifetime marker.
-    forgets = any(forward.lifetime_marker(ins) for _, _, ins in extract.instructions(fn))
-    leaves = forward.solve(fn) if not sites and "store" in direct and not forgets else {}
+    leaves = forward.solve(fn) if not sites and "store" in direct else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
     return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
-                       params, results, definitions, stores, returns, forgets)
+                       params, results, definitions, stores, returns)
 
 
 def payload_group(rows, members, inputs, checked, footprint):
@@ -452,8 +449,6 @@ def payload_group(rows, members, inputs, checked, footprint):
         group = {}
         for i in members:
             facts = inputs[i]
-            if facts.forgets:
-                return {}
             keys = facts.params.copy()
             for n, name in facts.results.items():
                 if all(j in words or (j in checked and checked[j]["word_candidate"])

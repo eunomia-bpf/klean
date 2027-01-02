@@ -1997,7 +1997,7 @@ def Check (f : Fn) (pc : Nat) (xs : Chunks) (d : Option Target) (g : Solver.Bina
     (bounds : Option (Nat × Nat) := none) : Prop :=
   ∀ cpu post : X86.Cpu,
     let a := { cpu with ms := none, rip := BitVec.ofNat 64 pc }
-    match Effect.enter f (Load.inputs f a) (Load.runtime none) with
+    match Load.entry f a none with
     | none => False
     | some x => walk g d a (fun c => trace a post c.act
         (fun v => bounded bounds v (result g f.ret.bits xs.length a post c v))
@@ -2122,11 +2122,12 @@ theorem sound {file f pc xs d g bounds} (link : Installed file f pc xs)
     rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← run]
   dsimp only at ok
   rw [eq] at ok
-  cases enter : Effect.enter f (Load.inputs f a) (Load.runtime none) with
-  | none => have bad := ok a; rw [enter] at bad; contradiction
+  cases checked : Load.entry f a none with
+  | none => have bad := ok a; rw [checked] at bad; contradiction
   | some x =>
+    have enter := (Load.entry_sound checked).2
     refine ⟨x, enter, fun before u => ?_⟩
-    rw [enter] at ok
+    rw [checked] at ok
     dsimp only at ok
     have uniform := (all_posts (g := g) (d := d) (start := a) (a := a)
       (fuel := xs.length + 1) (pushed := false) (fun post c => trace a post c.act

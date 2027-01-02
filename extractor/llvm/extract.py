@@ -1624,7 +1624,8 @@ class DataLayout:
         self.floats = {16: 16, 32: 32, 64: 64, 128: 128}
         self.pointers = {0: (64, 64)}
         self.non_integral = set()
-        self.index_bits = 64
+        self.indexes = {0: 64}
+        self.pointer_specs_known = True
         self.aggregate = 8
         line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
         self.available = bool(line)
@@ -1632,9 +1633,8 @@ class DataLayout:
         for part in line[1].split("-") if line else ():
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
-                if not int(m[1] or 0):
-                    parts = part.split(":")
-                    self.index_bits = int(parts[4] if len(parts) == 5 else m[2])
+                parts = part.split(":")
+                self.indexes[int(m[1] or 0)] = int(parts[4] if len(parts) == 5 else m[2])
             elif m := re.fullmatch(r"([if])(\d+):(\d+)(?::\d+)?", part):
                 table = self.integers if m[1] == "i" else self.floats
                 table[int(m[2])] = int(m[3])
@@ -1644,6 +1644,14 @@ class DataLayout:
                 self.non_integral.update(int(n) for n in part.split(":")[1:])
             elif part.startswith(("p", "i", "f", "a")):
                 self.available = False
+                if part.startswith("p"):
+                    self.pointer_specs_known = False
+
+    def word_gep(self, space):
+        """Address arithmetic in `space` uses 64-bit pointers and indices."""
+        return (self.pointer_specs_known
+                and self.pointers.get(space, self.pointers[0])[0] == 64
+                and self.indexes.get(space, self.indexes[0]) == 64)
 
     def layout(self, ty):
         if not self.available:
@@ -1659,7 +1667,7 @@ class DataLayout:
         the constant part of the first index; the constant displacement inside
         the source element; and the size of that element. Struct members take
         constant indices. A register index on an array is not bounded."""
-        if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
+        if (not steps or self.indexes[0] != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
@@ -1925,7 +1933,7 @@ def explicit_addresses(lines, header, abi):
     inbounds. Keep the GEP (including its provenance), returning poison on
     wrap. An unused poisoned pointer need not terminate the block.
     """
-    if not (abi.available and integral_pointer(abi, 0) and abi.index_bits == 64):
+    if not (abi.available and integral_pointer(abi, 0) and abi.indexes[0] == 64):
         return lines
     stem = "%addr."
     source = header + "\n" + "\n".join(lines)
@@ -2036,6 +2044,8 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if found := promises.get(ins.get("callee")):
                         ins.setdefault("ret_promises", []).extend(found)
+                    if ins["op"] == "gep" and not abi.word_gep(ins.get("addrspace", 0)):
+                        ins["unsupported_index_width"] = True
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -2127,7 +2137,7 @@ def canon_insn(ins):
                 + (f", align {ins['align']}" if ins.get("align") else "")
                 + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -2393,9 +2403,11 @@ def memory_operands(raw):
     kind, _, body = raw.partition(" ")
     body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
     parts = [part.strip() for part in split_top(body)]
-    if len(parts) < 2 or not parts[1].startswith("ptr "):
+    # LLVM accepts any whitespace between `ptr` and its operand.
+    ptr_match = re.match(r"ptr\s+(.+)$", parts[1]) if len(parts) >= 2 else None
+    if ptr_match is None:
         return None
-    address = parts[1][4:].strip()
+    address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
     suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
@@ -2486,6 +2498,10 @@ def emit_insn(ins, entry_slot=None):
     elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
         body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
                 else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif ins.get("unsupported_index_width"):
+        # A narrower index wraps inside the low bits of the address; the word
+        # evaluator would carry into the high bits. No receipt may read this.
+        body = f'Instr.extram "unsupported index width" 0 {UNSUPPORTED} Val.poison'
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
@@ -2525,8 +2541,16 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
     elif op == "load":
-        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
-        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+        operands = memory_operands(ins.get("raw", ""))
+        # An unparsed load has no established width or address, so inventing
+        # an 8-byte `undef` load would model a different access. The
+        # extractor's parser accepts spellings `llvm-as` rejects (a bare
+        # `ptr`, `nontemporal`), so the unparsed case is reachable.
+        if operands is None or lean_val(operands[2]) == UNSUPPORTED:
+            body = 'Instr.extram "unparsed load" 0 Val.undef Val.undef'
+        else:
+            ty, _, ptr = operands
+            body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
         operands = memory_operands(ins.get("raw", ""))
         # Address and value `undef` give an unread store no result.

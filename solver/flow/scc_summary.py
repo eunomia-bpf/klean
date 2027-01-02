@@ -193,7 +193,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
         imports, internal = [], []
         for site in row["sites"]:
             ins = fn["blocks"][site["block"]][1][site["index"]]
-            if ins["op"] == "call" and ("checked" in ins or forward.intrinsic(ins)):
+            if ins["op"] == "call" and ("checked" in ins or forward.lifetime_marker(ins) or
+                                        forward.intrinsic(ins)):
                 internal.append({k: site[k] for k in ("operand", "block", "index")})
             else:
                 imports.append(site)
@@ -1043,7 +1044,7 @@ def dispatch_main(ap, args, paths, rules):
         ap.error(str(err))
     sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
                summary.flow.__file__, ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
-               ROOT / "solver/Solver/EndToEnd/SSA.lean", ROOT / "solver/Solver/EndToEnd/Dispatch.lean",
+               ROOT / "solver/Solver/Flow/SSA.lean", ROOT / "solver/Solver/Flow/Dispatch.lean",
                *sorted((ROOT / "solver/Solver/Llvm").glob("*.lean")),
                *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
                *sorted((ROOT / "solver/Solver/CallGraph").glob("*.lean"))]
@@ -1329,12 +1330,12 @@ def main():
                summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",
-               ROOT / "solver/Solver/EndToEnd/ReadOnly.lean",
-               ROOT / "solver/Solver/EndToEnd/StepBound.lean",
-               ROOT / "solver/Solver/EndToEnd/DefinedStores.lean",
-               ROOT / "solver/Solver/EndToEnd/AccessOrder.lean",
+               ROOT / "solver/Solver/Flow/ReadOnly.lean",
+               ROOT / "solver/Solver/Flow/StepBound.lean",
+               ROOT / "solver/Solver/Flow/DefinedStores.lean",
+               ROOT / "solver/Solver/Flow/AccessOrder.lean",
                ROOT / "solver/Solver/Certificate/Cutpoint.lean",
-               ROOT / "solver/Solver/EndToEnd/SSA.lean",
+               ROOT / "solver/Solver/Flow/SSA.lean",
                ROOT / "solver/Solver/Llvm/Private.lean",
                ROOT / "solver/Solver/Llvm/Memory.lean",
                ROOT / "solver/Solver/Llvm/Effect.lean",

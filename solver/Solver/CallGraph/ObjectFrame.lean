@@ -359,7 +359,7 @@ def Invokes (deps : List Fn) (plan : Plan) (f : Fn) (dst : Option String) (c : C
       ∃ depth, Body prog (linked prog init (depth + 1)) caller (⟨dst, .call c⟩ :: rest) Q
 
 theorem invoke {deps plan f dst} {c : Call} (ok : Symbolic.Reader.check deps plan f = true)
-    (direct : c.callee = .fn f.name) (plain : scalarCall c = none)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
     (ret : c.ret = some f.ret) (width : f.ret.bits ≤ 64) : Invokes deps plan f dst c := by
   intro prog init caller args ptr extends_ target actual mem ready frame rest Q k
   rw [← mem] at ready frame
@@ -425,7 +425,7 @@ def FieldCall (deps : List Fn) (l : Layout) (f : Fn) (dst : Option String) (c : 
               Body prog (linked prog init (depth + 1)) u rest Q))
 
 theorem fieldCall {deps l f dst} {c : Call} (ok : Symbolic.Reader.Fields.check deps l f = true)
-    (direct : c.callee = .fn f.name) (plain : scalarCall c = none)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
     (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
     FieldCall deps l f dst c := by
   intro prog init caller args b extends_ target actual mem input bound

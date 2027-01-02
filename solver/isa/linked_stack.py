@@ -48,7 +48,7 @@ def pair(report, addresses, sources, paths):
     if not pairs:
         return
 
-    code = [cache.AUDIT_IMPORT, "import Solver.Certificate.LinkedStackPair",
+    code = [cache.AUDIT_IMPORT, "import Solver.Certificate.LinkedStack",
             scc.render(rows), "open Klean.Llvm"]
     code += [f"namespace Input{i}\n{definitions[i]}\nend Input{i}" for i in indices]
     code.append(scc.render_property(rows, indices, []))

@@ -1,41 +1,67 @@
 # Leancc Engineering & Contribution Guide (`AGENTS.md`)
 
-This file is the concise engineering guide for automated and human contributors
-working inside `eunomia-bpf/leancc`. Read [`STORY.md`](STORY.md),
-[`DESIGN.md`](DESIGN.md), and [`DECISIONS.md`](DECISIONS.md) before making
-architectural changes.
+Concise guide for automated and human contributors in `eunomia-bpf/leancc`.
+Read [`STORY.md`](STORY.md), [`DESIGN.md`](DESIGN.md), and
+[`DECISIONS.md`](DECISIONS.md) before making architectural changes.
+
+## Quick-Start Onboarding (5-Minute Orientation)
+
+Prerequisites: [`elan`](https://github.com/leanprover/elan) (pins
+`leanprover/lean4:v4.35.0` via `lean-toolchain`), Python 3, Clang for
+extractor / ELF tests. Verify with `lean --version` and `lake --version`.
+Find work: check open PRs first, then
+
+```bash
+gh issue list --state open --label status:ready
+```
+
+Architecture & module map (details: [`docs/architecture.md`](docs/architecture.md);
+coverage: [`docs/whole-kernel-scoreboard.md`](docs/whole-kernel-scoreboard.md)):
+
+| Area | Owns |
+| --- | --- |
+| `extractor/` | Frontend ingestion only: C/C++ via `compile_commands.json`, Clang LLVM IR SSA/CFG/DWARF, inline-assembly sites. No proof tactics or solver logic. |
+| `solver/Solver/Core` | One authoritative machine semantics; everything else projects onto it. |
+| `solver/Solver/Machine` | Hardware environment: `Arch/`, interrupts, devices, bus, DMA, MMU, images. |
+| `solver/Solver/Isa` | ISA discharge (`x86lean` / `LNSym` / `bpflean`), assembly contracts. |
+| `solver/Solver/Binary` | Linked-binary decoding and lifting. |
+| `solver/Solver/Llvm` | LLVM SSA semantics, symbolic execution, UB summaries, relational equivalence. |
+| `solver/Solver/Flow` | Flow-view primitives; Python Flow solver in `solver/flow/`. |
+| `solver/Solver/CallGraph` | Call summaries and call-graph closure. |
+| `solver/Solver/Resource` | Resource-flow lifting and composition. |
+| `solver/Solver/Certificate` | Compact, kernel-checked certificates replayed over extracted artifacts. |
+| `solver/Solver/EndToEnd` | End-to-end composition on top of certificates and machine semantics. |
+| `usecases/` | Purely declarative configs, `.toml` packs, fixtures, driver scripts. Zero `.lean` files. |
+| `patches/` | Verified upstream bug patches (`patches/linux/<NNN>-<slug>.patch`). Zero `.lean` files. |
 
 ## 1. Mission & Scope
 
 Leancc is an automated, zero-intrusion formal modeling and verification engine
-in **Lean 4 (`v4.35.0`)** targeting:
+in **Lean 4 (`v4.35.0`)** targeting: (1) **complete, bootable, unmodified
+Linux kernels** under `usecases/linux/` (all functions, inline assembly,
+startup/entry assembly, linked ELF images, hardware interactions—never
+single-driver or single-path hacks); and (2) **a general, scalable core
+verification kernel** (`extractor/` + `solver/`) applying without
+target-specific hardcoding to C, C++, LLVM IR, JITs (such as `ubpf`), POSIX
+libraries, and future self-bootstrapping.
 
-1. **Complete, bootable, unmodified Linux kernels** under `usecases/linux/`
-   (all functions, inline assembly, startup/entry assembly, linked ELF images,
-   and hardware interactions—never single-driver or single-path hacks).
-2. **A general, scalable core verification kernel** (`extractor/` + `solver/`)
-   that applies without target-specific hardcoding to C, C++, LLVM IR, JITs
-   (such as `ubpf`), POSIX libraries, and future self-bootstrapping.
+## 2. Repository Boundaries & Layering (Enforced by CI)
 
-## 2. Repository Boundaries (Enforced by CI)
-
-- **`extractor/` (`klean-extract`)**: frontend ingestion only (C/C++ via
-  `compile_commands.json`, Clang LLVM IR SSA/CFG/DWARF, inline-assembly site
-  extraction). No proof tactics or solver logic.
+- **`extractor/` (`klean-extract`)**: frontend ingestion only (above).
 - **`solver/` (`klean-solve`)**: domain-agnostic formal semantics, symbolic
-  interpreters, Flow solvers, ISA discharge (`x86lean` / `LNSym` / `bpflean`),
-  concurrency & weak-memory logics, `Solver/ThirdParty/` vendored proof
-  foundations, tactics, and `AxiomGate`.
-  - Keep strict one-way layering: `Solver/Core`, `Solver/Machine`, and
-    `Solver/Isa` must not import `Solver/Llvm` or `Extractor`; `Solver/Llvm`
-    must not import `Solver/Isa`.
+  interpreters, Flow solvers, ISA discharge, concurrency & weak-memory logics,
+  `Solver/ThirdParty/` vendored proof foundations, tactics, and `AxiomGate`.
+  - **Strict one-way layering** (enforced by `scripts/check_generic_only.py`):
+    `Core`, `Binary`, `Machine`, `Isa`, `Certificate`, `Resource`, `Llvm`, and
+    `CallGraph` MUST NOT import `Solver.EndToEnd`; `Core` / `Machine` / `Isa`
+    MUST NOT import `Llvm` or `Extractor`; `Llvm` MUST NOT import `Isa`.
+  - Prefer extending shared modules over adding new per-property
+    `EndToEnd` wrappers. Never add blocking SHA-256 acceptance gates:
+    digests are provenance metadata only.
   - Zero kernel-specific symbol, struct, or driver names in `extractor/` or
     `solver/`.
-- **`usecases/`**: purely declarative configs, `.toml` packs, fixtures, and
-  driver scripts. **Zero `.lean` files** are permitted under `usecases/`.
-- **`patches/`**: upstream bug patches discovered and verified by Leancc
-  (`patches/linux/<NNN>-<slug>.patch`, etc.). **Zero `.lean` files** under
-  `patches/`.
+- **`usecases/`**: as above. **Zero `.lean` files** permitted.
+- **`patches/`**: as above. **Zero `.lean` files** permitted.
 
 ## 3. Lean Soundness & Quality Rules
 
@@ -54,14 +80,20 @@ in **Lean 4 (`v4.35.0`)** targeting:
 ## 4. Reusing & Vendoring Third-Party Proof Code
 
 Reusing existing open-source Lean 4 proof libraries is encouraged when licenses
-are compatible with Apache-2.0:
+are compatible with the MIT License:
 
 - **Allowed for direct vendoring** under `solver/Solver/ThirdParty/<Name>/`:
-  **Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC** (zero-Mathlib,
+  **MIT, BSD-2-Clause, BSD-3-Clause, ISC** (zero-Mathlib,
   `v4.35.0`-clean, standard axioms only).
-- **Prohibited for direct vendoring**: GPL, AGPL, LGPL, or non-commercial
-  licenses (keep external dependencies cleanly separated per `NOTICE` and
-  `THIRD_PARTY_NOTICES.md`).
+- **Allowed as an external pinned Lake dependency** (`lakefile.toml` /
+  `.lake/packages/` via `[[require]]`): **MIT, BSD, ISC, Apache-2.0**
+  (e.g., `LNSym`, `Iris-Lean`, `eDieSeL`). **LGPL-2.1-or-later** is allowed
+  only as a clearly documented separate pinned Lake dependency (`proofcert`),
+  with full provenance in `NOTICE` and `THIRD_PARTY_NOTICES.md`.
+- **Prohibited for direct vendoring**: Apache-2.0, GPL, AGPL, LGPL, or
+  non-commercial licenses (keep external dependencies cleanly separated per
+  `NOTICE` and `THIRD_PARTY_NOTICES.md`).
+- **Prohibited**: GPL / AGPL / Non-Commercial licenses in any form.
 - **Mandatory license hygiene** for every vendored file:
   1. Preserve the upstream copyright notice and `SPDX-License-Identifier`
      header at the top of every copied file, plus upstream repo URL and commit
@@ -74,13 +106,29 @@ are compatible with Apache-2.0:
 
 ## 5. Required Local Verification Before Opening a PR
 
+Iterate with single-threaded targeted builds to avoid OOM / CPU spikes;
+run the full build only once, before opening the PR:
+
 ```bash
+LAKE_JOBS=1 LEAN_NUM_THREADS=1 lake build <ChangedModule>
+lake env lean -j1 -DwarningAsError=true <file>
 python3 scripts/check_generic_only.py
-lake build
-lake build klean-extract klean-solve klean
-lake env lean .klean/AxiomCheck.lean
+lake env lean -j1 .klean/AxiomCheck.lean
+python3 scripts/check_scoreboard.py --check-git --require-git-ok
+```
+
+Focused tests for the area touched (use the relevant one, not all):
+
+```bash
+python3 tests/binary/test_translation.py
+python3 tests/calls/reader_check.py
+python3 tests/resource/test_tx.py
+python3 usecases/busybox/ci/test_console.py
 python3 scripts/run_lean_tests.py
 ```
+
+Before opening the PR, also confirm the full build passes: `lake build` and
+`lake build klean-extract klean-solve klean`.
 
 ## 6. Commit & Pull Request Hygiene
 

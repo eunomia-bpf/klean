@@ -1939,8 +1939,21 @@ private theorem keep {name : Option String} {m : String}
   case insertvalue src insert idx =>
     simp only [applyInstr, Option.bind_eq_bind] at run
     obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp run
-    simp only [Rt.get]
-    rw [Rt.insertPair_regs ht]
+    cases found : r.insertPair src x idx name with
+    | some u =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      simp only [Rt.get]
+      rw [Rt.insertPair_regs found]
+    | none =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      cases hname : name with
+      | none => rfl
+      | some n =>
+        have hne : m ≠ n := fun e => ne (hname.trans (congrArg some e.symm))
+        show (r.set n _).get m = r.get m
+        exact other _ hne
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at run
@@ -2014,17 +2027,21 @@ theorem advance_sound (h : Valid r a)
         rw [src] at hs
         have pred := congrArg Rt.pred hp
         exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
-    case extractvalue =>
+    case extractvalue v idx =>
       rw [eq] at run
-      simp [applyInstr, Option.bind_eq_some_iff] at run
-      obtain ⟨_, _, rfl⟩ := run
+      -- The result is a checked field or an arbitrary value. Both keep the pairs.
+      have kept : t.pairs = r.pairs := by
+        simp only [applyInstr] at run
+        cases found : r.project v idx <;>
+          simp only [found, Option.pure_def, Option.some.injEq] at run <;>
+          subst run <;> cases st.result <;> rfl
       have hs := h.2
       cases src : a.source with
       | none => trivial
       | some s =>
         cases s <;> try trivial
         rw [src] at hs
-        cases st.result <;> exact hs
+        simpa only [Snapshot, Rt.project, kept] using hs
 
 /-- A comparison is available only through the immediately following
 terminator. A later write (even to a different name) forgets it. -/
@@ -2345,14 +2362,84 @@ def arrives (cs : Plan) (p l : String) (e : Env) : Bool :=
   | some shared => subset e shared
   | none => edge cs.cuts p l e
 
+/-- The listed cases cover the whole span. The length guard comes first so
+that a wide span is never enumerated. -/
+def exhaustive (s : Span) (cases : List Case) : Bool :=
+  decide (s.hi - s.lo < cases.length) &&
+  (List.range (s.hi - s.lo + 1)).all fun i => cases.any fun c => mask 64 c.value == s.lo + i
+
+/-- Destinations a switch can reach from a bounded selector. Without a bound,
+every listed destination remains. -/
+def switchTargets (b : Value) (d : String) (cases : List Case) : List String :=
+  match b with
+  | some (some s) =>
+    let listed := (cases.filter fun c =>
+      decide (s.lo ≤ mask 64 c.value ∧ mask 64 c.value ≤ s.hi)).map Case.target
+    if exhaustive s cases then listed else d :: listed
+  | _ => d :: cases.map Case.target
+
+/-- The destination taken by the existing terminator semantics is kept. -/
+theorem switchTargets_sound {rt : Rt} {ty : Ty} {e : Env} {v : Val} {d l : String}
+    {cases : List Case} (h : Holds rt e)
+    (run : finish rt ty (.switch v d cases) = some (.jump l)) :
+    l ∈ switchTargets (read e 64 v) d cases := by
+  have all : l ∈ d :: cases.map Case.target := SSA.jump run
+  have sound := read_sound h 64 v
+  unfold switchTargets
+  split
+  case h_2 => exact all
+  rename_i s bounded
+  rw [bounded] at sound
+  obtain ⟨w, value, inside⟩ := sound
+  have concrete : evalVal rt 64 v = some w := by simp [evalVal, value, Scalar.concrete]
+  simp only [finish, concrete, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+    Option.some.injEq, Exit.jump.injEq] at run
+  dsimp only
+  cases found : cases.find? (fun c => mask 64 c.value == w) with
+  | some c =>
+    rw [found] at run
+    simp only [Option.map_some, Option.getD_some] at run
+    have eq : mask 64 c.value = w := by simpa using List.find?_some found
+    have mem : l ∈ (cases.filter fun c =>
+        decide (s.lo ≤ mask 64 c.value ∧ mask 64 c.value ≤ s.hi)).map Case.target :=
+      List.mem_map.mpr ⟨c, List.mem_filter.mpr
+        ⟨List.mem_of_find?_eq_some found, decide_eq_true (eq ▸ inside)⟩, run⟩
+    split
+    · exact mem
+    · exact List.mem_cons_of_mem _ mem
+  | none =>
+    rw [found] at run
+    simp only [Option.map_none, Option.getD_none] at run
+    split
+    · rename_i full
+      simp only [exhaustive, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at full
+      obtain ⟨c, mem, hit⟩ := full.2 (w - s.lo)
+        (List.mem_range.mpr (Nat.lt_succ_of_le (Nat.sub_le_sub_right inside.2 _)))
+      rw [Nat.add_sub_of_le inside.1] at hit
+      exact absurd hit (List.find?_eq_none.mp found c mem)
+    · exact run ▸ List.mem_cons_self
+
+/-- The one word a selector can hold, when its interval is a singleton. -/
+def known : Value → Option Nat
+  | some (some s) => if s.lo = s.hi then some s.lo else none
+  | _ => none
+
+/-- A branch arm needs no incoming fact when the known selector cannot take it. -/
+def skips (v : Value) (arm : Bool) : Bool :=
+  match known v with
+  | some n => (n != 0) != arm
+  | none => false
+
 /-- For a callee we may only need the result of a successful return.
 Both successors still have to preserve its invariant. Only a row checking
 all of its own selectors can be used as a dispatch root. -/
 def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : Bool :=
   match term with
   | .cbr c yes no => (!cs.selectors || (read e 1 c).isSome) &&
-    arrives cs p yes (refineBranch e g c true) && arrives cs p no (refineBranch e g c false)
-  | .switch v .. => (!cs.selectors || (read e 64 v).isSome) && (SSA.targets term).all fun l => arrives cs p l e
+    (skips (read e 1 c) true || arrives cs p yes (refineBranch e g c true)) &&
+    (skips (read e 1 c) false || arrives cs p no (refineBranch e g c false))
+  | .switch v d cases => (!cs.selectors || (read e 64 v).isSome) &&
+    (switchTargets (read e 64 v) d cases).all fun l => arrives cs p l e
   | .br l => arrives cs p l e
   | .ret v => returns cs e v
   | .unreachable => true
@@ -2433,6 +2520,24 @@ private theorem init_sound {u : Control} (ok : checkPlan fn cs = true)
       · simp [eq, satisfies, fit]
       · simpa [eq] using ih args (by simpa using len)
 
+private theorem known_sound {n x : Nat} (h : Holds r e)
+    (one : known (read e w v) = some n) (run : evalVal r w v = some x) : x = n := by
+  cases eq : read e w v with
+  | none => simp [eq, known] at one
+  | some b =>
+    cases b with
+    | none => simp [eq, known] at one
+    | some s =>
+      simp only [eq, known] at one
+      split at one <;> try contradiction
+      rename_i same
+      obtain ⟨y, hy, fy⟩ := operand h eq
+      have : y = x := by simpa [evalVal, hy, Scalar.concrete] using run
+      subst y
+      cases one
+      simp only [fit, Span.has] at fy
+      exact Nat.le_antisymm (same ▸ fy.2) fy.1
+
 private theorem jump_sound {l : String} {b : Block}
     (ok : checkPlan fn cs = true) (same : f.fn = fn) (h : Holds f.rt e) (hg : Implies f.rt g)
     (out : exitOK cs f.block.label e g f.block.term = true)
@@ -2451,16 +2556,26 @@ private theorem jump_sound {l : String} {b : Block}
   case br =>
     simp [SSA.targets] at target
     exact ⟨e, target.symm ▸ out, h⟩
-  case switch => exact ⟨e, List.all_eq_true.mp out.2 l target, h⟩
-  case cbr =>
+  case switch => exact ⟨e, List.all_eq_true.mp out.2 l (switchTargets_sound h run), h⟩
+  case cbr f_c _ _ =>
     simp [finish, Option.bind_eq_some_iff] at run
     obtain ⟨x, hx, rfl⟩ := run
     have kept := refine_sound h hg hx
+    have taken (arm : Bool) (eq : (x != 0) = arm) : skips (read e 1 f_c) arm = false := by
+      unfold skips
+      split
+      · rename_i n one
+        rw [← known_sound h one hx, eq, bne_self_eq_false]
+      · rfl
     split
     · rename_i zero
-      exact ⟨_, out.2, by simpa [zero] using kept⟩
+      have live := out.2
+      rw [taken false (by simp [zero]), Bool.false_or] at live
+      exact ⟨_, live, by simpa [zero] using kept⟩
     · rename_i nz
-      exact ⟨_, out.1.2, by rwa [bne_iff_ne.mpr nz] at kept⟩
+      have live := out.1.2
+      rw [taken true (bne_iff_ne.mpr nz), Bool.false_or] at live
+      exact ⟨_, live, by rwa [bne_iff_ne.mpr nz] at kept⟩
 
 def replyFits (cs : Plan) : EffectRequest → EffectResponse → Prop
   | .call n, .word v => ∀ b, summary cs n = some b →

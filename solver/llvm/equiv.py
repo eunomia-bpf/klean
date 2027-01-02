@@ -99,21 +99,25 @@ def io_table(fn, spec):
 def call_pattern(pattern, section, functions):
     """Render the exact direct callee and every operand for Lean replay.
 
-    Literal operands take the widths declared at a call in `functions`, as the
-    emitted bodies do. A callee that none of them calls keeps the word default.
+    Literal operands take the widths declared at the direct calls in `functions`
+    with this callee and these operands, as the emitted bodies do. Calls that
+    require different widths make the pattern ambiguous. A call that none of
+    them makes keeps the word default.
     """
     if (not isinstance(pattern, list) or not pattern or
             not all(isinstance(x, str) and x for x in pattern) or
             not re.fullmatch(extract.SYMBOL, pattern[0])):
         raise ValueError(f"invalid {section} pattern")
-    types = next((ins["arg_tys"] for fn in functions for _, body in fn["blocks"] for ins in body
-                  if ins["op"] == "call" and ins.get("callee") == pattern[0]
-                  and len(ins["arg_tys"]) == len(pattern) - 1), None)
-    args = []
-    for index, arg in enumerate(pattern[1:]):
+    for arg in pattern[1:]:
         if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
             raise ValueError(f"unsupported {section} operand {arg}")
-        args.append(extract.lean_arg(arg, types[index]) if types else extract.lean_val(arg))
+    renderings = {tuple(map(extract.lean_arg, pattern[1:], ins["arg_tys"]))
+                  for fn in functions for _, body in fn["blocks"] for ins in body
+                  if ins["op"] == "call" and not ins.get("indirect")
+                  and [ins.get("callee"), *ins["args"]] == pattern}
+    if len(renderings) > 1:
+        raise ValueError(f"ambiguous {section} operand widths for {pattern[0]}")
+    args = renderings.pop() if renderings else map(extract.lean_val, pattern[1:])
     return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
 
 
@@ -128,7 +132,6 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
         raise ValueError(f"{section} requires {', '.join(sorted(required))} with a selected pair")
     pos = pairs.index(spec["pair"])
     seen = set()
-    pos = pairs.index(spec["pair"])
 
     def encode(key, pattern):
         rendered = call_pattern(pattern, section, functions[pos])
@@ -434,7 +437,7 @@ def handoff_table(fn, profile, fences, readback, channel):
     return "[" + ", ".join(points) + "]"
 
 
-def handoff_certificate(spec, pairs, before, index):
+def handoff_certificate(spec, pairs, functions, index):
     if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences", "readback"}:
         raise ValueError("invalid handoff table")
     profile, fences = spec.get("profile"), spec.get("fences")
@@ -458,14 +461,15 @@ def handoff_certificate(spec, pairs, before, index):
     readback = spec.get("readback")
     pattern = "none"
     if "readback" in spec:
-        pattern = "some " + call_pattern(readback, "handoff readback", [before[left] for left, _ in pairs])
+        pattern = "some " + call_pattern(readback, "handoff readback",
+                                         [fn for pair in functions for fn in pair])
         if readback[0] in fences:
             raise ValueError("handoff readback cannot also be a fence")
 
     def checked(channel, number):
         chain = []
-        for left, _ in pairs:
-            table = handoff_table(before[left], profile, fences, readback, channel)
+        for old, _ in functions:
+            table = handoff_table(old, profile, fences, readback, channel)
             chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
         return (f"theorem cert_{number} : Handoff.Checked policy .{channel} pairedBodies :=\n"
                 f"  {''.join(chain)}(by simp [Handoff.Checked])\n")
@@ -547,7 +551,7 @@ def main(argv=None):
         functions = [(before[a], after[b]) for a, b in pairs]
         code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         if handoff is not None:
-            extra, added = handoff_certificate(handoff, pairs, before, count)
+            extra, added = handoff_certificate(handoff, pairs, functions, count)
             code += extra
             count += added
         worlds = {}

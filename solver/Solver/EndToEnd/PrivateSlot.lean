@@ -5,12 +5,13 @@ import Solver.Flow.ReadOnly
 
 `Effect.Step` sends every access outside `Rt.privateBlocks` to the bus, and no
 instruction adds to that list. Here the selected CPU instead runs an integer
-access through a non-escaping slot register on the memory of its own frame.
+access through a non-escaping slot register, and each lifetime marker on it, on
+the memory of its own frame.
 This is a second machine beside `Hardware.machine`, whose steps and theorems
 are unchanged. Other CPUs keep the existing semantics.
 
 Both checks are the existing ones applied to the function without its slot
-accesses. No premise about the embedding is needed. -/
+accesses and markers. No premise about the embedding is needed. -/
 namespace Solver.EndToEnd.PrivateSlot
 open Solver.EndToEnd.SSA
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
@@ -20,7 +21,8 @@ open Klean.Llvm.Effect.Hardware
 
 /-- Operands that use a value for anything but the address of an access. -/
 def operands : Instr → List Val
-  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b => [a, b]
+  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b
+  | .icmpSameSign _ _ a b => [a, b]
   | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .extractvalue v _ | .freeze _ v => [v]
   | .select c _ t f => [c, t, f]
   | .gep _ base steps => base :: steps.map (·.value)
@@ -44,20 +46,40 @@ def isAlloca : Instr → Bool
   | .alloca .. => true
   | _ => false
 
+/-- The object of a lifetime marker under one of its two intrinsic names, with
+or without the older size argument. Narrower than `lifetimeMarker`, which
+matches any callee with a marker prefix. -/
+def slotMarker (c : Call) : Option Val :=
+  match c.callee with
+  | .fn n =>
+    if (n == "llvm.lifetime.start.p0" || n == "llvm.lifetime.end.p0") && c.args.length ≤ 2
+    then lifetimeMarker c else none
+  | _ => none
+
+/-- A lifetime marker on the object that register `n` names. -/
+def marks (n : String) : Instr → Bool
+  | .call c => slotMarker c == some (.reg n)
+  | _ => false
+
 /-- The register has one definition, which is an `alloca`, and its value is
-never an operand. Loads and stores may use it only as their address. -/
+an operand only of lifetime markers on it. Loads and stores may use it only as
+their address. -/
 def nonEscaping (f : Fn) (n : String) : Bool :=
   !(f.params.any fun a => a.1 == n) &&
   (match (f.blocks.flatMap (·.body)).filter (fun st => st.result == some n) with
     | [st] => isAlloca st.body
     | _ => false) &&
   f.blocks.all fun a =>
-    (a.body.all fun st => !(operands st.body).contains (.reg n)) &&
+    (a.body.all fun st => marks n st.body || !(operands st.body).contains (.reg n)) &&
     !(termOperands a.term).contains (.reg n)
 
 def slotAccess (f : Fn) (st : Stmt) : Bool :=
   match st.body with
   | .load (.i _) (.reg n) _ | .store (.i _) (.reg n) _ _ => nonEscaping f n
+  | .call c =>
+    match slotMarker c with
+    | some (.reg n) => nonEscaping f n
+    | _ => false
   | _ => false
 
 def eraseBlock (f : Fn) (a : Block) : Block :=
@@ -139,8 +161,8 @@ private theorem next_erase (resolve : Resolve) (x : Frame)
 
 /-! ### Machine -/
 
-/-- One slot access on the memory of the frame. An access outside the slot or
-with an unusable value faults. -/
+/-- One slot access or lifetime marker on the memory of the frame. An access
+outside the slot or with an unusable value faults. -/
 def slotStep (x : Frame) (st : Stmt) (rest : List Stmt) : Control :=
   match applyInstr x.rt st.result st.body with
   | some t => resume x rest t
@@ -164,8 +186,8 @@ theorem slot_agrees (resolve : Resolve) {x : Frame} {st : Stmt} {rest : List Stm
 
 variable {p : Platform} {d : DeviceSpec}
 
-/-- A step of the selected CPU. Only a slot access differs from `selected`, and
-it needs no address translation because it issues nothing. -/
+/-- A step of the selected CPU. Only a slot access or slot marker differs from
+`selected`, and it needs no address translation because it issues nothing. -/
 inductive Own (b : Binding) (c : CpuId) (s : System p d) : Label → System p d → Prop where
   | slot (x : Frame) (st : Stmt) (rest : List Stmt)
       (pc : (s.cpus c).control = .running x) (body : x.block.body = st :: rest)
@@ -190,6 +212,32 @@ def returning (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
   ⟨fun s l t => Interleave p d b c s l t ∨ Dispatch.CallReturn c s l t⟩
 
 variable {b : Binding} {c : CpuId} {s t : System p d} {l : Label}
+
+private theorem local_of_slotAccess {f : Fn} {name : Option String} {a : Call}
+    (h : slotAccess f ⟨name, .call a⟩ = true) : localCall a = true := by
+  have marker : (lifetimeMarker a).isSome = true := by
+    cases found : lifetimeMarker a with
+    | some _ => rfl
+    | none =>
+      have none' : slotMarker a = none := by
+        unfold slotMarker
+        split
+        · split <;> simp [found]
+        · rfl
+      simp [slotAccess, none'] at h
+  simp [localCall, marker]
+
+/-- A slot marker never takes the external-return edge, so its only step on the
+selected CPU is `Own.slot`. -/
+theorem no_return_at_slot (at_ : atSlot (s.cpus c).control = true) :
+    ¬ Dispatch.CallReturn c s l t := by
+  intro h
+  cases h with
+  | resume u x name a rest rt pc body external keeps =>
+    rw [pc] at at_
+    simp only [atSlot, body] at at_
+    rw [local_of_slotAccess at_] at external
+    cases external
 
 private theorem frame (step : Interleave p d b c s l t) :
     (t.cpus c).control = (s.cpus c).control ∨ Own b c s l t := by
@@ -263,12 +311,10 @@ private theorem callReads (h : Dispatch.CallReturn c s l t)
   | resume u x name a rest rt pc body external keeps =>
     rw [pc] at ok
     obtain ⟨all, here⟩ := ok
-    have keep : slotAccess x.fn ⟨name, .call a⟩ = false := rfl
-    simp only [eraseFrame, eraseBlock, body, List.filter_cons, keep, Bool.not_false,
-      ↓reduceIte, List.all_cons] at here
     simp only [setControl, ↓reduceIte]
     refine ⟨all, ?_⟩
-    simp_all [eraseFrame, eraseBlock]
+    cases slot : slotAccess x.fn ⟨name, .call a⟩ <;>
+      simp_all [eraseFrame, eraseBlock]
 
 def writeContract (b : Binding) (c : CpuId) (A : Stmt → Bool) :
     Contract (DMA.platform (platform p) d) where
@@ -316,7 +362,7 @@ private theorem excluded {f : Fn}
     (fun _ _ _ h edge => keeps _ _ _ _ _ _ _ edge h) u reach
   exact (ownReads step safe inv).2
 
-/-- `ReadOnly.check` of the function without its slot accesses. -/
+/-- `ReadOnly.check` of the function without its slot accesses and markers. -/
 def readOnly (f : Fn) : Bool := ReadOnly.check (erase f)
 
 def readOnlyReturning (f : Fn) : Bool := ReadOnly.checkReturning (erase f)
@@ -396,10 +442,10 @@ private theorem callOrder (h : Dispatch.CallReturn c s l t)
   | resume u x name a rest rt pc body external keeps =>
     rw [pc] at ok
     obtain ⟨all, phase, order, tail⟩ := ok
-    have keep : slotAccess x.fn ⟨name, .call a⟩ = false := rfl
-    simp only [eraseFrame, eraseBlock, body, List.filter_cons, keep, Bool.not_false,
-      ↓reduceIte, AccessOrder.scan, Bool.and_eq_true] at tail
-    have next : Ordered true m late (Effect.resume x rest rt) := ⟨all, phase, order, tail.2⟩
+    have next : Ordered true m late (Effect.resume x rest rt) := by
+      refine ⟨all, phase, order, ?_⟩
+      cases slot : slotAccess x.fn ⟨name, .call a⟩ <;>
+        simp_all [eraseFrame, eraseBlock, AccessOrder.scan]
     simp only [setControl, ↓reduceIte]
     exact ⟨next, by simp [AccessOrder.writes], fun _ => rfl⟩
 
@@ -448,7 +494,7 @@ private theorem ordered
   have after := (ownOrder issue (lift init reach)).2.1 write
   exact (ownOrder nextStep (lift after path)).2.2 rfl
 
-/-- `AccessOrder.check` of the function without its slot accesses. -/
+/-- `AccessOrder.check` of the function without its slot accesses and markers. -/
 def readsFirst (fn : Fn) (marked : List String) (returns : Bool := false) : Bool :=
   AccessOrder.check (erase fn) marked returns
 

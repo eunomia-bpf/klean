@@ -8,18 +8,27 @@ coverage, documentation, and verified upstream bug patches.
 Before opening a pull request, please read [`AGENTS.md`](AGENTS.md),
 [`DESIGN.md`](DESIGN.md), and [`DECISIONS.md`](DECISIONS.md).
 
-## Contribution License (Inbound = Outbound Apache-2.0)
+## Getting Started & Picking an Issue
 
-Leancc is licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
+```bash
+git clone https://github.com/eunomia-bpf/leancc.git && cd leancc
+elan default leanprover/lean4:v4.35.0   # or let lean-toolchain pin it
+lean --version && lake --version        # verify the toolchain
+```
 
-Per Section 5 of the Apache License 2.0, **unless you explicitly state
-otherwise, any Contribution intentionally submitted for inclusion in this
-repository by you shall be under the terms and conditions of the Apache
-License, Version 2.0, without any additional terms or conditions.** No separate
-Contributor License Agreement (CLA) is required.
+Check open PRs first to avoid duplicating in-flight work, then browse ready
+work with `gh issue list --state open --label status:ready`. Link your PR to
+the issue with `Fixes #N` (closes it on merge) or `Refs #N` (related only).
+
+## Contribution License (Inbound = Outbound MIT License)
+
+Leancc is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+
+Any contribution submitted to this repository is licensed under the MIT
+License. No separate Contributor License Agreement (CLA) is required.
 
 By submitting a pull request, you confirm that:
-1. You have the right to submit the work under the Apache License 2.0; and
+1. You have the right to submit the work under the MIT License; and
 2. Any third-party code included in your contribution complies with the
    Third-Party License Policy below and carries complete upstream copyright and
    SPDX license headers.
@@ -29,13 +38,17 @@ By submitting a pull request, you confirm that:
 We encourage reusing high-quality open-source Lean 4 proof foundations instead
 of reinventing settled theory.
 
-| License | Direct Vendoring (`solver/Solver/ThirdParty/`) | External Lake Dependency |
+| License | Direct Vendoring (`solver/Solver/ThirdParty/`) | External Pinned Lake Dependency (`lakefile.toml` / `.lake/packages/`) |
 |---|---|---|
-| **Apache-2.0** | Allowed | Allowed |
 | **MIT** | Allowed | Allowed |
 | **BSD-2-Clause / BSD-3-Clause / ISC** | Allowed | Allowed |
-| **LGPL-2.1-or-later** | Not allowed (do not copy into `solver/`) | Allowed only as a separate pinned Lake dependency documented in `NOTICE` & `THIRD_PARTY_NOTICES.md` |
+| **Apache-2.0** | Not allowed | Allowed (e.g., `LNSym`, `Iris-Lean`, `eDieSeL`) |
+| **LGPL-2.1-or-later** | Not allowed (do not copy into `solver/`) | Allowed only as a clearly documented separate pinned Lake dependency (e.g., `proofcert`), with full provenance in `NOTICE` & `THIRD_PARTY_NOTICES.md` |
 | **GPL / AGPL / Non-Commercial** | Not allowed | Not allowed |
+
+Direct vendoring is limited to MIT-compatible licenses (MIT, BSD-2-Clause,
+BSD-3-Clause, ISC) that are zero-Mathlib, `v4.35.0`-clean, and standard
+axioms only.
 
 When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
 - Preserve the upstream copyright line and `SPDX-License-Identifier` header at
@@ -56,14 +69,24 @@ When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
 2. **Respect top-level separation** (ADR-002): extraction lives in `extractor/`
    (`klean-extract`); modeling, solving, and checking live in `solver/`
    (`klean-solve`).
-3. **Pass all local and CI gates before requesting merge**:
+3. **Respect one-way layering** (enforced by `scripts/check_generic_only.py`):
+   `Core`, `Binary`, `Machine`, `Isa`, `Certificate`, `Resource`, `Llvm`, and
+   `CallGraph` must not import `Solver.EndToEnd`; `Core` / `Machine` / `Isa`
+   must not import `Llvm` or `Extractor`; `Llvm` must not import `Isa`.
+4. **Pass all local and CI gates before requesting merge** (iterate with
+   single-threaded targeted builds to avoid OOM / CPU spikes):
    ```bash
+   LAKE_JOBS=1 LEAN_NUM_THREADS=1 lake build <ChangedModule>
+   lake env lean -j1 -DwarningAsError=true <file>
    python3 scripts/check_generic_only.py
-   lake build
-   lake build klean-extract klean-solve klean
-   lake env lean .klean/AxiomCheck.lean
+   lake env lean -j1 .klean/AxiomCheck.lean
+   python3 scripts/check_scoreboard.py --check-git --require-git-ok
    python3 scripts/run_lean_tests.py
    ```
+   Plus a full `lake build` and `lake build klean-extract klean-solve klean`
+   before opening the PR; use the focused test for the area touched (e.g.
+   `tests/binary/test_translation.py`, `tests/calls/reader_check.py`,
+   `tests/resource/test_tx.py`, `usecases/busybox/ci/test_console.py`).
 
 ## Pull Request & Review Process
 

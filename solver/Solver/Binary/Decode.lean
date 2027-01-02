@@ -259,6 +259,17 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
+  | 0xf0 :: rest =>
+    -- Group 1 byte-immediate mask updates. Consume the complete ModRM,
+    -- SIB and displacement before looking for the single immediate.
+    let h :: tail := rest | none
+    let rex := if h / 16 == 4 then h else 0
+    let 0x80 :: args := (if rex == 0 then rest else tail) | none
+    let a ← modRM none rex .b args
+    let .mem ea := a.rm | none
+    guard (a.digit == 1 || a.digit == 4)
+    return .bin (← binary a.digit) .b (.mem { ea with lock := true })
+      (.imm (← field 1 a.rest false))
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0x98] => return .cext .cwde
   | [0x48, 0x98] => return .cext .cdqe
@@ -289,6 +300,14 @@ private def parse (xs : List Nat) : Option Op := do
   if o == 0x0f then
     let k :: tail := ys | none
     if 0x80 ≤ k && k ≤ 0x8f then return .jcc (condition k) (← field 4 tail)
+  -- The counter branches take a rel8 only; the `67` address-size prefix
+  -- selects ECX over RCX for both JECXZ and the LOOP counter.
+  let addr32 := o == 0x67
+  let e :: tail := if addr32 then ys else xs | none
+  if e == 0xe3 then return .jcxz addr32 (← field 1 tail)
+  if e == 0xe0 then return .loop .loopne addr32 (← field 1 tail)
+  if e == 0xe1 then return .loop .loope addr32 (← field 1 tail)
+  if e == 0xe2 then return .loop .loop addr32 (← field 1 tail)
   -- The legacy operand-size and repeat prefixes can occur in either order.
   let wordFirst := o == 0x66 && ys.head? == some 0xf3
   let rep := o == 0xf3 || wordFirst

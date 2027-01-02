@@ -589,4 +589,37 @@ example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode
   unfold LinkedWrite.clientCuts TranslatedBlock.Maps
   decide +kernel
 
+/- A register save and restore around a handler body, as a 64-bit syscall
+entry encodes it. The sites are relocated to 0x1000. -/
+private def entryFrame : FullWrite.Handler :=
+  ⟨⟨0x1007, [101, 72, 137, 37, 197, 223, 134, 0]⟩, ⟨0x100f, [101, 72, 139, 37, 193, 207, 135,
+  0]⟩, [⟨0x1017, [106, 43]⟩, ⟨0x1019, [101, 255, 53, 180, 223, 134, 0]⟩, ⟨0x1020, [65, 83]⟩,
+  ⟨0x1022, [106, 51]⟩, ⟨0x1024, [81]⟩, ⟨0x1025, [80]⟩, ⟨0x1026, [87]⟩, ⟨0x1027, [86]⟩, ⟨0x1028,
+  [82]⟩, ⟨0x1029, [81]⟩, ⟨0x102a, [106, 218]⟩, ⟨0x102c, [65, 80]⟩, ⟨0x102e, [65, 81]⟩, ⟨0x1030,
+  [65, 82]⟩, ⟨0x1032, [65, 83]⟩, ⟨0x1034, [83]⟩, ⟨0x1035, [85]⟩, ⟨0x1036, [65, 84]⟩, ⟨0x1038,
+  [65, 85]⟩, ⟨0x103a, [65, 86]⟩, ⟨0x103c, [65, 87]⟩], ⟨0x1070, [132, 192]⟩, ⟨0x1072, [15, 132,
+  88, 19, 0, 0]⟩, [⟨0x1078, [65, 95]⟩, ⟨0x107a, [65, 94]⟩, ⟨0x107c, [65, 93]⟩, ⟨0x107e, [65,
+  92]⟩, ⟨0x1080, [93]⟩, ⟨0x1081, [91]⟩, ⟨0x1082, [65, 91]⟩, ⟨0x1084, [65, 90]⟩, ⟨0x1086, [65,
+  89]⟩, ⟨0x1088, [65, 88]⟩, ⟨0x108a, [88]⟩, ⟨0x108b, [89]⟩, ⟨0x108c, [90]⟩, ⟨0x108d, [94]⟩],
+  ⟨0x108e, [72, 137, 231]⟩, ⟨0x1091, [101, 72, 139, 37, 43, 223, 134, 0]⟩, ⟨0x1099, [255, 119,
+  40]⟩, ⟨0x109c, [255, 55]⟩, ⟨0x109e, [95]⟩, ⟨0x109f, [92]⟩⟩
+
+example : entryFrame.Checked := by decide +kernel
+
+-- Exchanging two restoring pops reloads both registers from the wrong slot.
+example : ¬ FullWrite.Handler.Checked { entryFrame with pops :=
+    match entryFrame.pops with
+    | a :: b :: rest => { a with bytes := b.bytes } :: { b with bytes := a.bytes } :: rest
+    | pops => pops } := by
+  decide +kernel
+
+-- The user stack pointer must be pushed from the word the entry stored it in.
+example : ¬ FullWrite.Handler.Checked
+    { entryFrame with store := { entryFrame.store with bytes := [101, 72, 137, 37, 0, 0, 0, 0] } } := by
+  decide +kernel
+
+-- A missing push moves every later slot.
+example : ¬ FullWrite.Handler.Checked { entryFrame with pushes := entryFrame.pushes.dropLast } := by
+  decide +kernel
+
 end WritePathCheck

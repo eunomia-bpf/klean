@@ -1,0 +1,162 @@
+"""Negative soundness tests for edges the main negative suite does not pin:
+atomic, compare-exchange and landingpad instructions must yield no plan at
+all (plain or returning), poison/undef-defined stores must drop
+`defined_stores`, and tampered step-bound limits, ranks and store operands
+must be rejected by the Lean checkers.
+
+Each rejection is paired with the untampered proposal or check it was
+derived from, so the failure is attributable to the tampering.
+
+The unmodelled-op tests feed only LLVM-assembler-verified IR, so an
+empty plan cannot be credited to a typo or an invalid CFG instead of
+the modelled feature reaching the proposer. Deliberately malformed
+fixtures stay on the plain `parse` path.
+"""
+
+from io import StringIO
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+for part in ("usecases/linux/scripts", "solver/flow", "extractor/llvm"):
+    sys.path.insert(0, str(ROOT / part))
+import ssa
+import extract as K
+
+
+def module_text(body, decl="define i32 @f(i32 %x)"):
+    return ('target datalayout = "e-p:64:64-i64:64"\n'
+            f"{decl} {{\nentry:\n{body}\n}}\n")
+
+
+def parse(body, decl="define i32 @f(i32 %x)"):
+    return K.parse_ll(module_text(body, decl))[0]
+
+
+def llvm_asm():
+    for name in ("clang", "clang-19"):
+        if (path := shutil.which(name)):
+            return path
+    return None
+
+
+def assert_valid_ir(case, text):
+    """Fixture gate: the LLVM assembler must accept the complete module.
+
+    A rejection claimed for valid but unsupported IR is only evidence
+    when the input assembles; a typo or invalid CFG must fail here
+    instead of surfacing as an empty plan downstream.
+    """
+    clang = llvm_asm()
+    if clang is None:
+        case.skipTest("no clang available to verify the fixture")
+    result = subprocess.run([clang, "-x", "ir", "-c", "-", "-o", os.devnull],
+                            input=text, capture_output=True, text=True)
+    if result.returncode != 0:
+        case.fail(f"fixture is not valid LLVM IR ({clang} -x ir):\n"
+                  f"{result.stderr.strip()}\n--- fixture ---\n{text}")
+
+
+def valid_parse(case, body, decl="define i32 @f(i32 %x)"):
+    text = module_text(body, decl)
+    assert_valid_ir(case, text)
+    return K.parse_ll(text)[0]
+
+
+def emit(fn):
+    out = StringIO()
+    K.emit_lean_fn(out, fn)
+    return out.getvalue().partition("\ndef asmSites_")[0]
+
+
+class NegativeUnmodelledOps(unittest.TestCase):
+    def test_atomic_load_is_modeled_as_plain_load(self):
+        # The valid spelling reaches the `load` opcode: the extractor
+        # strips the atomic flag, so read_only and step_bounds (which
+        # do not depend on ordering) are proposed. Atomic ordering
+        # itself is not modelled, so no atomicity property is claimed.
+        fn = valid_parse(self,
+                         "  %v = load atomic i32, ptr %p seq_cst, align 4\n  ret i32 %v",
+                         decl="define i32 @f(ptr %p)")
+        self.assertEqual([ins["op"] for _, block in fn["blocks"] for ins in block],
+                         ["load", "ret"])
+        self.assertEqual(sorted(ssa.plans(fn)), ["read_only", "step_bounds"])
+        self.assertEqual(ssa.returning_plans(fn), {})
+
+    def test_atomicrmw_and_cmpxchg_drop_all_plans(self):
+        for body in ("  %r = atomicrmw add ptr %p, i32 1 seq_cst\n  ret i32 0",
+                     "  %r = cmpxchg ptr %p, i32 0, i32 1 seq_cst seq_cst\n  ret i32 0"):
+            fn = valid_parse(self, body, decl="define i32 @f(ptr %p)")
+            self.assertEqual(ssa.plans(fn), {}, body)
+            self.assertEqual(ssa.returning_plans(fn), {}, body)
+
+    def test_landingpad_drops_all_plans(self):
+        # Well-formed: a personality function and an invoke whose unwind
+        # edge reaches the landingpad.
+        text = ('target datalayout = "e-p:64:64-i64:64"\n'
+                'declare i32 @may_throw()\n'
+                'declare i32 @__gxx_personality_v0(...)\n'
+                'define i32 @f(i32 %x) personality ptr @__gxx_personality_v0 {\n'
+                'entry:\n'
+                '  %call = invoke i32 @may_throw() to label %ok unwind label %lp\n'
+                'ok:\n'
+                '  ret i32 %call\n'
+                'lp:\n'
+                '  %lp2 = landingpad { i8*, i32 } cleanup\n'
+                '  ret i32 0\n'
+                '}\n')
+        assert_valid_ir(self, text)
+        fn = K.parse_ll(text)[0]
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertEqual(ssa.returning_plans(fn), {})
+
+
+class NegativeFixtureGate(unittest.TestCase):
+    def test_gate_rejects_invalid_atomic_spelling(self):
+        # `atomic load` is not an opcode; the gate must fail before any
+        # empty-plan assertion could credit the typo.
+        with self.assertRaises(AssertionError):
+            assert_valid_ir(self,
+                            module_text("  %v = atomic load i32, ptr %p seq_cst, align 4\n"
+                                        "  ret i32 %v", decl="define i32 @f(ptr %p)"))
+
+    def test_gate_rejects_landingpad_without_unwind_predecessor(self):
+        with self.assertRaises(AssertionError):
+            assert_valid_ir(self, module_text("  %lp = landingpad { i8*, i32 } cleanup\n"
+                                              "  ret i32 0"))
+
+
+class NegativeDefinedSources(unittest.TestCase):
+    def test_poison_defined_store_drops_defined_stores(self):
+        # A flagged-free `add` of poison is not a defined source, while the
+        # same store of the parameter is.
+        self.assertIn("defined_stores", ssa.plans(parse(
+            "  store i32 %x, ptr %p\n  ret i32 %x", decl="define i32 @f(ptr %p, i32 %x)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %y = add i32 poison, 1\n  store i32 %y, ptr %p\n  ret i32 %y",
+            decl="define i32 @f(ptr %p)")))
+
+    def test_undef_defined_store_drops_defined_stores(self):
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %y = add i32 undef, 1\n  store i32 %y, ptr %p\n  ret i32 %y",
+            decl="define i32 @f(ptr %p)")))
+
+
+class NegativeCheckerEdges(unittest.TestCase):
+    def test_tampered_step_bound_rank_rejected(self):
+        # Ranks are exact: inventing a rank for the entry block breaks the
+        # longest-path budget the plan was built for.
+        fn = parse("  %y = add i32 %x, 1\n  %z = mul i32 %y, 2\n  ret i32 %z")
+        good = ssa.plans(fn)["step_bounds"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"step_bounds": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"step_bounds": {**good, "ranks": {"entry": 1}}})])
+
+
+if __name__ == "__main__":
+    unittest.main()

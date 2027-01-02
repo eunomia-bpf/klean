@@ -70,6 +70,23 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             console.client_path(whole, {pc: main[pc] for pc in (0x102, 0x103)})
 
+    def test_handler_frame(self):
+        names = (["endbr64", "swapgs", "mov", "mov", "push", "push", "xor", "call", "test", "je",
+                  "pop", "pop", "mov", "mov", "push", "push", "pop", "pop"])
+        code = {0x100 + i: (bytes([i]), [name]) for i, name in enumerate(names)}
+        frame = console.handler_frame(code)
+        self.assertEqual([frame["store"], frame["load"]], [(0x102, [2]), (0x103, [3])])
+        self.assertEqual([pc for pc, _ in frame["pushes"]], [0x104, 0x105])
+        self.assertEqual([frame["test"][0], frame["branch"][0]], [0x108, 0x109])
+        self.assertEqual([pc for pc, _ in frame["pops"]], [0x10a, 0x10b])
+        self.assertEqual([pc for pc, _ in frame["tail"]], list(range(0x10c, 0x112)))
+        for bad in ({**code, 0x101: (b"\x90", ["nop"])},
+                    {pc: row for pc, row in code.items() if pc != 0x111},
+                    {**code, 0x108: (b"\x90", ["nop"])},
+                    {**code, 0x10a: (b"\x90", ["nop"]), 0x10b: (b"\x90", ["nop"])}):
+            with self.assertRaises(ValueError):
+                console.handler_frame(bad)
+
     def test_handler_layout(self):
         # The last segment has zero-filled space beyond its file bytes.
         loads = [(1, 0x8000, 0x1000, 9, 9, 5), (10, 0x9000, 0x2000, 1, 0x100, 6)]
@@ -113,6 +130,10 @@ class ConsoleTest(unittest.TestCase):
         self.assertTrue(resumed[1] and transfer[1])
         self.assertEqual(report["continuation"]["middle"], "conditional")
         self.assertEqual(report["continuation"]["status"], "conditional")
+        handler = evidence["handler"]
+        self.assertEqual(report["handler"], dict(saved=len(handler["pushes"]),
+                                                restored=len(handler["pops"]) + 2,
+                                                registers="kernel checked", body="conditional"))
         layout = evidence["layout"]
         self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
         self.assertLessEqual(layout["va"], layout["entry"])

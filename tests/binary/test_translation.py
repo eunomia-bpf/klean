@@ -28,6 +28,20 @@ def test_prevailing():
         assert tv.prevailing(pair) == pair
 
 
+def test_positional_abi():
+    def accepts(head, params="i32 %x"):
+        return tv.positional_abi({"header": f"define {head} @f({params}) {{"})
+
+    assert accepts("dso_local i32") and accepts("internal fastcc i32") and accepts("ccc i32")
+    assert accepts("i32", "ptr %nest, ptr align 8 %byval, ptr byref(%struct.inreg) %p")
+    assert tv.positional_abi({"header": 'define i32 @"a(b"(i32 %x) section "nest" {'})
+    for convention in ("coldcc", "cc 10", "x86_fastcallcc", "win64cc", "preserve_mostcc"):
+        assert not accepts(f"{convention} i32"), convention
+    for params in ("ptr nest %c, i32 %x", "ptr byval(i32) align 4 %p", "i32 inreg noundef %x",
+                   "ptr swiftself %s", "ptr swifterror %e", "i64 alignstack(16) %x"):
+        assert not accepts("i32", params), params
+
+
 def test_translation():
     bodies = {
         "choose": "test %edi,%edi; je 1f; mov %edi,%eax; ret; 1: mov $7,%eax; ret",
@@ -50,10 +64,32 @@ def test_translation():
         "product": "lea (,%rdi,4),%eax; ret",
         "missed": "mov %edi,%eax; cmp $37,%edi; cmove %esi,%eax; ret",
         "wrong": "mov $8,%eax; ret",
+        "wrongreg": "mov $7,%ecx; ret",
+        "slot": "push $7; pop %rax; ret",
+        "badslot": "push $8; pop %rax; ret",
+        "readword": "mov (%rdi),%eax; ret",
+        "offset": "mov 4(%rdi),%eax; ret",
+        "ranged": "mov (%rdi),%eax; ret",
+        "globalword": "mov field(%rip),%eax; ret",
+        "otherfield": "mov neighbor(%rip),%eax; ret",
+        "bounded": "lea (,%rdi,4),%ecx; cmp $1073741823,%edi; mov $-1,%eax; cmovbe %ecx,%eax; ret",
         "unexpected_write": "mov %edi,(%rsi); mov $7,%eax; ret",
+        "attrrange": "mov $7,%eax; ret",
+        "attrrange_noundef": "mov $7,%eax; ret",
+        "attrnonnull": "mov $7,%eax; ret",
+        "attrnonnull_noundef": "mov $7,%eax; ret",
+        # The static chain travels in R10, so %x is in EDI and not in ESI.
+        "nestwrong": "mov %esi,%eax; ret",
+        "nestright": "mov %edi,%eax; ret",
+        "second": "mov %esi,%eax; ret",
+        "fast": "mov %esi,%eax; ret",
     }
     assembly = "".join(f".globl {name}\n.type {name},@function\n{name}: {body}\n"
                        f".size {name}, .-{name}\n" for name, body in bodies.items())
+    # Distinct addresses with equal initial contents still differ on an open CPU.
+    assembly += ".data\n" + "".join(
+        f".globl {obj}\n.type {obj},@object\n{obj}: .long 5\n.size {obj},4\n"
+        for obj in ("field", "neighbor"))
     branch = """  %cond = icmp eq i32 %x, 0
   br i1 %cond, label %yes, label %no
 no:
@@ -91,6 +127,7 @@ join:
   %r = sext i8 %b to i32
   ret i32 %r""",
         "sixth": "  ret i32 %six",
+        **dict.fromkeys(("nestwrong", "nestright", "second", "fast"), "  ret i32 %x"),
         "complement": """  %r = xor i32 %x, -1
   ret i32 %r""",
         "poison": """  %r = add nuw i32 %x, 1
@@ -104,6 +141,15 @@ join:
         "product": """  %r = mul i32 %x, 4
   ret i32 %r""",
         "missed": "  ret i32 %x",
+        "readword": "  %v = load i32, ptr %x, align 4\n  ret i32 %v",
+        "offset": "  %v = load i32, ptr %x, align 4\n  ret i32 %v",
+        "ranged": "  %v = load i32, ptr %x, align 4, !range !0\n  ret i32 %v",
+        "globalword": "  %v = load i32, ptr @field, align 4\n  ret i32 %v",
+        "otherfield": "  %v = load i32, ptr @field, align 4\n  ret i32 %v",
+        "bounded": """  %big = icmp ugt i32 %x, 1073741823
+  %scaled = shl nuw i32 %x, 2
+  %value = select i1 %big, i32 -1, i32 %scaled
+  ret i32 %value""",
     }
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
         work = Path(tmp)
@@ -111,49 +157,88 @@ join:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
                         "-Wl,-e,choose", "-x", "assembler", "-", "-o", image],
                        input=assembly, text=True, check=True)
-        ir = ['target triple = "x86_64-linux-gnu"']
+        ir = ['target triple = "x86_64-linux-gnu"\n@field = external global i32']
+        # Poisonable result/parameter attributes without noundef must not earn a
+        # universal receipt; the same attributes with noundef are immediate UB.
+        signed = {
+            "attrrange": ("define range(i32 0, 8) i32", "i32 range(i32 0, 8) %x"),
+            "attrrange_noundef": ("define noundef range(i32 0, 8) i32",
+                                  "i32 noundef range(i32 0, 8) %x"),
+            "attrnonnull": ("define i32", "ptr nonnull %x"),
+            "attrnonnull_noundef": ("define i32", "ptr noundef nonnull %x"),
+            "nestwrong": ("define i32", "ptr nest %chain, i32 %x"),
+            "nestright": ("define i32", "ptr nest %chain, i32 %x"),
+            "second": ("define i32", "i32 %a, i32 %x"),
+            "fast": ("define fastcc i32", "i32 %a, i32 %x"),
+        }
         for name in bodies:
             term = expressions.get(name, "  ret i32 7")
-            args = "i32 %x"
+            args = "ptr %x" if name in ("readword", "offset", "ranged") else "i32 %x"
             if name == "sixth":
                 args += ", i32 %b, i32 %c, i32 %d, i32 %e, i32 %six"
-            ir.append(f"define i32 @{name}({args}) {{\nentry:\n{term}\n}}")
+            prefix, signed_args = signed.get(name, ("define i32", args))
+            ir.append(f"{prefix} @{name}({signed_args}) {{\nentry:\n{term}\n}}")
+        ir.append("!0 = !{i32 0, i32 8}")
         (work / "input.ll").write_text("\n".join(ir))
         # The weak body for wrong matches the bytes, but cannot replace its strong definition.
         (work / "weak.ll").write_text(
             "define weak i32 @literal(i32 %x) {\nentry:\n  ret i32 8\n}\n"
             "define weak i32 @wrong(i32 %x) {\nentry:\n  ret i32 8\n}\n")
-        rows = list(tv.validate(image, work, work))
-        assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {"literal"}
+        population = {}
+        rows = list(tv.validate(image, work, work, population))
+        assert population == dict(total_elf_symbols=len(bodies), matched_llvm_functions=len(bodies),
+                                  eligible_candidates=len(bodies) - 5)
+        assert {r["name"] for r in rows if r["kind"] == "universal_memory"} == {
+            "slot", "readword", "globalword"}
+        rejected = {"flipped", "wrong", "wrongreg", "badslot", "offset", "otherfield", "unexpected_write",
+                    "ranged", "attrrange", "attrnonnull", "nestwrong", "nestright"}
+        assert rejected.isdisjoint(r["name"] for r in rows)
+        assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {
+            "literal", "attrrange_noundef", "attrnonnull_noundef"}
         assert {r["name"] for r in rows if r["kind"] == "universal_symbolic"} == {
             "choose", "diamond", "selectval", "isequal", "scaled", "shifted",
             "arithmetic", "byte", "signedbyte", "negative", "increase", "decrease", "product",
-            "sixth", "complement"}
+            "sixth", "complement", "bounded", "second", "fast"}
         # The three seeds miss a mismatch at 37. No universal claim is possible.
         specific = [r for r in rows if r["kind"] == "specific_input"]
         assert {r["name"] for r in specific} == {"missed", "poison"}
         assert {r["seed"] for r in specific if r["name"] == "missed"} == {0, 1, 2**64-1}
         # A no-wrap violation has no scalar witness at the maximum input.
         assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
-        assert tv.report(rows) == dict(universal_constant=1, universal_symbolic=15,
-                                       universal_total=16, contract_transferred=16,
-                                       specific_input=2, total_functions=18,
-                                       receipts=21, multi_block=2)
+        assert tv.report(rows, population) == dict(
+            population, universal_const=3, universal_symbolic=18, universal_branching=4,
+            universal_memory=3, universal_total=24, sample_only=2, contract_transfers=24,
+            receipts=29)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)
         inputs = list(tv.candidates(elf, work, tv.translated.layout(elf.data)[1]))
         literal = next(r for r in inputs if r["name"] == "literal")
         wrong = next(r for r in inputs if r["name"] == "wrong")
-        try:
-            list(tv.replay([(dict(literal, slot=wrong["slot"]), None, [], 7)], work))
-        except RuntimeError as exc:
-            assert "decide" in str(exc)
-        else:
-            raise AssertionError("accepted another symbol's slot")
+        for stale in (dict(literal, slot=wrong["slot"]),
+                      dict(literal, chunks=wrong["chunks"]),
+                      dict(literal, body=literal["body"].replace("(7)", "(8)"))):
+            try:
+                list(tv.replay([(stale, None, [], 7)], work))
+            except RuntimeError as exc:
+                assert "decide" in str(exc)
+            else:
+                raise AssertionError("accepted mismatched symbol, bytes or SSA")
+
+        # Flip JE in the linked image without changing the SSA or the symbol.
+        choose = next(r for r in inputs if r["name"] == "choose")
+        data = bytearray(elf.data)
+        at = elf.sections[elf.index][4] + choose["pc"] - elf.base + len(choose["chunks"][0])
+        assert data[at] == 0x74
+        data[at] = 0x75
+        image.write_bytes(data)
+        (work / "input.ll").write_text(ir[1] + "\n")
+        (work / "weak.ll").write_text("")
+        assert list(tv.validate(image, work, work)) == []
 
 
 if __name__ == "__main__":
     test_unique_pairs()
     test_prevailing()
+    test_positional_abi()
     test_translation()

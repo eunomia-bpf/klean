@@ -1,3 +1,4 @@
+import Solver.Llvm.Syntax
 import Solver.CallGraph.Match
 import Solver.CallGraph.IndirectTarget
 
@@ -213,5 +214,290 @@ theorem verified (ok : check g = true) : Verified g := by
   · exact ⟨.refl _, rfl⟩
   rintro s l u ⟨hr, ih⟩ edge
   exact ⟨hr.step edge, (same s l u hr edge).trans ih⟩
+
+
+/-! Recursive control projection of a well-formed SSA definition. Other
+functions are atomic imports. Unknown branches are nondeterministic. A block
+has at most one self call and a continuation, both charged in the bound. -/
+namespace Ranked
+open Klean.Llvm
+
+/-- The projected input n is the unsigned value, the nonnegative distance
+to the first signed value above last, or the indicator of a null argument.
+Global values use symbolic non-null addresses. -/
+inductive Measure where
+  | unsigned
+  | distance (last : Nat)
+  | isNull
+  deriving BEq
+
+structure Spec where
+  arg : Nat
+  measure : Measure
+
+structure Arc where
+  dst : String
+  positive : Bool := false
+  back : Bool := false
+
+inductive Update where
+  | dec
+  | shift (bits : Nat)
+  | clear
+
+def Update.apply (n : Nat) : Update → Nat
+  | .dec => n - 1
+  | .shift k => n / 2 ^ k
+  | .clear => 0
+
+structure Node where
+  label : String
+  call : Option Update
+  edges : List Arc
+
+structure Loop where
+  header : String
+  latch : String
+  count : Nat
+
+structure Code where
+  nodes : List Node
+  ticks : Nat
+
+private def rhs (f : Fn) (v : Val) : Option Instr := do
+  let .reg r := v | none
+  f.blocks.findSome? fun b => (b.body.find? (·.result == some r)).map Stmt.body
+
+-- Match the branch and the actual argument against the same typed parameter.
+private def guardArm (f : Fn) (s : Spec) (v : Val) : Option Bool := do
+  let (x, ty) ← f.params[s.arg]?
+  let .icmp p t (.reg y) k ← rhs f v | none
+  guard (x == y)
+  match s.measure, ty, t, p, k with
+  | .unsigned, .i w, .int u, .eq, .int _ 0 => guard (w == u); return false
+  | .unsigned, .i w, .int u, .ne, .int _ 0 => guard (w == u); return true
+  | .unsigned, .i w, .int u, .ugt, .int _ a => guard (w == u && a ≥ 0); return true
+  | .distance d, .i w, .int u, .sgt, .int _ a =>
+    guard (w == u && a == d && d + 1 < 2 ^ (w - 1)); return false
+  | .isNull, .ptr, .ptr, .eq, .null => return true
+  | _, _, _, _, _ => none
+
+private def update (f : Fn) (s : Spec) (a : Val) : Option Update := do
+  let (x, ty) ← f.params[s.arg]?
+  if let .glob _ := a then
+    let .ptr := ty | none
+    guard (s.measure == .isNull)
+    return .clear
+  let .binop op _ w (.reg y) (.int _ k) ← rhs f a | none
+  let .i t := ty | none
+  guard (t == w && x == y)
+  match s.measure, op with
+  | .unsigned, .add => guard (k == -1); return .dec
+  | .unsigned, .sub => guard (k == 1); return .dec
+  | .unsigned, .lshr => guard (0 < k && k < w); return .shift k.toNat
+  | .distance _, .add => guard (k == 1); return .dec
+  | _, _ => none
+
+-- A zero-start phi and a unit increment tested on the latch. The forward
+-- order check below also prevents reinitializing the phi inside the loop.
+private def counted (f : Fn) (l : Loop) : Bool := Option.isSome do
+  let h ← f.blocks.find? (·.label == l.header)
+  let b ← f.blocks.find? (·.label == l.latch)
+  let .cbr v exit dst := b.term | none
+  guard (dst == l.header && exit != dst && l.header != "entry")
+  let .icmp .eq (.int w) (.reg inc) (.int _ n) ← rhs f v | none
+  guard (n == l.count && 0 < l.count && l.count < 2 ^ w)
+  let .binop .add _ u (.reg idx) (.int _ 1) ← rhs f (.reg inc) | none
+  let .phi (.i t) pairs ← rhs f (.reg idx) | none
+  guard (w == u && w == t && h.body.any (·.result == some idx) &&
+    b.body.any (·.result == some inc) && pairs.length == 2 &&
+    pairs.contains (.reg inc, l.latch) &&
+    pairs.any (fun (a, pred) => a == .int w 0 && pred != l.latch))
+  return ()
+
+def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
+  guard (f.blocks.any (·.label == "entry"))
+  if let some l := loop then guard (counted f l)
+  let nodes ← f.blocks.mapM fun b => do
+    let mut call := none
+    for st in b.body do
+      if let .call c := st.body then
+        let .fn name := c.callee | none
+        if name == f.name then
+          guard call.isNone
+          call := some (← update f s (← c.args[s.arg]?))
+    let edges ← match b.term with
+      | .br dst => pure [Arc.mk dst false false]
+      | .cbr v yes no =>
+        let arm := guardArm f s v
+        pure [⟨yes, arm == some true, false⟩,
+          ⟨no, arm == some false, loop.any (·.latch == b.label)⟩]
+      | .switch _ d cases => pure ((d :: cases.map Case.target).map (⟨·, false, false⟩))
+      | .ret _ | .unreachable => pure []
+      | _ => none
+    return Node.mk b.label call edges
+  return ⟨nodes, (loop.map (·.count - 1)).getD 0⟩
+
+structure Cert where
+  positive : List String
+  order : List String
+
+def Cert.pos (c : Cert) (b : String) := c.positive.contains b
+def Cert.index (c : Cert) (b : String) := c.order.idxOf b
+
+def check (p : Code) (c : Cert) (steps : Bool) : Bool :=
+  !c.pos "entry" && p.nodes.any (·.call.isSome) && p.nodes.all fun b =>
+    (match b.call with
+     | none => true
+     | some (.shift k) => c.pos b.label && 0 < k
+     | some _ => c.pos b.label) &&
+    b.edges.all fun e =>
+      decide (c.pos e.dst = true → (c.pos b.label || e.positive) = true) &&
+      (!steps || e.back || c.index e.dst < c.index b.label)
+
+structure Frame where
+  label : String
+  n : Nat
+  ticks : Nat
+
+def entry (p : Code) (n : Nat) : Frame := ⟨"entry", n, p.ticks⟩
+
+/-- A projected block can spawn a child and then resume along one CFG edge.
+The edge predicate does not consult the certificate. -/
+inductive Edge (p : Code) : Frame → Bool → Frame → Prop where
+  | cfg {b : Node} {e : Arc} {n k} : b ∈ p.nodes → e ∈ b.edges →
+      (e.positive → 0 < n) → (e.back → 0 < k) →
+      Edge p ⟨b.label, n, k⟩ false ⟨e.dst, n, if e.back then k - 1 else k⟩
+  | call {b : Node} {op : Update} {n k} : b ∈ p.nodes → b.call = some op →
+      Edge p ⟨b.label, n, k⟩ true (entry p (op.apply n))
+
+def Valid (p : Code) (c : Cert) (x : Frame) : Prop :=
+  (c.pos x.label → 0 < x.n) ∧ x.ticks ≤ p.ticks
+
+def rank (p : Code) (c : Cert) (x : Frame) : Nat :=
+  (x.n * (p.ticks + 1) + x.ticks) * (c.order.length + 1) + c.index x.label
+
+variable {p : Code} {c : Cert} {steps : Bool}
+
+theorem decrease (ok : check p c steps = true) {x y : Frame} {nested}
+    (hx : Valid p c x) (edge : Edge p x nested y) :
+    Valid p c y ∧ y.n + nested.toNat ≤ x.n ∧ (steps → rank p c y < rank p c x) := by
+  simp only [check, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at ok
+  have lex {a b i j w : Nat} (h : a < b) (hi : i ≤ w) :
+      a * (w + 1) + i < b * (w + 1) + j := by
+    have h' := Nat.mul_le_mul_right (w + 1) h
+    rw [Nat.succ_mul] at h'
+    omega
+  cases edge with
+  | @cfg b e n k mem hit guardOK tick =>
+    have he := (ok.2 b mem).2 e hit
+    have pos := of_decide_eq_true he.1
+    simp only [Valid, rank, show false.toNat = 0 from rfl] at hx ⊢
+    refine ⟨⟨fun h => ?_, by split <;> omega⟩, by omega, fun hs => ?_⟩
+    · rcases Bool.or_eq_true_iff.mp (pos h) with h' | h'
+      · exact hx.1 h'
+      · exact guardOK h'
+    · split
+      · apply lex _ (List.idxOf_le_length ..)
+        have := tick (by assumption)
+        omega
+      · have hi := he.2
+        simp_all only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, Bool.false_eq_true,
+          Bool.true_eq_false, false_or]
+        omega
+  | @call b op n k mem hit =>
+    have good := (ok.2 b mem).1
+    rw [hit] at good
+    have lt : op.apply n < n := by
+      cases op with
+      | shift q =>
+        obtain ⟨h, hq⟩ := Bool.and_eq_true_iff.mp good
+        exact Nat.div_lt_self (hx.1 h) (Nat.one_lt_two_pow (Nat.ne_of_gt (of_decide_eq_true hq)))
+      | dec =>
+        have : 0 < n := hx.1 good
+        simp only [Update.apply]; omega
+      | clear => exact hx.1 good
+    refine ⟨⟨fun h => ?_, Nat.le_refl _⟩, lt, fun _ => ?_⟩
+    · exact absurd h (by simp [entry, ok.1.1])
+    · apply lex _ (List.idxOf_le_length ..)
+      exact lex lt (Nat.le_refl _)
+
+inductive Path (p : Code) (x : Frame) : Nat → Frame → Prop where
+  | start : Path p x 0 x
+  | step {n y z b} : Path p x n y → Edge p y b z → Path p x (n + b.toNat) z
+
+theorem depth (ok : check p c steps = true) (n m : Nat) (z : Frame)
+    (path : Path p (entry p n) m z) : m + z.n ≤ n := by
+  suffices Valid p c z ∧ m + z.n ≤ n from this.2
+  induction path with
+  | start =>
+    have h := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1
+    simp [Valid, entry, show c.pos "entry" = false by simpa using h]
+  | step _ e ih =>
+    obtain ⟨v, le, _⟩ := decrease ok ih.1 e
+    exact ⟨v, by omega⟩
+
+/-- Prefix size of the unfolded execution tree, including both the recursive
+subtree and its continuation. A cut permits any unfinished prefix. -/
+inductive Prefix (p : Code) : Frame → Nat → Prop where
+  | cut {x} : Prefix p x 0
+  | stop {x} : Prefix p x 1
+  | one {x y a flag} : Edge p x flag y → Prefix p y a → Prefix p x (a + 1)
+  | both {x y z a b} : Edge p x true y → Prefix p y a →
+      Edge p x false z → Prefix p z b → Prefix p x (a + b + 1)
+
+theorem bound (ok : check p c true = true) (n m : Nat)
+    (run : Prefix p (entry p n) m) : m < 2 ^ (rank p c (entry p n) + 1) := by
+  have h := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1
+  have sub {x y : Frame} {flag k} (vx : Valid p c x) (e : Edge p x flag y)
+      (ih : Valid p c y → k < 2 ^ (rank p c y + 1)) : k < 2 ^ rank p c x := by
+    obtain ⟨v, _, decrease⟩ := decrease ok vx e
+    exact Nat.lt_of_lt_of_le (ih v) (Nat.pow_le_pow_right (by decide) (decrease rfl))
+  suffices ∀ x k, Prefix p x k → Valid p c x → k < 2 ^ (rank p c x + 1) from
+    this _ _ run (by simp [Valid, entry, show c.pos "entry" = false by simpa using h])
+  intro x k path
+  induction path with
+  | cut => exact fun _ => Nat.two_pow_pos _
+  | stop => exact fun _ => Nat.one_lt_two_pow (Nat.succ_ne_zero _)
+  | one e _ ih =>
+    intro vx
+    have := sub vx e ih
+    rw [Nat.pow_succ]
+    omega
+  | both left _ right _ ih jh =>
+    intro vx
+    have := sub vx left ih
+    have := sub vx right jh
+    rw [Nat.pow_succ]
+    omega
+
+/-- Collapse arbitrary intra-activation paths between recursive entries.
+Well-foundedness excludes an infinite chain even when the control graph
+contains local cycles for which no iteration bound was found. -/
+def Nested (p : Code) (child parent : Nat) : Prop :=
+  ∃ k, Path p (entry p parent) (k + 1) (entry p child)
+
+theorem wellFounded (ok : check p c steps = true) : WellFounded (Nested p) := by
+  apply Subrelation.wf _ Nat.lt_wfRel.wf
+  rintro child parent ⟨k, path⟩
+  have h := depth ok _ _ _ path
+  change k + 1 + child ≤ parent at h
+  change child < parent
+  omega
+
+def Verified (f : Fn) (s : Spec) (l : Option Loop) (c : Cert) (steps : Bool) : Prop :=
+  ∃ p, project f s l = some p ∧ WellFounded (Nested p) ∧
+    (∀ n m z, Path p (entry p n) m z → m + z.n ≤ n) ∧
+    (steps → ∀ n m, Prefix p (entry p n) m → m < 2 ^ (rank p c (entry p n) + 1))
+
+theorem verified {f s l} (ok : ((project f s l).any fun q => check q c steps) = true) :
+    Verified f s l c steps := by
+  cases h : project f s l with
+  | none => simp [h] at ok
+  | some q =>
+    simp only [h, Option.any_some] at ok
+    exact ⟨q, h, wellFounded ok, depth ok, fun hs => bound (hs ▸ ok)⟩
+
+end Ranked
 
 end Solver.CallGraph

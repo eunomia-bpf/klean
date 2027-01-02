@@ -124,7 +124,7 @@ SPDX header, pinned commit, and modification summary in
 | Library | License | Upstream |
 | --- | --- | --- |
 | `MoverLogic/` | MIT | `stephenfreund/MoverLogicLeanProof` |
-| `EDSL/` | Apache-2.0 | `Irvinwop/eDieSeL` |
+| `EDSL` (pinned Lake dependency in `lakefile.toml`) | Apache-2.0 | `Irvinwop/eDieSeL` |
 | `MachCSL/` | MIT | `mit-pdos/xv6iris` |
 
 Iris-Lean itself is a Lake dependency pinned in `lakefile.toml`; the local

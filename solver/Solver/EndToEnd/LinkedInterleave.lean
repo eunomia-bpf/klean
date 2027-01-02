@@ -1,5 +1,6 @@
 import Solver.Core.Progress
-import Solver.EndToEnd.LinkedGraph
+import Solver.Certificate.LinkedGraph
+import Solver.Certificate.LinkedBlock
 import Solver.Certificate.LinkedPointer
 
 /-! Linked ranges under interference. Between any two instructions of the

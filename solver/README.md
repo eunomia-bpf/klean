@@ -10,7 +10,7 @@ This top-level component contains all reusable formal semantics, automatic solve
   - `solver/Solver/Isa/`, `solver/isa/discharge.py` — Hardware ISA discharge against `x86lean` (x86-64) and `LNSym` (ARM64).
   - `solver/Solver/Lifecycle/` — Generic parameterized concurrent/lifecycle protocol checker.
   - `solver/Solver/Tactics/` — Reusable automated proof/WP tactics (leveraging Lean 4.35 `grind`/`omega`, zero `native_decide`).
-  - `solver/Solver/ThirdParty/` — Vendored permissive-license Lean 4 proof foundations (MIT `MoverLogic` rely-guarantee/reduction; Apache-2.0 `EDSL` C23 atomic weak memory, x86-TSO, linearizability, ELF64 loader, word math, and C23/C++26 source semantics/VCG).
+  - `solver/Solver/ThirdParty/` — Vendored permissive-license Lean 4 proof foundations (MIT `MoverLogic` rely-guarantee/reduction). The Apache-2.0 `EDSL` foundations (C23 atomic weak memory, x86-TSO, linearizability, ELF64 loader, word math) are a pinned external Lake dependency, imported as `EDSL.*`.
   - `solver/Solver/AxiomGate.lean` — Zero-trust kernel axiom audit (`propext`, `Classical.choice`, `Quot.sound` only).
 - **Prohibited**: hand-written per-module/per-function target models, hardcoded project symbols, or `partial def` in verification checkers.
 
@@ -55,7 +55,10 @@ klean-solve flow resource --work-dir <ir> --pack counter.toml --out-dir <certs> 
 
 Pack `acquire`, `release` and `requires` actions become operations on one
 nonnegative counter. Constant additions to a global counter declared by the
-pack are weighted. Each function receives an entry requirement, a peak and its
+pack are weighted. The pack's `[flag_masks]` table declares, per bound
+counter, the bits that hold flags rather than nesting, so an `andq`/`orq`
+confined to those bits is no change; `--flag-mask` adds bits on the command
+line. Each function receives an entry requirement, a peak and its
 alternative net changes, so a release helper states what its caller must hold
 instead of failing locally. [Compose](Solver/Resource/Compose.lean) checks the
 call graph, including recursion, and
@@ -64,6 +67,11 @@ call stack and counter follow the checked graph. That correspondence, indirect
 calls, unmatched assembly and functions absent from the IR remain premises.
 A function has no summary if its block heights do not stay finite, if it writes
 the counter in another way, or if a callee has no summary.
+
+The checked counter is a natural number.
+[Word](Solver/Resource/Word.lean) carries the result to a wrapping word of any
+width for one thread or an interleaving of threads, when the initial value plus
+the checked peaks fits in that width.
 
 [Nested](Solver/Resource/Nested.lean) lets handlers interrupt a function, and
 each other, between any two steps. For handlers whose summary requires nothing

@@ -1,6 +1,7 @@
 """Regression tests for indirect call-table linkage and cross-unit ambiguity."""
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -386,6 +387,148 @@ entry:
                                  [("b.ll", "callback"), ("b.ll", "other")])
                 self.assertIn("write", caller["effects"])
                 self.assertEqual(site["imported_tables"][0]["table"], "@ops")
+
+    def test_byte_projection_observes_padding_and_linkage(self):
+        call = """define i32 @invoke() {
+entry:
+  %f = load ptr, ptr getelementptr inbounds (i8, ptr @ops, i64 24)
+  %r = call i32 %f()
+  ret i32 %r
+}
+"""
+        units = {"a.ll": self._consumer.split("define internal")[0] + call, "b.ll": self._producer}
+        report, stats = self._run_scc(units, replay=True)
+        site, = report["rows"][0]["sites"]
+        self.assertEqual(site["slots"], [["ops", 24]])
+        self.assertEqual([report["rows"][j]["name"] for j in site["initial"]], ["other"])
+        self.assertEqual(stats["step_bound"]["after"]["indirect_sites"], 1)
+        for offset in ("4", "23", "32", "-8"):
+            self.assertEqual(self._run_scc({**units, "a.ll": units["a.ll"].replace(
+                "i64 24", "i64 " + offset)})[1]["resolved_indirect"], 0)
+
+    def test_relocation_must_match_the_linked_word(self):
+        ir = """target triple = "x86_64-unknown-linux-gnu"
+target datalayout = "e-p:64:64"
+@ops = constant [2 x ptr] [ptr @left, ptr @right]
+define i32 @left() {
+entry:
+  ret i32 1
+}
+define i32 @right() {
+entry:
+  ret i32 2
+}
+define i32 @caller(i64 %i) {
+entry:
+  %p = getelementptr [2 x ptr], ptr @ops, i64 0, i64 %i
+  %f = load ptr, ptr %p
+  %v = call i32 %f()
+  ret i32 %v
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "table.o", Path(tmp) / "table"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "ir", "-", "-o", obj], input=ir, text=True, check=True)
+            subprocess.run(["ld", "-e", "caller", "-o", image, obj], check=True)
+            report, stats = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image, replay=True)
+            self.assertEqual(stats["relocated_sites"], 1)
+            slots = report["rows"][2]["sites"][0]["relocations"]
+            self.assertEqual(len(slots), 2)
+            with image.open("r+b") as out:
+                out.seek(slots[0]["file_offset"])
+                out.write(slots[1]["pc"].to_bytes(8, "little"))
+            changed, _ = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image)
+            self.assertNotIn("relocations", changed["rows"][2]["sites"][0])
+
+    def test_relocation_receipt_binds_headers_type_and_site(self):
+        # Static callees give section-symbol-plus-addend rows; `left` occurs
+        # twice. The second site reads a different column in the same caller.
+        ir = """target triple = "x86_64-unknown-linux-gnu"
+target datalayout = "e-p:64:64"
+@ops = internal constant [3 x ptr] [ptr @left, ptr @right, ptr @left]
+@alt = internal constant [2 x ptr] [ptr @right, ptr @right]
+define internal i32 @left() {
+entry:
+  ret i32 1
+}
+define internal i32 @right() {
+entry:
+  ret i32 2
+}
+define i32 @caller(i64 %i) {
+entry:
+  %p = getelementptr [3 x ptr], ptr @ops, i64 0, i64 %i
+  %f = load ptr, ptr %p
+  %v = call i32 %f()
+  %q = getelementptr [2 x ptr], ptr @alt, i64 0, i64 %i
+  %g = load ptr, ptr %q
+  %w = call i32 %g()
+  ret i32 %w
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "table.o", Path(tmp) / "table"
+            replay = Path(tmp) / "Replay.lean"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "ir", "-", "-o", obj],
+                           input=ir, text=True, check=True)
+            subprocess.run(["ld", "-e", "caller", "-o", image, obj], check=True)
+            report, stats = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image,
+                                          "--out-lean", replay, replay=True)
+            self.assertEqual(stats["relocated_sites"], 2)
+            caller = next(r for r in report["rows"] if r["name"] == "caller")
+            first = caller["sites"][0]["relocations"][0]
+            self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
+
+            def check():
+                return subprocess.run(["lake", "env", "lean", "-j1", replay], cwd=ROOT,
+                                      capture_output=True, text=True)
+
+            good = check()
+            self.assertEqual(good.returncode, 0, good.stdout)
+            original, code = obj.read_bytes(), replay.read_text()
+            shoff, = struct.unpack_from("<Q", original, 40)
+            header = shoff + 64 * first["rela"]
+            start, = struct.unpack_from("<Q", original, header + 24)
+            record = start + 24 * first["index"]
+            # sh_info, sh_link, then r_info's relocation type (R_X86_64_PC64).
+            for offset, width, value in [(header + 44, 4, 1), (header + 40, 4, 1), (record + 8, 4, 24)]:
+                with self.subTest(offset=offset):
+                    changed = bytearray(original)
+                    changed[offset:offset + width] = value.to_bytes(width, "little")
+                    obj.write_bytes(changed)
+                    self.assertNotEqual(check().returncode, 0)
+            obj.write_bytes(original)
+            key = f": Column := ⟨{report['rows'].index(caller)}, 0, ["
+            self.assertIn(key, code)
+            replay.write_text(code.replace(key, key.replace(", 0, [", ", 1, [")))
+            self.assertNotEqual(check().returncode, 0)
+
+    def test_sparse_column_needs_a_guard_on_the_loaded_register(self):
+        ir = self._header + self._table.replace("ptr @other", "ptr null") + """
+define i32 @callback() {
+entry:
+  ret i32 1
+}
+define i32 @invoke(i64 %i, i1 %gate, ptr %other) {
+entry:
+  %row = getelementptr [2 x %record], ptr @ops, i64 0, i64 %i
+  %slot = getelementptr i8, ptr %row, i64 8
+  %f = load ptr, ptr %slot
+  %test = icmp ne ptr %f, null
+  %ok = and i1 %test, %gate
+  br i1 %ok, label %hit, label %miss
+hit:
+  %r = call i32 %f()
+  ret i32 %r
+miss:
+  ret i32 0
+}
+"""
+        self.assertEqual(self._run_scc({"a.ll": ir}, replay=True)[1]["resolved_indirect"], 1)
+        for changed in (ir.replace("and i1", "or i1"), ir.replace("ptr %f,", "ptr %other,"),
+                        ir.replace("icmp ne", "icmp eq"), ir.replace("ptr null", "ptr poison"),
+                        ir.replace("label %miss", "label %hit")):
+            self.assertEqual(self._run_scc({"a.ll": changed})[1]["resolved_indirect"], 0)
 
     def test_gep_payload_after_table_call(self):
         # Keep the computed slot across the call. The emitted SSA first

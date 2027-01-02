@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 import elf_projection
+import linked_array
 import linked_value
 import translated
 
@@ -35,7 +36,94 @@ def prevailing(definitions):
     return definitions
 
 
-def candidates(elf, ir, loads):
+# Result and parameter attributes that refine the set of non-poison values.
+# Without `noundef` on the same value a caller may still pass poison, so a
+# receipt universal over concrete entry states would overstate the SSA
+# semantics. With `noundef` a poison input is immediate UB, not a value.
+POISON_ATTRS = {"range", "nonnull", "align", "dereferenceable", "signext",
+                "zeroext", "inreg"}
+
+
+def _poisonable(segment):
+    """True when a define segment carries a refining attribute without noundef."""
+    words = []
+    i = 0
+    while i < len(segment):
+        m = re.match(r"\s*([%@]?[A-Za-z_][A-Za-z0-9_.$]*|[0-9]+|\.\.\.)", segment[i:])
+        if not m:
+            break
+        token = m.group(1)
+        i += m.end()
+        if token.startswith(("%", "@")) or token == "...":
+            break
+        if token[0].isdigit():
+            continue
+        words.append(token)
+        j = i
+        while j < len(segment) and segment[j] == " ":
+            j += 1
+        if j < len(segment) and segment[j] == "(":
+            close = extract.closing_paren(segment, j + 1)
+            if close is None:
+                break
+            i = close + 1
+    return bool(POISON_ATTRS.intersection(words)) and "noundef" not in words
+
+
+def poisonable_signature(fn):
+    """True when the result or a parameter refines values without noundef."""
+    header = fn["header"]
+    at = header.find("@" + fn["name"])
+    if at < 0:
+        return False
+    if _poisonable(header[:at]):
+        return True
+    open_paren = header.find("(", at)
+    close = extract.closing_paren(header, open_paren + 1) if open_paren >= 0 else None
+    if open_paren < 0 or close is None:
+        return False
+    return any(_poisonable(piece) for piece in extract.split_top(header[open_paren + 1:close]))
+
+
+# Translation.arguments reads parameter i from the i-th System V integer register,
+# then from the stack. These attributes place a value elsewhere.
+MOVES_ARGUMENT = {"nest", "byval", "inreg", "inalloca", "preallocated", "alignstack",
+                  "swiftself", "swifterror", "swiftasync"}
+
+
+def positional_abi(fn):
+    """True when the signature keeps the argument placement the replay assumes."""
+    # Names and strings may spell an attribute.
+    header = re.sub(r'([%@])(?:"[^"]*"|[-.$\w]+)', r"\1", fn["header"])
+    header = re.sub(r'"[^"]*"', "", header)
+    at = header.find("@")
+    open_paren = header.find("(", at)
+    close = extract.closing_paren(header, open_paren + 1) if open_paren >= 0 else None
+    if at < 0 or close is None:
+        return False
+    # Only the C convention and `fastcc`, which x86-64 lowers the same way.
+    conventions = re.findall(r"\b(?:cc *[0-9]+|\w+cc)\b", header[:at])
+    return (set(conventions) <= {"ccc", "fastcc"}
+            and MOVES_ARGUMENT.isdisjoint(re.findall(r"\w+", header[open_paren + 1:close])))
+
+
+def direct_load(fn):
+    """One plain scalar load from an SSA register or named object.
+
+    An attachment such as `!range` can make the result poison. The certificate
+    states no such obligation, so only unannotated loads qualify.
+    """
+    if len(fn["blocks"]) != 1:
+        return None
+    ops = fn["blocks"][0][1]
+    if [ins["op"] for ins in ops] != ["load", "ret"] or ops[0].get("attachments"):
+        return None
+    match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
+                         r"(?:, align [0-9]+)?", ops[0]["raw"])
+    return match[1] if match else None
+
+
+def candidates(elf, ir, loads, population=None):
     rows, addresses, sources = [], defaultdict(set), defaultdict(list)
     global_names = set()
     for (pc, size), symbols in sorted(elf.functions.items()):
@@ -55,14 +143,32 @@ def candidates(elf, ir, loads):
         if len(sources.get(name, ())) > 1:
             sources[name] = prevailing(sources[name])
 
+    pairs = list(linked_value.unique_pairs(rows, addresses, sources))
+    if population is not None:
+        # Count raw sized STT_FUNC entries, including aliases and both tables.
+        population.update(total_elf_symbols=sum(map(len, elf.functions.values())),
+                          matched_llvm_functions=len(pairs), eligible_candidates=0)
+    wanted = {ptr[1:]: 1 for _, _, (_, fn) in pairs
+              if (ptr := direct_load(fn)) and ptr.startswith("@")}
+    objects = linked_array.symbols(elf, wanted, strict=False) if wanted else {}
     base, widths = elf_projection.boundaries(elf.path)
-    for row, name, (unit, fn) in linked_value.unique_pairs(rows, addresses, sources):
+    for row, name, (unit, fn) in pairs:
+        if not positional_abi(fn) or poisonable_signature(fn):
+            continue
         if not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue
         if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):
             continue
         ops = [ins["op"] for _, insns in fn["blocks"] for ins in insns]
-        if set(ops) & {"load", "store", "call", "call_asm", "extram", "callbr", "switch"}:
+        ptr = direct_load(fn)
+        if "load" in ops and not ptr:
+            continue
+        obj = None
+        if ptr and ptr.startswith("@"):
+            obj = objects.get(ptr[1:])
+            if obj is None:
+                continue
+        if set(ops) & {"store", "call", "call_asm", "extram", "callbr", "switch"}:
             continue
         pc, size = row["pc"], row["size"]
         segment = translated.executable(loads, pc, size)
@@ -83,8 +189,10 @@ def candidates(elf, ir, loads):
             continue
         literal = (ops == ["ret"] and
                    re.fullmatch(r"-?[0-9]+|null|true|false", str(fn["blocks"][0][1][0].get("v"))) is not None)
+        if population is not None:
+            population["eligible_candidates"] += 1
         yield dict(name=name, unit=unit, pc=pc, size=size, segment=segment, table=table,
-                   literal=literal,
+                   literal=literal, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
                    fuel=max(len(ops), len(chunks)), body=body)
 
@@ -128,20 +236,40 @@ def arguments(i, row):
     return f"Input{i}.fn_{extract.lean_symbol(row['name'])} {row['pc']} Input{i}.code"
 
 
+def proof_args(row, graph):
+    """Supply the same witness to open-term search and file-bound replay."""
+    if row["load"]:
+        obj = row["obj"]
+        binding = "none" if obj is None else (
+            f'(some ⟨{json.dumps(obj["name"])}, {obj["addr"]}, {obj["size"]}, '
+            f'{obj["table"]}, {obj["index"]}⟩)')
+        return "Symbolic.Load", binding, graph
+    if "push" in row:
+        return "Symbolic.Spill", str(row["fuel"]), f'{graph} ({row["push"]})'
+    return "Symbolic", str(row["fuel"]), graph
+
+
 def symbolic(rows, graphs, work):
     """Try open-term proofs. A successful search must still pass file-bound replay."""
     for batch in cache.shards(sorted(graphs), 6):
-        code = PRELUDE + "set_option maxHeartbeats 300000\n"
+        code = PRELUDE + "set_option maxHeartbeats 800000\n"
         lines = {}
         for i in batch:
             row = rows[i]
             code += declarations(i, row)
             lines[code.count("\n") + 1] = i
-            code += (f"example : Symbolic.Check {arguments(i, row)} {row['fuel']} "
-                     f"{graphs[i]} := by tv_symbolic\n")
+            ns, param, witness = proof_args(row, graphs[i])
+            code += (f"example : {ns}.Check {arguments(i, row)} {param} "
+                     f"{witness} := by tv_symbolic\n")
         failed = lean(code, work, search=True)
         if failed - lines.keys():
-            raise RuntimeError(f"unexpected elaboration errors on lines {sorted(failed)}")
+            # An interrupted batch can report errors on later declarations.
+            # Retry separately so no unchecked example can count as a success.
+            if len(batch) == 1:
+                raise RuntimeError(f"unexpected elaboration errors for {row['name']} on {sorted(failed)}")
+            for i in batch:
+                yield from symbolic(rows, {i: graphs[i]}, work)
+            continue
         yield from (i for line, i in lines.items() if line not in failed)
 
 
@@ -158,6 +286,12 @@ def propose(batch, work):
       IO.println s!"tv [{i},null,[],{{v}}]"
       return
   if let some g := Solver.Binary.lift (Solver.Binary.layout {pc} {chunks}) then
+    if let (_, .user ⟨.push .q x, _⟩) :: _ := g then
+      IO.println ("push {i} " ++ (reprStr x).replace "\\n" " ")
+    if g.any (fun inst => match inst.2 with
+        | .user ⟨.cmov .., _⟩ | .user ⟨.jcc .., _⟩ => true
+        | _ => false) then
+      IO.println "conditional {i}"
     IO.println ("graph {i} " ++ (reprStr g).replace "\\n" " ")
   for seed in [0, 1, 18446744073709551615] do
     if let some (ns, v) := checkInput {args} {row['fuel']} (sample {pc} seed) then
@@ -165,6 +299,11 @@ def propose(batch, work):
 """)
     inputs, graphs = defaultdict(list), {}
     for line in lean("".join(code), work).splitlines():
+        if line.startswith("push "):
+            _, i, operand = line.split(" ", 2)
+            batch[int(i)]["push"] = operand.replace("ripWf := _", "ripWf := by decide")
+        if line.startswith("conditional "):
+            batch[int(line.split()[1])]["conditional"] = True
         if line.startswith("graph "):
             _, i, graph = line.split(" ", 2)
             # The kernel checks the complete graph against the actual bytes.
@@ -191,9 +330,14 @@ def replay(batch, work):
     (by decide +kernel) (by decide +kernel) (by decide +kernel)
 """)
         if "graph" in row:
-            code.append(f"""theorem cert_{i} : Symbolic.Universal binary {args} :=
-  Symbolic.sound (fuel := {row['fuel']}) (g := {row['graph']}) bytes_{i}
-    (by decide +kernel) (by tv_symbolic)
+            ns, param, _ = proof_args(row, row["graph"])
+            extra = f" {param}" if row["load"] else ""
+            fuel = "" if row["load"] else f" (fuel := {param})"
+            push = f' (x := {row["push"]})' if "push" in row and not row["load"] else ""
+            check = " (by decide +kernel)" if extra or push else ""
+            code.append(f"""theorem cert_{i} : {ns}.Universal binary {args}{extra} :=
+  {ns}.sound{fuel}{push} (g := {row['graph']}) bytes_{i}
+    (by decide +kernel){check} (by tv_symbolic)
 """)
             continue
         if seed is None:
@@ -208,7 +352,9 @@ def replay(batch, work):
         receipt = {k: v for k, v in row.items() if k not in ("body", "graph")}
         if "graph" in row:
             kind = "universal_constant" if row["literal"] else "universal_symbolic"
-            rule = "Symbolic.sound"
+            rule = proof_args(row, row["graph"])[0] + ".sound"
+            if row["load"] or "push" in row:
+                kind = "universal_memory"
         elif seed is None:
             kind, rule = "universal_constant", "constant"
         else:
@@ -217,7 +363,7 @@ def replay(batch, work):
                    theorem="Solver.Certificate.Translation." + rule)
 
 
-def validate(path, ir, work):
+def validate(path, ir, work, population=None):
     elf = Elf(path)
     header, loads, _ = translated.layout(elf.data)
     image = work / "ElfData.lean"
@@ -226,24 +372,28 @@ def validate(path, ir, work):
     subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", f"--root={work}",
                     "-o", image.with_suffix(".olean"), image], cwd=ROOT, check=True,
                    env=dict(os.environ, LEANCC_ELF=str(path), LEAN_NUM_THREADS="1"))
-    for rows in cache.shards(candidates(elf, ir, loads), 48):
+    for rows in cache.shards(candidates(elf, ir, loads, population), 48):
         for batch in cache.shards(propose(rows, work), 24):
             yield from replay(batch, work)
 
 
-def report(receipts):
-    """Count distinct PCs. Only universal contracts enter contract_transferred."""
+def report(receipts, population=None):
+    """Count PCs once. Branching is a subset of universal symbolic results."""
     by_kind = defaultdict(set)
+    branching = set()
     for row in receipts:
         by_kind[row["kind"]].add(row["pc"])
+        if row.get("conditional") and (row["branch"] or row["select"]):
+            branching.add(row["pc"])
     constants = by_kind["universal_constant"]
-    symbolic = by_kind["universal_symbolic"] - constants
-    universal = constants | symbolic
+    memory = by_kind["universal_memory"] - constants
+    symbolic = by_kind["universal_symbolic"] - constants - memory
+    universal = constants | symbolic | memory
     specific = by_kind["specific_input"] - universal
-    return dict(universal_constant=len(constants), universal_symbolic=len(symbolic),
-                universal_total=len(universal), contract_transferred=len(universal),
-                specific_input=len(specific), total_functions=len(universal | specific),
-                receipts=len(receipts), multi_block=len({r["pc"] for r in receipts if r["blocks"] > 1}))
+    return dict(population or {}, universal_const=len(constants), universal_symbolic=len(symbolic),
+                universal_branching=len(branching & symbolic), universal_memory=len(memory),
+                universal_total=len(universal), sample_only=len(specific),
+                contract_transfers=len(universal), receipts=len(receipts))
 
 
 def main():
@@ -252,10 +402,11 @@ def main():
     parser.add_argument("ir", type=Path)
     parser.add_argument("--receipts", type=Path, required=True)
     args = parser.parse_args()
+    population = {}
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
-        rows = list(validate(args.elf.resolve(), args.ir.resolve(), Path(tmp)))
+        rows = list(validate(args.elf.resolve(), args.ir.resolve(), Path(tmp), population))
     args.receipts.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    print(json.dumps(report(rows)))
+    print(json.dumps(report(rows, population)))
 
 
 if __name__ == "__main__":

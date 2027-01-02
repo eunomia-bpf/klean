@@ -36,6 +36,12 @@ AGGREGATE = """  %s = insertvalue { i64, i64 } poison, i64 1, 0
   %v = extractvalue { i64, i64 } %t, 0
   ret i64 %v
 """
+INSERTED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
+  %u = insertvalue { i32, i1 } %s, i1 1, 1
+  %v = extractvalue { i32, i1 } %u, 0
+  %r = zext i32 %v to i64
+  ret i64 %r
+"""
 
 
 class LoweredAdmission(unittest.TestCase):
@@ -68,6 +74,15 @@ class LoweredAdmission(unittest.TestCase):
                           ["read_only", "step_bounds"],
                           ["returning_read_only", "returning_step_bounds"]])
         ssa.check(batch)
+
+    def test_inserted_pair_field_is_admitted(self):
+        fn = parse(INSERTED)
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        self.assertIn("Instr.insertvalue", definition)
+        self.assertNotIn("Instr.extram ", definition)
+        self.assertEqual(sorted(ssa.plans(fn)), ["read_only", "step_bounds"])
 
     def test_unmodelled_forms_stay_out(self):
         narrow = parse(CASTS, header='target datalayout = "e-p:32:32"\n')

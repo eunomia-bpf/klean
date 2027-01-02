@@ -193,7 +193,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
         imports, internal = [], []
         for site in row["sites"]:
             ins = fn["blocks"][site["block"]][1][site["index"]]
-            if ins["op"] == "call" and ("checked" in ins or forward.intrinsic(ins)):
+            if ins["op"] == "call" and ("checked" in ins or forward.lifetime_marker(ins) or
+                                        forward.intrinsic(ins)):
                 internal.append({k: site[k] for k in ("operand", "block", "index")})
             else:
                 imports.append(site)

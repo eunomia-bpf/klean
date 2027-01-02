@@ -13,10 +13,10 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayRetry
+import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -297,6 +297,12 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.UserSegment.read_written,
+    ``Solver.EndToEnd.UserSegment.follow_append,
+    ``Solver.EndToEnd.UserSegment.follow_head,
+    ``Solver.EndToEnd.UserSegment.project_jmp,
+    ``Solver.EndToEnd.LinkedWrite.bindClient,
+    ``Solver.EndToEnd.LinkedWrite.supply,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -457,6 +463,10 @@ run_meta do
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
+    ``Klean.Llvm.Mem.cell_splice,
+    ``Klean.Llvm.Mem.cell_fill,
+    ``Klean.Llvm.Mem.cell_copy,
+    ``Klean.Llvm.applyMem_wf,
     ``Klean.Llvm.Effect.Hardware.frame_path,
     ``Klean.Llvm.Address.gepOf_eq,
     ``Klean.Llvm.Address.result,
@@ -1578,6 +1588,10 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ReadOnly.binding_steps,
+    ``Solver.CallGraph.ReadOnly.templated_binds,
+    ``Solver.CallGraph.ReadOnly.combineAsm,
+    ``Solver.CallGraph.ReadOnly.verifiedTemplates,
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
@@ -1620,6 +1634,15 @@ run_cmd do
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Solver.CallGraph.ObjectFrame.fieldCall]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
+
+run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
@@ -1627,6 +1650,9 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Correlated.GSteps.trans,
+    ``Solver.Resource.Correlated.sound_correlated,
+    ``Solver.Resource.Correlated.verified_correlated,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,
@@ -1635,6 +1661,8 @@ run_meta do
     ``Solver.Resource.Nested.admits_handler,
     ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

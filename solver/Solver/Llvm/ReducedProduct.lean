@@ -3,6 +3,7 @@ import Solver.Llvm.Address
 import Solver.Flow.SSA
 import Solver.Flow.Dispatch
 import Solver.Flow.DefinedStores
+import Solver.Llvm.Lifetime
 
 /-! Sparse forward replay for defined selectors and stores on the emitted SSA machine.
 A missing edge is bottom. A missing register can be absent or poison.
@@ -1935,6 +1936,11 @@ private theorem keep {name : Option String} {m : String}
     | some n => exact other v (fun e => ne (congrArg some e.symm))
   cases i
   case call c => exact False.elim (ok c rfl)
+  case insertvalue src insert idx =>
+    simp only [applyInstr, Option.bind_eq_bind] at run
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp run
+    simp only [Rt.get]
+    rw [Rt.insertPair_regs ht]
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at run
@@ -1972,12 +1978,19 @@ theorem frame (localStep : internal r st.body = true)
   · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
     have eq := Classical.not_not.mp eq
     rw [eq] at run localStep
-    obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
-    simp [applyInstr, parse, Option.bind_eq_some_iff] at run
-    obtain ⟨_, _, _, _, rfl⟩ := run
-    cases name : st.result with
-    | none => rfl
-    | some n => exact other _ (by grind)
+    cases parse : scalarCall c with
+    | some p =>
+      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+      obtain ⟨_, _, _, _, rfl⟩ := run
+      cases name : st.result with
+      | none => rfl
+      | some n => exact other _ (by grind)
+    | none =>
+      have marker : (lifetimeMarker c).isSome = true := by
+        simpa [internal, localCall, parse] using localStep
+      obtain ⟨ptr, found⟩ := Option.isSome_iff_exists.mp marker
+      obtain ⟨_, -, rfl⟩ := applyInstr_lifetime found parse run
+      rfl
 
 theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
@@ -2318,7 +2331,7 @@ def callValue (cs : Plan) (c : Call) : Value := do
 def transfer (cs : Plan) (a : State) (st : Stmt) : State :=
   match st.body, st.result with
   | .call c, some n =>
-    if (scalarCall c).isSome then advance a st
+    if Effect.localCall c then advance a st
     else ⟨put a.regs n (callValue cs c), none⟩
   | _, _ => advance a st
 

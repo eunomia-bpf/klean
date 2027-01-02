@@ -902,7 +902,8 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   match term with
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
-  | .br t | .callbr _ t _ => return .jump t
+  | .br t => return .jump t
+  | .callbr _ _ _ => failure
   | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
   | .switch v d cases =>
       let w ← evalVal r 64 v

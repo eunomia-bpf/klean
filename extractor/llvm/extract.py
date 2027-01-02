@@ -240,11 +240,18 @@ def semantic_attachments(s):
     return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
 
 
+def skip_ws(s, i):
+    """Skip horizontal assembler whitespace (space or tab) at i."""
+    n = len(s)
+    while i < n and s[i] in " \t":
+        i += 1
+    return i
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     if i >= n:
         return "", i
     if s[i] == "{":
@@ -352,8 +359,7 @@ FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     # skip parameter attributes and type
     while i < n:
         m = re.match(r"([a-z_]+)\b", s[i:])
@@ -363,13 +369,11 @@ def read_val(s, i):
             m2 = re.match(r"\s*(\([^)]*\)|[0-9]+)", s[i:])
             if m2 and m.group(1) in ("align", "dereferenceable", "range", "allocptr", "nofpclass"):
                 i += m2.end()
-            while i < n and s[i] == " ":
-                i += 1
+            i = skip_ws(s, i)
             continue
         break
     # type (optional: a bare operand %x, @g or constant has none)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     rest = s[i:]
     looks_type = (
         rest[:1] in ("{", "[", "<")
@@ -378,8 +382,7 @@ def read_val(s, i):
     )
     if looks_type:
         ty, i = read_ty(s, i)
-        while i < n and s[i] == " ":
-            i += 1
+        i = skip_ws(s, i)
         while True:
             m = re.match(r"^([a-z_]+)\b(?:\([^)]*\))?\s*", s[i:])
             if m and m.group(1) in SKIP_PARAM_ATTRS:
@@ -1035,15 +1038,19 @@ def parse_one_insn(text, triple="", *, abi=None):
         # Replay does not model `indirectbr`, so it stays unsupported; the
         # address and destination list still enter the fingerprint, or two
         # functions jumping to different blocks hash alike.
-        m = re.fullmatch(rf"indirectbr\s+ptr(?:\s+addrspace\(\d+\))?\s+(\S+)\s*,\s*\[(.*)\]", s)
-        if not m:
+        # The address may be a constant expression or a quoted name, both
+        # of which contain spaces and commas.
+        parts = split_top(s[len(kw):])
+        address = re.fullmatch(r"\s*ptr(?:\s+addrspace\(\d+\))?\s+(\S.*?)\s*", parts[0])
+        listed = len(parts) == 2 and re.fullmatch(r"\s*\[(.*)\]\s*", parts[1])
+        if not address or not listed:
             return {"result": result, "op": "extram", "raw": s[:200]}
         targets = []
-        for item in split_top(m.group(2)):
+        for item in split_top(listed[1]):
             if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
                 return {"result": result, "op": "extram", "raw": s[:200]}
             targets.append(item.strip()[len("label "):])
-        return {"result": result, "op": "extram", "addr": m.group(1),
+        return {"result": result, "op": "extram", "addr": address[1],
                 "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.
@@ -1256,8 +1263,10 @@ def parse_one_insn(text, triple="", *, abi=None):
                             parts[1])
                         if not value:
                             return {"result": result, "op": "extram", "raw": s[:200]}
+                        # Read the validated scalar token itself so a tab after
+                        # the member type does not split a quoted name.
                         return {"result": result, "op": kw, "ty": ty,
-                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "v": field[1], "insert": flow_operand(value[1], abi, member),
                                 "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
@@ -2831,11 +2840,17 @@ def lean_arg(value, ty):
     return lean_val(value, bits)
 
 
+def asm_return(site):
+    """The return type of an inline-assembly call. It is `void` exactly when
+    the call has no output, whether or not a result name is written."""
+    return strip_attrs(site["signature"])
+
+
 def lean_asm_call(ins):
     site = ins["site"]
     args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
-    ty = strip_attrs(site["signature"])
+    ty = asm_return(site)
     if ty.startswith("{") and ty.endswith("}"):
         ret = "some (Ty.agg " + lean_list(lean_ty(t) for t in split_top(ty[1:-1])) + ")"
     else:

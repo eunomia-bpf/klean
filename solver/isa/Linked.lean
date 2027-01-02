@@ -22,23 +22,28 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
 
 /-- Propagate ranks from exits in waves. Unresolved nodes keep rank zero.
 The emitted proof rechecks the proposed ranks against every decoded edge. -/
-private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
-  let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
-  let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
-  guard (Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g)
+private def waveRanks (g : Solver.EndToEnd.LinkedGraph.Table)
+    (ready : Solver.EndToEnd.LinkedGraph.Rank → BitVec 64 → Solver.EndToEnd.LinkedGraph.Node → Bool) :
+    List Nat := Id.run do
   let mut ns := List.replicate g.length 0
   let nodes := Solver.EndToEnd.LinkedGraph.decoded g
   for k in [:g.length] do
-    let r := Solver.EndToEnd.LinkedRange.ranks g ns
+    let r := Solver.EndToEnd.LinkedGraph.ranks g ns
     let updated := nodes.map fun (addr, next, op) =>
       if r addr != 0 then r addr else
       match op with
       | none => 0
-      | some a =>
-        if Solver.EndToEnd.LinkedRange.successors e (fun dst => r dst != 0)
-            next a then k+1 else 0
+      | some a => if ready r next a then k+1 else 0
     if updated == ns then break
     ns := updated
+  return ns
+
+private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
+  let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
+  let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+  guard (Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g)
+  let ns := waveRanks g fun r next a =>
+    Solver.EndToEnd.LinkedRange.successors e (fun dst => r dst != 0) next a
   guard (ns.headD 0 != 0)
   return ns
 
@@ -72,9 +77,14 @@ def main (args : List String) : IO Unit := do
         continue
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then
-        let bounded := linear || Solver.EndToEnd.LinkedGraph.forwardTable
-          (Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs)
-        IO.println (Lean.toJson (pc, linear, bounded, xs.map (List.map BitVec.toNat))).compress
+        let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+        let forward := linear || Solver.EndToEnd.LinkedGraph.forwardTable g
+        -- Only graphs the forward check rejects need ranks. RET and direct JMP are exits.
+        let ns := if forward then [] else
+          waveRanks g fun r next a => a.successors (fun dst => r dst != 0) next
+        let ranks := if ns.headD 0 == 0 then [] else ns
+        IO.println (Lean.toJson (pc, linear, (forward || !ranks.isEmpty, ranks),
+          xs.map (List.map BitVec.toNat))).compress
       else
         let body := xs.map (List.map UInt8.ofBitVec)
         if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body then

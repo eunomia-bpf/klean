@@ -89,6 +89,43 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_ranked_graphs(work):
+    """Backward Jcc edges without a cycle bound the first transfer; a cycle does not."""
+    source, elf, out = work / "ranked.S", work / "ranked", work / "ranked-out"
+    cases = {
+        "early_return": "endbr64; test %edi,%edi; je 2f; 1: ret; 2: test %esi,%esi; je 1b; ret",
+        "loop": "1: dec %ecx; jne 1b; ret",
+    }
+    source.write_text(".text\n.globl early_return\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()) + ".data\n.balign 8\n.quad early_return\n")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,early_return", source, "-o", elf],
+                   check=True)
+    summary = json.loads(subprocess.check_output(
+        [SOLVE, "linked", elf, "--work-dir", out], cwd=ROOT, text=True))
+    assert summary["tiers"]["ClosedForProperty"] == 2, summary
+    assert summary["step_bound"]["ranked"] == 1, summary
+    assert summary["step_bound"]["tiers"]["ClosedForProperty"] == 1, summary
+    rows = {row["symbols"][0]: row
+            for row in map(json.loads, (out / "linked.jsonl").read_text().splitlines())}
+    assert rows["early_return"]["ranks"] == [6, 5, 4, 1, 3, 2, 1], rows
+    assert rows["early_return"]["steps"] == 7 and "steps" not in rows["loop"]
+    # A slot reaching a ranked graph keeps its landing but claims no slot bound.
+    pointers = summary["pointers"]
+    assert pointers["landing"]["ClosedForProperty"] == 1, pointers
+    assert pointers["step_bound"]["tiers"]["ClosedForProperty"] == 0, pointers
+    proof = (out / "LinkedReplay.lean").read_text()
+    ranks = "(ns := [6, 5, 4, 1, 3, 2, 1])"
+    assert ranks in proof
+    # A rank that does not fall on the backward edge, or omits the entry, is rejected.
+    for forged in ("[6, 5, 4, 4, 3, 2, 1]", "[0, 5, 4, 1, 3, 2, 1]", "[8, 5, 4, 1, 3, 2, 1]"):
+        bad = work / "BadGraphRank.lean"
+        bad.write_text(proof.replace(ranks, f"(ns := {forged})"))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def check_halt_windows(work):
     source, elf, out = work / "idle.S", work / "idle", work / "halt"
     source.write_text(""".text
@@ -122,6 +159,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_range_bounds(work)
+        check_ranked_graphs(work)
         check_halt_windows(work)
         elf = work / "image"
         source = work / "ranges.S"

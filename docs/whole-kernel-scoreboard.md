@@ -61,7 +61,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots | 4,193 | 1,099 | 1,099 | 1,099 |
-| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,939 | 2,939 | 2,939 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -388,9 +388,19 @@ the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
 bound to conditional ranges whose successors all lie at higher addresses,
-which can step until they exit. The bound covers 2,356 straight-line and 456
-conditional ranges, at most 219 instructions in this build. Conditional
-ranges with a backward or self edge receive no bound.
+which can step until they exit. The bound covers 2,369 straight-line and 492
+forward conditional ranges, at most 219 instructions in this build.
+
+`LinkedGraph.Receipt.rankedBounded` adds the same bound for graphs whose
+layout is not monotone. The sweep proposes a rank for each node, backward
+from RET and direct JMP as exits. Lean checks that every continuing edge,
+including both Jcc outcomes, reaches a boundary with a smaller positive
+rank. On the same executable this adds **78** first-transfer bounds: 570 of
+773 conditional graph receipts are bounded, and 2,939 of 3,142 block and
+graph receipts in total. The other 203 graphs receive no rank and stay
+unbounded. Memory preservation and `range_bound` are counted separately and
+do not change. Pointer-slot bounds and fair exit still require a forward
+graph, so these 78 add nothing there.
 
 The first-transfer check ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.

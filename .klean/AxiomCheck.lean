@@ -1,6 +1,7 @@
 import Solver.Certificate.LinkedArrayDecode
 import Solver.Certificate.LinkedArrayMemory
 import Solver.Certificate.LinkedOperand
+import Solver.Certificate.Translation
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
@@ -60,6 +61,7 @@ import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
+import Solver.EndToEnd.LoadFrame
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.PrivateSlot
 import Solver.EndToEnd.Flow
@@ -118,6 +120,7 @@ import Solver.Isa.Debug
 import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
+import Solver.Binary.LinkedCfg
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
@@ -322,6 +325,17 @@ open Lean
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.Binary.LinkedCfg.retire_iff,
+    ``Solver.Binary.LinkedCfg.Rule.simulation,
+    ``Solver.Binary.LinkedCfg.Rule.replay,
+    ``Solver.Binary.LinkedCfg.Rule.rely,
+    ``Solver.Binary.LinkedCfg.Rule.ranked,
+    ``Solver.Binary.LinkedCfg.Rule.verified,
+    ``Solver.EndToEnd.LinkedBlock.rule,
+    ``Solver.EndToEnd.LinkedGraph.rule,
+    ``Solver.EndToEnd.LinkedRange.rule,
+    ``Solver.EndToEnd.LinkedWrites.prefix_run,
+    ``Solver.EndToEnd.LinkedWrites.inspect_sound,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
     ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
     ``Solver.EndToEnd.LinkedBlock.checked_head,
@@ -337,6 +351,8 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.fetched,
     ``Solver.EndToEnd.LinkedBlock.closed,
     ``Solver.EndToEnd.LinkedBlock.replay,
+    ``Solver.EndToEnd.LinkedBlock.consumption,
+    ``Solver.EndToEnd.LinkedBlock.Good.finish,
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
     ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
@@ -347,6 +363,7 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.mixed,
     ``Solver.EndToEnd.LinkedBlock.Closed.selectedBounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.selectedBounded,
+    ``Solver.EndToEnd.LinkedGraph.Good.node,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
@@ -579,7 +596,9 @@ open Lean
     ``Solver.EndToEnd.Instruction.verified,
     ``Solver.EndToEnd.Instruction.replay,
     ``Solver.EndToEnd.Instruction.Verified.discharge,
+    ``Solver.EndToEnd.LinkedInline.effect,
     ``Solver.EndToEnd.LinkedInline.replay,
+    ``Solver.EndToEnd.LinkedInline.replayAll,
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,
@@ -604,6 +623,19 @@ open Lean
     ``Solver.EndToEnd.StepBound.returningErasure,
     ``Solver.EndToEnd.StepBound.verifiedReturning,
     ``Solver.EndToEnd.StepBound.VerifiedReturning.bound,
+    ``Solver.EndToEnd.DefinedStores.verifiedReturning,
+    ``Solver.EndToEnd.Dispatch.literalPhi,
+    ``Solver.EndToEnd.Dispatch.verifiedSlice,
+    ``Solver.EndToEnd.Dispatch.verifiedReturningSlice,
+    ``Solver.EndToEnd.LoadFrame.privateStore,
+    ``Solver.EndToEnd.LoadFrame.slotForward,
+    ``Solver.EndToEnd.LoadFrame.image,
+    ``Solver.EndToEnd.LoadFrame.ramStore,
+    ``Solver.EndToEnd.LoadFrame.ramFrame,
+    ``Solver.EndToEnd.LoadFrame.step,
+    ``Solver.EndToEnd.LoadFrame.selectors,
+    ``Solver.EndToEnd.LoadFrame.returningSelectors,
+    ``Solver.EndToEnd.LoadFrame.stores,
     ``Solver.EndToEnd.DefinedStores.gepIndices,
     ``Solver.EndToEnd.DefinedStores.internalClean,
     ``Solver.EndToEnd.DefinedStores.verified,
@@ -977,6 +1009,25 @@ open Lean
     ``Solver.EndToEnd.Simulation.satisfied_observed,
     ``Solver.EndToEnd.Simulation.ofReachable,
     ``Solver.EndToEnd.Simulation.ofReachable_start,
+    ``Solver.EndToEnd.Simulation.cutView,
+    ``Solver.EndToEnd.Simulation.cutpoints,
+    ``Solver.EndToEnd.Simulation.Alignment.agrees,
+    ``Solver.EndToEnd.Simulation.suffix,
+    ``Solver.EndToEnd.Simulation.silent_reachable,
+    ``Solver.Certificate.LinkedValue.issue_of_fetch,
+    ``Solver.Certificate.LinkedValue.unique,
+    ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.Translation.SSA.deterministic,
+    ``Solver.Certificate.Translation.SSA.valid,
+    ``Solver.Certificate.Translation.SSA.advance_sound,
+    ``Solver.Certificate.Translation.sync_sound,
+    ``Solver.Certificate.Translation.complete,
+    ``Solver.Certificate.Translation.replay_sound,
+    ``Solver.Certificate.Translation.transfer,
+    ``Solver.Certificate.Translation.install,
+    ``Solver.Certificate.Translation.closed,
+    ``Solver.Certificate.Translation.align_return,
+    ``Solver.Certificate.Translation.constant,
     ``Solver.EndToEnd.Simulation.discharge_refinement,
     ``Solver.Machine.Transaction.choice_step,
     ``Solver.Machine.Transaction.Publication.stores_trace,
@@ -1430,6 +1481,21 @@ open Lean
     ``Solver.Certificate.LoopBound.stopped,
     ``Solver.Certificate.LoopBound.block_sound,
     ``Solver.Certificate.LoopBound.verified_of_within,
+    ``Klean.Llvm.Reduced.frame,
+    ``Solver.Certificate.LoopBound.block_run,
+    ``Solver.Certificate.InductiveBound.Linear.peak,
+    ``Solver.Certificate.InductiveBound.Linear.atStep,
+    ``Solver.Certificate.InductiveBound.Linear.kept_sound,
+    ``Solver.Certificate.InductiveBound.Linear.rename_sound,
+    ``Solver.Certificate.InductiveBound.Linear.copies_sound,
+    ``Solver.Certificate.InductiveBound.Linear.lower_sound,
+    ``Solver.Certificate.InductiveBound.Linear.guarded_sound,
+    ``Solver.Certificate.InductiveBound.Linear.progress_sound,
+    ``Solver.Certificate.InductiveBound.Linear.advances_sound,
+    ``Solver.Certificate.InductiveBound.Linear.pays_sound,
+    ``Solver.Certificate.InductiveBound.Linear.jump,
+    ``Solver.Certificate.InductiveBound.Linear.points_sound,
+    ``Solver.Certificate.InductiveBound.Linear.verified,
     ``Solver.Certificate.InductiveBound.descent,
     ``Solver.Certificate.InductiveBound.rows_sound,
     ``Solver.Certificate.LoopBound.Within.replay,
@@ -1739,6 +1805,7 @@ open Lean
     ``Solver.Certificate.LinkedFlow.verified,
     ``Solver.Certificate.LinkedRead.flowPaired,
     ``Solver.Certificate.LinkedValue.setup_frame,
+    ``Solver.Certificate.LinkedValue.Run.terminal,
     ``Solver.Certificate.LinkedValue.Run.satisfies,
     ``Solver.Certificate.LinkedValue.execute,
     ``Solver.Certificate.LinkedValue.loaded,
@@ -2013,7 +2080,17 @@ run_meta do
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.EndToEnd.PolledReturn.execute,
     ``Solver.EndToEnd.PolledRoundtrip.execute,
+    ``Solver.EndToEnd.FullWrite.read_range,
+    ``Solver.EndToEnd.FullWrite.Call.readable,
     ``Solver.EndToEnd.FullWrite.execute,
+    ``Solver.EndToEnd.UserSegment.frame_step,
+    ``Solver.EndToEnd.UserSegment.verified,
+    ``Solver.EndToEnd.UserSegment.simulation,
+    ``Solver.EndToEnd.UserSegment.replay,
+    ``Solver.EndToEnd.UserSegment.shuffle,
+    ``Solver.EndToEnd.UserSegment.returned,
+    ``Solver.EndToEnd.LinkedWrite.shuffle_pc,
+    ``Solver.EndToEnd.LinkedWrite.Fragment.resume_eq,
     ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.PostedReturn.prefix_take,
     ``Solver.EndToEnd.PostedReturn.execute,

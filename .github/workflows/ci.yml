@@ -150,9 +150,12 @@ jobs:
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
           python3 tests/binary/test_linked_array.py
+          python3 tests/binary/test_decode_objdump.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 tests/extractor/test_constant_operand.py
+          python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py

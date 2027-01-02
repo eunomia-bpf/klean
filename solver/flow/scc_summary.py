@@ -727,7 +727,7 @@ def recursion_plan(fn, cfg):
 def render_ranked(rows, ranked):
     if not ranked:
         return ""
-    lines = ["namespace Recursion", "open Ranked"]
+    lines = ["namespace Recursion", "open Solver.CallGraph.Ranked"]
     for i, plan in ranked.items():
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
         loop = "none"
@@ -737,8 +737,8 @@ def render_ranked(rows, ranked):
         spec = f'⟨{plan["arg"]}, .{plan["measure"]}⟩'
         cert = f'⟨{json.dumps(plan["positive"])}, {json.dumps(plan["order"])}⟩'
         steps = str(bool(plan["order"])).lower()
-        lines.extend([f"theorem ranked{i} : Ranked.Verified {name} {spec} {loop} {cert} {steps} :=",
-                      "  Ranked.verified (by decide +kernel)",
+        lines.extend([f"theorem ranked{i} : Solver.CallGraph.Ranked.Verified {name} {spec} {loop} {cert} {steps} :=",
+                      "  Solver.CallGraph.Ranked.verified (by decide +kernel)",
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
                       '  throwError "recursive proof failed"'])
     return "\n".join([*lines, "end Recursion"])
@@ -1231,8 +1231,12 @@ def render(rows):
 
     def body(row):
         # The checker uses site membership, so repeated identical effects
-        # need only one witness. The JSON inventory keeps every occurrence.
-        sites = ", ".join(dict.fromkeys(map(call, row["sites"])))
+        # need only one witness. Relocation receipts address a call-site
+        # ordinal, so rows that carry one keep every occurrence.
+        calls = list(map(call, row["sites"]))
+        if not any("relocations" in s for s in row["sites"]):
+            calls = dict.fromkeys(calls)
+        sites = ", ".join(calls)
         return (f'⟨0x{row["implementation"]}, {row["component_height"]}, {row["abi_id"]}, {effects(row["direct"])}, '
                 f'[{sites}], {effects(row["effects"])}⟩')
 
@@ -1407,47 +1411,27 @@ def linked_main(ap, args):
 
 
 def render_relocations(rows, paths):
-    """Replay the absolute relocation and the final pointer on file literals."""
+    """One kernel-checked receipt per (caller, call-site ordinal) column."""
     obj, image = paths
-    lines = ["namespace SlotReplay", "open Solver.Binary.Artifact",
+    lines = ["namespace SlotReplay", "open Solver.Binary.Artifact Solver.CallGraph.Relocation",
              f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}",
              f"noncomputable def linked : File := load_map% {json.dumps(str(image.resolve()))}"]
     count = 0
     for i, row in enumerate(rows):
-        for site in row["sites"]:
+        for ordinal, site in enumerate(row["sites"]):
             if not site.get("relocations"):
                 continue
-            table = f'table{count}'
-            lines.append(f'def {table} : Table := ⟨{site["initial"]}, [], {site["targets"]}⟩')
-            lines.append(f'example : ((graph.lookup {i}).any fun r => r.sites.any fun s => '
-                         f'ReadOnly.matchesSite {table}.initial s) = true := by decide +kernel')
-            slots = ", ".join(f'⟨{r["file_offset"]}, {r["pc"]}, {j}⟩'
-                              for r, j in zip(site["relocations"], site["initial"], strict=True))
-            lines.append(f'def slots{count} : List LinkedSlot := [{slots}]')
-            for k, r in enumerate(site["relocations"]):
-                name = rows[site["initial"][k]]["name"]
-                pos, sym, off = r["rela"], r["symbol"], r["file_offset"]
-                ph = r["ph"]
-                checks = [
-                    f'linked.field {ph} 4 == some 1',
-                    f'((linked.field {ph+8} 8).bind fun o => (linked.field {ph+16} 8).map fun va => '
-                    f'o + {r["slot"]} == va + {off} && o ≤ {off} && '
-                    f'(linked.field {ph+32} 8).any (fun n => {off+8} ≤ o + n)) == some true',
-                    f'obj.field {pos} 8 == some {r["relative"]}',
-                    f'obj.field {pos+8} 8 == some {r["info"]}',
-                    f'obj.field {pos+16} 8 == some {r["addend"]}',
-                    f'obj.field {sym+6} 2 == some {r["section"]}',
-                    f'(obj.field {sym+8} 8).map (· + {r["addend"]}) == some {r["target"]}']
-                for code, key, label in [(False, "object", site["slots"][k][0]), (True, "function", name)]:
-                    for file, field in [("obj", "input_" + key), ("linked", key)]:
-                        fields = " ".join(map(str, r[field]))
-                        checks.append(f'{file}.symbol {fields} {str(code).lower()} (some {list(label.encode())})')
-                lines.append(f'example : ({" && ".join(checks)}) = true := by decide +kernel')
-            lines.append(f'theorem column{count} (i : Nat) (s : LinkedSlot) (hit : slots{count}[i]? = some s) :\n'
-                         f'    linked.field s.offset 8 = some s.pc ∧ {table}.initial[i]? = some s.implementation ∧ '
-                         f's.implementation ∈ {table}.targets :=\n'
-                         f'  Table.boundSlot (read := fun o => linked.field o 8) (by decide +kernel) '
-                         '(by decide +kernel) i s hit')
+            entries = []
+            for (table, offset), j, r in zip(site["slots"], site["initial"], site["relocations"], strict=True):
+                symbols = " ".join("⟨" + ", ".join(map(str, r[key])) + "⟩" for key in
+                                   ("input_object", "input_function", "object", "function"))
+                entries.append(f'⟨{j}, {list(table.encode())}, {list(rows[j]["name"].encode())}, {offset}, '
+                               f'{r["rela"]}, {r["index"]}, ' + symbols.replace("⟩ ⟨", "⟩, ⟨") +
+                               f', {r["ph"]}, {r["file_offset"]}⟩')
+            key = f'{i}_{ordinal}'
+            lines.append(f'def column{key} : Column := ⟨{i}, {ordinal}, [{", ".join(entries)}]⟩')
+            lines.append(f'theorem bound{key} : column{key}.Bound graph obj linked :=\n'
+                         f'  Column.bound (by decide +kernel)')
             count += 1
     lines.append("end SlotReplay")
     return "\n".join(lines) if count else ""
@@ -1570,7 +1554,7 @@ def main():
         inputs = [f"namespace Input{i}\n{definitions[i]}\nend Input{i}" for i in sorted(chosen)]
         code = "\n".join([header, "open Klean.Llvm", *inputs, *proofs])
         if args.slot_elf:
-            code = "import Solver.Certificate.LoadMap\n" + code + "\n" + render_relocations(rows, args.slot_elf)
+            code = "import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n" + code + "\n" + render_relocations(rows, args.slot_elf)
         if args.out_lean:
             args.out_lean.write_text(code)
         replay(args, db, components, code)

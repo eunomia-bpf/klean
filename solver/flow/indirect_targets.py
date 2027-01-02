@@ -619,7 +619,6 @@ def relocation_slots(obj, image, rows):
     Symbol discovery never supplies a missing SSA edge or an ABI match.
     """
     import struct
-    from solver.isa import pointers
 
     def index(raw, kinds):
         if raw[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", raw, 16) not in kinds:
@@ -645,44 +644,45 @@ def relocation_slots(obj, image, rows):
     raw, linked = obj.read_bytes(), image.read_bytes()
     sections, before = index(raw, {(1, 62)})
     _, after = index(linked, {(2, 62), (3, 62)})
-    loads, _ = pointers.load_map(linked, image)
     relocs = defaultdict(list)
-    for _, kind, _, _, start, size, link, sec, _, width in sections:
+    for number, (_, kind, _, _, start, size, link, sec, _, width) in enumerate(sections):
         if kind != 4 or width != 24 or not sections[sec][2] & 2:
             continue
-        for pos in range(start, start + size, 24):
-            offset, info, addend = struct.unpack_from("<QQq", raw, pos)
+        for k in range(size // 24):
+            offset, info, addend = struct.unpack_from("<QQq", raw, start + k * 24)
             if info & 0xffffffff == 1:
                 sym = sections[link][4] + (info >> 32) * 24
                 target, value = struct.unpack_from("<HQ", raw, sym + 6)
-                relocs[sec, offset].append((target, value + addend, pos, info, addend, sym))
+                relocs[sec, offset].append((target, value + addend, number, k, addend))
+
+    phoff, = struct.unpack_from("<Q", linked, 32)
+    stride, count = struct.unpack_from("<HH", linked, 54)
+    headers = [struct.unpack_from("<IIQQQQ", linked, phoff + i * stride) for i in range(count)]
 
     def match(table, offset, name):
         if any(n not in before or n not in after for n in (table, name)):
             return None
         tab0, index0, sec, base, size, ty = before[table]
         code0, entry0, dest, value, extent0, kind = before[name]
-        if ty != 1 or kind != 2 or offset + 8 > size:
+        if ty != 1 or kind != 2 or offset + 8 > size or code0 != tab0:
             return None
         hits = relocs[sec, base + offset]
         if len(hits) != 1 or hits[0][:2] != (dest, value):
             return None
-        _, _, pos, info, addend, sym = hits[0]
+        _, _, rela, k, addend = hits[0]
         tab, slot, _, addr, length, _ = after[table]
         code, entry, _, pc, extent, _ = after[name]
-        location = pointers.locate(loads, addr + offset, 8)
-        if not location or offset + 8 > length or addend < 0 or before[name][0] != tab0:
+        address = addr + offset
+        found = [(i, o + address - va) for i, (pt, _, o, va, _, n) in enumerate(headers)
+                 if pt == 1 and va <= address and address + 8 <= va + n]
+        if len(found) != 1 or offset + 8 > length or addend < 0:
             return None
-        seg, off, _ = location
+        ph, off = found[0]
         if struct.unpack_from("<Q", linked, off)[0] != pc:
             return None
-        phoff, = struct.unpack_from("<Q", linked, 32)
-        stride, = struct.unpack_from("<H", linked, 54)
-        return dict(slot=addr + offset, pc=pc, file_offset=off, ph=phoff + stride * seg,
+        return dict(rela=rela, index=k, ph=ph, file_offset=off, pc=pc, slot=address,
                     input_object=[tab0, index0, base, size], input_function=[code0, entry0, value, extent0],
-                    rela=pos, info=info, addend=addend, symbol=sym, section=dest,
-                    relative=base + offset, target=value, object=[tab, slot, addr, length],
-                    function=[code, entry, pc, extent])
+                    object=[tab, slot, addr, length], function=[code, entry, pc, extent])
 
     for row in rows:
         for site in row["sites"]:

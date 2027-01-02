@@ -69,7 +69,7 @@ def scan (goal : Goal) (g : Graph) (code : Code) (r : Row) (b : Entry) (term : T
         Solver.EndToEnd.DefinedStores.source ⟨[], false⟩ v) &&
       scan goal g code r b term true rest
     | .call a =>
-      if (scalarCall a).isSome then scan goal g code r b term late rest
+      if Effect.localCall a then scan goal g code r b term late rest
       else (memCall a).isNone && accepts g code r b late a &&
         scan goal g code r b term (late || changes code (b.targets a)) rest
     | .extram .. => false
@@ -156,11 +156,11 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : valid goal g code b 
       split
       · cases i <;> simp only [scan, Bool.and_eq_true] at suffix
         case call =>
-          cases known : scalarCall ‹Call› with
-          | some _ =>
-            rw [known, ite_eq_left (by rfl)] at suffix
+          cases known : Effect.localCall ‹Call› with
+          | true =>
+            rw [ite_eq_left known] at suffix
             exact cont suffix after _
-          | none =>
+          | false =>
             cases bytes : memCall ‹Call› <;>
               simp [internal, privateMem, known, bytes] at localStep suffix
         all_goals first
@@ -173,7 +173,7 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : valid goal g code b 
     case call a =>
       simp only
       split
-      · trivial
+      · split <;> trivial
       · exact bad _
     case load =>
       simp only [scan, Bool.and_eq_true] at suffix

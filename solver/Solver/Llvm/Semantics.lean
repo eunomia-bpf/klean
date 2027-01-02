@@ -915,6 +915,7 @@ supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
   "llvm.va_start".toList.isPrefixOf callee.toList ||
     "llvm.va_copy".toList.isPrefixOf callee.toList
+
 inductive MemIntrinsic where
   | set | copy | move
   deriving DecidableEq
@@ -952,7 +953,7 @@ def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let d ← evalVal r 64 dst
   let n ← evalVal r w len
   let v ← evalVal r 1 volatile
-  guard (v == some 0)
+  guard (v = 0)
   match op with
   | .set =>
     let v ← evalScalar r 8 src
@@ -992,6 +993,29 @@ def skipsVoid (callee : Callee) (args : List Scalar) : Bool :=
       n == "llvm.experimental.noalias.scope.decl" ||
       "llvm.va_end".toList.isPrefixOf n.toList
   | _ => false
+
+/-- No memory intrinsic is also a lifetime marker. -/
+theorem lifetimeMarker_of_memCall {c : Call} {n} (h : memCall c = some n) :
+    lifetimeMarker c = none := by
+  cases callee : c.callee with
+  | fn m =>
+    have mem : "llvm.mem".toList.isPrefixOf m.toList = true := by
+      cases test : isMemName m with
+      | false => simp [memCall, callee, test] at h
+      | true => exact test
+    have other : ∀ p : List Char, p.isPrefixOf m.toList = true → "llvm.mem".toList.length ≤ p.length →
+        "llvm.mem".toList.isPrefixOf p = true := fun p hp len =>
+      List.isPrefixOf_iff_prefix.mpr (List.prefix_of_prefix_length_le
+        (List.isPrefixOf_iff_prefix.mp mem) (List.isPrefixOf_iff_prefix.mp hp) len)
+    simp only [lifetimeMarker, callee]
+    split
+    case isFalse => rfl
+    case isTrue marker =>
+      rcases Bool.or_eq_true_iff.mp marker with start | stop
+      · exact absurd (other _ start (by decide)) (by decide)
+      · exact absurd (other _ stop (by decide)) (by decide)
+  | asm text args => simp [memCall, callee] at h
+  | indirect target => simp [memCall, callee] at h
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name

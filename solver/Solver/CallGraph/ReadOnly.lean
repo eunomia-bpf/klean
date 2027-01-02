@@ -225,9 +225,11 @@ theorem safe_next {f : Frame} (addr : Resolve) (quietA : Quiet A) (ok : valid g 
       all_goals
         dsimp only
         split
-        · refine ⟨trivial, ?_⟩
-          intro res
-          cases res <;> dsimp only <;> repeat' first | exact tail _ | trivial | split
+        · split
+          all_goals
+            refine ⟨trivial, ?_⟩
+            intro res
+            cases res <;> dsimp only <;> repeat' first | exact tail _ | trivial | split
         all_goals exact ⟨trivial, fun _ => trivial⟩
 
 /-- No memory change and no write label. -/

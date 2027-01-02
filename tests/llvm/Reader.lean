@@ -195,14 +195,6 @@ example : ∃ depth, Call.Body link (Call.linked link (fun _ _ => seeded) (depth
           u.mem.loadLE 1 3 2 = some 513) := by
   have use : FieldCall [] layout good (some "v") actual :=
     fieldCall (by decide +kernel) rfl rfl rfl rfl (by decide +kernel)
-  have bound : Bound layout bases good (entryState good [ptrOf 1 1] seeded) := by
-    refine ⟨?_, ?_⟩
-    · intro n w h
-      contradiction
-    · intro key hk
-      simp [layout] at hk
-      subst key
-      exact ⟨by decide +kernel, rfl, by decide +kernel, rfl⟩
   obtain ⟨depth, run⟩ := use link (fun _ _ => seeded) seeded [ptrOf 1 1] bases
     (by intro n g h; contradiction) rfl rfl rfl input bound
   obtain ⟨saved, updated⟩ := run [] (fun t => t.mem.loadLE 1 3 2 = some 513)
@@ -219,7 +211,7 @@ example : ∃ depth, Call.Wp link (Call.linked link (fun _ _ => seeded) depth)
         (u.mem.loadLE 1 5 2).isSome = true ∧ u.mem.hasPoison 1 5 2 = false) := by
   have cert : ClosedForProperty [] layout good := closeWhole (by decide +kernel)
   have use : FieldCallWith (Reader.Fields.Written layout) [] layout good (some "v") actual :=
-    fieldCallWith cert.1 rfl rfl rfl (by decide +kernel)
+    fieldCallWith cert.1 rfl rfl rfl rfl (by decide +kernel)
   obtain ⟨depth, run⟩ := use link (fun _ _ => seeded) seeded [ptrOf 1 1] bases
     (by intro n g h; contradiction) rfl rfl rfl input bound
   refine ⟨depth, (run [] (fun u =>

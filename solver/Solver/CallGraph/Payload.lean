@@ -183,12 +183,19 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
         apply cont
         cases i with
         | call a =>
-          obtain ⟨⟨op, w⟩, found⟩ : ∃ p, scalarCall a = some p := by
-            cases known : scalarCall a with
-            | some p => exact ⟨p, rfl⟩
-            | none =>
-              cases bytes : memCall a <;>
-                simp [accepts, internal, privateMem, known, bytes] at ok localStep
+          rename_i a
+          cases parse : scalarCall a with
+          | none =>
+            have marker : (lifetimeMarker a).isSome = true := by
+              cases bytes : memCall a with
+              | none => simpa [internal, privateMem, Effect.localCall, parse, bytes] using localStep
+              | some _ => simp [accepts, parse, bytes] at ok
+            obtain ⟨ptr, found⟩ := Option.isSome_iff_exists.mp marker
+            obtain ⟨_, -, rfl⟩ := applyInstr_lifetime found parse step
+            exact clean
+          | some kind =>
+          obtain ⟨op, w⟩ := kind
+          have found := parse
           simp only [applyInstr, found, Option.bind_eq_bind, Option.bind_eq_some_iff,
             Option.pure_def, Option.some.injEq] at step
           obtain ⟨_, inputs, _, run, rfl⟩ := step
@@ -204,7 +211,7 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
     case call =>
       simp only
       split
-      · exact ⟨by simp, fun ne => (ne _ rfl).elim⟩
+      · split <;> exact ⟨by simp, fun ne => (ne _ rfl).elim⟩
       · exact bad _
     case load ty ptr align _ =>
       simp only

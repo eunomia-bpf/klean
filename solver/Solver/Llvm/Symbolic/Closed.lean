@@ -185,14 +185,19 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
     | .fn _, some (op, w) =>
       if scalar a.regs op w c.args then some (bind a s.result (full w)) else none
     | .fn n, none =>
-      match if (memCall c).isSome then none else env n with
-      | none => none
-      | some g =>
-        if arguments a.regs g.params c.args && ((c.ret.getD .void).bits == g.ret.bits) then
-          match c.ret with
-          | none => some a
-          | some t => if t.bits ≤ 64 then some (bind a s.result (full t.bits)) else none
-        else none
+      -- A lifetime marker runs no code and binds no callee. Its pointer
+      -- operand must be defined, and it has no result to bind.
+      match lifetimeMarker c with
+      | some ptr => if operand a.regs 64 ptr && c.ret.isNone then some a else none
+      | none =>
+        match (env n).filter (fun _ => (lifetimeMarker c).isNone && (memCall c).isNone) with
+        | none => none
+        | some g =>
+          if arguments a.regs g.params c.args && ((c.ret.getD .void).bits == g.ret.bits) then
+            match c.ret with
+            | none => some a
+            | some t => if t.bits ≤ 64 then some (bind a s.result (full t.bits)) else none
+          else none
     | _, _ => none
   | _ => none
 
@@ -884,26 +889,57 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       next ptr eq =>
         split at ok <;> try contradiction
         next h =>
-          simp only [Bool.and_eq_true, beq_iff_eq] at h
-          obtain ⟨passed, width⟩ := h
-          cases bytes : memCall c <;> simp [bytes] at found
-          obtain ⟨linked, use⟩ := provides n g found
-          obtain ⟨length, xs, values, fits⟩ := arguments_sound holds.regs passed
-          have direct : site s.body = some (n, c) := by simp [site, kind, target, intrinsic, bytes]
-          simp only [Body, direct]
-          refine ⟨g, xs, linked, by simp [argWords, length, values], width,
-            use xs _ fits fun v ⟨x, word, small⟩ => ?_⟩
-          subst v
-          cases ty : c.ret with
-          | none =>
-            rw [ty] at ok
-            cases ok
-            exact ⟨r, rfl, next r holds⟩
-          | some t =>
-            rw [ty] at ok width
-            simp only at ok
-            split at ok <;> try contradiction
-            next narrow =>
+          cases ok
+          obtain ⟨hptr, hret⟩ := Bool.and_eq_true_iff.mp h
+          obtain ⟨x, got, small⟩ := operand_sound holds.regs hptr
+          have guard : writesVarList n = false := by
+                cases h : writesVarList n with
+                | false => rfl
+                | true =>
+                  exfalso
+                  have cond : ("llvm.lifetime.start".toList.isPrefixOf n.toList ||
+                      "llvm.lifetime.end".toList.isPrefixOf n.toList) = true := by
+                    cases hc : ("llvm.lifetime.start".toList.isPrefixOf n.toList ||
+                      "llvm.lifetime.end".toList.isPrefixOf n.toList) with
+                    | false => simp only [lifetimeMarker, target, hc, Bool.false_eq_true, ↓reduceIte] at eq; exact absurd eq (by simp)
+                    | true => rfl
+                  simp only [Bool.or_eq_true] at cond
+                  simp only [writesVarList, Bool.or_eq_true] at h
+                  rcases cond with hpre | hpre <;> rcases h with h | h <;>
+                    rw [List.isPrefixOf_iff_prefix] at h hpre <;>
+                    obtain ⟨r1, hn1⟩ := h <;>
+                    obtain ⟨r2, hn2⟩ := hpre <;>
+                    have hboth : _ = _ := hn1.trans hn2.symm <;> simp at hboth
+          have hget : evalVal r 64 ptr = some x := by
+            simp only [evalVal, got]
+            rfl
+          have run : applyInstr r s.result s.body = some
+              { r with mem := r.mem.forget (blockOf x) } := by
+            simp only [applyInstr, kind, intrinsic, target, eq, hget, guard]
+            rfl
+          exact local_ _ (by simp [site, kind, localCall, intrinsic, eq])
+            (by simp [internal, kind, localCall, intrinsic, eq]) run
+            ⟨holds.pred, holds.regs, holds.phi⟩
+      next noMarker =>
+        split at ok <;> try contradiction
+        next g found =>
+          split at ok <;> try contradiction
+          next h =>
+            simp only [Bool.and_eq_true, beq_iff_eq] at h
+            obtain ⟨passed, width⟩ := h
+            obtain ⟨found, plain⟩ := Option.filter_eq_some_iff.mp found
+            simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at plain
+            obtain ⟨plain, bytes⟩ := plain
+            obtain ⟨linked, use⟩ := provides n g found
+            obtain ⟨length, xs, values, fits⟩ := arguments_sound holds.regs passed
+            have direct : site s.body = some (n, c) := by simp [site, kind, target, localCall, intrinsic, plain, bytes]
+            simp only [Body, direct]
+            refine ⟨g, xs, linked, by simp [argWords, length, values], width,
+              use xs _ fits fun v ⟨x, word, small⟩ => ?_⟩
+            subst v
+            cases ty : c.ret with
+            | none =>
+              rw [ty] at ok
               cases ok
               exact ⟨r, rfl, next r holds⟩
             | some t =>

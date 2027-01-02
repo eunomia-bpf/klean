@@ -105,10 +105,10 @@ example (resolve : Resolve) :
     ∃ reply, next resolve (at_ (fill "s" 4)) = .vis (.call "llvm.memset.p0.i64") reply :=
   ⟨_, rfl⟩
 
-end Intrinsics
-
 /-- A shared-to-private copy stays external, and its unit reply faults
 instead of resuming with the destination unwritten. -/
 example (resolve : Resolve) :
     ∃ reply, next resolve (at_ (copy "a" "s")) = .vis (.call "llvm.memcpy.p0.p0.i64") reply
       ∧ reply .unit = .faulted "unsupported memory intrinsic response" := ⟨_, rfl, rfl⟩
+
+end Intrinsics

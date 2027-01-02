@@ -32,11 +32,11 @@ def Calls.Mono (calls : Calls) : Prop :=
   ∀ n a (K K' : Scalar → Prop), (∀ v, K v → K' v) → calls n a K → calls n a K'
 
 /-- The direct calls which need a summary. Recognized intrinsics execute in
-place, and memory intrinsics have byte semantics instead of a callee. -/
+place. -/
 def site : Instr → Option (String × Call)
   | .call c =>
-    match c.callee, scalarCall c, memCall c with
-    | .fn n, none, none => some (n, c)
+    match c.callee, localCall c, memCall c with
+    | .fn n, false, none => some (n, c)
     | _, _, _ => none
   | _ => none
 
@@ -131,12 +131,12 @@ theorem Body.of_run {body : List Stmt} :
       cases e : st.body with
       | call c =>
         rw [e] at priv
-        simp only [internal, Bool.or_eq_true, Option.isSome_iff_exists] at priv
-        rcases priv with ⟨op, known⟩ | owned
+        simp only [internal, Bool.or_eq_true] at priv
+        rcases priv with known | owned
         · cases target : c.callee <;> simp [site, target, known]
         · cases bytes : memCall c with
           | none => simp [privateMem, bytes] at owned
-          | some m => cases target : c.callee <;> cases plain : scalarCall c <;>
+          | some m => cases target : c.callee <;> cases plain : localCall c <;>
               simp [site, target, plain, bytes]
       | _ => rfl
     simp only [Body, direct]
@@ -388,10 +388,10 @@ def answer (p : Platform) (prog : String → Option Fn) (calls : Calls) : Handle
       res = response call.ret v
 
 theorem site_some {i : Instr} {n : String} {c : Call} (h : site i = some (n, c)) :
-    i = .call c ∧ c.callee = .fn n ∧ scalarCall c = none ∧ memCall c = none := by
+    i = .call c ∧ c.callee = .fn n ∧ localCall c = false ∧ memCall c = none := by
   cases i with
   | call c' =>
-    cases target : c'.callee <;> cases plain : scalarCall c' <;> cases bytes : memCall c' <;>
+    cases target : c'.callee <;> cases plain : localCall c' <;> cases bytes : memCall c' <;>
       simp [site, target, plain, bytes] at h
     obtain ⟨rfl, rfl⟩ := h
     exact ⟨rfl, target, plain, bytes⟩
@@ -451,7 +451,7 @@ private theorem body_steps (exact_calls : Exact calls) (c : CpuId)
       have pending : ∃ k, next resolve ⟨f, { blk with body := st :: rest }, r⟩ = .vis (.call n) k ∧
           k (response call.ret v) = .running ⟨f, { blk with body := rest }, u⟩ := by
         simp only [next, priv, Bool.false_eq_true, ↓reduceIte]
-        simp only [instr, target]
+        simp only [instr, target, bytes, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
         refine ⟨_, rfl, ?_⟩
         cases ty : call.ret with
         | none =>

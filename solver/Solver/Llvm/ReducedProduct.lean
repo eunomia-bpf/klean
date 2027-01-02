@@ -1982,30 +1982,38 @@ theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
+/-- Scalar instructions, including internal calls, preserve other registers. -/
+theorem frame (localStep : internal r st.body = true)
+    (run : applyInstr r st.result st.body = some t)
+    (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
+  by_cases known : ∀ c, st.body ≠ .call c
+  · exact keep known run ne
+  · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
+    have eq := Classical.not_not.mp eq
+    rw [eq] at run localStep
+    cases parse : scalarCall c with
+    | some p =>
+      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+      obtain ⟨_, _, _, _, rfl⟩ := run
+      cases name : st.result with
+      | none => rfl
+      | some n => exact other _ (by grind)
+    | none =>
+      cases found : lifetimeMarker c with
+      | some ptr =>
+        obtain ⟨_, -, rfl⟩ := applyInstr_lifetime found parse run
+        rfl
+      | none =>
+        cases bytes : memCall c with
+        | none => simp [internal, privateMem, localCall, parse, found, bytes] at localStep
+        | some _ =>
+          obtain ⟨_, _, _, rfl⟩ := applyInstr_mem bytes parse run
+          rfl
+
 theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
-  have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
-    by_cases known : ∀ c, st.body ≠ .call c
-    · exact keep known run ne
-    · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
-      have eq := Classical.not_not.mp eq
-      rw [eq] at run localStep
-      cases parse : scalarCall c with
-      | some _ =>
-        simp [applyInstr, parse, Option.bind_eq_some_iff] at run
-        obtain ⟨_, _, _, _, rfl⟩ := run
-        cases name : st.result with
-        | none => rfl
-        | some n => exact other _ (by grind)
-      | none =>
-        cases bytes : memCall c with
-        | none => simp [internal, privateMem, parse, bytes] at localStep
-        | some _ =>
-          simp [applyInstr, parse, bytes, Option.bind_eq_some_iff] at run
-          obtain ⟨_, _, _, rfl⟩ := run
-          rfl
-  refine ⟨update h unchanged ?_, ?_⟩
+  refine ⟨update h (frame localStep run) ?_, ?_⟩
   · intro m hm
     rw [hm] at run
     exact result h run
@@ -2652,21 +2660,21 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
           split
           · rename_i c n eq named
             rw [eq] at inside step
-            by_cases plain : (scalarCall c).isSome = true
+            by_cases plain : localCall c = true
             · exact ite_eq_left plain
-            have none : scalarCall c = .none := by simpa using plain
             cases bytes : memCall c with
-            | none => simp [internal, privateMem, none, bytes] at inside
+            | none => simp [internal, privateMem, plain, bytes] at inside
             | some _ =>
-              simp [applyInstr, none, bytes, Option.bind_eq_some_iff] at step
-              obtain ⟨⟨_, guarded⟩, _⟩ := step
-              have noRet : c.ret = .none := by
-                cases e : c.ret <;> simp [guard, e, failure] at guarded ⊢
-              rw [ite_eq_right plain]
+              have scalar : scalarCall c = .none := by
+                cases e : scalarCall c
+                · rfl
+                · simp [localCall, e] at plain
+              have void := (applyInstr_mem bytes scalar step).1
               have value : callValue cs c = .none := by
                 unfold callValue
-                cases c.callee <;> simp [noRet]
-              simp [advance, eq, named, value, inferValue, scalarValue, none, nextSource]
+                cases c.callee <;> simp [void]
+              rw [ite_eq_right plain]
+              simp [advance, eq, named, value, inferValue, scalarValue, scalar, nextSource]
           · rfl
         rw [agree] at tail
         exact ⟨same, advance a st, testOf a st, advance_sound h inside step,
@@ -2675,7 +2683,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
       obtain ⟨name, i⟩ := st
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c =>
-        replace outside : ¬(scalarCall c).isSome = true := fun h => outside (by simp [h])
+        replace outside : ¬localCall c = true := fun h => outside (by simp [h])
         dsimp only
         have anyResult (v : Scalar) (hv : satisfies (some v) (callValue cs c)) :
             Inv fn cs (resume f rest (f.rt.bindResult name v)) := by
@@ -2702,6 +2710,10 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
           · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
         cases target : c.callee <;> try exact failed _
         rename_i n
+        dsimp only
+        split
+        · intro res _
+          cases res <;> trivial
         intro res fits
         cases res with
         | faulted => trivial
@@ -2892,7 +2904,7 @@ private theorem storeSafe {u : Control} (required : cs.stores = true)
       obtain ⟨name, i⟩ := st
       cases i <;> try simp [fault]
       case load => split <;> simp
-      case call => split <;> simp
+      case call => split <;> (try split) <;> simp
       case store ty ptr v align _ =>
         obtain ⟨_, eq⟩ := Option.isSome_iff_exists.mp
           (show (read a.regs ty.bits v).isSome = true from known)

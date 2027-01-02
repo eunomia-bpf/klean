@@ -39,6 +39,7 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
 
 /-- A call that runs in place: a scalar intrinsic or a lifetime marker. -/
 def localCall (c : Call) : Bool := (scalarCall c).isSome || (lifetimeMarker c).isSome
+
 /-- A memory intrinsic whose pointer operands all name private blocks. The
 byte semantics keeps each range inside the block of its pointer. -/
 def privateMem (r : Rt) (c : Call) : Bool :=
@@ -53,7 +54,7 @@ def privateMem (r : Rt) (c : Call) : Bool :=
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (scalarCall c).isSome || privateMem r c
+  | .call c => localCall c || privateMem r c
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
@@ -209,6 +210,25 @@ theorem next_mem {f : Frame} {name : Option String} {c : Call} {rest : List Stmt
       | none => fault "invalid instruction" := by
   simp only [next, body, internal, owned, Bool.or_true, ↓reduceIte]
 
+/-- A memory intrinsic call is void and changes only memory. -/
+theorem applyInstr_mem {r t : Rt} {name : Option String} {c : Call} {n : String}
+    (bytes : memCall c = some n) (scalar : scalarCall c = none)
+    (step : applyInstr r name (.call c) = some t) :
+    c.ret = none ∧ ∃ mem, applyMem r n c.args = some mem ∧ t = { r with mem } := by
+  have callee : c.callee = .fn n := by
+    unfold memCall at bytes
+    split at bytes
+    next m eq =>
+      split at bytes
+      · cases bytes; exact eq
+      · contradiction
+    · contradiction
+  simp [applyInstr, scalar, callee, bytes, lifetimeMarker_of_memCall bytes,
+    Option.bind_eq_some_iff] at step
+  obtain ⟨_, ⟨_, void⟩, mem, write, rfl⟩ := step
+  refine ⟨?_, mem, write, rfl⟩
+  cases ret : c.ret <;> simp [ret, guard, failure] at void ⊢
+
 /-- A local memory intrinsic cannot change a byte, initialization bit or
 poison mark outside the private blocks, so other agents see none of it. -/
 theorem mem_frame {r t : Rt} {name : Option String} {c : Call}
@@ -223,11 +243,10 @@ theorem mem_frame {r t : Rt} {name : Option String} {c : Call}
     unfold privateMem at owned
     split at owned <;> try contradiction
     rename_i n dst src len volatile bytes args
-    simp [applyInstr, scalar, bytes, Option.bind_eq_some_iff] at step
-    obtain ⟨_, mem, write, rfl⟩ := step
+    obtain ⟨_, mem, write, rfl⟩ := applyInstr_mem bytes scalar step
     change mem.cell b i = r.mem.cell b i
     simp only [applyMem, args, Option.bind_eq_bind, Option.bind_eq_some_iff] at write
-    obtain ⟨⟨op, w⟩, parsed, d, dest, count, _, _, _, write⟩ := write
+    obtain ⟨⟨op, w⟩, parsed, d, dest, count, _, _, _, _, _, write⟩ := write
     have target : privatePtr r dst = true := by
       rw [parsed] at owned
       cases op <;> simp_all

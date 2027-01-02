@@ -41,6 +41,30 @@ class SourceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected one source definition"):
             cp.extract_rows(elf, work, ["probe"])
 
+    def test_quoted_linked_definition(self):
+        elf, work = self.pair("")
+        linked = work / "linked.ll"
+        linked.write_text(linked.read_text().replace("@probe(", '@"probe"('))
+        row, = cp.extract_rows(elf, work, ["probe"])
+        self.assertIn("(Val.int 64 (17))", row["body"])
+        self.assertNotIn("(Val.int 64 (42))", row["body"])
+
+    def test_memory_effects(self):
+        def profile(op):
+            text = f"""define void @probe(ptr %p) {{
+  %v = {op}
+  ret void
+}}
+"""
+            (_, fn), = cp.tv.extract.named_definitions(text, ["probe"])
+            return cp.read_profile(fn)
+
+        self.assertEqual(profile("load i64, ptr %p"), "plain")
+        self.assertEqual(profile("load volatile ptr, ptr %p"), "volatileAsPlain")
+        for op in ["load volatile i64, ptr %p", "load atomic ptr, ptr %p acquire, align 8"]:
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, "unsupported memory access"):
+                profile(op)
+
     def test_custom_abi_definition(self):
         elf, work = self.pair("__attribute__((ms_abi))")
         with self.assertRaisesRegex(ValueError, "unsupported argument placement"):

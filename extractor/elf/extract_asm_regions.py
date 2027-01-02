@@ -75,6 +75,20 @@ class Elf:
                 if idx == self.index and name and (self.kind != 1 or info >> 4 in (1, 2)):
                     self.symbols[strings[name:strings.index(0, name)]].add(value)
 
+    def source_for_symbol(self, pc, size, name):
+        """Return the absolute source shared by both ends of a linked function."""
+        first, last = json.loads(subprocess.check_output([
+            "llvm-symbolizer", f"--obj={self.path}", "--output-style=JSON", "--verbose",
+            "--no-inlines", hex(pc), hex(pc + size - 1)]))
+        start, = first["Symbol"]
+        end, = last["Symbol"]
+        source = start.get("StartFileName", "")
+        if (not Path(source).is_absolute() or any(
+                frame.get("FunctionName") != name or frame.get("StartFileName") != source
+                or int(frame.get("StartAddress") or "0", 16) != pc for frame in (start, end))):
+            raise ValueError(f"missing linked source for {name}")
+        return source
+
     def section(self, index):
         start, size = self.sections[index][4:6]
         if start + size > len(self.data):

@@ -174,6 +174,8 @@ class LinkedListTest(unittest.TestCase):
         elf = Path(os.environ["VMLINUX"]).resolve()
         ir = Path(os.environ["KIR"]).resolve()
         row, = cp.extract_rows(elf, ir, ["seq_hlist_start"])
+        if row["reads"] != "plain":
+            raise ValueError("list traversal requires ordinary loads")
         cls.row = row
         header, loads, _ = cp.tv.translated.layout(elf.read_bytes())
         cp.tv.prepare(elf, cls.work, header, loads)
@@ -265,7 +267,12 @@ class CorpusTest(unittest.TestCase):
             actual = list(cp.replay(elf, ir, names))
             self.assertEqual(actual, image["functions"])
             proved.update((image["elf"], row["entry"]) for row in actual)
-        self.assertGreaterEqual(len(proved), 30)
+        self.assertEqual(len(proved), 30)
+        rows = [row for image in ledger["images"] for row in image["functions"]]
+        self.assertEqual(len(rows), 30)
+        self.assertEqual(len({row["symbol"] for row in rows}), 30)
+        self.assertEqual(sum(row["pointers"] in ("flat", "external") for row in rows), 19)
+        self.assertEqual(sum(row["reads"] == "volatileAsPlain" for row in rows), 5)
 
 
 if __name__ == "__main__":

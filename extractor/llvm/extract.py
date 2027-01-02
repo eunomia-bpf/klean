@@ -2434,6 +2434,23 @@ def explicit_addresses(lines, header, abi):
     return out
 
 
+def named_definitions(text, names):
+    """Use LLVM's canonical spelling before looking up named definitions."""
+    # Quoted identifiers can encode every byte, including simple names.
+    if '@"' not in text and not any("@" + name in text for name in names):
+        return
+    canonical = subprocess.check_output(
+        ["opt", "-S", "-passes=no-op-module", "-o", "-", "-"], input=text, text=True)
+    if not any("@" + name + "(" in line for line in canonical.splitlines()
+               if line.startswith("define ") for name in names):
+        return
+    sources = [line for line in canonical.splitlines() if line.startswith("source_filename = ")]
+    source = decode_hex_escapes(sources[0].split('"')[1]) if len(sources) == 1 else None
+    for fn in iter_functions(canonical):
+        if fn["name"] in names:
+            yield source, fn
+
+
 def iter_functions(text, *, asm_rules=None, expand_addresses=False):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)

@@ -29,30 +29,30 @@ def cycle(fn):
     return paths[0]
 
 
-def linked_definition(path, pc, size, name, definitions):
-    """Require a unique source match at both ends of a duplicate symbol."""
+def linked_definition(elf, pc, size, name, definitions):
     if len(definitions) > 1:
-        first, last = json.loads(subprocess.check_output([
-            "llvm-symbolizer", f"--obj={path}", "--output-style=JSON", "--verbose",
-            "--no-inlines", hex(pc), hex(pc + size - 1)]))
-        start, = first["Symbol"]
-        end, = last["Symbol"]
-        source = start.get("StartFileName", "")
-        if (not Path(source).is_absolute() or any(
-                frame.get("FunctionName") != name or frame.get("StartFileName") != source
-                or int(frame.get("StartAddress") or "0", 16) != pc for frame in (start, end))):
-            raise ValueError(f"missing linked source for {name}")
-        # Require the exact compiler-emitted module directive. No basename
-        # or suffix matching, even if only one public definition remains.
-        directive = f'source_filename = "{source}"'
-        definitions = [(text, fn) for text, fn in definitions
-                       if directive in text.splitlines()]
+        source = elf.source_for_symbol(pc, size, name)
+        definitions = [(unit, fn) for unit, fn in definitions if unit == source]
     if len(definitions) != 1:
         raise ValueError(f"expected one source definition for {name}")
     _, fn = definitions[0]
     if not tv.positional_abi(fn):
         raise ValueError(f"unsupported argument placement for {name}")
     return fn
+
+
+def read_profile(fn):
+    """Keep volatile pointer observations separate from ordinary loads."""
+    if tv.plain_reads(fn, branches=True) is not None:
+        return "plain"
+    # The sequential projection can erase only the volatile qualifier
+    # on pointer loads. Recheck every load, including any atomic ones.
+    blocks = [(label, [dict(ins, raw=ins["raw"].replace("load volatile ptr,", "load ptr,", 1))
+                       if ins["op"] == "load" and ins["raw"].startswith("load volatile ptr,")
+                       else ins for ins in body]) for label, body in fn["blocks"]]
+    if tv.plain_reads(dict(fn, blocks=blocks), branches=True) is None:
+        raise ValueError(f"unsupported memory access in {fn['name']}")
+    return "volatileAsPlain"
 
 
 def extract_rows(path, ir, names):
@@ -64,17 +64,14 @@ def extract_rows(path, ir, names):
             if name.decode() in found:
                 found[name.decode()][pc, size] = table, slot
     sources = {name: [] for name in names}
-    pat = re.compile(r"^define .*?@(" + "|".join(map(re.escape, names)) + r")\(", re.M)
     for _, file in tv.cache.inputs(ir, None):
-        text = file.read_text()
-        if pat.search(text):
-            for fn in tv.extract.iter_functions(text):
-                if fn["name"] in sources:
-                    sources[fn["name"]].append((text, fn))
+        for unit, fn in tv.extract.named_definitions(file.read_text(), sources):
+            sources[fn["name"]].append((unit, fn))
     rows = []
     for name in names:
         ((pc, size), (table, slot)), = found[name].items()
-        fn = linked_definition(path, pc, size, name, sources[name])
+        fn = linked_definition(elf, pc, size, name, sources[name])
+        reads = read_profile(fn)
         seg = tv.translated.executable(loads, pc, size)
         if seg is None:
             raise ValueError("missing executable segment")
@@ -103,7 +100,7 @@ def extract_rows(path, ir, names):
         if pos != pc + size:
             raise ValueError("incomplete symbol")
         rows.append(dict(pc=pc, slot=slot, table=table, segment=seg, chunks=chunks,
-                         ops=ops, fn=fn, body=body, name=name, header=header, cycle=cycle(fn)))
+                         ops=ops, fn=fn, body=body, reads=reads, name=name, header=header, cycle=cycle(fn)))
     discover = [tv.PRELUDE]
     for i, row in enumerate(rows):
         discover.append(f"""
@@ -360,7 +357,7 @@ def replay(path, ir, names):
             check_axioms(output, "loop_refinement")
             index, labels = row["cycle"]
             yield dict(symbol=row["name"], entry=hex(row["pc"]), header=hex(row["header"]),
-                       block=labels[index], latch=labels[-1], registers=hints,
+                       block=labels[index], latch=labels[-1], registers=hints, reads=row["reads"],
                        pointers=row["view"] or ("flat" if flat else "external"),
                        **({"mirror": list(row["mirror"])} if "mirror" in row else {}),
                        table=row["table"], slot=row["slot"])

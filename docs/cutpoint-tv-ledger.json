@@ -1,5 +1,5 @@
 {
-  "scope": "Unmodified linked x86-64 text, scalar SysV arguments, canonical return address, sequential reads from shared entry bytes. For every number of cuts the executions match through that prefix or reach a matching return. This does not establish termination for every input, concurrent or volatile semantics, object provenance, or signature and metadata refinements.",
+  "scope": "Unmodified linked x86-64 text, scalar SysV arguments, canonical return address, sequential reads from shared entry bytes. For every number of cuts the executions match through that prefix or reach a matching return. This does not establish termination for every input, concurrent or volatile semantics, object provenance, or signature and metadata refinements. Of 19 functions without an address projection, 15 have plain reads and four project volatile reads. Of 11 address projections, ten have plain reads and one also projects volatile reads.",
   "certificate": "Solver.Certificate.CutpointTV.validate",
   "frame": {
     "cfa": "rsp+8",
@@ -54,7 +54,8 @@
           },
           "pointers": "external",
           "table": 32,
-          "slot": 56
+          "slot": 56,
+          "reads": "plain"
         },
         {
           "symbol": "is_prefixed_with",
@@ -68,7 +69,8 @@
           },
           "pointers": "external",
           "table": 32,
-          "slot": 373
+          "slot": 373,
+          "reads": "plain"
         },
         {
           "symbol": "last_char_is",
@@ -82,7 +84,8 @@
           },
           "pointers": "external",
           "table": 32,
-          "slot": 549
+          "slot": 549,
+          "reads": "plain"
         }
       ]
     },
@@ -105,7 +108,8 @@
           },
           "pointers": "external",
           "table": 30,
-          "slot": 2833
+          "slot": 2833,
+          "reads": "plain"
         },
         {
           "symbol": "__memrchr",
@@ -126,7 +130,8 @@
             "rax"
           ],
           "table": 30,
-          "slot": 1935
+          "slot": 1935,
+          "reads": "plain"
         }
       ]
     },
@@ -150,7 +155,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 16037
+          "slot": 16037,
+          "reads": "plain"
         },
         {
           "symbol": "strnchr",
@@ -166,7 +172,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 13017
+          "slot": 13017,
+          "reads": "plain"
         },
         {
           "symbol": "strchrnul",
@@ -181,7 +188,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 20367
+          "slot": 20367,
+          "reads": "plain"
         },
         {
           "symbol": "seq_hlist_start",
@@ -195,7 +203,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20988
+          "slot": 20988,
+          "reads": "plain"
         },
         {
           "symbol": "seq_hlist_start_head",
@@ -209,7 +218,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20989
+          "slot": 20989,
+          "reads": "plain"
         },
         {
           "symbol": "memscan",
@@ -226,7 +236,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 23000
+          "slot": 23000,
+          "reads": "plain"
         },
         {
           "symbol": "seq_hlist_start_rcu",
@@ -240,7 +251,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20991
+          "slot": 20991,
+          "reads": "volatileAsPlain"
         },
         {
           "symbol": "seq_hlist_start_head_rcu",
@@ -254,7 +266,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20992
+          "slot": 20992,
+          "reads": "volatileAsPlain"
         },
         {
           "symbol": "strnchrnul",
@@ -271,7 +284,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 21579
+          "slot": 21579,
+          "reads": "plain"
         },
         {
           "symbol": "seq_list_start",
@@ -286,7 +300,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20000
+          "slot": 20000,
+          "reads": "plain"
         },
         {
           "symbol": "seq_list_start_rcu",
@@ -301,7 +316,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20985
+          "slot": 20985,
+          "reads": "volatileAsPlain"
         },
         {
           "symbol": "seq_list_start_head",
@@ -316,7 +332,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20984
+          "slot": 20984,
+          "reads": "plain"
         },
         {
           "symbol": "seq_list_start_head_rcu",
@@ -331,7 +348,8 @@
           },
           "pointers": "flat",
           "table": 57,
-          "slot": 20986
+          "slot": 20986,
+          "reads": "volatileAsPlain"
         },
         {
           "symbol": "d_ancestor",
@@ -345,7 +363,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 20825
+          "slot": 20825,
+          "reads": "plain"
         },
         {
           "symbol": "irqd_cfg",
@@ -358,7 +377,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 15171
+          "slot": 15171,
+          "reads": "plain"
         },
         {
           "symbol": "strrchr",
@@ -374,7 +394,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 18092
+          "slot": 18092,
+          "reads": "plain"
         },
         {
           "symbol": "strchr",
@@ -390,7 +411,8 @@
           },
           "pointers": "external",
           "table": 57,
-          "slot": 13014
+          "slot": 13014,
+          "reads": "plain"
         },
         {
           "symbol": "btf_nr_types",
@@ -404,7 +426,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 19165
+          "slot": 19165,
+          "reads": "plain"
         },
         {
           "symbol": "bpf_pad_plan",
@@ -418,7 +441,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 18566
+          "slot": 18566,
+          "reads": "plain"
         },
         {
           "symbol": "touch_overlay_mapped_touchscreen",
@@ -432,7 +456,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 22775
+          "slot": 22775,
+          "reads": "plain"
         },
         {
           "symbol": "process_shares_mm",
@@ -447,7 +472,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 19543
+          "slot": 19543,
+          "reads": "volatileAsPlain"
         },
         {
           "symbol": "strnlen",
@@ -463,7 +489,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 16372
+          "slot": 16372,
+          "reads": "plain"
         },
         {
           "symbol": "btf_name_by_offset",
@@ -478,7 +505,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 18004
+          "slot": 18004,
+          "reads": "plain"
         },
         {
           "symbol": "btf_str_by_offset",
@@ -493,7 +521,8 @@
           },
           "pointers": "addressView",
           "table": 57,
-          "slot": 19167
+          "slot": 19167,
+          "reads": "plain"
         },
         {
           "symbol": "btf_type_by_id",
@@ -508,11 +537,16 @@
           },
           "pointers": "scaledView",
           "table": 57,
-          "slot": 18003
+          "slot": 18003,
+          "reads": "plain"
         }
       ]
     }
   ],
-  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). For duplicate definitions (strchr and strnlen), llvm-symbolizer must map the first and last bytes of the linked symbol to its name, entry address and the same absolute source file. Exactly one IR source_filename must match that file. Both resolve to lib/string.c. This checks source attribution only. It does not prove reproducibility of the compilation. Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
-  "acyclic_replay": "docs/tv-identity-ledger.json"
+  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). LLVM opt prints canonical names before source selection. For duplicate definitions (strchr and strnlen), llvm-symbolizer must map the first and last bytes of the linked symbol to its name, entry address and the same absolute source file. Exactly one IR source_filename must match that file. Both resolve to lib/string.c. This checks source attribution only. It does not prove reproducibility of the compilation. Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
+  "acyclic_replay": "docs/tv-identity-ledger.json",
+  "reads": {
+    "plain": "Ordinary sequential loads.",
+    "volatileAsPlain": "Projection of volatile pointer reads to ordinary sequential reads of shared entry bytes. No volatile observations, ordering, RCU or concurrency guarantees."
+  }
 }

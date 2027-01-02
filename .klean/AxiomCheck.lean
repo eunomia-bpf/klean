@@ -124,6 +124,7 @@ import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
+import Solver.Certificate.CounterSchedule
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -1882,6 +1883,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.restoreMask,
     ``Solver.EndToEnd.LinkedCounter.Fast.closed,
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
+    ``Solver.Certificate.CounterSchedule.interleaved,
+    ``Solver.Certificate.CounterSchedule.replay,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,

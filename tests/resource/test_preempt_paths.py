@@ -142,6 +142,59 @@ take:
         self.assertFalse(traces(caller + [(8, "ffd0", "call *%rax"), (10, "eb01", "jmp d")]))
         self.assertFalse(traces(caller + [(32, "c3", "ret"), (21, "7501", "jne 18")]))
 
+    def test_scheduled_tail_keeps_continuation(self):
+        rows = [(0, "6548ff0578000000", "incq %gs:120(%rip)"),
+                (8, "e813000000", "call 20"),
+                (13, "6548ff0d6b000000", "decq %gs:107(%rip)"),
+                (21, "7401", "je 18"), (23, "c3", "ret"),
+                (32, "eb0e", "jmp 30"), (48, "c3", "ret")]
+        table = {p: (bytes.fromhex(code), text.split()) for p, code, text in rows}
+        syms = {p: dict(addr=p, size=n, name=str(p)) for p, n in [(0, 24), (32, 2), (48, 1)]}
+        pcs = (0, 8, 32, 48, 13, 21, 23)
+
+        def match(path):
+            return paths.scheduled_events(table, path, syms[0], syms, 128)
+
+        with patch.object(paths, "witness", return_value=True):
+            self.assertEqual(list(paths.walker(table, syms, 128, scheduled=True)(0)), [(pcs, True)])
+        cuts, targets, calls, nested, events = match(pcs)
+        self.assertEqual(cuts, [0, 4])
+        self.assertEqual(targets, [syms[32], syms[48]])
+        self.assertEqual([c["tail"] for c in calls], [False, True])
+        self.assertEqual(events[0], ["inc", ("call", "32"), "dec"])
+        self.assertFalse(nested)
+        self.assertIsNone(match((0, 8, 32, 13, 21, 23)))
+        self.assertIsNone(match(pcs[:-1]))
+        self.assertIsNone(match(pcs[:-2] + (23,)))
+        del syms[48]
+        self.assertIsNone(match(pcs))
+
+    def test_interrupt_templates_require_exact_effects(self):
+        common = "~{memory},~{dirflag},~{fpsr},~{flags}"
+        for op in ("pushf", "cli", "sti"):
+            save = op == "pushf"
+            site = dict(callbr=False, flags=["sideeffect"], operands=[],
+                        signature="i64" if save else "void",
+                        constraints=("=r," if save else "") + common,
+                        text=r"# save\0A\09pushf ; pop $0" if save else op)
+            self.assertEqual(paths.interrupt_site(site), op)
+            for change in (dict(text=site["text"] + "; sti"), dict(operands=["ptr @depth"]),
+                           dict(constraints="=r"), dict(callbr=True), dict(flags=[])):
+                self.assertIsNone(paths.interrupt_site(dict(site, **change)))
+
+    def test_prior_rejects_replacement_and_witness_drift(self):
+        from preempt_sweep import compare_prior
+        old = dict(pc="0x10", symbol="f", ir_hash="a", domain="Fast.domain plan0",
+                   bytes="c3", witness=[1, []])
+        live = dict(old, contract="sequential", witness=(1, []))
+        compare_prior([old], [live])
+        for change in (dict(pc="0x12"), dict(symbol="g"), dict(ir_hash="b"), dict(bytes="90"),
+                       dict(witness=[2, []]), dict(contract="preempted")):
+            with self.assertRaises(ValueError):
+                compare_prior([old], [dict(live, **change)])
+        with self.assertRaises(ValueError):
+            compare_prior([old, old], [live, live])
+
 
 if __name__ == "__main__":
     unittest.main()

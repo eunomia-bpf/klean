@@ -2646,17 +2646,15 @@ MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
 def alloca_extent_agrees(source, resolved, types, abi):
     """Whether the model gives an allocation element the module's stride.
 
-    A declared layout that cannot be read admits only byte-sized elements,
-    whose stride no layout changes. Without any declared layout there is no
-    source stride to compare, so named types nested in an array or record stay
-    unresolved.
+    A declared layout that cannot be read gives no stride evidence, not even for
+    byte-sized elements: every allocation is refused. Without any declared
+    layout there is no source stride to compare, so named types nested in an
+    array or record stay unresolved.
     """
     if lean_alloca_ty(resolved) is None:
         return True  # Already unresolved at emission.
     if not abi.available:
-        if abi.declared:
-            return bool(re.fullmatch(r"(?:\[\d+ x )*i[1-8]\]*", resolved))
-        return not has_nested_name(source, types)
+        return not abi.declared and not has_nested_name(source, types)
     actual = abi.layout(resolved)
     modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
     return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])

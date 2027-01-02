@@ -833,6 +833,24 @@ further assembly statements or loops; this search does not submit them. The
 replay did not repeat the inventory identity check of the full sweep, so the
 table above keeps its earlier measurement.
 
+### Step bounds for ranked loops in functions that make calls
+
+The same edge rows are checked on the returning-call machine
+(`LoopBound.VerifiedReturning`). A return from a call counts as one step of
+the caller and may leave any value in the result register, so a counter that
+depends on a call result stays unranked. Callee steps are excluded, and
+neither termination of a callee nor a return from it is claimed. The table
+below excludes functions with an assembly template that is not blank, which
+are [counted separately](#ranked-loops-with-inline-assembly).
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops and calls | 318 |
+
+These functions make external calls, and the rows above for ranked loops and
+for returning calls do not include them. The replay did not repeat the
+inventory identity check of the full sweep.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
@@ -859,9 +877,10 @@ access a port or hold more than one instruction remain rejected.
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
-evaluator are effects of the caller, so functions containing them are not
-proposed. The sweep reports these rows as `returning_calls`, apart from the
-call-free rows, and skips modules that mention `returns_twice`.
+evaluator are effects of the caller, so these two searches do not propose
+functions containing them, apart from the blank templates below. The sweep
+reports these rows as `returning_calls`, apart from the call-free rows, and
+skips modules that mention `returns_twice`.
 
 A blank assembly template is the exception: it executes no instruction, so
 the search proposes functions whose only assembly is such a barrier. Over the
@@ -873,6 +892,34 @@ A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
+
+### Step bounds across inline assembly
+
+[StepBound.verifiedReturning](../solver/Solver/Flow/StepBound.lean)
+applies to any call without a scalar evaluator, so the step bound search also
+submits functions that contain inline assembly. A statement counts once. The
+bound claims nothing about the instructions inside it, including whether they
+finish, and `callbr` stays excluded. No other claim of this search changes.
+
+A replay over the 16,979 emitted functions of the minimal build had the kernel
+accept **2,742** additional step bounds with no residual premise, and reject
+none. In 197 of them every assembly statement is a blank barrier. The replay
+skipped the inventory identity check of the full sweep, so these are not part
+of the tables above. The sweep reports them within the returning-call row and
+again as `step_bounds.returning_calls.inline_assembly`.
+
+### Ranked loops with inline assembly
+
+The two rules above compose. A ranked loop may contain assembly statements,
+each counting once on the returning-call machine, with or without other calls.
+A counter that depends on a statement's output stays unranked, and `callbr`
+stays excluded.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+**98** further step bounds in functions with a non-blank template, and reject
+none. These functions appear in neither table above. The replay skipped the
+inventory identity check. The sweep reports them within the returning-loop row
+and again as `step_bounds.returning_loops.inline_assembly`.
 
 The returning-call search also reads either field of a two-word call result,
 whose value the machine leaves arbitrary. A field read of any other aggregate,

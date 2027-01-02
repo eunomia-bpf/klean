@@ -402,6 +402,21 @@ def Receipt (f : File) (table slot pc pa n : Nat) (xs : Block) : Prop :=
       ∀ fs, admissible pi fs = true → avoids (region pa n) fs = true →
         Runs pc pa xs (load (patch pi fs) before)
 
+/-- Fetch the entry window and the next instruction through the physical
+load map. The next instruction is accounted for independently of retiring
+the successor: its bytes are read from the same physical window that backs
+the entry prefix, and the concatenated fetch splits exactly at the prefix
+boundary. A mismatched physical window fails the byte correspondence. -/
+def NextReceipt (f : File) (table slot pc pa n : Nat) (xs : Block) (next : Bytes) : Prop :=
+  Receipt f table slot pc pa n xs ∧ next.length > 0 ∧ pa+n+next.length ≤ 2^64 ∧
+    ∃ vi pi, parse f.bytes false = some vi ∧ parse f.bytes true = some pi ∧
+      ∀ before, (fetch (load pi before) pa n).map UInt8.toBitVec = xs.flatten ∧
+        (fetch (load pi before) (pa+n) next.length).map UInt8.toBitVec = next ∧
+        (fetch (load pi before) pa (n+next.length)).map UInt8.toBitVec =
+          xs.flatten ++ next ∧
+        Runs pc pa xs (load pi before)
+
+
 theorem replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat} {xs : Block}
     (virt : parse f.bytes false = some vi) (phys : parse f.bytes true = some pi)
     (vv : v.ok f) (vm : v.segment f ∈ vi.segments)
@@ -423,5 +438,45 @@ theorem replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat} {
     runs ok small (by rw [len, physical, slice]), ?_⟩
   intro fs valid clear
   exact runs ok small (by rw [len, relocated valid clear bound, physical, slice])
+
+theorem next_replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat}
+    {xs : Block} {next : Bytes}
+    (virt : parse f.bytes false = some vi) (phys : parse f.bytes true = some pi)
+    (vv : v.ok f) (vm : v.segment f ∈ vi.segments)
+    (pv : r.ok f) (pm : r.segment f ∈ pi.segments)
+    (sym : f.function table slot pc n = true)
+    (ext : v.base ≤ pc ∧ pc+n ≤ v.base+v.len ∧ r.base ≤ pa ∧ pa+n+next.length ≤ r.base+r.len ∧
+      v.off + (pc-v.base) = r.off + (pa-r.base) ∧ pc < 2^64 ∧ pa+n+next.length ≤ 2^64 ∧
+      xs.flatten.length = n ∧ next.length > 0)
+    (slice : (f.slice (v.off + (pc-v.base)) n).map UInt8.toBitVec = xs.flatten)
+    (nextSlice : (f.slice (v.off + (pc-v.base) + n) next.length).map UInt8.toBitVec = next)
+    (ok : LinkedBlock.accept pc xs = true) : NextReceipt f table slot pc pa n xs next := by
+  obtain ⟨vl, vh, pl, ph, offset, small, bound, len, pos⟩ := ext
+  have physExt : v.base ≤ pc ∧ pc+n ≤ v.base+v.len ∧ r.base ≤ pa ∧ pa+n ≤ r.base+r.len ∧
+      v.off + (pc-v.base) = r.off + (pa-r.base) ∧ pc < 2^64 ∧ pa+n ≤ 2^64 ∧ xs.flatten.length = n :=
+    ⟨vl, vh, pl, by omega, offset, small, by omega, len⟩
+  refine ⟨replay virt phys vv vm pv pm sym physExt slice ok, pos, bound, vi, pi, virt, phys, ?_⟩
+  intro before
+  have physical : fetch (load pi before) pa n = f.slice (r.off + (pa-r.base)) n :=
+    fetch_slice pv pm (load_loaded (parse_check phys) before) pl (by omega)
+  rw [← offset] at physical
+  have physBytes : (fetch (load pi before) pa n).map UInt8.toBitVec = xs.flatten :=
+    (congrArg (fun l : List UInt8 => l.map UInt8.toBitVec) physical).trans slice
+  have nextFetch : (fetch (load pi before) (pa+n) next.length).map UInt8.toBitVec = next := by
+    have h : fetch (load pi before) (pa+n) next.length =
+        f.slice (r.off + (pa+n-r.base)) next.length :=
+      fetch_slice pv pm (load_loaded (parse_check phys) before) (by omega) (by omega)
+    have off : r.off + (pa+n-r.base) = v.off + (pc-v.base) + n := by omega
+    rw [off] at h
+    exact (congrArg (fun l : List UInt8 => l.map UInt8.toBitVec) h).trans nextSlice
+  refine ⟨physBytes, nextFetch, ?_, runs ok small (by rw [len]; exact physBytes)⟩
+  -- The combined fetch splits at the prefix boundary.
+  have split : fetch (load pi before) pa (n+next.length) =
+      fetch (load pi before) pa n ++ fetch (load pi before) (pa+n) next.length := by
+    have tk := Solver.Machine.Image.fetch_take (load pi before) pa n (n + next.length) (by omega)
+    have dr := Solver.Machine.Image.fetch_drop (load pi before) pa (n + next.length) n
+    rw [show n + next.length - n = next.length from Nat.add_sub_cancel_left n next.length] at dr
+    rw [← List.take_append_drop n (fetch (load pi before) pa (n+next.length)), tk, dr]
+  rw [split, List.map_append, physBytes, nextFetch]
 
 end Solver.EndToEnd.TranslatedBlock

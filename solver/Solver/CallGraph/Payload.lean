@@ -1,4 +1,5 @@
 import Solver.CallGraph.Memory
+import Solver.Llvm.Lifetime
 
 /-! Defined shared stores with return-sensitive symbolic imports. Each
 activation gets arbitrary word arguments and its own private state. A pop
@@ -182,8 +183,17 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
         apply cont
         cases i with
         | call a =>
-          simp only [internal, Option.isSome_iff_exists] at localStep
-          obtain ⟨⟨op, w⟩, found⟩ := localStep
+          rename_i a
+          cases parse : scalarCall a with
+          | none =>
+            have marker : (lifetimeMarker a).isSome = true := by
+              simpa [internal, Effect.localCall, parse] using localStep
+            obtain ⟨ptr, found⟩ := Option.isSome_iff_exists.mp marker
+            obtain ⟨_, -, rfl⟩ := applyInstr_lifetime found parse step
+            exact clean
+          | some kind =>
+          obtain ⟨op, w⟩ := kind
+          have found := parse
           simp only [applyInstr, found, Option.bind_eq_bind, Option.bind_eq_some_iff,
             Option.pure_def, Option.some.injEq] at step
           obtain ⟨_, inputs, _, run, rfl⟩ := step

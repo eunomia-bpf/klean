@@ -150,7 +150,7 @@ private def after (P : Control → Prop) : Outcome → Prop
 result register of the caller may change. -/
 private def Resumes (P : Control → Prop) (f : Frame) : Prop :=
   ∀ name a rest (t : Rt), f.block.body = ⟨name, .call a⟩ :: rest →
-    (scalarCall a).isSome = false → (∀ m, name ≠ some m → t.get m = f.rt.get m) →
+    Effect.localCall a = false → (∀ m, name ≠ some m → t.get m = f.rt.get m) →
     P (Effect.resume f rest t)
 
 /-- Universal over resolutions, effect replies and call returns, including
@@ -223,13 +223,14 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
       ih ht test (fun u trace => go u (.cons step trace))
     have back (name : Option String) (c : Call) (eq : st = ⟨name, .call c⟩)
-        (external : (scalarCall c).isSome = false) (t : Rt)
+        (external : Effect.localCall c = false) (t : Rt)
         (keeps : ∀ m, name ≠ some m → t.get m = r.get m) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) := by
       subst eq
       have move : Transfer ⟨name, .call c⟩ r t :=
         ⟨keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true⟩
-      have none : scalarCall c = none := Option.not_isSome_iff_eq_none.mp (by simp [external])
+      have none : scalarCall c = none := by
+        cases h : scalarCall c <;> simp_all [Effect.localCall]
       have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
         cases name <;> rfl
       refine tail t move ?_ trivial
@@ -253,7 +254,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c =>
         have ext : scalarCall c = none := by
-          cases h : scalarCall c <;> simp_all only [Option.isSome_some, not_true_eq_false]
+          cases h : scalarCall c <;> simp_all [Effect.localCall]
         have reply := back name c rfl (Bool.eq_false_iff.mpr outside)
         have bind (v : Scalar) := reply (r.bindResult name v) (by
           intro m ne
@@ -303,7 +304,6 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →

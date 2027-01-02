@@ -836,8 +836,9 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "ret":
         rest = s[len("ret"):].strip()
         if rest == "void":
-            return {"result": result, "op": "ret", "v": None}
-        return {"result": result, "op": "ret", "v": flow_operand(rest, abi)}
+            return {"result": result, "op": "ret", "v": None, "ty": "void"}
+        ty, _ = read_ty(rest, 0)
+        return {"result": result, "op": "ret", "v": flow_operand(rest, abi), "ty": ty}
     if kw == "unreachable":
         return {"result": result, "op": "unreachable"}
     if kw == "switch":
@@ -2152,9 +2153,13 @@ def canon_insn(ins):
         return f"{ins['result']} = br {ins['target']}"
     if op == "cbr":
         return f"{ins['result']} = cbr {ins['cond']} {ins['t']} {ins['f']}"
-    if op in ("ret", "unreachable"):
-        v = ins.get("v")
-        return f"{ins['result']} = {op} {v}" if op == "ret" else "unreachable"
+    if op == "ret":
+        if ins.get("v") is None:
+            return f"{ins['result']} = ret void"
+        ty = ins.get("ty")
+        return f"{ins['result']} = ret {ty} {ins['v']}" if ty else f"{ins['result']} = ret {ins['v']}"
+    if op == "unreachable":
+        return "unreachable"
     if op == "switch":
         cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"

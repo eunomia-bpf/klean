@@ -88,6 +88,8 @@ cell: .quad 0
         self.assertEqual(closed, {json.dumps(s, sort_keys=True) for s in sites})
         rows = list(map(json.loads, (self.work / "inline-linked.jsonl").read_text().splitlines()))
         self.assertEqual(len({r["pc"] for r in rows}), 4)
+        self.assertEqual([r["site_sha256"] for r in rows],
+                         [linked.discharge.site_digest(s) for s in sites])
         self.assertTrue(all(r["relative"] for r in rows))
         self.assertEqual({r["register"] for r in rows if r["multiplicity"] == 2}, {"r10", "rax"})
         for bad in (dict(dec, operands=[ptr, ptr + "2"]), dict(dec, result=None),
@@ -167,6 +169,75 @@ cell: .quad 0
             elf = linked.linked_array.Elf(self.executable(0, body + "\n"))
             self.assertFalse(list(linked.proposals(elf, dict(linked.candidates(self.work)))))
 
+    def test_structured_identity_mismatch_fails(self):
+        # The flat writer and a nested Asm.Key share one digest.
+        self.assertEqual(
+            linked.discharge.site_digest(self.site),
+            linked.discharge.site_digest(
+                {"source": self.site["source"], "function": self.site["function"],
+                 "site": {k: v for k, v in self.site.items()
+                          if k not in ("source", "function")}}))
+        (self.work / "asm-index.jsonl").write_text(
+            json.dumps(dict(self.site, site_sha256="stale", category="x86lean",
+                            instruction="op")) + "\n")
+        linked.candidates(self.work)
+        for field, value in (("block", "other"), ("index", 1),
+                             ("source", "other.c"), ("function", "other")):
+            row = dict(self.site, site_sha256="stale", category="x86lean",
+                       instruction="op", **{field: value})
+            (self.work / "asm-index.jsonl").write_text(json.dumps(row) + "\n")
+            with self.assertRaisesRegex(ValueError, "assembly identity mismatch"):
+                list(linked.candidates(self.work))
+
+    def test_local_receipt_digest_comes_from_paired_site(self):
+        from collections import Counter
+        cc = ["dirflag", "fpsr", "flags"]
+        tail = ",~{dirflag},~{fpsr},~{flags}"
+        residual = dict(self.site, index=1, text="cli", result=None, signature="void",
+                        operands=[], constraints="~{memory}" + tail,
+                        clobbers=["memory", *cc])
+        align = dict(self.site, index=2, text=".p2align 4", result=None, signature="void",
+                     operands=[], flags=["sideeffect"], constraints=tail[1:], clobbers=cc)
+        sites = [residual, align]
+        (self.work / "sites.jsonl").write_text("".join(json.dumps(s) + "\n" for s in sites))
+        rows = [dict(s, site_sha256="stale", category="PrivAsmTCB", instruction=None,
+                     debt="other", compiler_barrier="memory" in s["clobbers"]) for s in sites]
+
+        def fresh():
+            (self.work / "asm-index.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            units = {"sample.c": {"assembly": Counter(PrivAsmTCB=2), "debt": Counter(other=2),
+                                  "clobbers": Counter(PrivAsmTCB=1),
+                                  "later": Counter(), "later_debt": Counter()}}
+            assembly = dict(
+                counts=Counter(PrivAsmTCB=2, x86lean=0), tiers=dict(LocallyCertified=0),
+                primary_debt=Counter(other=2), after_first_callbr_counts=Counter(),
+                through_first_callbr_counts=Counter(PrivAsmTCB=2, x86lean=0),
+                callbr_partition=dict(through_first=dict(LocallyCertified=0),
+                                      after_first=dict(LocallyCertified=0,
+                                                       after_first_debt=Counter())),
+                sites=2)
+            return assembly, units
+
+        assembly, units = fresh()
+        original = linked.check_scalar
+        linked.check_scalar = lambda *_: "replay"
+        try:
+            linked.refine_local(self.work, assembly, units)
+        finally:
+            linked.check_scalar = original
+        self.assertEqual(assembly["counts"], Counter(PrivAsmTCB=1, x86lean=1))
+        self.assertEqual(assembly["tiers"]["LocallyCertified"], 1)
+        receipt, = assembly["scalar_receipts"]
+        self.assertEqual(receipt["site_sha256"], linked.discharge.site_digest(align))
+        residual_row, = map(json.loads,
+                            (self.work / "inline-residual.jsonl").read_text().splitlines())
+        self.assertEqual(residual_row["site_sha256"], linked.discharge.site_digest(residual))
+        # A changed structured location is identity, not metadata.
+        rows[1]["block"] = "other"
+        assembly, units = fresh()
+        with self.assertRaisesRegex(ValueError, "assembly identity mismatch"):
+            linked.refine_local(self.work, assembly, units)
+
     def test_unique_fetch_and_exact_operands(self):
         elf = linked.linked_array.Elf(self.executable(2))
         self.assertFalse(list(linked.proposals(elf, dict(linked.candidates(self.work)))))
@@ -175,7 +246,9 @@ cell: .quad 0
         self.assertEqual(summary["sites"], 1)
         receipt = json.loads((self.work / "inline-linked.jsonl").read_text())
         self.assertEqual(closed, {json.dumps(self.site, sort_keys=True)})
-        self.assertEqual(receipt["site_sha256"], "stale")
+        # Stale metadata in the index is provenance only: the receipt carries
+        # the digest of the complete site paired with its replayed row.
+        self.assertEqual(receipt["site_sha256"], linked.discharge.site_digest(self.site))
         self.assertEqual(receipt["register"], "r9")
         _, segments, _ = linked.translated.layout(binary.read_bytes())
         j = linked.translated.executable(segments, receipt["pc"], len(receipt["bytes"]))

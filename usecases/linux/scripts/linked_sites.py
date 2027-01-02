@@ -180,11 +180,11 @@ def candidates(work):
             call = call_family(site, row)
             family = family or call
             if family and units[name] == [site["source"]] and (call or instructions.direct(site, row)):
-                groups[name, family].append((site, row["site_sha256"]))
+                groups[name, family].append(site)
     for key, group in groups.items():
         # Reject inconsistent extraction and mixed contracts. Block order
         # and SSA numbering have no relationship to linked address order.
-        sites = [s for s, _ in group]
+        sites = list(group)
         if len({(s["block"], s["index"]) for s in sites}) != len(group):
             continue
         results = [s["result"] for s in sites if s["result"]]
@@ -331,10 +331,10 @@ def proposals(elf, selected):
             continue
         if family == discharge.BARRIER:
             # All zero-width cuts may coincide, including with real instructions.
-            for site, digest in group:
-                yield dict(site_sha256=digest, pc=fn["addr"], function=fn, instruction="barrier",
+            for site in group:
+                yield dict(pc=fn["addr"], function=fn, instruction="barrier",
                            width=0, bytes=[], multiplicity=len(group), block=site["block"],
-                           index=site["index"]), [s for s, _ in group]
+                           index=site["index"]), list(group)
             continue
         if isinstance(family, tuple) and family[0] in ("lock_or", "lock_and"):
             op, mask = family
@@ -342,10 +342,10 @@ def proposals(elf, selected):
             matches = [(pc, raw, ea) for pc, raw, ea in pool
                        if fn["addr"] <= pc and pc + len(raw) <= fn["addr"] + fn["size"]]
             if len(matches) == len(group) and len({pc for pc, _, _ in matches}) == len(group):
-                for (pc, raw, ea), (site, digest) in zip(matches, group, strict=True):
-                    yield dict(site_sha256=digest, pc=pc, function=fn, instruction=op,
+                for (pc, raw, ea), site in zip(matches, group, strict=True):
+                    yield dict(pc=pc, function=fn, instruction=op,
                                width=8, bytes=raw, multiplicity=len(group), mask=mask, **ea,
-                               block=site["block"], index=site["index"]), [s for s, _ in group]
+                               block=site["block"], index=site["index"]), list(group)
             continue
         if isinstance(family, tuple):
             start = fn["addr"]
@@ -358,10 +358,10 @@ def proposals(elf, selected):
             matches = [(pc, raw) for pc, raw in hits[key]
                        if start <= pc and pc + len(raw) <= start + fn["size"]]
             if len(matches) == len(group) and len({pc for pc, _ in matches}) == len(group):
-                for (pc, raw), (site, digest) in zip(matches, group, strict=True):
-                    yield dict(site_sha256=digest, pc=pc, function=fn, instruction=family[0], **extra,
+                for (pc, raw), site in zip(matches, group, strict=True):
+                    yield dict(pc=pc, function=fn, instruction=family[0], **extra,
                                width=discharge.SIZES[family[1]], bytes=raw, multiplicity=len(group),
-                               block=site["block"], index=site["index"]), [s for s, _ in group]
+                               block=site["block"], index=site["index"]), list(group)
             continue
         obj = symbols.get(family.symbol)
         bits = discharge.SIZES[family.suffix]
@@ -373,12 +373,12 @@ def proposals(elf, selected):
                    if start <= pc and pc + len(raw) <= start + fn["size"]]
         if len(matches) != len(group) or len({m[0] for m in matches}) != len(matches):
             continue
-        if "${1:a}" in group[0][0]["text"] and any(m[3] for m in matches):
+        if "${1:a}" in group[0]["text"] and any(m[3] for m in matches):
             continue
         # Zip only chooses a receipt ordering. Each theorem covers all keys.
-        keys = [s for s, _ in group]
-        for (pc, raw, dst, rel), (site, digest) in zip(matches, group, strict=True):
-            yield dict(site_sha256=digest, pc=pc, function=fn, operand=obj, segment=family.segment,
+        keys = list(group)
+        for (pc, raw, dst, rel), site in zip(matches, group, strict=True):
+            yield dict(pc=pc, function=fn, operand=obj, segment=family.segment,
                        instruction=family.op, width=bits, register=dst, relative=rel, bytes=raw,
                        multiplicity=len(keys), block=site["block"], index=site["index"]), keys
 
@@ -487,6 +487,7 @@ def emit_groups(proof, groups, header, segments, counts, rows, closed):
                     batches[j, ns].append(slot)
                 row["proof"] = proof.name
                 row["binding"] = f"binding{slot}"
+                row["site_sha256"] = discharge.site_digest(site)
                 rows.append(row)
                 closed.add(json.dumps(site, sort_keys=True))
         theorems = {}
@@ -745,30 +746,30 @@ def refine_local(work, assembly, units):
     with (work / "sites.jsonl").open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
+            if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
+                raise ValueError("assembly identity mismatch")
+            digest = discharge.site_digest(site)
             fn = site["source"], site["function"]
             later = fn in after
             if site["callbr"]:
                 after.add(fn)
             if row["category"] != discharge.TCB:
                 continue
-            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
-            if sha256(key).hexdigest() != row["site_sha256"]:
-                raise ValueError("local contract changed since extraction")
             scope = units[site["source"]]
             if case := scalar_family(site):
                 family, parts = case
                 name = cases.setdefault((family, tuple(parts)), f"localCode{len(cases)}")
-                proved.append((row, scope, later, family, name))
+                proved.append((row, scope, later, family, name, digest))
             else:
                 label = responsibility(site)
                 scope.setdefault("responsibilities", Counter())[label] += 1
-                residual.append(dict(row, responsibility=label))
+                residual.append(dict(row, responsibility=label, site_sha256=digest))
     if len(residual) + len(proved) != assembly["counts"][discharge.TCB]:
         raise ValueError("inconsistent local inventory")
     if cases:
         assembly["scalar_replay_sha256"] = check_scalar(work, cases)
     receipts = []
-    for row, scope, later, family, name in proved:
+    for row, scope, later, family, name, digest in proved:
         categories = [assembly["counts"], scope["assembly"]]
         debts = [assembly["primary_debt"], scope["debt"]]
         if row["compiler_barrier"]:
@@ -786,7 +787,7 @@ def refine_local(work, assembly, units):
         part = "after_first" if later else "through_first"
         assembly["callbr_partition"][part]["LocallyCertified"] += 1
         assembly["tiers"]["LocallyCertified"] += 1
-        receipts.append(dict(site_sha256=row["site_sha256"], family=family, theorem=name + "Ok"))
+        receipts.append(dict(site_sha256=digest, family=family, theorem=name + "Ok"))
     assembly["scalar_receipts"] = receipts
     if (assembly["counts"][discharge.TCB] != len(residual)
             or assembly["primary_debt"].total() != len(residual)

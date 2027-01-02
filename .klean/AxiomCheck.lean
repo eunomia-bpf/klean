@@ -288,6 +288,13 @@ run_meta do
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.EndToEnd.UserSegment.append_cuts,
+    ``Solver.EndToEnd.UserSegment.follow_sound,
+    ``Solver.EndToEnd.FullWrite.enter,
+    ``Solver.EndToEnd.FullWrite.execute,
+    ``Solver.EndToEnd.LinkedWrite.bindCuts,
+    ``Solver.EndToEnd.LinkedWrite.bindText,
+    ``Solver.EndToEnd.LinkedWrite.linked,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,

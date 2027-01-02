@@ -474,14 +474,27 @@ def asm_kind(site):
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
     elif arch == "aarch64":
-        if re.fullmatch(r"(?:\.arch_extension\s+lse\s+)?"
-                        r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
-                        r"[bh]?[ \t]+[^;\n]+", text):
-            return "armLse"
-        if m := re.fullmatch(r"(dmb|dsb|isb)(?:\s+\w+)?", text):
-            return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
-        if m := re.fullmatch(r"msr\s+daif(set|clr),\s*#2", text):
-            return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
+        # CR, LF and CRLF end an assembly statement; only a supported
+        # `.arch_extension lse` directive may precede one LSE instruction.
+        statements = re.split(r"\r\n|\r|\n", text)
+        body = None
+        if len(statements) == 1:
+            body = statements[0]
+        elif (len(statements) == 2
+              and re.fullmatch(r"\.arch_extension[ \t]+lse",
+                               statements[0].strip(" \t"))):
+            body = statements[1].strip(" \t")
+        if body is not None:
+            lse = re.fullmatch(
+                r"(?:\.arch_extension[ \t]+lse[ \t]+)?"
+                r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
+                r"[bh]?[ \t]+[^;]+", body)
+            if lse:
+                return "armLse"
+            if m := re.fullmatch(r"(dmb|dsb|isb)(?:[ \t]+\w+)?", body):
+                return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
+            if m := re.fullmatch(r"msr[ \t]+daif(set|clr),[ \t]*#2", body):
+                return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
     return "unknown"
 
 
@@ -2633,17 +2646,15 @@ MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
 def alloca_extent_agrees(source, resolved, types, abi):
     """Whether the model gives an allocation element the module's stride.
 
-    A declared layout that cannot be read admits only byte-sized elements,
-    whose stride no layout changes. Without any declared layout there is no
-    source stride to compare, so named types nested in an array or record stay
-    unresolved.
+    A declared layout that cannot be read gives no stride evidence, not even for
+    byte-sized elements: every allocation is refused. Without any declared
+    layout there is no source stride to compare, so named types nested in an
+    array or record stay unresolved.
     """
     if lean_alloca_ty(resolved) is None:
         return True  # Already unresolved at emission.
     if not abi.available:
-        if abi.declared:
-            return bool(re.fullmatch(r"(?:\[\d+ x )*i[1-8]\]*", resolved))
-        return not has_nested_name(source, types)
+        return not abi.declared and not has_nested_name(source, types)
     actual = abi.layout(resolved)
     modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
     return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])

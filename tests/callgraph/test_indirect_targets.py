@@ -567,6 +567,7 @@ install:
             subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
             result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
             self.assertEqual(stats["elf_bound_sites"], 1)
+            self.assertEqual(stats["resolved_indirect"], 0)
             installed = stats["indirect_properties"]["installed"]
             self.assertEqual(installed["ownership"], 1)
             for metric in ("read_only", "step_bound", "caller_read_only", "caller_step_bound"):
@@ -648,8 +649,9 @@ entry:
 """
             for root in (uninstalled, other_receiver, overwritten):
                 with self.subTest(root=root):
-                    result, _ = self._run_scc({"a.ll": ir + root}, "--snapshot", "--slot-elf",
-                                              obj, image, replay=True)
+                    result, stats = self._run_scc({"a.ll": ir + root}, "--snapshot", "--slot-elf",
+                                                  obj, image, replay=True)
+                    self.assertEqual(stats["resolved_indirect"], 0)
                     rows = {r["name"]: r for r in result["rows"]}
                     site, = rows["invoke"]["sites"]
                     self.assertIn("installation", site)

@@ -1739,7 +1739,9 @@ def identities(rows, ranked):
                            initializer="linked initial contents, subject to selector and preservation",
                            symbolic="no ELF receipt",
                            own="returning SSA invocation only, excluding callees and assembly execution",
-                           frame="projected effects under table, external and execution bindings"),
+                           frame="projected effects under table, external and execution bindings; "
+                                 "write_frame and resource_frame describe the listed candidate bodies "
+                                 "and do not discharge the call site while ownership is set"),
                 recursive=[dict(row=i, name=rows[i]["name"], unit=rows[i]["unit"],
                                 implementation=rows[i]["implementation"], measure=p["measure"],
                                 fields=p.get("fields"), block_bound=bool(p["order"]),

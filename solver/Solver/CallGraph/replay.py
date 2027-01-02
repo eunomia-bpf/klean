@@ -388,7 +388,8 @@ def report(rows, components, ranked):
     stats = dict(functions=len(rows), recursive=len(recursive), replayed=True,
                  ranked=dict(candidates=sum(len(c["members"]) for c in recursive), depth=len(ranked),
                              block_bound=sum(bool(plan["order"]) for plan in ranked.values())),
-                 indirect_sites=len(indirects), resolved_indirect=sum(bool(s["targets"]) for _, s in indirects),
+                 indirect_sites=len(indirects), # Installation candidates are listed, not resolved.
+                 resolved_indirect=sum(bool(s["targets"]) and "installation" not in s for _, s in indirects),
                  relocated_sites=sum("relocations" in s for _, s in indirects),
                  relocated_slots=sum(len(s.get("relocations", [])) for _, s in indirects))
     for key in ("read_only", "step_bound"):

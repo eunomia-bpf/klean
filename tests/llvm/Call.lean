@@ -66,10 +66,8 @@ theorem count_discharges : Discharges prog init contracts measure := by
     refine ⟨_, by rfl, by rfl, ?_⟩
     simp [Body, site, internal, applyInstr, entryState, init, count, evalScalar, Rt.get, Rt.set,
       Rt.bindResult, Rt.arrive, finish]
-    have zero : maskU 32 (mask 32 0) = 0 := rfl
-    have own : maskU 32 (k + 1) = k + 1 := Nat.mod_eq_of_lt small
     have less : k < 2 ^ 32 := Nat.lt_of_succ_lt small
-    refine ⟨.jump "more", by simp [zero, own, evalVal, evalScalar, Rt.get, Scalar.concrete], ?_⟩
+    refine ⟨.jump "more", by simp [controlWord, maskU, mask, evalVal, evalScalar, Rt.get, Scalar.concrete, Nat.mod_eq_of_lt small], ?_⟩
     refine ⟨_, by rfl, by rfl, ?_⟩
     have down : evalBinary .sub {} 32 (.word (k + 1)) (.word (mask 32 1)) = some (.word k) :=
       sub_one 32 k small

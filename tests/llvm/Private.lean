@@ -94,6 +94,19 @@ example : (runInternal owner [⟨none, .call (fill "a" 4)⟩, ⟨none, .call (co
     (fun t => (t.mem.loadLE 2 0 4, t.mem.loadLE 3 0 4)) =
     some (some 0x07070707, three.loadLE 3 0 4) := rfl
 
+/-- Private replay reads a register length at the overload width, like the byte
+step: `2 ^ 32 + 2` fills two bytes under an `i32` overload and overruns under
+`i64`. -/
+private def wide (overload : String) : Call :=
+  ⟨.fn overload, [.reg "a", .int 8 7, .reg "n", .int 1 0], none, false⟩
+
+private def long : Rt := { owner with regs := ("n", .word (2 ^ 32 + 2)) :: owner.regs }
+
+example : internal long (.call (wide "llvm.memset.p0.i32")) = true := by decide +kernel
+example : (runInternal long [⟨none, .call (wide "llvm.memset.p0.i32")⟩]).map
+    (fun t => t.mem.loadLE 1 0 2) = some (some 0x0707) := rfl
+example : (runInternal long [⟨none, .call (wide "llvm.memset.p0.i64")⟩]).isNone = true := rfl
+
 private def overlap : Rt :=
   { owner with regs := [("a", .word (ptrOf 1 0)), ("a1", .word (ptrOf 1 1)),
       ("a2", .word (ptrOf 1 2))] }

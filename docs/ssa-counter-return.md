@@ -177,6 +177,15 @@ The interleaving result assumes that outside steps keep this CPU's
 registers and flags, the text, and the counter word. Selected steps stop once RSP leaves its entry value. There is no fairness
 claim, and no atomicity claim against another writer of the word.
 
+## Summary activity
+
+In the counter report, a non-call action is inert only when it is `acq 0` or
+`rel 0`; needs, saves, restores, sets, nonzero weights and callers of active
+functions stay active. On the 16,979-function extracted inventory the
+classification leaves **8,646** summarized functions, **2,114** active and
+**6,532** preserving summaries, and **0** net-only rows before and after the
+change; no zero-weight action appears on a bounded summary path in this IR.
+
 ## Reproduce
 
 Set `BUILD` to the reference kernel build and `WORK` to a fresh directory.
@@ -186,7 +195,7 @@ its tier counts. The generated proofs import `EnvSpec.Flow` and
 
 ```sh
 export LAKE_JOBS=1 LEAN_NUM_THREADS=1
-lake build Solver.Resource Solver.Certificate.CounterTransfer Solver.EndToEnd.PreemptionClosure Solver.EndToEnd.LinkedCounter Solver.Binary.Decode
+lake build Solver.Resource Solver.Certificate.CounterTransfer Solver.EndToEnd.LinkedInterleave Solver.EndToEnd.LinkedCounter Solver.Binary.Decode
 lake env lean -j1 -DwarningAsError=true tests/resource/guarded_atomic.lean
 lake env lean -j1 tests/resource/preempt_deps.lean
 lake env lean -j1 .klean/AxiomCheck.lean

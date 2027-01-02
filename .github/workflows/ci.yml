@@ -29,6 +29,27 @@ jobs:
       - name: Scoreboard checker unit tests
         run: python3 -m unittest tests.extractor.test_check_scoreboard
 
+  musl-replay:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile musl 1.2.5 with Clang 19 and match the proof subject
+        env:
+          MUSL_ROOT: ${{ runner.temp }}/musl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang-19
+          mkdir -p "$MUSL_ROOT/src" "$MUSL_ROOT/build"
+          cd "$MUSL_ROOT"
+          curl --retry 5 --retry-all-errors -sSfLO https://musl.libc.org/releases/musl-1.2.5.tar.gz
+          echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  musl-1.2.5.tar.gz" | sha256sum -c
+          tar xzf musl-1.2.5.tar.gz -C src --strip-components=1
+          cd build
+          CC=clang-19 ../src/configure >/dev/null
+          make obj/include/bits/alltypes.h obj/include/bits/syscall.h
+          python3 "$GITHUB_WORKSPACE/tests/core/test_must_reach.py" --emit
+
   build:
     if: github.event.action != 'closed'
     needs: pick-runner
@@ -104,6 +125,8 @@ jobs:
           lake env lean .klean/AxiomCheck.lean
       - name: Lean test files
         run: python3 scripts/run_lean_tests.py
+      - name: Portable musl replay rejections
+        run: python3 tests/core/test_must_reach.py
       - name: Conformance cross-check (Lean models vs compiled C)
         run: |
           lake build klean
@@ -162,6 +185,7 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+          python3 -m unittest tests/callgraph/test_field_contract.py
           python3 -m unittest tests/callgraph/test_scc_depth.py
           python3 -m unittest tests/callgraph/test_scc_order.py
           python3 tests/binary/test_linked_array.py
@@ -169,6 +193,8 @@ jobs:
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/binary/test_import_addend.py
+          python3 tests/binary/test_address_move_rex.py
+          lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean
           python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
@@ -189,19 +215,24 @@ jobs:
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_step_admission.py
           python3 tests/extractor/test_private_slot_sweep.py
+          python3 tests/extractor/test_sweep_snapshot.py
           python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_entry_label.py
+          python3 tests/extractor/test_implicit_result.py
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
+          python3 tests/extractor/test_decimal_literal.py
           python3 tests/extractor/test_ir_hash.py
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
+          python3 tests/extractor/test_negative_atomic_ordering.py
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_vector_lanes.py
           python3 tests/extractor/test_negative_conversion_direction.py
           python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
@@ -213,14 +244,34 @@ jobs:
           python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
           python3 tests/extractor/test_negative_ptrtoint.py
+          python3 tests/extractor/test_negative_ptr_compare.py
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_gep_flags.py
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_alloca_countbits.py
+          python3 tests/extractor/test_negative_load_store_width.py
           python3 tests/extractor/test_negative_cast_boundaries.py
+          python3 tests/extractor/test_negative_cast_flags.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py
+          python3 tests/extractor/test_negative_countdown.py
+          python3 tests/extractor/test_negative_unmodelled_terms.py
+          python3 tests/extractor/test_negative_phi_edge.py
+          python3 tests/extractor/test_negative_exception_shapes.py
+          python3 tests/extractor/test_negative_callbr_shape.py
+          python3 tests/extractor/test_negative_switch_widths.py
+          python3 tests/extractor/test_negative_dangling.py
+          python3 tests/extractor/test_negative_loop_bound.py
+          python3 tests/extractor/test_negative_shifts_divisions.py
+          python3 tests/extractor/test_negative_width1.py
+          python3 tests/extractor/test_negative_terminator_shape.py
+          python3 tests/extractor/test_negative_glob_addr.py
+          python3 tests/extractor/test_negative_operand_arity.py
+          python3 tests/extractor/test_has_extram.py
+          python3 tests/extractor/test_negative_arity.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -249,6 +300,12 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
+          python3 tests/resource/test_linked_resource.py
+          python3 tests/resource/test_preempt_paths.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

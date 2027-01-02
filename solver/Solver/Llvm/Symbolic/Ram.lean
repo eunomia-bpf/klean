@@ -401,11 +401,11 @@ theorem selectWord {f name cond ty yes no rest test a z}
     (left : evalScalar f.rt ty.bits yes = some (.word a))
     (right : evalScalar f.rt ty.bits no = some (.word z))
     (tail : Returns p d b c fuel (setControl (p := DMA.platform p d) s c
-      (resume f rest (f.rt.bindResult name (.word (if test != 0 then a else z)))))
+      (resume f rest (f.rt.bindResult name (.word (if maskU 1 test != 0 then a else z)))))
       (fun tr => post (.tau :: tr)) io) :
     Returns p d b c (fuel + 1) s post io := by
   refine silent pc (by simp [pc, operand, body]) (by simp [supported, body]) ?_ tail
-  by_cases h : test = 0 <;> simp [next, internal, applyInstr, body, guardVal, h, left, right]
+  by_cases h : maskU 1 test = 0 <;> simp [next, internal, applyInstr, body, guardVal, h, left, right]
 
 def Follow (p : Platform) (d : DeviceSpec) (io : Option (Samples d)) (b : Binding) (c : CpuId) (fuel : Nat)
     (s : System p d) (post : Post p d) (f : Frame) (dest : String) : Prop :=

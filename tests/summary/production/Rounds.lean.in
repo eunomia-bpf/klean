@@ -1,0 +1,105 @@
+
+namespace Sample
+open Solver.Certificate.LoopBound.Direct
+
+-- Consecutive visits to a call in one execution. A round includes the
+-- caller steps after the reply, up to the next call or the final suffix.
+structure Round where
+  label : String
+  args : List Nat
+  load : UInt64
+  steps : Nat
+  word : Nat
+  gap : Nat
+
+def Round.cost (d : Round) := d.steps + 2 + d.gap
+
+def repeatCall (leaf : Fn) (d : Round) (tail answer : Nat) : Nat → Control → Bool
+  | 0, x => match execute d.load tail x with
+    | some (.halted (.word w)) => w == answer
+    | _ => false
+  | n+1, .running f =>
+    match next addr f, enter leaf d.args base with
+    | .vis (.call name) k, some x =>
+      match execute d.load d.steps x, execute d.load d.gap (k (response d.word)) with
+      | some (.halted (.word w)), some y =>
+        f.block.label == d.label && name == leaf.name && !isMemName leaf.name && w == d.word &&
+        arguments leaf f == some d.args && bindings leaf d.args x &&
+        repeatCall leaf d tail answer n y
+      | _, _ => false
+    | _, _ => false
+  | _, _ => false
+
+inductive Visits (leaf : Fn) (d : Round) (tail answer : Nat) : Nat → Control → Prop where
+  | done {x} : Steps x tail (.halted (.word answer)) → Visits leaf d tail answer 0 x
+  | more {f : Frame} {k x y n} :
+      f.block.label = d.label → isMemName leaf.name = false → next addr f = .vis (.call leaf.name) k →
+      arguments leaf f = some d.args → enter leaf d.args base = some x →
+      bindings leaf d.args x = true → Steps x d.steps (.halted (.word d.word)) →
+      Steps (k (response d.word)) d.gap y → Visits leaf d tail answer n y →
+      Visits leaf d tail answer (n+1) (.running f)
+
+private theorem visits {leaf d tail answer n x}
+    (ok : repeatCall leaf d tail answer n x = true) : Visits leaf d tail answer n x := by
+  induction n generalizing x with
+  | zero =>
+    rw [repeatCall] at ok
+    split at ok <;> try contradiction
+    rename_i w run
+    obtain rfl := beq_iff_eq.mp ok
+    exact .done (executes run)
+  | succ n ih =>
+    cases x <;> try contradiction
+    rw [repeatCall] at ok
+    split at ok <;> try contradiction
+    rename_i name k entry call init
+    split at ok <;> try contradiction
+    rename_i w y run gap
+    simp only [Bool.and_eq_true, beq_iff_eq] at ok
+    obtain ⟨⟨⟨⟨⟨⟨label, rfl⟩, ordinary⟩, eq⟩, args⟩, params⟩, rest⟩ := ok
+    rw [eq] at run
+    rw [Bool.not_eq_true'] at ordinary
+    exact .more label ordinary call args init params (executes run) (executes gap) (ih rest)
+
+private theorem Visits.prefixes {leaf d tail answer n x} (path : Visits leaf d tail answer n x) :
+    Prefix leaf x (n*d.cost + tail) ∧ ∀ i ≤ n, Prefix leaf x (i*d.cost) := by
+  induction path with
+  | done endPath =>
+    simpa using And.intro (localPrefix (leaf := leaf) endPath) (Prefix.stop (leaf := leaf) _)
+  | @more f k u y n _ ordinary call _ init _ run steps _ ih =>
+    have extend : ∀ m, Prefix leaf y m → Prefix leaf (.running f) (d.cost + m) := by
+      intro m rest
+      rw [Round.cost, Nat.add_assoc (d.steps + 2)]
+      exact .pop addr ordinary call init run (res := response d.word) (Or.inr rfl) (prepend steps rest)
+    constructor
+    · rw [Nat.succ_mul, Nat.add_comm (n*d.cost), Nat.add_assoc]
+      exact extend _ ih.1
+    · rintro (_ | i) h
+      · simp only [Nat.zero_mul]; exact .stop _
+      · rw [Nat.succ_mul, Nat.add_comm]
+        exact extend _ (ih.2 i (Nat.le_of_succ_le_succ h))
+
+def Repeated (caller leaf : Fn) (args : List Nat) (d : Round) (before n tail answer limit : Nat) :=
+  ∃ x y, enter caller args base = some x ∧ Steps x before y ∧ Visits leaf d tail answer n y ∧
+    (∀ i ≤ n, Prefix leaf x (before + i*d.cost) ∧ before + i*d.cost ≤ limit) ∧
+    Prefix leaf x (before + (n*d.cost + tail)) ∧ before + (n*d.cost + tail) ≤ limit
+
+private theorem repeated {caller leaf args} {d : Round} {before n tail answer limit}
+    (budget : Verified caller leaf limit)
+    (ok : ((enter caller args base).bind (execute d.load before)).any
+      (repeatCall leaf d tail answer n) = true) :
+    Repeated caller leaf args d before n tail answer limit := by
+  obtain ⟨x, init, bound⟩ := budget.2.2.2 args base
+  rw [init, Option.bind_some] at ok
+  cases pre : execute d.load before x with
+  | none => simp [pre] at ok
+  | some y =>
+    rw [pre, Option.any_some] at ok
+    have chain := visits ok
+    obtain ⟨full, parts⟩ := chain.prefixes
+    have start := executes pre
+    exact ⟨x, y, init, start, chain, fun i h =>
+      ⟨prepend start (parts i h), bound _ (prepend start (parts i h))⟩,
+      prepend start full, bound _ (prepend start full)⟩
+
+end Sample

@@ -299,7 +299,7 @@ private theorem blockedNext {f : Frame} (blocked : Blocked f) (resolve : Resolve
     Safe ns f (next resolve f) := by
   cases blocked with
   | branch k yes no body term bad =>
-    simp [next, body, term, localTerm, finish, evalVal, evalScalar, bad, Scalar.concrete,
+    simp [next, body, term, localTerm, finish, controlWord, evalVal, evalScalar, bad, Scalar.concrete,
       fault, Safe, Inv]
   | test k yes no pred ty x y body term bad =>
     simp only [next, body, internal, ↓reduceIte]

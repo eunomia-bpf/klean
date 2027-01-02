@@ -1,0 +1,158 @@
+
+open Solver.Core Solver.Certificate.LoopBound.Direct
+namespace Cells
+
+-- Aligned, disjoint 64-bit cells. Only allocated addresses can reply.
+abbrev Heap := List (UInt64 × UInt64)
+
+def resolve : Resolve := fun _ p width =>
+  if width = 8 ∧ p ≠ 0 ∧ p % 8 = 0 ∧ p < 2^64 then some p.toUInt64 else none
+
+def update (h : Heap) (a v : UInt64) : Heap :=
+  h.map fun (k, old) => (k, if k = a then v else old)
+
+def move (h : Heap) : Control → Option (Control × Heap)
+  | .running f => match next resolve f with
+    | .tau x => some (x, h)
+    | .ret w => some (.halted w, h)
+    | .vis (.load _ a 8 _) k => (h.lookup a).map fun v => (k (.word v), h)
+    | .vis (.store _ a 8 v _) k =>
+      if (h.lookup a).isSome then some (k .unit, update h a v) else none
+    | _ => none
+  | _ => none
+
+private theorem moves {x y : Control} {h g : Heap} (ok : move h x = some (y, g)) :
+    Local x y := by
+  cases x with
+  | running f =>
+    rw [move] at ok
+    split at ok <;> try contradiction
+    · rename_i z eq
+      cases Option.some.inj ok
+      exact .tau resolve eq
+    · rename_i w eq
+      cases Option.some.inj ok
+      exact .ret resolve eq
+    · rename_i _ _ _ k eq
+      obtain ⟨v, _, pair⟩ := Option.map_eq_some_iff.mp ok
+      cases pair
+      exact .effect resolve (.word v) eq (by intro _ bad; cases bad)
+    · rename_i _ _ _ _ k eq
+      split at ok <;> try contradiction
+      cases Option.some.inj ok
+      exact .effect resolve .unit eq (by intro _ bad; cases bad)
+  | _ => contradiction
+
+def run : Nat → Control → Heap → Option (Control × Heap)
+  | 0, x, h => some (x, h)
+  | n+1, x, h => (move h x).bind fun (y, g) => run n y g
+
+private theorem steps {n x y h g} (ok : run n x h = some (y, g)) : Steps x n y := by
+  induction n generalizing x h with
+  | zero => cases Option.some.inj ok; exact .stop _
+  | succ n ih =>
+    obtain ⟨⟨u, a⟩, step, tail⟩ := Option.bind_eq_some_iff.mp ok
+    exact .step (moves step) (ih tail)
+
+def start (fn : Fn) := enter fn [8] { mem := Mem.empty }
+
+def before (tail : UInt64) : Heap := [(8, 24), (24, 16), (16, tail)]
+def after : Heap := [(8, 0), (24, 8), (16, 24)]
+
+def chain (h : Heap) :=
+  (h.map Prod.fst).Nodup ∧ h.lookup 8 = some 24 ∧ h.lookup 24 = some 16 ∧ h.lookup 16 = some 0
+
+instance (h : Heap) : Decidable (chain h) := by unfold chain; infer_instance
+
+def result (fn : Fn) (n : Nat) (tail : UInt64) :=
+  ((start fn).bind fun x => run n x (before tail)).bind fun
+    | (.halted (.word w), g) => some (w, g)
+    | _ => none
+
+private theorem reversed {fn : Fn} {n : Nat} (ok : result fn n 0 = some (16, after)) :
+    ∃ x, start fn = some x ∧ run n x (before 0) = some (.halted (.word 16), after) ∧
+      Steps x n (.halted (.word 16)) := by
+  obtain ⟨⟨z, g⟩, path, endEq⟩ := Option.bind_eq_some_iff.mp ok
+  obtain ⟨x, init, trace⟩ := Option.bind_eq_some_iff.mp path
+  cases z <;> try contradiction
+  rename_i value
+  cases value <;> try contradiction
+  cases Option.some.inj endEq
+  exact ⟨x, init, trace, steps trace⟩
+
+-- An extension may reorder the cells or contain unrelated allocations.
+def Covers (h g : Heap) := ∀ a v, h.lookup a = some v → g.lookup a = some v
+
+private theorem readUpdate (h : Heap) (a b w : UInt64) :
+    (update h b w).lookup a = (h.lookup a).map (fun v => if a = b then w else v) := by
+  induction h with
+  | nil => rfl
+  | cons pair rest ih =>
+    obtain ⟨k, v⟩ := pair
+    by_cases eq : a = k
+    · subst k
+      simp [update, List.lookup]
+    · simpa [update, List.lookup, beq_eq_false_iff_ne.mpr eq] using ih
+
+private theorem write {h g} (sub : Covers h g) (b w : UInt64) :
+    Covers (update h b w) (update g b w) := by
+  intro a v get
+  rw [readUpdate] at get ⊢
+  obtain ⟨u, hit, eq⟩ := Option.map_eq_some_iff.mp get
+  rw [sub a u hit, Option.map_some, eq]
+
+private theorem moveMore {x y : Control} {h h' g : Heap}
+    (step : move h x = some (y, h')) (sub : Covers h g) :
+    ∃ g', move g x = some (y, g') ∧ Covers h' g' := by
+  cases x with
+  | running f =>
+    rw [move] at step ⊢
+    split at step <;> try contradiction
+    · rename_i _ eq
+      cases Option.some.inj step
+      exact ⟨g, rfl, sub⟩
+    · rename_i _ eq
+      cases Option.some.inj step
+      exact ⟨g, rfl, sub⟩
+    · rename_i _ _ _ k eq
+      obtain ⟨v, hit, pair⟩ := Option.map_eq_some_iff.mp step
+      cases pair
+      exact ⟨g, by simp [sub _ _ hit], sub⟩
+    · rename_i _ a v _ k eq
+      split at step <;> try contradiction
+      rename_i valid
+      obtain ⟨u, hit⟩ := Option.isSome_iff_exists.mp valid
+      cases Option.some.inj step
+      exact ⟨_, by simp [sub _ u hit], write sub a v⟩
+  | _ => contradiction
+
+private theorem runMore {n x y h h' g} (path : run n x h = some (y, h')) (sub : Covers h g) :
+    ∃ g', run n x g = some (y, g') ∧ Covers h' g' := by
+  induction n generalizing x h g with
+  | zero =>
+    cases Option.some.inj path
+    exact ⟨_, rfl, sub⟩
+  | succ n ih =>
+    obtain ⟨⟨u, a⟩, first, tail⟩ := Option.bind_eq_some_iff.mp path
+    obtain ⟨b, step, more⟩ := moveMore first sub
+    obtain ⟨last, rest, after⟩ := ih tail more
+    exact ⟨last, by rw [run, step, Option.bind_some]; exact rest, after⟩
+
+private theorem framed {fn n h} (ok : result fn n 0 = some (16, after)) (inv : chain h) :
+    ∃ x g, start fn = some x ∧ run n x h = some (.halted (.word 16), g) ∧
+      Steps x n (.halted (.word 16)) ∧ Covers after g := by
+  have sub : Covers (before 0) h := by
+    intro a v hit
+    obtain ⟨_, first, second, third⟩ := inv
+    by_cases u : a = 8
+    · subst a; cases Option.some.inj hit; exact first
+    by_cases t : a = 24
+    · subst a; cases Option.some.inj hit; exact second
+    by_cases s : a = 16
+    · subst a; cases Option.some.inj hit; exact third
+    simp [before, List.lookup, beq_eq_false_iff_ne.mpr u, beq_eq_false_iff_ne.mpr t, beq_eq_false_iff_ne.mpr s] at hit
+  obtain ⟨x, init, runEq, localSteps⟩ := reversed ok
+  obtain ⟨g, path, post⟩ := runMore runEq sub
+  exact ⟨x, g, init, path, localSteps, post⟩
+
+end Cells

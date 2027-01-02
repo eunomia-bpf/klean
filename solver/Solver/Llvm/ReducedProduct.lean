@@ -1613,7 +1613,7 @@ def inferValue (a : State) : Instr → Value
     some (some (compareSpan pred ty u v))
   | .select c ty x y => do
     let cond ← read a.regs 1 c
-    selectValue cond (read a.regs ty.bits x) (read a.regs ty.bits y)
+    selectValue (some (clip 1 cond)) (read a.regs ty.bits x) (read a.regs ty.bits y)
   | .zext fw tw v nneg => do
     let b ← read a.regs fw v
     let s := clip fw b
@@ -1855,7 +1855,8 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
     case select c ty x y =>
       obtain ⟨_, hc, eq⟩ := fact
       obtain ⟨z, he, hz⟩ := operand h.1 hc
-      have ok := selectValue_sound hz (read_sound h.1 ty.bits x) (read_sound h.1 ty.bits y)
+      have ok := selectValue_sound (cond := some (clip 1 _)) (clip_sound hz 1)
+        (read_sound h.1 ty.bits x) (read_sound h.1 ty.bits y)
       rw [eq] at ok
       obtain ⟨u, chosen, hu⟩ := ok
       suffices t = r.bindResult (some n) (.word u) by rw [this]; exact bind u hu
@@ -2177,7 +2178,7 @@ def testOf (a : State) (st : Stmt) : Option Test :=
 
 def Implies (r : Rt) : Option Test → Prop
   | none => True
-  | some g => ∀ z, evalVal r 1 (.reg g.flag) = some z →
+  | some g => ∀ z, controlWord r 1 (.reg g.flag) = some z →
     satisfies (r.get g.reg) (some (some (g.bound (z != 0))))
 
 private theorem guardTest_sound (h : Valid r a) (flag : String) (pred : IcmpPred)
@@ -2210,7 +2211,7 @@ private theorem guardTest_sound (h : Valid r a) (flag : String) (pred : IcmpPred
     have bound := guardSpan_sound (show s.has x from fx) ex ek pred rev
     change (guardSpan s m pred rev limit cmp).has x at bound
     cases hc : cmp <;> rw [hc] at bound <;>
-      simp [evalVal, evalScalar, Rt.get, Rt.set, hc, Scalar.concrete] at hz <;>
+      simp [controlWord, maskU, evalVal, evalScalar, Rt.get, Rt.set, hc, Scalar.concrete] at hz <;>
       subst z <;> exact ⟨x, hx, bound⟩
   · simp only [ok, guard]; trivial
 
@@ -2232,7 +2233,7 @@ def refineBranch (e : Env) (g : Option Test) (c : Val) (taken : Bool) : Env :=
   | _, _ => e
 
 theorem refine_sound {g : Option Test} (h : Holds r e) (hg : Implies r g)
-    (hv : evalVal r 1 v = some x) : Holds r (refineBranch e g v (x != 0)) := by
+    (hv : controlWord r 1 v = some x) : Holds r (refineBranch e g v (x != 0)) := by
   unfold refineBranch
   split <;> try exact h
   split <;> try exact h
@@ -2388,7 +2389,8 @@ def exhaustive (s : Span) (cases : List Case) : Bool :=
 every listed destination remains. -/
 def switchTargets (b : Value) (d : String) (cases : List Case) : List String :=
   match b with
-  | some (some s) =>
+  | some (some b) =>
+    let s := clip 64 (some b)
     let listed := (cases.filter fun c =>
       decide (s.lo ≤ mask 64 c.value ∧ mask 64 c.value ≤ s.hi)).map Case.target
     if exhaustive s cases then listed else d :: listed
@@ -2404,10 +2406,14 @@ theorem switchTargets_sound {rt : Rt} {ty : Ty} {e : Env} {v : Val} {d l : Strin
   unfold switchTargets
   split
   case h_2 => exact all
-  rename_i s bounded
+  rename_i b bounded
   rw [bounded] at sound
-  obtain ⟨w, value, inside⟩ := sound
-  have concrete : evalVal rt 64 v = some w := by simp [evalVal, value, Scalar.concrete]
+  obtain ⟨x, value, fits⟩ := sound
+  have inside := clip_sound fits 64
+  have concrete : controlWord rt 64 v = some (maskU 64 x) := by
+    simp [controlWord, evalVal, value, Scalar.concrete]
+  generalize maskU 64 x = w at inside concrete
+  generalize clip 64 (some b) = s at inside ⊢
   simp only [finish, concrete, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
     Option.some.injEq, Exit.jump.injEq] at run
   dsimp only
@@ -2443,7 +2449,7 @@ def known : Value → Option Nat
 /-- A branch arm needs no incoming fact when the known selector cannot take it. -/
 def skips (v : Value) (arm : Bool) : Bool :=
   match known v with
-  | some n => (n != 0) != arm
+  | some n => (maskU 1 n != 0) != arm
   | none => false
 
 /-- For a callee we may only need the result of a successful return.
@@ -2581,7 +2587,8 @@ private theorem jump_sound {l : String} {b : Block}
       unfold skips
       split
       · rename_i n one
-        rw [← known_sound h one hx, eq, bne_self_eq_false]
+        obtain ⟨y, hy, masked⟩ := Option.map_eq_some_iff.mp hx
+        rw [← known_sound h one hy, masked, eq, bne_self_eq_false]
       · rfl
     split
     · rename_i zero

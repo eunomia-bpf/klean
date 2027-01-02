@@ -328,7 +328,7 @@ private def callGraph : Solver.Binary.Graph :=
 example {file} (link : Installed file wrapper 4096 callCode)
     (binding : Symbolic.Modular.linked file (some callee) = true) :
     Universal file wrapper 4096 callCode (some callee) :=
-  sound (g := callGraph) link binding (by decide +kernel) (by tv_symbolic)
+  sound (g := callGraph) link (by simp [binding, Symbolic.Modular.binding]) (by decide +kernel) (by tv_symbolic)
 
 example : ¬ Check wrapper 4096 callCode (some { callee with pc := 4105 }) callGraph := by
   intro h
@@ -373,7 +373,7 @@ example (d g) : ¬ Check (nullCall .null) 4096 zeroCode d g := fun h => h (cpu 0
 example {file} (link : Installed file (nullCall (.reg "p")) 4096 oneCode)
     (binding : Symbolic.Modular.linked file oneTarget = true) :
     Universal file (nullCall (.reg "p")) 4096 oneCode oneTarget :=
-  sound (g := oneGraph) link binding (by decide +kernel) (by tv_symbolic)
+  sound (g := oneGraph) link (by simp [binding, Symbolic.Modular.binding]) (by decide +kernel) (by tv_symbolic)
 
 private def savedCode : Chunks := [[83],[232,2,0,0,0],[91],[195]]
 private def savedGraph : Solver.Binary.Graph :=

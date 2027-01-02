@@ -1,0 +1,158 @@
+{
+  "loopVisits": 0,
+  "inventory": {
+    "busybox": {
+      "files": 148,
+      "extracted": 676,
+      "cyclic": 224
+    },
+    "linux": {
+      "files": 773,
+      "extracted": 16979,
+      "cyclic": 4425
+    },
+    "musl": {
+      "files": 1317,
+      "extracted": 1843,
+      "cyclic": 362
+    }
+  },
+  "bounds": {
+    "all": {
+      "direct": 1423,
+      "comparable": 1874,
+      "expanded": 3688,
+      "localCycles": 1080,
+      "nested": 194,
+      "returning": 1814,
+      "open": 1323,
+      "internal": 451
+    },
+    "busybox": {
+      "direct": 78,
+      "comparable": 113,
+      "expanded": 135,
+      "localCycles": 54,
+      "nested": 5,
+      "returning": 22,
+      "open": 89,
+      "internal": 35
+    },
+    "linux": {
+      "open": 1099,
+      "internal": 374,
+      "comparable": 1591,
+      "expanded": 3326,
+      "localCycles": 940,
+      "nested": 173,
+      "returning": 1735,
+      "direct": 1217
+    },
+    "musl": {
+      "open": 135,
+      "internal": 42,
+      "comparable": 170,
+      "expanded": 227,
+      "localCycles": 86,
+      "nested": 16,
+      "direct": 128,
+      "returning": 57
+    }
+  },
+  "priorReplay": 262,
+  "identicalInternal": 260,
+  "byteTransfers": {
+    "direct": 37,
+    "comparable": 73,
+    "expanded": 95,
+    "localCycles": 49,
+    "nested": 67,
+    "returning": 22,
+    "internal": 36
+  },
+  "moveTransfers": {
+    "internal": 3,
+    "comparable": 3,
+    "expanded": 3,
+    "localCycles": 3,
+    "nested": 0
+  },
+  "unlowered": {
+    "direct": 1386,
+    "comparable": 1801,
+    "expanded": 3593,
+    "localCycles": 1031,
+    "nested": 127,
+    "returning": 1792,
+    "internal": 415
+  },
+  "explicitAddresses": {
+    "direct": 434,
+    "comparable": 544,
+    "expanded": 1361,
+    "localCycles": 260,
+    "nested": 30,
+    "returning": 817,
+    "internal": 110
+  },
+  "edgePricing": {
+    "direct": 392,
+    "comparable": 473,
+    "expanded": 1293,
+    "localCycles": 220,
+    "nested": 29,
+    "returning": 820,
+    "internal": 81
+  },
+  "invariantOnly": {
+    "direct": 772,
+    "comparable": 932,
+    "expanded": 2351,
+    "localCycles": 502,
+    "nested": 0,
+    "returning": 1419,
+    "internal": 160
+  },
+  "invariantWithRank": {
+    "direct": 64,
+    "comparable": 74,
+    "expanded": 118,
+    "localCycles": 25,
+    "nested": 40,
+    "returning": 44,
+    "internal": 10
+  },
+  "ranked": {
+    "direct": 651,
+    "comparable": 942,
+    "expanded": 1337,
+    "localCycles": 578,
+    "nested": 194,
+    "internal": 291,
+    "returning": 395
+  },
+  "replayOpen": [
+    [
+      "linux/lib_zstd_decompress_huf_decompress.c.ll",
+      "HUF_decompress4X1_usingDTable_internal_bmi2"
+    ]
+  ],
+  "completion": 18,
+  "generalCompletion": 5,
+  "exitOnly": 2,
+  "mutableTraversal": 2,
+  "pairs": 32,
+  "witnessed": 24,
+  "callerBodies": 41,
+  "fromEntry": 9,
+  "cyclicFromEntry": 3,
+  "matchedArguments": 9,
+  "repeatedVisits": 8,
+  "completed": 6,
+  "cyclicCompleted": 2,
+  "historicalRoots": 201,
+  "rootMatches": 0,
+  "reuse": 12,
+  "sharedStepRows": 12,
+  "sharedLoopRows": 3
+}

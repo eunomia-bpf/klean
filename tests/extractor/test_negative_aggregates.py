@@ -54,7 +54,10 @@ class NegativePairShape(unittest.TestCase):
         # the untracked aggregate form instead of a tracked field write.
         self.assertIn('Instr.insertvalue (Val.reg "p") Val.undef 2',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 2"))
-        self.assertIn('Instr.insertvalue (Val.reg "p") (Val.int 64 (42)) 1',
+        self.assertIn('Instr.insertvalue (Val.reg "p") (Val.int 64 (1)) 1',
+                      emit("%r = insertvalue { i64, i1 } %p, i1 1, 1"))
+        # The second field is `i1`: a wider value is not this field's.
+        self.assertIn('Instr.extram "other"',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 1"))
 
     def test_leading_zero_index_parses_as_its_value(self):

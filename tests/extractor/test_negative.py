@@ -114,9 +114,15 @@ class NegativePlanProposals(unittest.TestCase):
         self.assertNotIn("access_order", ssa.plans(parse("  store i32 %x, ptr %p\n  %v = load i32, ptr %p\n  ret i32 %v",
                                                          decl="define i32 @f(ptr %p, i32 %x)")))
 
-    def test_non_entry_first_block_drops_all_plans(self):
+    def test_plans_need_a_block_called_entry(self):
+        # Extraction gives the first block that label; a table without it
+        # still gets no plan.
         fn = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
                         "define i32 @g(i32 %x) {\nstart:\n  ret i32 %x\n}\n")[0]
+        plans = ssa.plans(fn)
+        self.assertIn("step_bounds", plans)
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"step_bounds": plans["step_bounds"]})])
+        fn["blocks"] = [("start", fn["blocks"][0][1])]
         self.assertEqual(ssa.plans(fn), {})
 
     def test_call_between_store_and_load_drops_plain_plans(self):

@@ -240,11 +240,18 @@ def semantic_attachments(s):
     return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
 
 
+def skip_ws(s, i):
+    """Skip horizontal assembler whitespace (space or tab) at i."""
+    n = len(s)
+    while i < n and s[i] in " \t":
+        i += 1
+    return i
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     if i >= n:
         return "", i
     if s[i] == "{":
@@ -352,8 +359,7 @@ FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     # skip parameter attributes and type
     while i < n:
         m = re.match(r"([a-z_]+)\b", s[i:])
@@ -363,13 +369,11 @@ def read_val(s, i):
             m2 = re.match(r"\s*(\([^)]*\)|[0-9]+)", s[i:])
             if m2 and m.group(1) in ("align", "dereferenceable", "range", "allocptr", "nofpclass"):
                 i += m2.end()
-            while i < n and s[i] == " ":
-                i += 1
+            i = skip_ws(s, i)
             continue
         break
     # type (optional: a bare operand %x, @g or constant has none)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     rest = s[i:]
     looks_type = (
         rest[:1] in ("{", "[", "<")
@@ -378,8 +382,7 @@ def read_val(s, i):
     )
     if looks_type:
         ty, i = read_ty(s, i)
-        while i < n and s[i] == " ":
-            i += 1
+        i = skip_ws(s, i)
         while True:
             m = re.match(r"^([a-z_]+)\b(?:\([^)]*\))?\s*", s[i:])
             if m and m.group(1) in SKIP_PARAM_ATTRS:

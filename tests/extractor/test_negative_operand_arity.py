@@ -161,6 +161,29 @@ class NegativeAggregateArity(unittest.TestCase):
                 found = self.statement(line)
                 self.assertEqual((found["op"], found["idx"]), ("insertvalue", index))
 
+    def test_tab_separated_quoted_insert_value(self):
+        # A tab between the field type and a quoted register name used to
+        # leave the quoted name unread, emitting a placeholder register.
+        body = ('  %p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 1, i8 2)\n'
+                '  %v = insertvalue { i8, i1 } %p, i1SEP%"a,b", 1\n'
+                '  %r = extractvalue { i8, i1 } %v, 1\n'
+                '  ret i1 %r')
+        decl = 'define i1 @f(i1 %"a,b")'
+        space = parse(body.replace("SEP", " "), decl=decl)
+        tab = parse(body.replace("SEP", "\t"), decl=decl)
+        self.assertEqual(tab["blocks"], space["blocks"])
+        self.assertEqual(emit(tab), emit(space))
+        inserted = tab["blocks"][0][1][1]["insert"]
+        self.assertEqual(inserted, '%"a,b"')
+        self.assertIn(r'Val.reg "\"a,b\""', emit(tab))
+        self.assertNotIn("<unsupported>", emit(tab))
+
+    def test_unread_tail_after_quoted_insert_value(self):
+        for sep, tail in ((" ", "%x"), ("\t", "junk")):
+            with self.subTest(sep=sep):
+                line = f'%v = insertvalue {{ i64, i1 }} %p, i1{sep}%"a,b" {tail}, 1'
+                self.assertEqual(self.statement(line)["op"], "extram")
+
 
 class CommaLedContinuation(unittest.TestCase):
     """A line that starts with a comma belongs to the instruction before it."""

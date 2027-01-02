@@ -1,5 +1,6 @@
 """Pointer casts, checked arithmetic and aggregates in SSA certificates."""
 
+from hashlib import sha1
 from pathlib import Path
 from io import StringIO
 import tempfile
@@ -106,6 +107,30 @@ one:
   ret i64 1
 """)
         self.assertEqual(ssa.returning_plans(output), {})
+    def test_mixed_asm_goto_does_not_stop_replay(self):
+        def function(name, body):
+            return (f"define void @{name}() {{\nentry:\n{body}"
+                    '  callbr void asm sideeffect "jmp ${0:l}", "!i"()'
+                    " to label %a [label %b]\n"
+                    "a:\n  ret void\nb:\n  ret void\n}\n")
+
+        fence = '  call void asm sideeffect "mfence", "~{memory}"()\n'
+        blank = '  call void asm sideeffect "", "~{memory}"()\n'
+        # The mixed function comes first, so the controls show iteration continued.
+        source = HEADER + function("mixed", fence) + function("pure", "") + function("fenced", blank)
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "ir").mkdir()
+            (work / "ir/input.ll").write_text(source)
+            inventory = {f'{fn["name"]}@input.ll': sha1(K.canon_fn(fn).encode()).hexdigest()[:16]
+                         for fn in K.parse_ll(source)}
+            pack = ROOT / "tests/extractor/preempt.toml"
+            batch = list(ssa.candidates(work, None, pack, inventory))
+        self.assertEqual({row["name"]: sorted(plans) for row, _, plans in batch},
+                         {"pure": [ssa.GOTOS], "fenced": [ssa.GOTOS]})
+        with tempfile.NamedTemporaryFile() as guard:
+            ssa.check(batch, guard)
+
     def test_inserted_pair_field_is_admitted(self):
         fn = parse(INSERTED)
         out = StringIO()

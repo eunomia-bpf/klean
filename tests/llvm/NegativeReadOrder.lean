@@ -1,15 +1,15 @@
 import Solver.Flow.AccessOrder
 import Solver.Flow.ReadOnly
 
-/-! Negative soundness tests for the `ReadOnly` and `AccessOrder` checkers
+/-/ Negative soundness tests for the `ReadOnly` and `AccessOrder` checkers
 (`Solver.Flow.ReadOnly.check`/`checkReturning` and
 `Solver.Flow.AccessOrder.check`), the two flow checkers that certify a
 function writes nothing, respectively that every read precedes every
-write. Existing suites pin the executable semantics, the drain tables
-and the call-graph closures, but no suite pinned these two checkers
-themselves: a tampered body, entry, mark set or `returns` flag could
-have been accepted while its proof obligations still discharged. Each
-rejection below is paired with the untampered function, so the checker
+write. This suite contains 32 assertions; `tests/llvm/OrderReturning.lean`
+already checks the external-call, memcpy and memset cases for the
+returning checkers. A tampered body, entry, mark set or `returns` flag
+could have been accepted while its proof obligations still discharged.
+Each rejection below is paired with the untampered function, so the checker
 is shown to reject the tampering rather than to reject everything. -/
 
 open Klean.Llvm Solver.EndToEnd
@@ -25,11 +25,12 @@ private def pureLoad : Stmt :=
 private def pureStore : Stmt :=
   { result := none, body := .store (.i 8) (.reg "p") (.int 0 8) 1 }
 
-private def callStmt (callee : Callee) : Stmt :=
-  { result := none, body := .call { callee := callee, args := [], ret := none } }
+private def ctpopStmt : Stmt :=
+  { result := some "c", body := .call { callee := .fn "llvm.ctpop.i64",
+      args := [.int 42 64], ret := some (.i 64) } }
 
 private def binopStmt : Stmt :=
-  { result := some "v", body := .binop .add {} 8 (.reg "p") (.int 1 8) }
+  { result := some "b", body := .binop .add {} 8 (.int 0 8) (.int 1 8) }
 
 private def extramStmt : Stmt :=
   { result := none, body := .extram "foo" 8 (.reg "p") (.int 1 8) }
@@ -53,7 +54,7 @@ example : ReadOnly.check (entryFn "store" [pureStore]) = false := by decide +ker
 example : ReadOnly.checkReturning (entryFn "store" [pureStore]) = false := by
   decide +kernel
 example : ReadOnly.check (entryFn "extra" [extramStmt]) = false := by decide +kernel
-example : ReadOnly.check (entryFn "local" [callStmt (.fn "llvm.ctpop.i64")]) = true := by
+example : ReadOnly.check (entryFn "local" [ctpopStmt]) = true := by
   decide +kernel
 example : ReadOnly.check (entryFn "ext" [callStmt (.fn "external")]) = false := by
   decide +kernel
@@ -85,8 +86,10 @@ example : AccessOrder.check (entryFn "readWrite" [pureLoad, pureStore]) [] = tru
 example : AccessOrder.check (entryFn "writeOnly" [pureStore]) [] = true := by decide +kernel
 
 /- The phase carries across a join: a read in a block entered from a
-store-bearing block is rejected unless the block is marked late, and a
-marked block that ends in a read-bearing successor is still rejected
+store-bearing block is rejected unless the block is marked late. The
+marked successor here is empty, so marking it accepts; adding a load to
+that marked successor rejects, not accepts (see `markedReadFn` below),
+and a marked block that ends in a read-bearing successor is still rejected
 when the mark does not cover the successor. -/
 private def joinFn (markedLabel : String) : Fn :=
   { name := "join", params := [("p", .ptr)], ret := .void, blocks := [
@@ -114,14 +117,16 @@ example : AccessOrder.check (entryFn "dangling" [] (.br "ghost")) [] = false := 
 
 /- AccessOrder admits an external call only when `returns` is set: the
 same indirect call rejects at `returns = false` and accepts at `true`,
-while a memory intrinsic rejects at both settings. -/
+while a memory intrinsic rejects at both settings. Returning-call
+acceptance is scoped to the caller's own accesses; the returning machine
+permits arbitrary callee memory effects, not a silent void-call no-op. -/
 example : AccessOrder.check (entryFn "ind" [callStmt (.indirect (.reg "p"))]) [] = false := by
   decide +kernel
 example : AccessOrder.check (entryFn "ind" [callStmt (.indirect (.reg "p"))]) [] true = true := by
   decide +kernel
 example : AccessOrder.check (entryFn "mem" [callStmt (.fn "llvm.memset.p0.i64")]) [] true =
     false := by decide +kernel
-example : AccessOrder.check (entryFn "scalar" [callStmt (.fn "llvm.ctpop.i64")]) [] = true := by
+example : AccessOrder.check (entryFn "scalar" [ctpopStmt]) [] = true := by
   decide +kernel
 example : AccessOrder.check (entryFn "extra" [extramStmt]) [] = false := by decide +kernel
 

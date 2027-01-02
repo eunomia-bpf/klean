@@ -1,0 +1,70 @@
+"""Only the explicit store replay accepts arbitrary assembly templates here."""
+
+from hashlib import sha1
+from pathlib import Path
+from io import StringIO
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+for part in ("usecases/linux/scripts", "solver/flow", "extractor/llvm"):
+    sys.path.insert(0, str(ROOT / part))
+import ssa
+import extract as K
+
+
+def parse(template):
+    fn, = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
+                     "define i64 @run(ptr %p) {\nentry:\n"
+                     f'  call void asm sideeffect "{template}", "~{{memory}}"()\n'
+                     "  %v = load i64, ptr %p, align 8\n"
+                     "  store i64 %v, ptr %p, align 8\n"
+                     "  ret i64 %v\n}\n")
+    return fn
+
+
+class BarrierAdmission(unittest.TestCase):
+    def test_blank_template_checks(self):
+        fn = parse("")
+        self.assertNotIn("read_only", ssa.plans(fn))
+        plans = ssa.returning_plans(fn)
+        self.assertEqual(sorted(plans), ["returning_access_order"])
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        ssa.check([(dict(name=fn["name"]), definition, plans)])
+
+    def test_instructions_are_rejected(self):
+        self.assertEqual(ssa.returning_plans(parse("mfence")), {})
+
+    def test_only_explicit_stores_cross_nonblank_assembly(self):
+        source = """define void @write(ptr %p, i32 %x) {
+entry:
+  call void asm sideeffect "mfence", "~{memory}"()
+  store i32 %x, ptr %p
+  ret void
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "ir").mkdir()
+            pack = ROOT / "tests/extractor/preempt.toml"
+
+            def candidates(text):
+                (work / "ir/input.ll").write_text(text)
+                fn, = K.parse_ll(text)
+                inventory = {"write@input.ll": sha1(K.canon_fn(fn).encode()).hexdigest()[:16]}
+                return list(ssa.candidates(work, None, pack, inventory))
+
+            batch = candidates(source)
+            (_, definition, plans), = batch
+            self.assertIn('Callee.asm "mfence"', definition)
+            self.assertEqual(list(plans), ["reduced_stores"])
+            ssa.check(batch)
+            self.assertEqual(candidates(source.replace(") {", ") returns_twice {")), [])
+            self.assertEqual(candidates(source.replace("  store", "  %v = fneg float 1.0\n  store")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

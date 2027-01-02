@@ -139,4 +139,69 @@ theorem discharge_refinement {name : String} {goal : Prop} {c : Contract Q}
   obtain ⟨S, start, transfers⟩ := refines first
   exact discharge caller (satisfied S start transfers (proves second)) others
 
+/-- Sample the abstract machine at cutpoints. A transition can stutter or
+consume a finite internal path. It cannot hide any visible event. -/
+def silent (N : MachineSemantics Q) : MachineSemantics Q :=
+  ⟨fun u l v => l = .tau ∧ ∃ n, Steps N u (List.replicate n .tau) v⟩
+
+/-- A finite certificate covers *all* successors, including at its endpoint.
+The extra edge predicate records the application-specific cutpoint checks. -/
+inductive Alignment (M : MachineSemantics P) (N : MachineSemantics Q)
+    (agree : MachineState P → MachineState Q → Prop)
+    (cut : MachineState P → MachineState Q → MachineState Q → Prop) :
+    MachineState P → MachineState Q → Prop where
+  | done {s u} : agree s u → (∀ l t, ¬M.step s l t) → Alignment M N agree cut s u
+  | move {s u t v} : agree s u → cut s u v → M.step s .tau t →
+    (∀ l z, M.step s l z → l = .tau ∧ z = t) →
+    (silent N).step u .tau v → Alignment M N agree cut t v → Alignment M N agree cut s u
+
+variable {agree : MachineState P → MachineState Q → Prop}
+  {cut : MachineState P → MachineState Q → MachineState Q → Prop}
+
+def cutView (M : MachineSemantics P) (N : MachineSemantics Q)
+    (agree : MachineState P → MachineState Q → Prop)
+    (cut : MachineState P → MachineState Q → MachineState Q → Prop) : View M where
+  AbsState := MachineState Q
+  represents u s := Alignment M N agree cut s u
+  transfer := (silent N).step
+  sim u s l z h edge := by
+    cases h with
+    | done _ stop => exact False.elim (stop _ _ edge)
+    | move _ _ _ det path tail =>
+      obtain ⟨rfl, rfl⟩ := det _ _ edge
+      exact ⟨_, path, tail⟩
+
+def cutpoints (M : MachineSemantics P) (N : MachineSemantics Q)
+    (agree : MachineState P → MachineState Q → Prop)
+    (cut : MachineState P → MachineState Q → MachineState Q → Prop) :
+    ForwardSim M (silent N) some where
+  rel := Alignment M N agree cut
+  sim s l t u h edge := by
+    obtain ⟨v, path, tail⟩ := (cutView M N agree cut).sim u s l t h edge
+    exact ⟨v, Steps.single path, tail⟩
+
+theorem Alignment.agrees {s u} (h : Alignment M N agree cut s u) : agree s u := by
+  cases h <;> assumption
+
+/-- A deterministic internal execution ending at a terminal state fixes
+every observable result, even when sampled with different step counts. -/
+theorem suffix {s t z : MachineState Q} {tr ts}
+    (det : ∀ a l b k c, N.step a l b → N.step a k c → b = c)
+    (stop : ∀ l a, ¬N.step z l a)
+    (run : Steps N s tr z) (path : Steps N s ts t) : Reachable N t z := by
+  induction path generalizing tr with
+  | refl => exact ⟨_, run⟩
+  | step edge _ ih =>
+    cases run with
+    | refl => exact False.elim (stop _ _ edge)
+    | step first rest =>
+      cases det _ _ _ _ _ edge first
+      exact ih rest
+
+theorem silent_reachable {s t : MachineState Q} (h : Reachable (silent N) s t) :
+    Reachable N s t := by
+  refine Reachable.invariant_induction (Inv := Reachable N s) (.refl _) ?_ _ h
+  rintro _ _ _ ⟨_, pre⟩ ⟨_, _, path⟩
+  exact ⟨_, pre.trans path⟩
+
 end Solver.EndToEnd.Simulation

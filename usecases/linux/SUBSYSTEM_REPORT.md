@@ -41,6 +41,13 @@ mapping, reducing local PrivAsmTCB from 339 to 334. Both mappings select the
 same 15,818 direct proofs and the same 10,732 linked receipts. All local
 counts below use the regenerated mapping for this revision.
 
+> Superseded baseline: the 334 remaining `PrivAsmTCB` sites and 10,732
+> closed (48.63%) in this report are superseded by `512e2b74` (PR #1430)
+> as recorded in [`docs/whole-kernel-scoreboard.md`](../../docs/whole-kernel-scoreboard.md):
+> 21,769 locally certified plus 300 remaining `PrivAsmTCB` sites
+> (21,769 + 300 = 22,069), with 12,427 closed (56.31%). The totals below
+> are kept for the historical `db1629b2` (PR #1266) measurement only.
+
 | Linked effect | Before | After |
 | --- | ---: | ---: |
 | Segment reads | 2,388 | 2,388 |

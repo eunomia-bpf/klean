@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-`eunomia-bpf/leancc` is licensed under the **Apache License, Version 2.0**
+`eunomia-bpf/leancc` is licensed under the **MIT License**
 (see [`LICENSE`](LICENSE)). This file documents all third-party libraries
 linked via Lake or vendored directly under `solver/Solver/ThirdParty/`,
 including exact provenance, copyright notices, modification summaries, and
@@ -118,7 +118,7 @@ These libraries remain separate external packages fetched by Lake under
 | `exporter/` | optional OCaml/Rocq exporter; mixed LGPL-2.1-or-later and Apache-2.0 per file header |
 | `tools/`, etc. | Apache-2.0 |
 
-Leancc code is Apache-2.0 and links against `verifier/` and `compcert-port/` as
+Leancc code is MIT-licensed and links against `verifier/` and `compcert-port/` as
 separate Lake modules without relicensing them.
 
 ### 2. bpflean (`eunomia-bpf/bpflean`)
@@ -145,7 +145,7 @@ separate Lake modules without relicensing them.
 - **Imported modules**: `EDSL.ELF.Format`, `EDSL.ELF.Loader`, `EDSL.Concurrency.TSOWord`, `EDSL.Concurrency.C23Atomic.OrderCoherence`, `EDSL.Concurrency.C23Atomic.ReleaseSequence`, `EDSL.Concurrency.C23Atomic.Check.Soundness`, `EDSL.Concurrency.Linearizability`, and `EDSL.WordMath.Popcount` (including their upstream transitive imports). Other upstream modules are not imported.
 - **Modifications**: None. The upstream modules are used unmodified as a Lake dependency; the checked theorems in `.klean/AxiomCheck.lean` are audited against the standard axioms only.
 
-Licensed under the Apache License, Version 2.0 (see repository root [`LICENSE`](LICENSE)).
+Licensed under the Apache License, Version 2.0 (see upstream repository).
 
 ### 6. Iris-Lean v4.35.0, Batteries and Qq
 

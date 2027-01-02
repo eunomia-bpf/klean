@@ -189,6 +189,9 @@ jobs:
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
+          python3 tests/extractor/test_negative_returns.py
+          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

@@ -118,7 +118,14 @@ fail:
             self.assertEqual(count, 2 if head else 1)
             lines += [f"namespace Case{i}", body.getvalue().split("\ndef asmSites_")[0],
                       f"example : Relocation.readsField fn_use 0 8 false (some {count}) = "
-                      f"{'false' if head else 'true'} := by decide +kernel", f"end Case{i}"]
+                      f"{'false' if head else 'true'} := by decide +kernel",
+                      # A shifted ordinal must not certify: index 0 is the direct
+                      # call when a head call precedes the indirect site, and an
+                      # out-of-range index never reaches a site. A wrong site
+                      # count must also refuse, even at the true ordinal.
+                      f"example : Relocation.readsField fn_use {count} 8 false (some {count}) = false := by decide +kernel",
+                      f"example : Relocation.readsField fn_use 0 8 false (some {count + 1}) = false := by decide +kernel",
+                      f"end Case{i}"]
         result = self.check_lean("\n".join(lines))
         self.assertEqual(result.returncode, 0, result.stdout)
 

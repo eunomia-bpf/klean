@@ -966,6 +966,8 @@ def parse_one_insn(text, triple="", *, abi=None):
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
+        if len(parts) != 3 or not all(p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": s[:200]}
         c, _ = read_val(parts[0], 0)
         ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
@@ -1281,15 +1283,8 @@ class DebugFields:
         self.counts = {}
         self.records = {}
         self.context = {}
-        # LLVM's default pointer size is 64 bits unless overridden for AS0.
-        self.pointer_bits = "64"
-        layout = ""
         for line in lines:
-            if line.startswith("target datalayout"):
-                layout = line
-                if match := re.search(r'["-]p0?:(\d+):', line):
-                    self.pointer_bits = match[1]
-            elif line.startswith("%"):
+            if line.startswith("%"):
                 m = TYPE_RE.match(line)
                 if m:
                     self.types["%" + m[1]] = m[2]
@@ -1309,7 +1304,8 @@ class DebugFields:
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
 
-        self.abi = DataLayout(layout, self.types)
+        self.abi = DataLayout("\n".join(lines), self.types)
+        self.pointer_bits = str(self.abi.pointers[0][0])
 
     def node(self, ref):
         # Decode only the small subset reachable from GEP bases.
@@ -1613,6 +1609,26 @@ def parse_types(text):
     return out
 
 
+# LLVM separates tokens by any whitespace or comments.
+LLVM_GAP = r"(?:\s|;[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)"
+# Strings and comments are consumed first, so their text declares nothing.
+DATALAYOUT = re.compile(
+    r'"[^"]*"|;[^\n]*|/\*(?:[^*]|\*(?!/))*\*/'
+    rf'|(?<![\w$.%@!#-])(target{LLVM_GAP}+datalayout)(?![\w$.-])'
+    rf'(?:{LLVM_GAP}*={LLVM_GAP}*"([^"]*)")?')
+
+
+def datalayout_spec(text):
+    """The declared layout: None if absent, False if it cannot be read."""
+    spec = None
+    if "datalayout" in text:
+        for m in DATALAYOUT.finditer(text):
+            if m[1]:
+                # The last directive wins. Escapes are not decoded here.
+                spec = False if m[2] is None or "\\" in m[2] else m[2]
+    return spec
+
+
 class DataLayout:
     """Fixed-size LLVM allocation layouts, in bits, scoped to one module."""
 
@@ -1624,17 +1640,19 @@ class DataLayout:
         self.floats = {16: 16, 32: 32, 64: 64, 128: 128}
         self.pointers = {0: (64, 64)}
         self.non_integral = set()
-        self.index_bits = 64
+        self.indexes = {0: 64}
         self.aggregate = 8
-        line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
-        self.available = bool(line)
-        self.little_endian = bool(line and "e" in line[1].split("-"))
-        for part in line[1].split("-") if line else ():
+        spec = datalayout_spec(text)
+        self.declared = spec is not None
+        self.available = isinstance(spec, str)
+        self.pointer_specs_known = spec is not False
+        parts = spec.split("-") if self.available else []
+        self.little_endian = "e" in parts
+        for part in parts:
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
-                if not int(m[1] or 0):
-                    parts = part.split(":")
-                    self.index_bits = int(parts[4] if len(parts) == 5 else m[2])
+                parts = part.split(":")
+                self.indexes[int(m[1] or 0)] = int(parts[4] if len(parts) == 5 else m[2])
             elif m := re.fullmatch(r"([if])(\d+):(\d+)(?::\d+)?", part):
                 table = self.integers if m[1] == "i" else self.floats
                 table[int(m[2])] = int(m[3])
@@ -1644,14 +1662,87 @@ class DataLayout:
                 self.non_integral.update(int(n) for n in part.split(":")[1:])
             elif part.startswith(("p", "i", "f", "a")):
                 self.available = False
+                if part.startswith("p"):
+                    self.pointer_specs_known = False
+
+    def word_gep(self, space):
+        """Address arithmetic in `space` uses 64-bit pointers and indices."""
+        return (self.pointer_specs_known
+                and self.pointers.get(space, self.pointers[0])[0] == 64
+                and self.indexes.get(space, self.indexes[0]) == 64)
 
     def layout(self, ty):
         if not self.available:
             return None
-        if ty not in self.cache:
-            self.cache[ty] = None  # Unresolved or recursively embedded by value.
-            self.cache[ty] = self.compute(self.types.get(ty, ty))
+        if ty in self.cache:
+            return self.cache[ty]
+        # Iterative over the type graph so a deep chain of named records or
+        # arrays does not hit the interpreter's recursion limit. A pending
+        # type is marked `None`, so a cycle embedded by value stays
+        # unresolved as before.
+        stack = [(ty, "enter")]
+        while stack:
+            cur, stage, *rest = stack.pop()
+            if stage == "enter":
+                if cur in self.cache:
+                    continue
+                self.cache[cur] = None
+                body = self.types.get(cur, cur)
+                if m := re.fullmatch(r"\[(\d+) x (.+)\]", body):
+                    stack.append((cur, "array", int(m[1]), m[2]))
+                    stack.append((m[2], "enter"))
+                elif (body.startswith("<{") and body.endswith("}>")
+                      or body.startswith("{") and body.endswith("}")):
+                    packed = body.startswith("<{")
+                    inner = (body[2:-2] if packed else body[1:-1]).strip()
+                    slots = [item.strip() for item in split_top(inner)] if inner else []
+                    stack.append((cur, "record", packed, slots))
+                    for slot in reversed(slots):
+                        stack.append((slot, "enter"))
+                else:
+                    self.cache[cur] = self.scalar(body)
+            elif stage == "array":
+                count, elem = rest
+                child = self.cache.get(elem)
+                self.cache[cur] = (
+                    dict(size_bits=count * child["size_bits"], align_bits=child["align_bits"])
+                    if child else None)
+            else:
+                packed, slots = rest
+                end, align = 0, 8 if packed else self.aggregate
+                fields = []
+                for slot in slots:
+                    child = self.cache.get(slot)
+                    if not child:
+                        fields = None
+                        break
+                    if not packed:
+                        align = max(align, child["align_bits"])
+                        end = (end + child["align_bits"] - 1) // child["align_bits"] * child["align_bits"]
+                    fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
+                    end += child["size_bits"]
+                if fields is None:
+                    self.cache[cur] = None
+                else:
+                    self.cache[cur] = dict(
+                        size_bits=(end + align - 1) // align * align, align_bits=align,
+                        members=fields, packed=packed)
         return self.cache[ty]
+
+    def scalar(self, ty):
+        if m := re.fullmatch(r"i([1-9]\d*)", ty):
+            size = int(m[1])
+            width = min((k for k in self.integers if k >= size), default=max(self.integers))
+            align = self.integers[width]
+        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
+            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
+        else:
+            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
+                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
+            align = self.floats.get(size)
+        if not size or not align or align < 8 or align & (align - 1):
+            return None
+        return dict(size_bits=(size + align - 1) // align * align, align_bits=align)
 
     def walk(self, ty, steps):
         """Follow one type path. Return `(stride, outer, inner, root)` in bits:
@@ -1659,7 +1750,7 @@ class DataLayout:
         the constant part of the first index; the constant displacement inside
         the source element; and the size of that element. Struct members take
         constant indices. A register index on an array is not bounded."""
-        if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
+        if (not steps or self.indexes[0] != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
@@ -1726,45 +1817,6 @@ class DataLayout:
                 or stride // 8 >= 2**63 or offset // 8 >= 2**63):
             return None
         return stride // 8, offset // 8
-
-    def compute(self, ty):
-        def aligned(n, align):
-            return (n + align - 1) // align * align
-
-        if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-            elem = self.layout(m[2])
-            if elem:
-                return dict(size_bits=int(m[1]) * elem["size_bits"], align_bits=elem["align_bits"])
-            return None
-        packed = ty.startswith("<{") and ty.endswith("}>")
-        if packed or (ty.startswith("{") and ty.endswith("}")):
-            body = (ty[2:-2] if packed else ty[1:-1]).strip()
-            fields = []
-            end, align = 0, 8 if packed else self.aggregate
-            for item in split_top(body) if body else ():
-                slot = item.strip()
-                child = self.layout(slot)
-                if not child:
-                    return None
-                if not packed:
-                    align = max(align, child["align_bits"])
-                    end = aligned(end, child["align_bits"])
-                fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
-                end += child["size_bits"]
-            return dict(size_bits=aligned(end, align), align_bits=align, members=fields, packed=packed)
-        if m := re.fullmatch(r"i([1-9]\d*)", ty):
-            size = int(m[1])
-            width = min((k for k in self.integers if k >= size), default=max(self.integers))
-            align = self.integers[width]
-        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
-            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
-        else:
-            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
-                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
-            align = self.floats.get(size)
-        if not size or not align or align < 8 or align & (align - 1):
-            return None
-        return dict(size_bits=aligned(size, align), align_bits=align)
 
 
 def iter_layouts(text):
@@ -1925,7 +1977,7 @@ def explicit_addresses(lines, header, abi):
     inbounds. Keep the GEP (including its provenance), returning poison on
     wrap. An unused poisoned pointer need not terminate the block.
     """
-    if not (abi.available and integral_pointer(abi, 0) and abi.index_bits == 64):
+    if not (abi.available and integral_pointer(abi, 0) and abi.indexes[0] == 64):
         return lines
     stem = "%addr."
     source = header + "\n" + "\n".join(lines)
@@ -2036,6 +2088,15 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if found := promises.get(ins.get("callee")):
                         ins.setdefault("ret_promises", []).extend(found)
+                    if ins["op"] == "gep" and not abi.word_gep(ins.get("addrspace", 0)):
+                        ins["unsupported_index_width"] = True
+                    if (ins["op"] == "gep" and ins.get("addrspace")
+                            and (not abi.available or ins["addrspace"] in abi.non_integral)):
+                        # A nonzero, non-integral address space has no
+                        # checked word model: pointer offsets need not
+                        # be byte offsets. The scalar and aggregate
+                        # paths below must not emit a plain `Instr.gep`.
+                        ins["unsupported_addrspace"] = True
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -2127,7 +2188,7 @@ def canon_insn(ins):
                 + (f", align {ins['align']}" if ins.get("align") else "")
                 + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -2257,12 +2318,16 @@ MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
 def alloca_extent_agrees(source, resolved, types, abi):
     """Whether the model gives an allocation element the module's stride.
 
-    Without a usable module layout there is no source stride to compare, so
-    named types nested in an array or record stay unresolved.
+    A declared layout that cannot be read admits only byte-sized elements,
+    whose stride no layout changes. Without any declared layout there is no
+    source stride to compare, so named types nested in an array or record stay
+    unresolved.
     """
     if lean_alloca_ty(resolved) is None:
         return True  # Already unresolved at emission.
     if not abi.available:
+        if abi.declared:
+            return bool(re.fullmatch(r"(?:\[\d+ x )*i[1-8]\]*", resolved))
         return not has_nested_name(source, types)
     actual = abi.layout(resolved)
     modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
@@ -2393,9 +2458,11 @@ def memory_operands(raw):
     kind, _, body = raw.partition(" ")
     body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
     parts = [part.strip() for part in split_top(body)]
-    if len(parts) < 2 or not parts[1].startswith("ptr "):
+    # LLVM accepts any whitespace between `ptr` and its operand.
+    ptr_match = re.match(r"ptr\s+(.+)$", parts[1]) if len(parts) >= 2 else None
+    if ptr_match is None:
         return None
-    address = parts[1][4:].strip()
+    address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
     suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
@@ -2486,6 +2553,14 @@ def emit_insn(ins, entry_slot=None):
     elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
         body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
                 else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif ins.get("unsupported_index_width"):
+        # A narrower index wraps inside the low bits of the address; the word
+        # evaluator would carry into the high bits. No receipt may read this.
+        body = f'Instr.extram "unsupported index width" 0 {UNSUPPORTED} Val.poison'
+    elif ins.get("unsupported_addrspace"):
+        # A nonzero, non-integral address space has no checked word model;
+        # the base keeps its own register but no receipt may read this.
+        body = f'Instr.extram "unsupported address space" 0 {UNSUPPORTED} Val.poison'
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
@@ -2525,8 +2600,16 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
     elif op == "load":
-        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
-        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+        operands = memory_operands(ins.get("raw", ""))
+        # An unparsed load has no established width or address, so inventing
+        # an 8-byte `undef` load would model a different access. The
+        # extractor's parser accepts spellings `llvm-as` rejects (a bare
+        # `ptr`, `nontemporal`), so the unparsed case is reachable.
+        if operands is None or lean_val(operands[2]) == UNSUPPORTED:
+            body = 'Instr.extram "unparsed load" 0 Val.undef Val.undef'
+        else:
+            ty, _, ptr = operands
+            body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
         operands = memory_operands(ins.get("raw", ""))
         # Address and value `undef` give an unread store no result.

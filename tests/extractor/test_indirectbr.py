@@ -49,6 +49,21 @@ class IndirectbrFingerprint(unittest.TestCase):
                               "ptr blockaddress(@f, %b), ptr blockaddress(@f, %b)")
         self.assertNotEqual(canon(BASE), canon(both_b))
 
+    def test_constant_and_quoted_addresses_are_fingerprinted(self):
+        def jump(address):
+            return canon(BASE.replace("ptr %addr,", f"ptr {address},"))
+
+        for first, second in (("blockaddress(@f, %a)", "blockaddress(@f, %b)"),
+                              ('%"to a"', '%"to b"')):
+            self.assertIn(f"indirectbr {first} [", jump(first))
+            self.assertNotEqual(jump(first), jump(second))
+
+    def test_long_destination_list_is_not_truncated(self):
+        labels = ", ".join(["label %a"] * 40)
+        longer = BASE.replace("[label %a, label %b]", f"[{labels}, label %b]")
+        self.assertNotEqual(canon(longer),
+                            canon(longer.replace(", label %b]", ", label %c]")))
+
     def test_unmodeled_indirectbr_stays_unsupported(self):
         fn, = K.parse_ll(BASE)
         term = fn["blocks"][0][1][-1]

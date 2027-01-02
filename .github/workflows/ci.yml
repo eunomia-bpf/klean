@@ -193,6 +193,8 @@ jobs:
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/binary/test_import_addend.py
+          python3 tests/binary/test_address_move_rex.py
+          lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean
           python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
@@ -203,6 +205,7 @@ jobs:
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
+          python3 tests/extractor/test_indirectbr.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
@@ -299,6 +302,12 @@ jobs:
           python3 tests/resource/test_tx.py
           python3 tests/resource/test_linked_counter.py
           python3 tests/resource/test_linked_resource.py
+          python3 tests/resource/test_preempt_paths.py
+          python3 tests/resource/test_preemption_ledger.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

@@ -131,6 +131,9 @@ DATALAYOUT = ('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:6
 TRIPLE = 'target triple = "x86_64-pc-linux-gnu"'
 ALIAS = "@strchrnul = weak dso_local alias ptr (ptr, i32), ptr @__strchrnul"
 PLAIN_BYTE_LOAD = re.compile(r"%[\w.]+ = load i8, ptr %[\w.]+, align 1")
+ATTR_DEF = re.compile(r"^attributes #(\d+) = \{ (.*) \}$")
+ATTR_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"\s*=\s*"(?:\\.|[^"\\])*"|\w+\([^)]*\)|"(?:\\.|[^"\\])*"|\S+')
 
 
 def source_subject(ir):
@@ -138,14 +141,36 @@ def source_subject(ir):
     bodies, without comments, attribute groups or alias and loop metadata."""
     import extract
 
-    module, bodies, inside = [], [], False
-    for line in extract.strip_comment(ir).splitlines():
-        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+| #\d+", "", line).strip()
-        if not line:
+    lines = [line.strip() for line in extract.strip_comment(ir).splitlines()]
+    lines = [line for line in lines if line]
+    attrs, module, bodies, inside = {}, [], [], False
+    for line in lines:
+        if line.startswith("attributes "):
+            group = ATTR_DEF.match(line)
+            if not group or inside:
+                raise ValueError(f"bad attribute group: {line}")
+            number, body = group.groups()
+            tokens = [re.sub(r"\s+", " ", t).strip() for t in ATTR_TOKEN.findall(body)]
+            if number in attrs or not tokens or " ".join(ATTR_TOKEN.findall(body)) != body.strip():
+                raise ValueError(f"bad attribute group: {line}")
+            attrs[number] = " ".join(sorted(tokens))
             continue
         inside = inside or line.startswith("define ")
         (bodies if inside else module).append(line)
         inside = inside and line != "}"
+
+    def canonical(match):
+        number = match.group(1)
+        if number not in attrs:
+            raise ValueError(f"undefined attribute group #{number}")
+        return f"#{attrs[number]}"
+
+    bodies = [re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", re.sub(r"#(\d+)", canonical, line)).strip()
+              for line in bodies]
+    bodies = [line for line in bodies if line]
+    module = [re.sub(r"#(\d+)", canonical, line) for line in module]
+    if re.search(r"#\d+", "\n".join(module + bodies)):
+        raise ValueError("unresolved attribute reference")
     for kind, expected in (("target datalayout", DATALAYOUT), ("target triple", TRIPLE),
                            ("@strchrnul ", ALIAS)):
         found = [line for line in module if line.startswith(kind)]
@@ -256,12 +281,31 @@ class MustReachTests(unittest.TestCase):
                 ", align", " seq_cst, align")),
             "body": ("%conv1 = and i32 %c, 255", "%conv1 = and i32 %c, 127"),
             "flag": ("getelementptr inbounds i8", "getelementptr i8"),
+            "null-pointer-is-valid": (
+                "attributes #0 = { nofree",
+                "attributes #0 = { nofree null_pointer_is_valid"),
+            "noreturn": (
+                "attributes #0 = { nofree",
+                "attributes #0 = { nofree noreturn"),
+            "undefined group": ("local_unnamed_addr #0", "local_unnamed_addr #1"),
+            "duplicate group": ("attributes #0 = { nofree",
+                                "attributes #0 = { nofree }\nattributes #0 = { nofree"),
         }
         for name, (old, new) in cases.items():
             with self.subTest(name):
                 self.assertIn(old, SSA)
                 with self.assertRaises(ValueError):
                     emit(SSA.replace(old, new, 1))
+
+    def test_attribute_group_controls(self):
+        """Group renumbering and token order do not change the subject."""
+        self.assertEqual(emit(SSA.replace("#0", "#7")), emit(SSA))
+        line, = [l for l in SSA.splitlines() if l.startswith("attributes #0")]
+        body = line.split("{ ", 1)[1].rsplit(" }", 1)[0]
+        tokens = ATTR_TOKEN.findall(body)
+        self.assertGreater(len(tokens), 2)
+        reordered = line.replace(body, " ".join(reversed(tokens)))
+        self.assertEqual(emit(SSA.replace(line, reordered, 1)), emit(SSA))
 
     def test_missing_nul(self):
         self.reject("strlen_total", "B1.LoadedInput", "Unterminated", """

@@ -2,16 +2,25 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `8f9856be` (PR #1650, the current
-`origin/main` HEAD), superseding the `8cc9409f` (PR #1631) consolidation
-below. No headline count in this refresh was re-measured: every
-updated row reconciles against the exact merged commit cited in its
-section, and the remaining rows retain their earlier property-specific
-measurements. The commits after `8cc9409f` are a scoreboard refresh
-(`7d2da30e`), a replay-check repair (`a97e3386`), negative
-soundness pins for division signs and cast boundaries (`4ee0f5e1`),
-a CI deduplication (`e23ae815`) and summary replay drivers gated in
-`check.py` (`8f9856be`), and change no count cited here. The header
+This scoreboard is consolidated at `d970dd5b` (PR #1441, the current
+`origin/main` HEAD), superseding the `1b2e769d` (PR #1667)
+consolidation below. No headline count in this refresh was
+re-measured: every updated row reconciles against the exact merged
+commit cited in its section, and the remaining rows retain their
+earlier property-specific measurements. The commits after
+`8f9856be` are a scoreboard-guard fail-closed repair (`8847aa14`,
+PR #1658), negative soundness pins for scalar intrinsic tampering
+(`eba00c23`, PR #1640), unsupported alloca modifiers
+(`d81d1b28`, PR #1642), scalar intrinsic signedness and overloads
+(`9136890c`, PR #1644), checked-overflow admission (`a0028bde`,
+PR #1662), unsigned alloca counts at their declared width
+(`23e2c4a3`, PR #1555), BusyBox console certificate fixtures in PR CI
+(`7ae35b3e`, PR #1445), empty call argument slots (`cc492072`,
+PR #1677), omitted LLVM parameter names (`bfcf99ac`, PR #1671),
+the straight-template receipt stream (`d2a3578e`, PR #1647),
+memory intrinsics with mistyped operands (`1b2e769d`, PR #1667)
+and a single-pass body-only partition in `tv.report`
+(`d970dd5b`, PR #1441), and change no count cited here. The header
 revision cited before the earlier refresh, bc8d092b, does not
 resolve in this repository's history and is not cited further.
 
@@ -93,9 +102,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `8f9856be`
-(PR #1650) as the provenance index, superseding the `8cc9409f`
-(PR #1631) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `d970dd5b`
+(PR #1441) as the provenance index, superseding the `1b2e769d`
+(PR #1667) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -117,7 +126,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions; PR #1620 extends the run by the exit `call` to 1,053 |
-| Current `origin/main` HEAD (no count changed since `5602f72f`) | `8f9856be` (PR #1650) | Run all summary replay drivers from `check.py` and gate the inventory; no scoreboard count re-measured |
+| Current `origin/main` HEAD (no count changed since `5602f72f`) | `d970dd5b` (PR #1441) | Single-pass body-only partition in `tv.report`; no scoreboard count re-measured since `8f9856be` (PR #1650) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -274,8 +283,11 @@ at the address of `do_group_exit` in kernel mode with `RDI = 0`. It uses
 
 `LinkedWrite.Handoff.Bound` checks separate facts on the same `vmlinux`:
 the names and extents of `null_fops`, `write_null`,
-`__x64_sys_exit_group` and `do_group_exit`, and the initial value of the
-`null_fops.write` slot both in the file and in initialized RAM. The run
+`__x64_sys_exit_group` and `do_group_exit`, and that the eight bytes at
+`null_fops + 32` in one selected file-backed `PT_LOAD`, and in initialized
+RAM, encode the checked `write_null` address. That offset 32 is the
+`write` member is a fixture assumption, and the selected segment is not
+shown to be the only one covering those addresses (#1665). The run
 reaches the checked symbol addresses. Two links remain open: that
 dispatch read its target from that slot (#1623), and that the bytes
 executed at the call and reached at `do_group_exit` are those of the ELF

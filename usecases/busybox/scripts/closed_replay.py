@@ -45,7 +45,7 @@ def symbols(path):
     return result
 
 
-# file_operations.write is 32 bytes into null_fops in this build.
+# Fixture assumption: file_operations.write is 32 bytes into null_fops in this build.
 SLOT = 32
 HANDOFF = {"table": "null_fops", "service": "write_null",
            "caller": "__x64_sys_exit_group", "callee": "do_group_exit"}
@@ -309,8 +309,10 @@ def replay(paths, directory, witness):
             "Boot.valid checks ELF load maps and the four dynamic imports",
             "InitialEnv fixes argv, TLS, allocator, stdio, task, stacks and descriptor table",
             "fd 1 is /dev/null; the run arrives at the write_null address",
-            "Initially null_fops.write = write_null in the file and in RAM; "
-            "the run does not show that dispatch read this slot",
+            "Initially the eight bytes at null_fops + 32, taken to be the write member, "
+            "encode write_null in one selected file-backed PT_LOAD and in RAM; other "
+            "segments covering that address are not excluded, and the run does not "
+            "show that dispatch read this slot",
             "The symbol addresses are checked; their ELF virtual windows are not "
             "bound to the bytes the boot mapping executes",
             "Unpatched linked vmlinux, sequential execution without interrupts",

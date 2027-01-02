@@ -718,7 +718,13 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
-        return {"result": result, "op": "alloca", "raw": s}
+        ins = {"result": result, "op": "alloca", "raw": s}
+        ty, count = parse_alloca_raw(s[len(kw):].strip())
+        if ty:
+            ins["alloca_ty"] = ty
+            if count:
+                ins["alloca_count"] = count
+        return ins
     if kw == "getelementptr":
         # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
         body = s[len("getelementptr"):].strip()
@@ -1585,6 +1591,10 @@ def iter_functions(text, *, asm_rules=None):
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
                         ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
+                    if ins["op"] == "alloca" and abi.available and "alloca_ty" in ins:
+                        layout = abi.layout(ins["alloca_ty"])
+                        if layout and layout["size_bits"] % 8 == 0:
+                            ins["alloca_size_bytes"] = layout["size_bits"] // 8
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -1681,7 +1691,7 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
+    if (op == "alloca" or "pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
@@ -1726,8 +1736,6 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
-    if op == "alloca":
-        return f"{ins['result']} = alloca {ins.get('raw')}"
     if op in ("load", "store"):
         return f"{ins['result']} = {op} {ins.get('raw')}"
     if op in ("extractvalue", "insertvalue"):
@@ -1915,6 +1923,76 @@ SIZED_ACCESS = re.compile(
 UNSIZED = '(Val.reg "<unsized>")'
 
 
+def parse_alloca_raw(body):
+    """`(element type, count operand)` of `alloca` operands after the keyword.
+
+    `count` is `(width, operand)` of the first `iN value` operand, or None when
+    the allocation has one element. `(None, None)` when no type is readable."""
+    for flag in ("inalloca", "swifterror"):
+        if body.startswith(flag + " "):
+            body = body[len(flag) + 1:].lstrip()
+    ty, end = read_ty(body, 0)
+    if not ty:
+        return None, None
+    for piece in split_top(body[end:]):
+        m = re.fullmatch(rf"i([1-9]\d*)\s+(\S+)", piece.strip())
+        if m:
+            return ty, (int(m[1]), m[2])
+    return ty, None
+
+
+def int_alloc_bytes(width):
+    """`allocSize (Ty.i width)` under the evaluator's System V alignment."""
+    bytes_ = (width + 7) // 8
+    align = 1 if bytes_ <= 1 else 2 if bytes_ <= 2 else 4 if bytes_ <= 4 else 8 if bytes_ <= 8 else 16
+    return (bytes_ + align - 1) // align * align
+
+
+def alloca_elem(ty, size_bytes):
+    """Lean element type for an allocation of `size_bytes` bytes, or None.
+
+    Scalar and pointer elements keep their own type when the layout size is
+    their evaluator allocation size; every other type becomes a byte array of
+    the layout size. A size from the module layout wins; without one, only
+    the types whose size needs no layout are accepted."""
+    if ty.startswith("i") and ty[1:].isdigit():
+        return f"(Ty.i {ty[1:]})" if size_bytes is None or size_bytes == int_alloc_bytes(int(ty[1:])) else None
+    if re.fullmatch(r"ptr(?: addrspace\(\d+\))?", ty):
+        return "Ty.ptr" if size_bytes is None or size_bytes == 8 else None
+    if size_bytes:
+        return f"(Ty.arr {size_bytes} (Ty.i 8))"
+    return None
+
+
+# Replay builds every allocated byte, so larger blocks are left unsupported.
+MAX_ALLOCA_BYTES = 1 << 16
+
+
+def alloca_form(ins):
+    """`(element type, count)` to emit for an `alloca`, or None if unusable.
+
+    Only constant counts are emitted, reduced modulo the count width. The
+    allocated byte total must stay within `MAX_ALLOCA_BYTES`."""
+    ty = ins.get("alloca_ty")
+    if not ty:
+        return None
+    elem = alloca_elem(ty, ins.get("alloca_size_bytes"))
+    if elem is None:
+        return None
+    count = ins.get("alloca_count")
+    if count is None:
+        if ins.get("alloca_size_bytes") is not None and ins["alloca_size_bytes"] > MAX_ALLOCA_BYTES:
+            return None
+        return elem, "none"
+    width, value = count
+    if not re.fullmatch(r"-?\d+", value):
+        return None
+    number = int(value) % (1 << width)
+    if ins.get("alloca_size_bytes") is not None and ins["alloca_size_bytes"] * number > MAX_ALLOCA_BYTES:
+        return None
+    return elem, f"(some (Val.int {width} {number}))"
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -2000,10 +2078,11 @@ def emit_insn(ins, entry_slot=None):
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        raw = ins.get("raw", "")
-        m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)
-        ty = m.group(1) if m else "i8"
-        body = f"Instr.alloca {lean_ty(ty)} none"
+        form = alloca_form(ins)
+        if form is None:
+            body = 'Instr.extram "unsupported allocation" 0 Val.poison Val.poison'
+        else:
+            body = f"Instr.alloca {form[0]} {form[1]}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"

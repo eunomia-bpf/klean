@@ -2122,6 +2122,25 @@ SIZED_ACCESS = re.compile(
 UNSIZED = '(Val.reg "<unsized>")'
 
 
+# The same for a lane-wise operation.
+VECTOR = '(Val.reg "<vector>")'
+
+
+def unresolved(definition):
+    """True when an emitted function reads an operand the lowering left open.
+
+    The model faults there while LLVM may continue, so a bound on the model's
+    steps says nothing about the function. A call that leaves the function
+    resumes whatever its operands are, so those are not read.
+    """
+    text = EXTERNAL_CALL.sub("", definition)
+    return any(marker in text for marker in (UNSUPPORTED, UNSIZED, VECTOR))
+
+
+# Intrinsics may run inside the model, so their operands stay.
+EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := ')
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -2129,7 +2148,7 @@ def emit_insn(ins, entry_slot=None):
     if lanewise(ins):
         # The evaluator holds one word per register. No emitted instruction
         # defines this operand, so the operation has no result.
-        body = 'Instr.freeze (Ty.i 1) (Val.reg "<vector>")'
+        body = f"Instr.freeze (Ty.i 1) {VECTOR}"
     elif op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         w = iw(ins.get("ty"), 32)

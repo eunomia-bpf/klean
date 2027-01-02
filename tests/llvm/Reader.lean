@@ -92,8 +92,8 @@ namespace Mutable
 open Reader.Fields (Key Cell Layout Bases Inputs Bound Preserved check)
 
 private def root : Key := ("p", false)
-private def src : Cell := ⟨⟨root, 2⟩, 16⟩
-private def dst : Cell := ⟨⟨root, 4⟩, 16⟩
+private def src : Reader.Fields.Cell := ⟨⟨root, 2⟩, 16⟩
+private def dst : Reader.Fields.Cell := ⟨⟨root, 4⟩, 16⟩
 private def layout : Layout :=
   ⟨[root], [src], [dst], [src.toLocation, dst.toLocation]⟩
 

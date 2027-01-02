@@ -473,8 +473,8 @@ theorem next_replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : N
   -- The combined fetch splits at the prefix boundary.
   have split : fetch (load pi before) pa (n+next.length) =
       fetch (load pi before) pa n ++ fetch (load pi before) (pa+n) next.length := by
-    have tk := Image.fetch_take (load pi before) pa n (n + next.length) (by omega)
-    have dr := Image.fetch_drop (load pi before) pa (n + next.length) n
+    have tk := Solver.Machine.Image.fetch_take (load pi before) pa n (n + next.length) (by omega)
+    have dr := Solver.Machine.Image.fetch_drop (load pi before) pa (n + next.length) n
     rw [show n + next.length - n = next.length from Nat.add_sub_cancel_left n next.length] at dr
     rw [← List.take_append_drop n (fetch (load pi before) pa (n+next.length)), tk, dr]
   rw [split, List.map_append, physBytes, nextFetch]

@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
 from usecases.musl.scripts.build import database
-from usecases.musl.scripts.sweep import rows, run, summarize_linked, summarize_scc
+from usecases.musl.scripts.sweep import EXPLICIT_BODY, rows, run, summarize_linked, summarize_scc
 
 
 def check_build_paths(root):
@@ -490,6 +490,16 @@ def check_scc(work, result):
         else:
             raise AssertionError(f"accepted altered SCC {field}")
         record[field] = original
+    # Only a marked explicit body may differ from the SCC row's digest.
+    key = (root["unit"], root["name"])
+    summarize_scc(graph, inventory, {"access_order": {key: EXPLICIT_BODY}}, ["access_order"])
+    for digest in (None, "changed"):
+        try:
+            summarize_scc(graph, inventory, {"access_order": {key: digest}}, ["access_order"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted ordinary receipt digest {digest}")
 
 
 def main():

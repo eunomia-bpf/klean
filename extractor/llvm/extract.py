@@ -2382,13 +2382,16 @@ def scalar_copies(lines, stem):
     return [op for n, line in enumerate(lines) for op in replacements.get(n, [line])]
 
 
-def explicit_addresses(lines, header, abi):
+def explicit_addresses(lines, header, abi, *, constants_only=False):
     """Expose constant address operands and positive inbounds strides in SSA.
 
     Only integral default-space pointers with a 64-bit index are eligible.
     For one positive signed displacement, unsigned offset wrap violates
     inbounds. Keep the GEP (including its provenance), returning poison on
     wrap. An unused poisoned pointer need not terminate the block.
+
+    `constants_only` lowers constant expressions and rewrites no other
+    instruction: no vector splitting and no stride guards.
     """
     if not (abi.available and integral_pointer(abi, 0) and abi.indexes[0] == 64):
         return lines
@@ -2396,7 +2399,10 @@ def explicit_addresses(lines, header, abi):
     source = header + "\n" + "\n".join(lines)
     while stem in source:
         stem += "."
-    if abi.little_endian and " x i" in source:
+    # The model strides `i8` by one byte. A module that pads it keeps the
+    # constant address unread.
+    byte_stride = abi.layout("i8")["size_bits"] == 8
+    if not constants_only and abi.little_endian and " x i" in source:
         lines = scalar_copies(lines, stem)
     out = []
     for line in lines:
@@ -2408,15 +2414,18 @@ def explicit_addresses(lines, header, abi):
             if re.match(r"^(?:%[-\w.$]+ = )?(?:load|store) ", text):
                 match = re.search(r", ptr (getelementptr (inbounds )?\(i8, ptr (@[-\w.$]+), "
                                   r"i64 ([0-9]+)\))(?=,|$)", text)
-                if match and int(match[4]) < 1 << 63:
-                    out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {match[4]}")
+                # Bound the digit count before converting: `int` refuses very
+                # long decimals, even when they are only zero padding.
+                offset = match[4].lstrip("0") or "0" if match else ""
+                if byte_stride and match and len(offset) <= 19 and int(offset) < 1 << 63:
+                    out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {offset}")
                     line = line.replace(match[1], tmp)
             elif re.match(r"^%[-\w.$]+ = (add|sub) (?:n[us]w )*i64 ", text):
                 match = re.search(r", (ptrtoint \((ptr @[-\w.$]+ to i64)\))(?=,|$)", text)
                 if match:
                     out.append(f"  {tmp} = ptrtoint {match[2]}")
                     line = line.replace(match[1], tmp)
-        if " = getelementptr inbounds " in text and not text.startswith(";"):
+        if not constants_only and " = getelementptr inbounds " in text and not text.startswith(";"):
             ins = parse_one_insn(text, abi=abi)
             if (ins and ins["op"] == "gep" and not ins.get("addrspace") and not ins.get("vector")
                     and ins["base"].startswith("%") and ins["result"] and len(ins["steps"]) == 1
@@ -2434,7 +2443,7 @@ def explicit_addresses(lines, header, abi):
     return out
 
 
-def iter_functions(text, *, asm_rules=None, expand_addresses=False):
+def iter_functions(text, *, asm_rules=None, expand_addresses=False, constants_only=False):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
     triple = target[1] if target else ""
@@ -2493,7 +2502,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         pnames.append(f"%{next_slot}")
                         next_slot += 1
             if expand_addresses:
-                body = explicit_addresses(body, line, abi)
+                body = explicit_addresses(body, line, abi, constants_only=constants_only)
             blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
             for _, block in blocks:
                 for ins in block:
@@ -2933,6 +2942,8 @@ def lean_call(ins):
 # `lean_val` reads a prefix, so a stored value must be one of these in full.
 # A global's address is omitted: an 8-byte store drops its block number.
 STORED = rf"%{SYMBOL}|-?[0-9]+|null|zeroinitializer|undef|poison|true|false"
+# The form emitted for a store whose operands were not read.
+UNREAD_STORE = "Instr.store (Ty.i 64) Val.undef Val.undef 0"
 
 
 def memory_operands(raw):

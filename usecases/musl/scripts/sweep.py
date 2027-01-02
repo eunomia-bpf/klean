@@ -28,6 +28,9 @@ import scc_summary
 import ssa
 
 
+# Marks a local receipt whose body has no digest comparable with the SCC row.
+EXPLICIT_BODY = object()
+
 def load(path):
     return json.loads(path.read_text())
 
@@ -160,7 +163,9 @@ def projections(work, build, lock, contracts, properties):
                     receipt = receipts.pop((unit, name), None)
                     residual = receipt["residual"] if receipt else None
                     if residual == []:
-                        local[key][unit, name] = receipt["definition_sha256"]
+                        # An explicit-address body differs from the SCC's by design.
+                        local[key][unit, name] = (EXPLICIT_BODY if receipt.get("explicit_addresses") is True
+                                                  else receipt["definition_sha256"])
                         continue
                     reason = ("residual " + ", ".join(residual) if residual
                               else blocker(fn, key, plans))
@@ -212,7 +217,8 @@ def summarize_scc(graph, inventory, local, keys):
         for i in checked:
             row = bodies[i]
             if (row[field]["residual"] != [] or not row.get("definition_sha256")
-                    or (sources[i] in local[key] and local[key][sources[i]] != row["definition_sha256"])
+                    or local[key].get(sources[i], row["definition_sha256"])
+                    not in (EXPLICIT_BODY, row["definition_sha256"])
                     or any(not s["targets"] or s["needs_ownership"] or not checked.issuperset(s["targets"])
                            for s in row["sites"])):
                 raise ValueError(f"incomplete SCC {key} certificate")

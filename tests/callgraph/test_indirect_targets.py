@@ -256,11 +256,35 @@ entry:
             owner.replace("i32 @callback()", "i64 @callback()").replace("ret i32 7", "ret i64 7"),
             owner + "@escaped = global ptr @invoke\n",
             owner.replace("store ptr @callback, ptr %cell", ""),
+            owner.replace("  call void @other()\n",
+                         '  %r = call i32 asm sideeffect "", "=r,~{memory}"()\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "", "=r,~{memory}"()\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "", "~{memory}"(i32 1)\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "\\0A\\09", "~{memory}"()\n'
+                         "  call void @other()\n"),
         ]:
             with self.subTest(ir=change):
                 _, stats = self._run_scc({"a.ll": self._header + self._borrow,
                                           "b.ll": self._header + change})
                 self.assertEqual(stats["resolved_indirect"], 0)
+        # Blank clobber-only markers keep the frame; literal whitespace is blank.
+        marker = owner.replace("  call void @other()\n",
+                               '  call void asm sideeffect "", "~{memory}"()\n'
+                               "  call void @other()\n")
+        for change in (marker,
+                       marker.replace('"", "~{memory}"', '" \t", "~{memory}"'),
+                       marker.replace("~{memory}", "~{flags},~{memory}"),
+                       marker.replace("~{memory}", "~{memory},~{flags}")):
+            with self.subTest(ir=change):
+                _, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                          "b.ll": self._header + change})
+                self.assertEqual(stats["resolved_indirect"], 1)
 
     def test_all_incoming_arguments_are_required(self):
         ir = self._header + """

@@ -837,6 +837,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         rest = s[len("ret"):].strip()
         if rest == "void":
             return {"result": result, "op": "ret", "v": None}
+        # Consume exactly one typed operand: `ret i32 1, i32 2` is not a
+        # return of `1`. Metadata has already been stripped, so any
+        # top-level comma leaves a second operand behind. A pointer value
+        # (e.g. a `getelementptr` with inner commas) is one operand.
+        if len(split_top(rest)) != 1:
+            return {"result": result, "op": "extram", "raw": s}
         return {"result": result, "op": "ret", "v": flow_operand(rest, abi)}
     if kw == "unreachable":
         return {"result": result, "op": "unreachable"}

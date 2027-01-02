@@ -2,12 +2,15 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `3d5ac6a1`. Two connected BusyBox
+This scoreboard is consolidated at `8ff5d597`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
+The only commits after `3d5ac6a1` are this reconciliation and a
+negative-shift branch test (`8ff5d597`); neither changes a count
+cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -76,7 +79,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `3d5ac6a1`.
+This refresh consolidates `origin/main` at revision `8ff5d597`.
 The first six rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -90,7 +93,7 @@ snapshot. Check citations, ancestry and coverage with
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `3d5ac6a1` | #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `8ff5d597` | #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -312,10 +315,10 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `3d5ac6a1` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 3d5ac6a1`.
+at `8ff5d597` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 8ff5d597`.
 
-| Scope at `3d5ac6a1` | Files | Physical lines | Delta | Reduction |
+| Scope at `8ff5d597` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,538 | −38 | 0.260703% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,355 | +2,198 | −26.946181% |
@@ -985,7 +988,7 @@ with direct calls are `ConditionallyMachineVerified` under that premise. None
 is counted as `ClosedForProperty`. Their receipts are in
 `read-only-callees-templates.jsonl`.
 
-On `beeee83a` with the IR snapshot below, 241 functions with direct calls
+On `16ac775f` (#1038) with the IR snapshot below, 241 functions with direct calls
 are closed, 180 of them through a callee in another unit. The 1,545
 functions of the write exclusion row make no such call, so the two rows
 are disjoint. Symbol binding, like extraction, is an input to the theorem.
@@ -1008,7 +1011,7 @@ no call cycle, no CFG cycle, no indirect call, no inline assembly, no
 unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
 may store.
 
-On `23835f86` with the minimal build IR, 201 functions with direct calls
+On `637ce749` (#1196) with the minimal build IR, 201 functions with direct calls
 are closed, 157 of them through a callee in another unit. The median bound
 is 32 steps, the largest 156, and the largest tree has 7 callees. The step
 bound row counts functions without returning calls, so the two rows are

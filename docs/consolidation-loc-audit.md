@@ -4,6 +4,11 @@ The eight migrated checkers and their implementation hosts grew from
 **3,365 to 3,451 lines** including their Python driver. The reduction is
 **−86 / 3,365 = −2.555721%**. The 25% net deletion target remains open.
 The file ceilings hold at 26 EndToEnd modules and 22 Linked modules.
+The pinned baseline `ddef730c` has 59 `EndToEnd/*.lean` files. The
+snapshot at `324db143` already had 26, after the moves into Core, Flow
+and Certificate hosts. The consolidation check enforces the ceilings
+on the current tree, now 18 EndToEnd and 22 Linked modules, not on
+the historical baseline.
 
 ## Reproduce
 
@@ -31,9 +36,14 @@ ceilings are enforced separately from the reported 25% result.
 
 ## Snapshot at this change
 
-The base of this change is `d2a3578e`. The only change to the counted
-sources here is the removal of nine lines in `Certificate/CounterTransfer.lean`.
-The scopes overlap. Each row compares the same selection on both trees.
+The base of this change is `d2a3578e`, which already holds 26
+EndToEnd modules. The only change to the counted sources here is the
+removal of nine lines in `Certificate/CounterTransfer.lean`. The
+scopes overlap. Each row compares the same selection on both trees.
+The `after` column is therefore the tree at `324db143`, not a
+current-tree measurement: it predates the wrapper fold at
+`53483070`, which brought EndToEnd to 18. For current-tree counts
+use `python3 scripts/check_consolidation_loc.py --head HEAD`.
 
 | Scope | Files before → after | Lines before → after | Change | Reduction |
 | --- | ---: | ---: | ---: | ---: |

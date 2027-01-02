@@ -187,10 +187,9 @@ inductive Run : Rt → List Stmt → Rt → Prop where
   | nil (r) : Run r [] r
   | cons {r t u st rest} : Transfer st r t → Run t rest u → Run r (st :: rest) u
 
-theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
@@ -213,7 +212,7 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     have tail (t : Rt) (step : Transfer st r t) (ht : Valid t (advance a st))
         (test : Reduced.Implies t (Reduced.testOf a st)) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
-      ih ht test (fun s mem => localCalls s (List.mem_cons_of_mem st mem))
+      ih ht test
         (fun u trace => go u (.cons step trace))
     intro resolve
     simp only [next, List.length_cons, ← Nat.add_assoc]
@@ -225,10 +224,29 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
           (advance_sound h inside run) (Reduced.test_sound h run)
       · exact fun _ => stopped ..
     · rename_i outside
-      have calls := localCalls st List.mem_cons_self
       obtain ⟨name, i⟩ := st
       cases i <;> simp only [internal, not_true_eq_false] at outside
-      case call c => exact (outside (calls c rfl)).elim
+      case call c =>
+        have ext : scalarCall c = none := by
+          cases h : scalarCall c <;> simp_all only [Option.isSome_some, not_true_eq_false]
+        have reply (t : Rt) (same : ∀ m, name ≠ some m → t.get m = r.get m) :=
+          tail t ⟨same, fun h => (outside h).elim⟩ (by
+            have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
+              cases name <;> rfl
+            rw [eq]
+            exact ⟨Reduced.update (st := ⟨name, .call c⟩) h same
+              (by simp [Reduced.inferValue, Reduced.scalarValue, ext, Reduced.satisfies]), trivial⟩)
+            trivial
+        have bind (v : Scalar) := reply (r.bindResult name v) (by
+          intro m ne
+          cases name with
+          | none => rfl
+          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
+        dsimp only
+        split
+        · intro res
+          cases res <;> cases c.ret <;> first | exact bind _ | exact reply r (fun _ _ => rfl) | exact stopped ..
+        · exact fun _ => stopped ..
       case load ty ptr al =>
         have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
           refine ⟨?_, fun h => (outside h).elim⟩
@@ -263,6 +281,17 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         · intro res
           cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · exact fun _ => stopped ..
+
+theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+    {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
+    (h : Valid r a) (hg : Reduced.Implies r g)
+    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
+      ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
+      fn.blocks.find? (·.label == l) = some b →
+        Within n (.running ⟨fn, b, t.arrive p⟩)) :
+    Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) :=
+  block_effects h hg go
 
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
@@ -414,18 +443,33 @@ def contract (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId)
   guarantee s t := ∀ n, Within n (s.cpus c).control → ∃ m ≤ n, Within m (t.cpus c).control
   traceSafe _ := True
 
-def Verified (fn : Fn) (limit : Nat) : Prop :=
-  Cutpoint.internalBody fn = true ∧
+/-- The selected CPU budget counts the caller's instructions. The precondition
+quantifies over every continuation response, even when a direct call is visible. -/
+def CallerBound (fn : Fn) (limit : Nat) : Prop :=
   ∀ (args : List Word) (rt : Rt), ∃ u, enter fn args rt = some u ∧
     ∀ (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId) (s : System p d),
       (s.cpus c).control = u →
       ContractSatisfied (Hardware.machine p d bind) s (contract p d bind c limit)
 
-theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+def Verified (fn : Fn) (limit : Nat) : Prop :=
+  Cutpoint.internalBody fn = true ∧ CallerBound fn limit
+
+/-- Only named calls can actually resume in the effect semantics. -/
+def directBody (fn : Fn) : Bool :=
+  fn.blocks.all fun b => localTerm b.term && b.body.all fun st =>
+    match st.body with
+    | .call c => match c.callee with | .fn _ => true | _ => false
+    | .extram .. => false
+    | _ => true
+
+def Responding (fn : Fn) (limit : Nat) : Prop :=
+  directBody fn = true ∧ CallerBound fn limit ∧
+    ∀ args rt, ∃ u, enter fn args rt = some u ∧ Within limit u
+
+theorem caller_of_within {fn : Fn}
     {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
     (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
-    Verified fn limit := by
-  refine ⟨inside, ?_⟩
+    CallerBound fn limit := by
   intro args rt
   let u := Control.running ⟨fn, b, entryState fn args rt⟩
   refine ⟨u, by simp [u, enter, found], ?_⟩
@@ -449,6 +493,12 @@ theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
   obtain ⟨n, le, left⟩ := inv
   refine ⟨n, le, left, fun tr t k path => ?_⟩
   simpa using budget path left
+
+theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+    {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
+    (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
+    Verified fn limit :=
+  ⟨inside, caller_of_within found within⟩
 
 theorem verified {fn : Fn} {fuel : Nat} (ok : bound fn fuel = some limit) :
     Verified fn limit := by

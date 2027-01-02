@@ -453,7 +453,12 @@ def counter_floor(update, test, side):
         return None
     if update["op"] == "add" and update.get("flags", {}).get("nuw"):
         return 0
-    stride = modulus - step if update["op"] == "add" else step
+    if update["op"] == "lshr":
+        if step >= width or update.get("flags", {}).get("exact"):
+            return None
+        stride = 1
+    else:
+        stride = modulus - step if update["op"] == "add" else step
     literal = test["rhs"]
     if not literal.lstrip("-").isdigit():
         return None
@@ -461,6 +466,9 @@ def counter_floor(update, test, side):
     pred = test["pred"]
     if (pred, side) in (("ne", True), ("eq", False)):
         return stride if k == 0 and stride == 1 else None
+    if pred.startswith("s"):
+        k -= modulus if k >= modulus // 2 else 0
+        pred = "u" + pred[1:]
     if (pred, side) in (("ugt", True), ("ule", False)):
         return stride if k + 1 >= stride else None
     if (pred, side) in (("uge", True), ("ult", False)):

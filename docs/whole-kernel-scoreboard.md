@@ -27,7 +27,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -41,7 +41,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -118,7 +118,7 @@ Every finite execution has a matching graph trace. Every reachable
 nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-`LinkedBound.Closed.bounded` gives each straight-line range a step bound on
+`LinkedBlock.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
@@ -153,7 +153,7 @@ counts graph paths without testing flag feasibility.
 ### Store range execution
 
 Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
-also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWrites.lean)
 theorem, **414** on the minimal image. The longest has 66 instructions. From a
 live entry and for each `k` up to the recorded count, the selected processor
 has exactly one execution of `k` steps. It preserves bytes outside the spans of
@@ -161,6 +161,16 @@ those `k` instructions and, below the count, stops on the `k`-th recorded
 boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
+
+The shared decoder also reads the byte and one-bit or `CL` shift and rotate
+forms, byte `INC`/`DEC`, `POPCNT`, `TZCNT`, `LZCNT` and the `66`
+operand-size prefix into this fragment. On the same image the first-transfer
+check now accepts **3,142** ranges, 89 more than the sweep above: 37 use the
+operand-size prefix, 32 a bit count, 20 a byte shift or rotate and 6 a byte
+increment or decrement (a range may use more than one). All 3,142 first-transfer
+receipts passed the Lean kernel check and axiom audit. Memory destinations
+remain rejected. The other linked rows were not swept again and keep their
+recorded counts.
 
 ### Write exclusion through external conditional transfers
 
@@ -693,6 +703,23 @@ of the full sweep, so the table above keeps its earlier measurement.
 
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
+
+### Step bounds for ranked loops
+
+The whole-build SSA replay also submits call-free functions with loops to
+`InductiveBound`, which the fixture replay in `solver/flow/forward.py`
+already used. Only certificates Lean can check from their edge rows are
+proposed; path enumeration is not. These functions have no acyclic rank,
+so the row does not overlap the step bound row above.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops | 96 |
+
+All 96 use linear ranking. A bound can be as large as the counter's word
+range and says nothing about successful return. Loops in functions that
+make calls are excluded. The replay did not repeat the inventory identity
+check of the full sweep, so the table above keeps its earlier measurement.
 
 ### Write exclusion across read-only inline assembly
 

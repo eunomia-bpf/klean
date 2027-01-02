@@ -37,6 +37,11 @@ def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
       X64.fetch c raw.length = (Solver.Machine.Image.fetch
         (load img before) pc raw.length).map UInt8.toBitVec
 
+/-- The closed execution carried by a receipt, without its loader clause. -/
+theorem Receipt.closed {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Closed pc xs :=
+  receipt.2.2.1
+
 open Solver.Machine.Image in
 theorem entry_loaded {pc : Nat} {raw : List UInt8} {xs : Block}
     (bound : pc + xs.flatten.length ≤ 2^64) (bytes : xs.flatten = raw.map UInt8.toBitVec)
@@ -57,5 +62,18 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq] at ok
   · exact ok.1.1
   · exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before
+
+/-- Every execution from the entry stops after exactly the recorded instruction count. -/
+def Bounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId), BoundedFrom (entry s i pc xs) i xs.length
+
+theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded pc xs := by
+  intro p s i
+  have ok : Good (entry s i pc xs) i := (closed p s i).1.initPre
+  simpa only [entry, code_install] using ok.bounded
+
+theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Bounded pc xs :=
+  receipt.closed.bounded
 
 end Solver.EndToEnd.LinkedBlock

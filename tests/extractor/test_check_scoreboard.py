@@ -198,6 +198,45 @@ class FindEdges(unittest.TestCase):
     def test_edges_inside_fences_ignored(self):
         self.assertEqual(
             cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
+    def test_edges_inside_html_comments_ignored(self):
+        self.assertEqual(
+            cs.find_edges("<!--\n`aaaa111` → `bbbb222`\n-->\n"
+                          "`cccc333` → `dddd444`\n"),
+            [("cccc333", "dddd444")])
+        self.assertEqual(
+            cs.find_edges("<!-- `aaaa111` → `bbbb222` -->\n"), [])
+
+    def test_visible_edge_after_inline_comment_same_line(self):
+        text = ("<!-- note --> `aaaa111` → `bbbb222` "
+                "<!-- `cccc333` → `dddd444` -->\n")
+        self.assertEqual(cs.find_edges(text), [("aaaa111", "bbbb222")])
+
+    def test_comment_reopening_after_close_same_line(self):
+        text = ("<!-- a --> `aaaa111` → `bbbb222` <!-- `cccc333` → "
+                "`dddd444` --> `eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text),
+                         [("aaaa111", "bbbb222"), ("eeee555", "ffff666")])
+
+    def test_unclosed_html_comment_hides_remainder(self):
+        self.assertEqual(
+            cs.find_edges("`aaaa111` → `bbbb222`\n<!--\n`cccc333` → `dddd444`\n"),
+            [("aaaa111", "bbbb222")])
+
+    def test_inline_comment_close_keeps_visible_line_numbers(self):
+        # The visible edge after a multi-line comment keeps its own
+        # line number in the prose scan, so error reports stay accurate.
+        lines = list(cs.prose_lines("<!--\nhidden\n--> `aaaa111` → `bbbb222`\n"))
+        self.assertEqual(lines[2], (3, " `aaaa111` → `bbbb222`"))
+
+    def test_comment_only_sha_not_a_citation(self):
+        text = "<!-- `aaaa111` -->\nVisible `bbbb222`.\n"
+        self.assertEqual(cs.find_shas(text), ["bbbb222"])
+
+    def test_fence_marker_inside_html_comment_is_not_a_fence(self):
+        # A ``` line inside a comment must not hide following prose.
+        text = ("<!--\n```\n`aaaa111` → `bbbb222`\n-->\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
 
     def test_shorter_delimiter_inside_longer_backtick_fence(self):
         # A literal ``` line inside a ```` example must not end the fence:
@@ -308,6 +347,30 @@ class ProvenanceEdges(CheckGit):
                             f"`{first[:7]}` → `{second[:8]}`")
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(report["git"]["status"], "ok")
+
+    def test_hidden_reversed_edge_in_html_comment_passes(self):
+        # `acd4551c` → `d970dd5b` style: a reversed edge hidden in a
+        # comment is not a published claim, so the ancestry check must
+        # not see it. The same edge in visible prose must fail.
+        repo, first, second = self.make_two_commits()
+        hidden = ("<!--\n"
+                  f"`{second[:8]}` → `{first[:8]}`\n"
+                  "-->\n")
+        report = self.check(repo, first, second, hidden)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
+    def test_visible_reversed_edge_still_fails_after_comment_handling(self):
+        repo, first, second = self.make_two_commits()
+        edge = ("<!-- harmless -->\n"
+                f"`{second[:8]}` → `{first[:8]}`\n")
+        report = self.check(repo, first, second, edge)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "failed")
+        self.assertTrue(
+            any(f"`{second[:8]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
 
     def test_prose_building_on_creates_no_edge(self):
         repo, first, second = self.make_two_commits()
@@ -547,6 +610,66 @@ class SubsystemConsistency(unittest.TestCase):
         plain.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")
         self.report.write_text("334 PrivAsmTCB, 10,732 closed.\n", encoding="utf-8")
         self.assertEqual(cs.check_subsystem_consistency(plain), [])
+
+    # -- Machine-tier Current cross-check (#1735): the fixture ledger's
+    # canonical row is 22,069 | 21,769 | 15,818 | 12,427.
+
+    CURRENT_TABLE = (
+        "| Measure | Earlier report | After #1430 | Current |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| LocallyCertified | 21,735 | 21,769 | 21,769 |\n"
+        "| ConditionallyMachineVerified | 15,818 | 15,818 | {current} |\n"
+        "| ClosedForProperty | 10,732 | 12,427 | 12,427 |\n")
+
+    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+              "PrivAsmTCB and 12,427 closed.\n")
+
+    def test_matching_current_machine_tier_passes(self):
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_stale_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="14,000") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+        self.assertIn("15,818", errors[0])
+
+    def test_historical_columns_do_not_matter(self):
+        # A historical column holding the ledger's value (or any stale
+        # total) is fine; only Current is cross-checked.
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_current_table_without_machine_row_fails(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n| ClosedForProperty | 12,427 |\n"
+            + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ConditionallyMachineVerified", errors[0])
+
+    def test_duplicate_machine_rows_fail(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n" + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ambiguous", errors[0])
+
+    def test_unparseable_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="many") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+
+    def test_no_current_table_skips_cross_check(self):
+        self.assertEqual(self.check(self.NOTICE), [])
+
+    def test_tracked_current_machine_tier_matches(self):
+        # Real report: Current 17,086 against the real ledger row.
+        self.assertEqual(
+            cs.check_subsystem_consistency(
+                ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
 
     def test_tracked_report_is_marked(self):
         self.assertEqual(

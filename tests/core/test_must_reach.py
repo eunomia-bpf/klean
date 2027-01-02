@@ -135,14 +135,31 @@ PLAIN_BYTE_LOAD = re.compile(r"%[\w.]+ = load i8, ptr %[\w.]+, align 1")
 
 def source_subject(ir):
     """Check the modeled premises on the input text and return the function
-    bodies, without comments, attribute groups or alias and loop metadata."""
+    bodies, without comments or alias and loop metadata. Each attribute group
+    reference is replaced by the group's contents, so numbering is irrelevant."""
     import extract
 
+    lines = extract.strip_comment(ir).splitlines()
+    groups, rest = {}, []
+    for line in lines:
+        line = line.strip()
+        group = re.fullmatch(r"attributes (#\d+) = \{(.*)\}", line)
+        if group:
+            if group[1] in groups:
+                raise ValueError(f"repeated attribute group: {line}")
+            groups[group[1]] = "{" + group[2] + "}"
+        elif line:
+            rest.append(line)
+
+    def expand(name):
+        if name not in groups:
+            raise ValueError(f"undefined attribute group: {name}")
+        return " " + groups[name]
+
     module, bodies, inside = [], [], False
-    for line in extract.strip_comment(ir).splitlines():
-        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+| #\d+", "", line).strip()
-        if not line:
-            continue
+    for line in rest:
+        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", line)
+        line = re.sub(r" (#\d+)\b", lambda m: expand(m[1]), line).strip()
         inside = inside or line.startswith("define ")
         (bodies if inside else module).append(line)
         inside = inside and line != "}"
@@ -244,6 +261,7 @@ class MustReachTests(unittest.TestCase):
         """Each mutation is refused before it can name the proof subject."""
         subject = emit(SSA)
         self.assertEqual(emit("; recompiled\n" + SSA), subject)
+        self.assertEqual(emit(SSA.replace("#0", "#7")), subject)
         load = "%0 = load i8, ptr %s.addr.0, align 1"
         cases = {
             "commented alias": (ALIAS, "; " + ALIAS),
@@ -256,6 +274,11 @@ class MustReachTests(unittest.TestCase):
                 ", align", " seq_cst, align")),
             "body": ("%conv1 = and i32 %c, 255", "%conv1 = and i32 %c, 127"),
             "flag": ("getelementptr inbounds i8", "getelementptr i8"),
+            "null is valid": ("attributes #0 = { ", "attributes #0 = { null_pointer_is_valid "),
+            "noreturn": ("attributes #0 = { ", "attributes #0 = { noreturn "),
+            "inline attribute": (") #0 {", ") noreturn #0 {"),
+            "undefined group": (") #0 {", ") #1 {"),
+            "missing group": ("attributes #0 =", "; attributes #0 ="),
         }
         for name, (old, new) in cases.items():
             with self.subTest(name):

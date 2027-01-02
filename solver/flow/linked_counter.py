@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 
+import scc_summary
 import summary
 from barrier import is_barrier
 from resource_tx import boolean_branches, names_global, template_names
@@ -141,47 +142,58 @@ def literal_arm(cond):
 
 
 def assign(facts, cond, value):
-    """Record one branch outcome, or reject a conflicting repeated test."""
-    if (cond, not value) in facts:
-        return None
+    """Record one equality or inequality on a condition, rejecting a conflict.
+
+    A boolean branch outcome is an equality with zero or one, so a switch
+    on the same value can contradict it. Inequalities never conflict alone.
+    """
+    value = ("eq", int(value)) if isinstance(value, bool) else value
+    for key, other in facts:
+        if key != cond:
+            continue
+        other = ("eq", int(other)) if isinstance(other, bool) else other
+        if value[0] == other[0]:
+            if value[0] == "eq" and value[1] != other[1]:
+                return None
+        elif value[1] == other[1]:
+            return None
     return facts | {(cond, value)}
 
 
-def components(blocks, defs):
+def switch_arm(facts, default, cases, dst, key):
+    """Case equalities and default exclusions carried by one switch edge.
+
+    Several cases sharing a destination remain unconstrained: reaching it
+    does not say which equality holds.
+    """
+    if dst == default:
+        result = facts
+        for value, _ in cases:
+            result = assign(result, key, ("ne", value))
+            if result is None:
+                return None
+        return result
+    values = [value for value, label in cases if label == dst]
+    if len(values) == 1:
+        return assign(facts, key, ("eq", values[0]))
+    return facts
+
+
+def components(blocks):
     """Strongly connected block indices, so only revisitable blocks are keyed."""
     index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
-    edges = {}
+    graph = {}
     for i, (_, body) in enumerate(blocks):
         term = body[-1]
-        edges[i] = {index[t] for t in
+        graph[i] = [index[t] for t in
                     [term[k] for k in ("target", "t", "f", "default") if k in term]
-                    + [l for _, l in term.get("cases", [])] if t in index}
-    result, stack, low, number, counter = [], [], {}, {}, [0]
-
-    def visit(node):
-        number[node] = low[node] = counter[0]
-        counter[0] += 1
-        stack.append(node)
-        for dst in edges[node]:
-            if dst not in number:
-                visit(dst)
-                low[node] = min(low[node], low[dst])
-            elif dst in stack:
-                low[node] = min(low[node], number[dst])
-        if low[node] == number[node]:
-            part = set()
-            while True:
-                item = stack.pop()
-                part.add(item)
-                if item == node:
-                    break
-            for item in part:
-                result.append((item, frozenset(part)))
-
-    for node in range(len(blocks)):
-        if node not in number:
-            visit(node)
-    return dict(result)
+                    + [l for _, l in term.get("cases", [])] if t in index]
+    part = {}
+    for component in scc_summary.tarjan(graph):
+        members = frozenset(component)
+        for item in component:
+            part[item] = members
+    return part
 
 
 def reachable_keys(blocks, defs):
@@ -189,7 +201,8 @@ def reachable_keys(blocks, defs):
     keys, succs = {}, {}
     for i, (label, body) in enumerate(blocks):
         term = body[-1]
-        keys[i] = {condition_key(defs, term["cond"])} if term["op"] == "cbr" else set()
+        selector = term.get("cond" if term["op"] == "cbr" else "v")
+        keys[i] = {condition_key(defs, selector)} if term["op"] in ("cbr", "switch") else set()
         succs[i] = {t.lstrip("%") for t in
                     [term[k] for k in ("target", "t", "f", "default") if k in term]
                     + [l for _, l in term.get("cases", [])]}
@@ -219,7 +232,7 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
     live = reachable_keys(blocks, defs)
-    part = components(blocks, defs)
+    part = components(blocks)
     queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
     dequeued = 0
@@ -298,11 +311,14 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
                     push(term["f"], pos, nf)
             elif term["op"] == "switch":
                 # A switch can lower to a sequence of conditional jumps.
+                selector = condition_key(defs, term["v"])
                 for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
                     if events[end] not in INVERSE:
                         break
-                    for label in [term["default"], *(dst for _, dst in term["cases"])]:
-                        push(label, end + 1)
+                    for label in dict.fromkeys([term["default"], *(dst for _, dst in term["cases"])]):
+                        nf = switch_arm(facts, term["default"], term["cases"], label, selector)
+                        if nf is not None:
+                            push(label, end + 1, nf)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
                 cond = condition_key(defs, term["cond"])
                 lit = literal_arm(cond)

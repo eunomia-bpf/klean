@@ -263,6 +263,76 @@ pair:""") + IR[IR.index("!0 ="):]
         self.assertIsNone(linked_counter.route(view, row, obj, key,
                                               ["jne"] * 4 + ["inc", "dec"], 0))
 
+    def test_switch_cases_keep_selector_constraints(self):
+        def route(entry, events):
+            text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
+                "entry:", entry)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(text)
+                (root / "pair.toml").write_text(
+                    (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                        "__preempt_count", "depth"))
+                _, [row_match] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+            row, (obj, key, fn) = row_match
+            return linked_counter.route(boolean_branches(fn), row, obj, key, list(events), 0)
+
+        def two(first, second):
+            return f"""entry:
+  switch i32 %n, label %out, %s [ i32 {first}, label %s2 ]
+s2:
+  switch i32 %n, label %out, %s [ i32 {second}, label %take ]
+out:
+  ret void
+take:""".replace(", %s", "")
+
+        events = ("je", "je", "inc", "dec")
+        self.assertEqual(route(two(1, 1), events), ([0, 1, 3], [5]))
+        # Two cases of one switch cannot both hold; nor can a default
+        # exclusion and the matching case.
+        for entry in (two(1, 2), two(2, 1)):
+            for choice in (("je", "je"), ("je", "jne"), ("jne", "je"), ("jne", "jne")):
+                self.assertIsNone(route(entry, (*choice, "inc", "dec")))
+        excluded_default = """entry:
+  switch i32 %n, label %s2 [ i32 1, label %out ]
+s2:
+  switch i32 %n, label %out [ i32 1, label %take ]
+out:
+  ret void
+take:"""
+        self.assertIsNone(route(excluded_default, events))
+        # Cases sharing a destination do not fix the selector.
+        shared = """entry:
+  switch i32 %n, label %out [ i32 1, label %s2
+    i32 2, label %s2 ]
+s2:
+  switch i32 %n, label %out [ i32 1, label %take ]
+out:
+  ret void
+take:"""
+        self.assertEqual(route(shared, events), ([0, 1, 3], [5]))
+
+    def test_deep_acyclic_route_uses_iterative_components(self):
+        depth = 1200
+        chain = "".join(f"c{i}:\n  br label %c{i + 1}\n" for i in range(depth))
+        body = IR[:IR.index("define")] + IR[IR.index("define"):IR.index("!0 =")].replace(
+            "void @invoke_pair()", "void @invoke_pair()").replace(
+            "entry:", f"entry:\n  br label %c0\n{chain}c{depth}:")
+        body += IR[IR.index("!0 ="):]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deep.ll").write_text(body)
+            (root / "pair.toml").write_text(
+                (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                    "__preempt_count", "depth"))
+            _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                root, linked_counter.summary.load_pack(root / "pair.toml"))
+        before, after = linked_counter.route(boolean_branches(fn), row, obj, key,
+                                            ["inc", "dec"], 0)
+        self.assertEqual(before, list(range(depth + 2)))
+        self.assertEqual(len(after), 1)
+
     def test_switch_and_unknown_effects(self):
         text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
             "entry:", "entry:\n  switch i32 %n, label %take [ i32 3, label %done\n"

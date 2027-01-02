@@ -16,7 +16,6 @@ import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedArrayRetry
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation

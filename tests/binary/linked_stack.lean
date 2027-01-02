@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 
 open Solver.Certificate.LinkedStack
 

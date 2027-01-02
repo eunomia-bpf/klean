@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Replay the full echo write and exit request against three existing ELF files."""
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -63,6 +64,42 @@ def fragment(libc, symbol, resume):
     raise ValueError(f"no move sequence ending in a syscall in {symbol}")
 
 
+def route(libc, start, stop, bias):
+    """Propose a direct-control path. Lean checks fetch, decoding and effects."""
+    listing = run("objdump", "-dw", libc, text=True, capture_output=True).stdout
+    code = {}
+    for line in listing.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 3 and re.fullmatch(r"\s*[0-9a-f]+:", fields[0]):
+            pc = int(fields[0].strip()[:-1], 16)
+            code[pc] = bytes.fromhex(fields[1]), fields[2].split()
+    pending = deque([start])
+    parent = {start: None}
+    while pending:
+        pc = pending.popleft()
+        if pc == stop:
+            cuts = []
+            while parent[pc] is not None:
+                pc = parent[pc]
+                cuts.append((bias + pc, list(code[pc][0])))
+            return cuts[::-1]
+        if pc not in code:
+            continue
+        raw, fields = code[pc]
+        op = fields[0]
+        edges = []
+        if op.startswith("j") or op == "call":
+            if len(fields) > 1 and re.fullmatch("[0-9a-f]+", fields[1]):
+                edges.append(int(fields[1], 16))
+        if op not in ("jmp", "call", "ret", "syscall"):
+            edges.append(pc + len(raw))
+        for dst in edges:
+            if dst not in parent:
+                pending.append(dst)
+                parent[dst] = pc
+    raise ValueError("no direct route from import to syscall fragment")
+
+
 def handler_layout(raw, loads, entry, size, count):
     """Propose two sites in one executable range and scratch beyond all PT_LOADs."""
     seg = translated.executable(loads, entry, size)
@@ -120,6 +157,8 @@ def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     bias = output["bias"]
     if bias != finish["bias"] or bias % 4096:
         raise ValueError("write and exit do not share an aligned load bias")
+    cuts = route(libc, row["pc"], output["pc"], bias)
+    path = ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in cuts)
     fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
     coords = ", ".join(str(site[k]) for k in fields)
     j = site["segment"]
@@ -141,6 +180,7 @@ theorem copied : UserCopy.Receipt binary copySite :=
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 def mapping : FullWrite.Layout := ⟨{params}⟩
 def bias : Nat := {bias}
+def wrapperCuts : List Solver.Binary.Slice := [{path}]
 def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
 def device : Solver.Machine.PolledOutput.Config :=
   ⟨.pio {ports['data']} {ports['status']}, {ports['mask']}⟩
@@ -149,21 +189,41 @@ def invocation : Invocation :=
   ⟨1, 1, 231, List.intercalate [32] arguments ++ [10], List.replicate {len(payload)} {ports['mask']},
     ⟨{output['pc']}, {output['chunks']}⟩, ⟨{finish['pc']}, {finish['chunks']}⟩⟩
 
+-- A concrete control-flow witness with zero TLS. This checks feasibility
+-- separately from the universal argument calculation and host observations.
+def platform : Solver.Core.Platform :=
+  ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+def witness : LinkedBlock.State platform where
+  cpus := fun _ =>
+    let rs := ((X86.Regs.set {{}} .rsp 0x80000).set .rdi invocation.fd).set .rsi 0x40000
+    let n := BitVec.ofNat 64 invocation.payload.length
+    ⟨⟨{{ rip := BitVec.ofNat 64 (bias + row0.pc), regs := rs.set .rdx n }},
+    .user, fun _ => 0, fun _ => 0, 0, false, []⟩, [], fun _ => none, ()⟩
+  memory := fun _ => 0
+  memorySys := ()
+  devices := fun _ => ()
+  irq := ()
+  iommu := ()
+  bus := ()
+
 theorem console :
+    ((UserSegment.follow 0 wrapperCuts witness).map fun s => (LinkedBlock.cpu s 0).rip.toNat) =
+      some (bias + invocation.output.pc) ∧
     invocation.payload = {list(payload)} ∧
     (invocation.output.resume bias).toNat = {output['resume']} ∧
+    (invocation.finish.resume bias).toNat = {finish['resume']} ∧
     copyFunction.matches binary true = true ∧
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
-      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping := by
+      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping wrapperCuts := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
-    by decide +kernel, by decide +kernel, ?_⟩
+    by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
   refine linked position (preserved Client.indexedLoad checked (by decide +kernel))
     (installed checked (by decide +kernel)) (by simp) match0 copied
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
-    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_
+    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -176,14 +236,30 @@ theorem console :
       (by decide +kernel) (by decide +kernel) (by decide +kernel) before).1
   · unfold FullWrite.Layout.Valid TranslatedBlock.Maps
     decide +kernel
-  · unfold installedText TranslatedBlock.Maps
+  · unfold installedText installedCuts TranslatedBlock.Maps
     decide +kernel
-  · unfold installedText TranslatedBlock.Maps
+  · unfold installedText installedCuts TranslatedBlock.Maps
     decide +kernel
+  · unfold installedCuts TranslatedBlock.Maps
+    decide +kernel
+  · intro a fd t
+    change a.regs.get .rdi = 1 at fd
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · rfl
+    · change X86.Value.trunc .q (X86.Value.trunc .q (X86.Value.trunc .d (X86.Value.trunc .d 1))) = _
+      rfl
+    · change X86.Value.trunc .q (X86.Value.sext .d (X86.Value.trunc .d (a.regs.get .rdi))) = _
+      rw [fd]
+      rfl
+    · change X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .rsi)) = _
+      simp
+    · change X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .rdx)) = _
+      simp
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
-                       output=output, finish=finish, copy_site=site, layout=layout, ports=ports), names
+                       output=output, finish=finish, wrapper_cuts=cuts, copy_site=site,
+                       layout=layout, ports=ports), names
 
 
 def replay(image, libc, kernel, ir, work):
@@ -208,12 +284,14 @@ def replay(image, libc, kernel, ir, work):
                   theorem="Solver.EndToEnd.LinkedWrite.linked", unit="invocation",
                   tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
                              ClosedForProperty=0),
+                  wrapper=dict(instructions=len(evidence["wrapper_cuts"]), witness="zero TLS",
+                               forwarding="kernel checked", runtime_path="conditional"),
                   residual=[
                       "Runtime dispatch and installation, application and library control paths, "
-                      "descriptor, initial payload and register forwarding",
+                      "descriptor, initial payload and runtime branch choices",
                       "Launch configuration and direct map, virtual/physical data coherence, "
-                      "live write stub, execution between handler sites, saved registers and returned count",
-                      "Initially empty device bus, synchronous port contract, proposed readiness "
+                      "execution between handler sites, saved registers and returned count",
+                      "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
                       "Caller comparison, live exit PC and process termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")

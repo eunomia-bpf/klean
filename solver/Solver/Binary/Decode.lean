@@ -193,7 +193,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | _ => none
   let arith := opcode < 0x40
   let byte := (arith && opcode % 2 == 0) ||
-    [0x80, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
+    [0x80, 0x88, 0x8a, 0x84, 0xc0, 0xc6, 0xd0, 0xd2, 0xf6, 0xfe].contains opcode
   let width := if byte then Size.b else sz
   if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
     return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
@@ -214,17 +214,18 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     if a.digit == 0 then return .bin .test width a.rm (.imm (← field n a.rest))
     guard (a.rest.isEmpty && (a.digit == 2 || a.digit == 3))
     return .un (if a.digit == 2 then .not else .neg) width a.rm
-  | 0xc1 | 0xd1 | 0xd3 =>
-    if opcode == 0xc1 && a.digit < 2 then
-      let [k] := a.rest | none
-      return .rot (if a.digit == 0 then .rol else .ror) width a.rm (.imm8 (BitVec.ofNat 8 k))
+  | 0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 =>
+    let amount ← if opcode == 0xc0 || opcode == 0xc1 then do
+        let [k] := a.rest | none
+        pure (ShiftAmt.imm8 (BitVec.ofNat 8 k))
+      else do
+        guard a.rest.isEmpty
+        pure (if opcode == 0xd0 || opcode == 0xd1 then .imm8 1 else .cl)
+    if a.digit < 2 then
+      return .rot (if a.digit == 0 then .rol else .ror) width a.rm amount
     let kind ← match a.digit with
       | 4 => some ShiftKind.shl | 5 => some .shr | 7 => some .sar | _ => none
-    if opcode == 0xc1 then
-      let [k] := a.rest | none
-      return .shift kind width a.rm (.imm8 (BitVec.ofNat 8 k))
-    guard a.rest.isEmpty
-    return .shift kind width a.rm (if opcode == 0xd1 then .imm8 1 else .cl)
+    return .shift kind width a.rm amount
   | _ =>
     guard a.rest.isEmpty
     match opcode with
@@ -240,6 +241,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0x8f =>
       guard (a.digit == 0)
       return .pop (if sz == .w then .w else .q) a.rm
+    | 0xfe =>
+      guard (a.digit < 2)
+      return .un (if a.digit == 0 then .inc else .dec) width a.rm
     | 0xff =>
       match a.digit with
       | 0 => return .un .inc width a.rm
@@ -301,6 +305,15 @@ private def parse (xs : List Nat) : Option Op := do
     let k := if op < 0xaa then StringOp.movs else .stos
     let width := if op % 2 == 0 then Size.b else sz
     return if rep then .repstrop .rep k width else .strop k width
+  if rep && op == 0x0f then
+    -- `F3` selects the bit counts in the two-byte map.
+    let k :: tail := args | none
+    let kind ← if k == 0xb8 then some BitCntKind.popcnt else if k == 0xbc then some .tzcnt
+      else if k == 0xbd then some .lzcnt else none
+    guard (!(word && rex ≥ 0x48))
+    let a ← modRM seg rex sz tail
+    guard a.rest.isEmpty
+    return .bitcnt kind sz (reg a.r) a.rm
   guard (!rep && !(word && rex ≥ 0x48))
   scalar seg rex op sz args
 

@@ -104,6 +104,91 @@ exit:
         self.assertIn('"next", 64, 0, 1', step["rows"])
         self.assertNotIn("StepBound", forward.solve(function(text.replace("nuw ", ""))))
 
+    def test_nested_and_strided_bounds(self):
+        pointer = """
+  br label %loop
+loop:
+  %cur = phi ptr [ %p, %entry ], [ %next, %loop ]
+  %next = getelementptr i8, ptr %cur, i64 1
+  %off = ptrtoint ptr %cur to i64
+  %more = icmp ult i64 %off, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void"""
+        nested = """
+  br label %outer
+outer:
+  %i = phi i8 [ 0, %entry ], [ %inc, %latch ]
+  br label %inner
+inner:
+  %j = phi i8 [ 4, %outer ], [ %dec, %inner ]
+  %dec = sub i8 %j, 1
+  %again = icmp ne i8 %dec, 0
+  br i1 %again, label %inner, label %latch
+latch:
+  %inc = add nuw i8 %i, 1
+  %more = icmp ult i8 %inc, 8
+  br i1 %more, label %outer, label %exit
+exit:
+  ret void"""
+        bits = """
+  br label %loop
+loop:
+  %x = phi i64 [ %n, %entry ], [ %next, %loop ]
+  %dec = add i64 %x, -1
+  %next = and i64 %dec, %x
+  %more = icmp ne i64 %next, 0
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void"""
+
+        def step(body):
+            return forward.solve(function(body), loop_visits=0).get("StepBound")
+
+        self.assertEqual(step(nested)["ranking"], "lexicographic")
+        self.assertEqual(step(nested)["induction"], 2)
+        for bad in (nested.replace("%inc, %latch", "%i, %latch"),
+                    nested.replace("%dec, %inner", "%j, %inner"),
+                    nested.replace("sub i8 %j, 1", "sub i8 %j, 0")):
+            self.assertTrue(forward.cyclic(function(bad)))
+            self.assertIsNone(step(bad))
+
+        self.assertEqual(step(pointer)["induction"], 1)
+        stride = pointer.replace("i64 1", "i64 4").replace("%off, %n", "%off, 1024")
+        self.assertEqual(step(stride)["induction"], 1)
+        self.assertEqual(step(bits)["induction"], 1)
+        for bad in (stride.replace("1024", "-1"), pointer.replace("i64 1", "i64 0"),
+                    pointer.replace("ptrtoint ptr %cur", "ptrtoint ptr %p"),
+                    pointer.replace("ptrtoint ptr %cur to i64", "load i64, ptr %cur"),
+                    bits.replace("and i64 %dec", "and i64 %x")):
+            self.assertIsNone(step(bad))
+
+        guarded = bits.replace("%next = and i64 %dec, %x", "%next = sub i64 %x, 4")
+        guarded = guarded.replace("ne i64 %next, 0", "sgt i64 %next, 3")
+        self.assertEqual(step(guarded)["induction"], 1)
+        self.assertIsNone(step(guarded.replace("sgt", "sge")))
+
+    def test_caller_budget(self):
+        body = """
+  br label %loop
+loop:
+  %x = phi i64 [ %n, %entry ], [ %next, %loop ]
+  %next = lshr i64 %x, 1
+  %v = call i64 @consume(i64 %x)
+  %again = icmp ne i64 %next, 0
+  br i1 %again, label %loop, label %exit
+exit:
+  ret void"""
+        plans = forward.solve(function(body))
+        self.assertEqual(set(plans), {"CallerBound"})
+        proof = forward.statement(0, "fn", "CallerBound", plans["CallerBound"])
+        self.assertIn("Linear.responding_sound", proof)
+        for bad in (body.replace("@consume", "%p"), body.replace("%next, %loop", "%v, %loop"),
+                    body.replace("%next, 0", "%v, 0"), body.replace("lshr i64 %x, 1", "lshr i64 %x, 0")):
+            self.assertTrue(forward.cyclic(function(bad)))
+            self.assertFalse(forward.solve(function(bad)))
+        self.assertFalse(forward.cyclic(function("  ret void")))
+
     def test_phi_retry(self):
         body = """
   br label %head

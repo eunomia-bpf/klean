@@ -2626,11 +2626,16 @@ def emit_insn(ins, entry_slot=None):
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
+            # A count is an integer operand; a pointer-typed (or otherwise
+            # non-integer) count has no word to read, so refuse rather
+            # than emit a register of an unchecked type.
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count):
+            elif re.fullmatch(r"-?\d+", count) and re.fullmatch(r"i[1-9]\d*",
+                    str(ins.get("count_ty", ""))):
                 c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count):
+            elif re.fullmatch(rf"%{SYMBOL}", count) and re.fullmatch(r"i[1-9]\d*",
+                    str(ins.get("count_ty", ""))):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'

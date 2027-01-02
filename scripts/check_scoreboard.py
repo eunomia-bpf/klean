@@ -41,8 +41,11 @@ ledger's canonical sequential-effects row, and validates the #1015
 source-line audit table against a fresh measurement from the
 baseline `ddef730c` to the agreed consolidation revision (not the
 moving HEAD): all eight scopes exactly once, with matching file
-counts, physical lines, signed deltas and reduction percentages, and
-the vendored eDieSeL row keeping its `100% externalized` annotation.
+counts, physical lines, signed deltas and reduction percentages, and the vendored eDieSeL row keeping its `100% externalized` annotation.
+It also requires every published ``check_consolidation_loc.py``
+``--head`` reproduction argument in that section to resolve to the
+same commit as the audit table, so a reader cannot be sent to
+reproduce a different measurement than the published table.
 A non-canonical layout is
 a fixture: the anchor, supersession, companion-report, and
 consolidation checks do not apply to it, and that exemption is
@@ -152,6 +155,13 @@ AUDIT_SCOPES = (
     ("Solver Lean excluding eDieSeL", "solver_ex_edsl", True),
 )
 AUDIT_BASE_RE = "ddef730c"
+# The published #1015 reproduction instruction: a `--head` argument
+# for scripts/check_consolidation_loc.py in the section that publishes
+# the audit table (the ledger puts the script name on the line above
+# the `--head`). The argument must resolve to the table's pinned
+# revision; any other resolvable revision reproduces a different
+# measurement.
+REPRO_HEAD_RE = re.compile(r"--head\s+`?([0-9a-f]{7,12})`?", re.IGNORECASE)
 
 
 def _fence_run(line):
@@ -809,6 +819,66 @@ def _parse_audit_table(text):
     return None
 
 
+def check_audit_reproduction_head(path, text=None, pin=None):
+    """Bind published #1015 reproduction `--head` arguments to the pin.
+
+    A `--head` argument on a published ``check_consolidation_loc.py``
+    reproduction instruction must resolve to the same commit as the
+    #1015 audit table (the agreed consolidation revision). An
+    argument naming a different resolvable commit fails, naming the
+    command line, the argument, and the expected revision; an
+    argument that does not resolve fails the same way when history
+    is consultable. The check is scoped to that instruction only:
+    historical citations elsewhere in the ledger need not match.
+    When the declarations disagree the pin is disputed and this
+    check stays silent (check_consolidation_revision reports it).
+    """
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return [f"cannot read {path}: {exc}"]
+    declarations = find_consolidation_declarations(text)
+    if pin is None:
+        if len({sha for _form, sha, _lineno in declarations}) != 1:
+            return []  # disputed pin: check_consolidation_revision reports it
+        pin = declarations[0][1]
+    parsed = _parse_audit_table(text)
+    if parsed is None:
+        return []  # no audit table: check_consolidation_audit reports it
+    table_pin = parsed[0]
+    if table_pin != pin:
+        return []  # table/declaration mismatch: audit check reports it
+    expected = _resolve_commit(path, pin)
+    prose = list(prose_lines(text))
+    errors = []
+    for index, (lineno, line) in enumerate(prose):
+        # The reproduction instruction names the script on the
+        # current or one of the two preceding prose lines.
+        window = [prev for _no, prev in prose[max(0, index - 2):index + 1]]
+        if not any("check_consolidation_loc.py" in prev for prev in window):
+            continue
+        for match in REPRO_HEAD_RE.finditer(line):
+            argument = match.group(1)
+            resolved = _resolve_commit(path, argument)
+            if resolved is None:
+                if _history_consultable(path):
+                    errors.append(f"{path} line {lineno}: #1015 "
+                                  f"reproduction `--head {argument}` does "
+                                  f"not resolve to a commit in git history; "
+                                  f"expected the audit-table revision "
+                                  f"`{pin}`")
+                continue  # unconsultable history: deferred to --require-git-ok
+            if expected is not None and resolved != expected:
+                errors.append(f"{path} line {lineno}: #1015 reproduction "
+                              f"command `--head {argument}` resolves to "
+                              f"{resolved}, not the audit-table revision "
+                              f"`{pin}` (expected {expected}); changing "
+                              "only the argument reproduces a different "
+                              "measurement than the published table")
+    return errors
+
+
 def check_consolidation_audit(path, text=None, pin=None, base=None):
     """Validate the #1015 source-line table against the pinned snapshot.
 
@@ -1020,6 +1090,8 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                     and _parse_audit_table(text) is not None:
                 errors += check_consolidation_audit(path, text,
                                                     declarations[0][1])
+                errors += check_audit_reproduction_head(path, text,
+                                                        declarations[0][1])
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

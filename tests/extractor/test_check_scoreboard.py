@@ -851,6 +851,102 @@ class ConsolidationAudit(unittest.TestCase):
         self.assertTrue(any("no #1015 audit table" in e for e in errors), errors)
 
 
+class AuditReproductionHead(unittest.TestCase):
+    """The published #1015 `--head` must name the audit-table revision.
+
+    Two-commit fixture repo: the ledger is pinned at the first
+    commit and the reproduction instruction is published against
+    it. Changing only the `--head` argument to the second (valid)
+    commit must fail naming the command line and expected revision;
+    advancing HEAD must not invalidate the snapshot.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+        self.root.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / "f.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "first"], check=True)
+        self.first = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+        (self.root / "docs").mkdir()
+        self.path = self.root / "docs" / "whole-kernel-scoreboard.md"
+
+    def make_second(self):
+        (self.root / "f.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "second"], check=True)
+        return subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+
+    def write(self, head, decl=None):
+        decl = (decl or self.first)[:8]
+        self.path.write_text(
+            "# T\n\n"
+            f"This scoreboard is consolidated at `{decl}`.\n\n"
+            f"This refresh consolidates `origin/main` at revision `{decl}`.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            f"| Current `origin/main` HEAD | `{decl}` (PR #1) | S |\n\n"
+            f"| Scope at `{decl}` | Files | Physical lines | Delta | Reduction |\n"
+            "| --- | ---: | ---: | ---: | ---: |\n"
+            "\nRunning `python3 scripts/check_consolidation_loc.py` at "
+            f"`{decl}` gives the table. Reproduce later with\n"
+            f"`--head {head}`.\n", encoding="utf-8")
+        return self.path
+
+    def check(self, head, decl=None):
+        return cs.check_audit_reproduction_head(
+            self.write(head, decl), pin=(decl or self.first)[:8])
+
+    def test_published_head_matches_pin(self):
+        self.assertEqual(self.check(self.first[:8]), [])
+
+    def test_different_abbreviation_of_same_commit_passes(self):
+        self.assertEqual(self.check(self.first[:12]), [])
+
+    def test_wrong_resolvable_head_fails_naming_line_and_expected(self):
+        second = self.make_second()
+        errors = self.check(second[:8])
+        self.assertTrue(any("--head" in e and second[:8] in e
+                            and self.first[:8] in e and "line " in e
+                            for e in errors), errors)
+
+    def test_unresolvable_head_fails(self):
+        errors = self.check("0000000")
+        self.assertTrue(any("--head 0000000" in e and self.first[:8] in e
+                            for e in errors), errors)
+
+    def test_advancing_head_does_not_invalidate_snapshot(self):
+        self.make_second()
+        self.assertEqual(self.check(self.first[:8]), [])
+
+    def test_no_reproduction_instruction_passes(self):
+        self.write(self.first[:8])
+        text = self.path.read_text(encoding="utf-8").replace(
+            f"\n`--head {self.first[:8]}`.\n", "\n")
+        self.assertEqual(cs.check_audit_reproduction_head(
+            self.path, text, pin=self.first[:8]), [])
+
+    def test_tracked_reproduction_head_matches_pin(self):
+        path = ROOT / "docs" / "whole-kernel-scoreboard.md"
+        text = path.read_text(encoding="utf-8")
+        declarations = cs.find_consolidation_declarations(text)
+        pins = {sha for _form, sha, _lineno in declarations}
+        self.assertEqual(len(pins), 1, declarations)
+        self.assertEqual(cs.check_audit_reproduction_head(
+            path, text, declarations[0][1]), [])
+
+
 class RequireLedgerCanonical(unittest.TestCase):
     """End-to-end require_ledger on a canonical-layout fixture tree."""
 

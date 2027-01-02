@@ -214,6 +214,20 @@ class CounterTest(unittest.TestCase):
                 found = linked_counter.route(fn, row, obj, key, ["inc", "dec"], 1)
                 self.assertEqual(found, None if same else ([0], [2]))
 
+    def test_sequential_receipts_claim_no_preemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, elf, pack = root / "routed.ll", root / "routed", root / "pair.toml"
+            src.write_text(IR.replace(BODY, ROUTED))
+            pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                "__preempt_count", "depth"))
+            subprocess.run(["clang", "-O2", "-fPIE", "-no-pie", "-nostdlib", "-Wl,-e,read_pair",
+                            src, "-o", elf], check=True)
+            report = linked_counter.replay(elf, root, pack, root / "out")
+            self.assertEqual([(r["symbol"], r["contract"]) for r in report["receipts"]],
+                             [("read_pair", "sequential")])
+            self.assertEqual(report["preemption"]["receipts"], 0)
+
     def test_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -255,7 +269,14 @@ release = "pinned"
             self.assertEqual(receipt["symbol"], "invoke_pair")
             self.assertEqual(receipt["counter"], "depth")
             # The checked proof also carries the two counter actions under preemption.
-            self.assertIn("LinkedCounter.preempt ", (work / "Counter.lean").read_text())
+            # The routed receipt covers sequential execution only.
+            proof_text = (work / "Counter.lean").read_text()
+            self.assertEqual((receipt["contract"], routed["contract"]), ("preempted", "sequential"))
+            for item in report["receipts"]:
+                self.assertEqual(f"theorem {item['theorem']} : LinkedCounter.Receipt " in proof_text,
+                                 item["contract"] == "preempted", item["symbol"])
+            self.assertEqual(report["preemption"]["receipts"],
+                             proof_text.count("(LinkedCounter.preempt "))
 
             self.assertEqual(routed["symbol"], "read_pair")
             self.assertEqual(routed["blocks"], [[0, 2], [4]])

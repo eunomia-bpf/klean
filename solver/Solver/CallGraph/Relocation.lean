@@ -6,7 +6,8 @@ import Solver.CallGraph.ReadOnly
 A column is keyed by caller and call-site ordinal. Each entry names an ELF64
 x86-64 RELA record by section and index. The relocated section, its symbol
 table, the relocation type, the referenced symbol and the addend are read from
-the object. No other record applied to that section may overlap the slot.
+the object. Every other record applied to that section must have a kind of
+known width, and the bytes it writes must miss the slot.
 The final word is located through an indexed program header.
 
 Both files must name each target as the extracted definition under the same
@@ -66,17 +67,34 @@ private def entryAt (f : File) (s : Section) (i : Nat) : Option Nat := do
   guard (f.field (s.header+56) 8 == some 24 && s.len % 24 == 0 && (i+1)*24 ≤ s.len)
   return s.off + 24*i
 
+/-- Bytes written at `r_offset` by an x86-64 relocation kind: the absolute and
+PC-relative data relocations. Kinds that a linker may relax by rewriting
+neighbouring bytes, thread-local kinds and all others are unsupported. -/
+def width : Nat → Option Nat
+  | 1 | 24 => some 8               -- 64, PC64
+  | 2 | 4 | 10 | 11 => some 4      -- PC32, PLT32, 32, 32S
+  | 12 | 13 => some 2              -- 16, PC16
+  | 14 | 15 => some 1              -- 8, PC8
+  | _ => none
+
+/-- Width of the write of the RELA record at file position `a`. -/
+def extent (obj : File) (a : Nat) : Option Nat :=
+  (obj.field (a+8) 8).bind fun info => width (info % 2^32)
+
 /-- Section header `i` adds no second write to the eight bytes at `slot`.
-A RELA section applied to `data` may overlap them only with the named record.
-REL and CREL sections applied to `data` are rejected. -/
+Apart from the named record, every record of a RELA section applied to `data`
+has a supported width and writes outside them. REL and CREL sections applied
+to `data` are rejected. -/
 def Entry.alone (obj : File) (e : Entry) (sh stride data slot i : Nat) : Bool :=
   let h := sh + i*stride
   obj.field (h+44) 4 != some data ||
     match obj.field (h+4) 4 with
     | some 4 => (sectionAt obj i 4).any fun s =>
-        s.len % 24 == 0 && (List.range (s.len/24)).all fun k =>
-          (i == e.rela && k == e.index) ||
-            (obj.field (s.off + 24*k) 8).any fun r => r + 8 ≤ slot || slot + 8 ≤ r
+        obj.field (s.header+56) 8 == some 24 && s.len % 24 == 0 &&
+          (List.range (s.len/24)).all fun k =>
+            (i == e.rela && k == e.index) ||
+              (obj.field (s.off + 24*k) 8).any fun r =>
+                (extent obj (s.off + 24*k)).any fun w => r + w ≤ slot || slot + 8 ≤ r
     | some 9 => false
     | some 0x40000014 => false
     | some _ => true
@@ -97,14 +115,15 @@ def Entry.unique (obj : File) (e : Entry) : Bool :=
 /-- The same RELA section can cover many columns. Check adjacent offsets
 once, in independent intervals, then reuse the proof for every slot. -/
 def Spaced (obj : File) (off lo hi : Nat) : Prop :=
-  ∀ i, lo ≤ i → i < hi → ∃ x y, obj.field (off + 24*i) 8 = some x ∧
-    obj.field (off + 24*(i+1)) 8 = some y ∧ x + 8 ≤ y
+  ∀ i, lo ≤ i → i < hi → ∃ x w y, obj.field (off + 24*i) 8 = some x ∧
+    extent obj (off + 24*i) = some w ∧ obj.field (off + 24*(i+1)) 8 = some y ∧ x + w ≤ y
 
 def spacing (obj : File) (off lo hi : Nat) : Bool :=
   (List.range (hi-lo)).all fun k =>
     let i := lo+k
     (obj.field (off + 24*i) 8).any fun x =>
-      (obj.field (off + 24*(i+1)) 8).any fun y => x + 8 ≤ y
+      (extent obj (off + 24*i)).any fun w =>
+        (obj.field (off + 24*(i+1)) 8).any fun y => x + w ≤ y
 
 variable {obj : File} {off lo mid hi : Nat}
 
@@ -112,37 +131,40 @@ theorem spaced (ok : spacing obj off lo hi = true) : Spaced obj off lo hi := by
   intro i lower upper
   have h := List.all_eq_true.mp ok (i-lo) (List.mem_range.mpr (by omega))
   simp only [Nat.add_sub_of_le lower, Option.any_eq_true, decide_eq_true_eq] at h
-  obtain ⟨x, hx, y, hy, le⟩ := h
-  exact ⟨x, y, hx, hy, le⟩
+  obtain ⟨x, hx, w, hw, y, hy, le⟩ := h
+  exact ⟨x, w, y, hx, hw, hy, le⟩
 
 theorem Spaced.join (l : Spaced obj off lo mid) (r : Spaced obj off mid hi) :
     Spaced obj off lo hi := fun i a b =>
   if h : i < mid then l i a h else r i (by omega) b
 
 private theorem Spaced.apart (h : Spaced obj off 0 hi) (i j : Nat) (lt : i < j) (le : j ≤ hi) :
-    ∃ x y, obj.field (off + 24*i) 8 = some x ∧ obj.field (off + 24*j) 8 = some y ∧ x + 8 ≤ y := by
+    ∃ x w y, obj.field (off + 24*i) 8 = some x ∧ extent obj (off + 24*i) = some w ∧
+      obj.field (off + 24*j) 8 = some y ∧ x + w ≤ y := by
   induction j with
   | zero => omega
   | succ j ih =>
-    obtain ⟨x, y, hx, hy, gap⟩ := h j (by omega) le
+    obtain ⟨x, w, y, hx, hw, hy, gap⟩ := h j (by omega) le
     by_cases eq : i = j
-    · exact eq.symm ▸ ⟨x, y, hx, hy, gap⟩
-    obtain ⟨a, b, ha, hb, _⟩ := ih (by omega) (by omega)
+    · exact eq.symm ▸ ⟨x, w, y, hx, hw, hy, gap⟩
+    obtain ⟨a, v, b, ha, hv, hb, _⟩ := ih (by omega) (by omega)
     have := Option.some.inj (hb.symm.trans hx)
-    exact ⟨a, y, ha, hy, by omega⟩
+    exact ⟨a, v, y, ha, hv, hy, by omega⟩
 
 /-- A fast path for one sorted section with no competing relocation sections.
 The general checker also supports unordered and split sections. -/
 def sole (obj : File) (rela off n : Nat) : Bool :=
   (directory obj rela).any fun (s, data, sh, stride, count) =>
     s.off == off && s.len == n*24 && obj.field (sh + rela*stride + 4) 4 == some 4 &&
+    obj.field (s.header+56) 8 == some 24 && (extent obj (off + 24*(n-1))).isSome &&
     (List.range count).all fun i =>
       i == rela || obj.field (sh + i*stride + 44) 4 != some data ||
         (obj.field (sh + i*stride + 4) 4).any fun ty => ty != 4 && ty != 9 && ty != 0x40000014
 
 theorem Entry.uniqueOf {e : Entry} {n : Nat}
     (one : sole obj e.rela off n = true) (sorted : Spaced obj off 0 (n-1))
-    (slot : e.index < n ∧ obj.field (off + 24*e.index) 8 = some (e.inputTable.value + e.offset)) :
+    (slot : e.index < n ∧ obj.field (off + 24*e.index) 8 = some (e.inputTable.value + e.offset) ∧
+      extent obj (off + 24*e.index) = some 8) :
     e.unique obj = true := by
   obtain ⟨⟨s, data, sh, stride, count⟩, dir, h⟩ := (Option.any_eq_true _ _).mp one
   have sec : sectionAt obj e.rela 4 = some s := by
@@ -151,7 +173,7 @@ theorem Entry.uniqueOf {e : Entry} {n : Nat}
     simp [Option.bind_eq_some_iff] at dir
     grind only
   simp only [Bool.and_eq_true, beq_iff_eq] at h
-  obtain ⟨⟨⟨base, size⟩, kind⟩, all⟩ := h
+  obtain ⟨⟨⟨⟨⟨base, size⟩, kind⟩, stridden⟩, final⟩, all⟩ := h
   simp only [unique, dir, Option.any_some]
   apply List.all_eq_true.mpr
   intro i mem
@@ -159,21 +181,30 @@ theorem Entry.uniqueOf {e : Entry} {n : Nat}
   unfold alone
   by_cases same : i = e.rela
   · subst i
-    simp only [kind, sec, Option.any_some, size, Nat.mul_mod_left, Nat.mul_div_cancel _ (by decide : 0 < 24),
-      base, beq_self_eq_true, Bool.or_eq_true]
+    simp only [kind, sec, Option.any_some, stridden, size, Nat.mul_mod_left,
+      Nat.mul_div_cancel _ (by decide : 0 < 24), base, beq_self_eq_true, Bool.true_and,
+      Bool.or_eq_true]
     right
     apply List.all_eq_true.mpr
     intro k hk
     have lim := List.mem_range.mp hk
-    obtain ⟨atIndex, word⟩ := slot
+    obtain ⟨atIndex, word, eight⟩ := slot
     rcases Nat.lt_trichotomy k e.index with lt | eq | gt
-    · obtain ⟨x, y, a, b, gap⟩ := sorted.apart k e.index lt (by omega)
+    · obtain ⟨x, w, y, a, known, b, gap⟩ := sorted.apart k e.index lt (by omega)
       rw [word] at b
-      simp [a, Option.some.inj b, gap]
+      simp [a, known, Option.some.inj b, gap]
     · simp [eq]
-    · obtain ⟨x, y, a, b, gap⟩ := sorted.apart e.index k gt (by omega)
+    · obtain ⟨x, w, y, a, known, b, gap⟩ := sorted.apart e.index k gt (by omega)
       rw [word] at a
-      simp [b, Option.some.inj a, gap]
+      rw [eight] at known
+      obtain rfl := Option.some.inj known
+      have supported : ∃ w, extent obj (off + 24*k) = some w := by
+        by_cases last : k = n - 1
+        · exact last ▸ Option.isSome_iff_exists.mp final
+        · obtain ⟨_, w, _, _, known, _, _⟩ := sorted k (by omega) (by omega)
+          exact ⟨w, known⟩
+      obtain ⟨w, known⟩ := supported
+      simp [b, known, Option.some.inj a, gap]
   · simp [same, Option.any_eq_true] at other
     rcases other with neq | ⟨t, ht, ⟨ht4, ht9⟩, htC⟩
     · simp [neq]

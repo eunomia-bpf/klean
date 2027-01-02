@@ -67,6 +67,65 @@ class NegativePlanProposals(unittest.TestCase):
         self.assertEqual(ssa.plans(parse("  store i32 %x, ptr %p\n  %r = call i32 @ext(i32 %x)\n  %v = load i32, ptr %p\n  ret i32 %v",
                                          decl="define i32 @f(ptr %p, i32 %x)")), {})
 
+    def test_flagged_store_operand_drops_defined_stores(self):
+        # A flagged definition feeding the store is not a provably defined
+        # source: the tampered version loses the plan the plain one has.
+        self.assertIn("defined_stores", ssa.plans(parse("  %y = add i32 %x, 1\n  store i32 %y, ptr %p\n  ret i32 %y",
+                                                         decl="define i32 @f(ptr %p, i32 %x)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse("  %y = add nuw i32 %x, 1\n  store i32 %y, ptr %p\n  ret i32 %y",
+                                                           decl="define i32 @f(ptr %p, i32 %x)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse("  %y = add nsw i32 %x, 1\n  store i32 %y, ptr %p\n  ret i32 %y",
+                                                           decl="define i32 @f(ptr %p, i32 %x)")))
+
+    def test_poison_phi_store_drops_defined_stores(self):
+        self.assertIn("defined_stores", ssa.plans(parse("  %v = phi i32 [ 7, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v",
+                                                         decl="define i32 @f(ptr %p)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse("  %v = phi i32 [ poison, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v",
+                                                           decl="define i32 @f(ptr %p)")))
+
+    def test_undef_store_drops_defined_stores(self):
+        self.assertIn("defined_stores", ssa.plans(parse("  store i32 %x, ptr %p\n  ret i32 %x",
+                                                         decl="define i32 @f(ptr %p, i32 %x)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse("  store i32 undef, ptr %p\n  ret i32 %x",
+                                                           decl="define i32 @f(ptr %p, i32 %x)")))
+
+    def test_poison_select_condition_drops_defined_stores(self):
+        self.assertIn("defined_stores", ssa.plans(parse("  %v = select i1 %x, i32 %x, i32 0\n  store i32 %v, ptr %p\n  ret i32 %v",
+                                                         decl="define i32 @f(ptr %p, i32 %x)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse("  %v = select i1 poison, i32 %x, i32 0\n  store i32 %v, ptr %p\n  ret i32 %v",
+                                                           decl="define i32 @f(ptr %p, i32 %x)")))
+
+    def test_void_external_call_drops_plain_plans(self):
+        # A void call still returns to its caller, but the call-free search
+        # must refuse it outright; only the returning search may propose.
+        self.assertIn("read_only", ssa.plans(parse("  %y = add i32 %x, 1\n  ret i32 %y")))
+        self.assertEqual(ssa.plans(parse("  %y = add i32 %x, 1\n  call void @ext(i32 %y)\n  ret i32 %y")), {})
+        self.assertIn("returning_read_only", ssa.returning_plans(parse("  %y = add i32 %x, 1\n  call void @ext(i32 %y)\n  ret i32 %y")))
+
+    def test_store_in_predecessor_block_drops_access_order(self):
+        # A store in a predecessor block is visible to the successor's load,
+        # so the load is not ordered; the load-first version is ordered.
+        self.assertIn("access_order", ssa.plans(parse("  %v = load i32, ptr %p\n  store i32 %x, ptr %p\n  ret i32 %v",
+                                                       decl="define i32 @f(ptr %p, i32 %x)")))
+        fn = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
+                        "define i32 @f(ptr %p, i32 %x) {\nentry:\n"
+                        "  store i32 %x, ptr %p\n  br label %next\nnext:\n"
+                        "  %v = load i32, ptr %p\n  ret i32 %v\n}\n")[0]
+        self.assertNotIn("access_order", ssa.plans(fn))
+        self.assertIn("defined_stores", ssa.plans(fn))
+
+    def test_loop_store_then_load_drops_all_plans(self):
+        # The loop's store may precede the exit load on the back edge, so no
+        # plan survives: not even the call-free step bound.
+        fn = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
+                        "define i32 @f(ptr %p, i32 %n) {\nentry:\n  br label %head\nhead:\n"
+                        "  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n"
+                        "  %c = icmp ult i32 %i, %n\n"
+                        "  br i1 %c, label %body, label %done\nbody:\n"
+                        "  store i32 %i, ptr %p\n  %next = add i32 %i, 1\n  br label %head\ndone:\n"
+                        "  %v = load i32, ptr %p\n  ret i32 %v\n}\n")[0]
+        self.assertEqual(ssa.plans(fn), {})
+
     def test_barrier_template_rejected(self):
         fn = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
                         'define i32 @f(ptr %p) {\nentry:\n'
@@ -103,6 +162,72 @@ class NegativeLeanChecks(unittest.TestCase):
         with self.assertRaises(Exception):
             ssa.check([(dict(name=fn["name"]), emit(fn),
                         {"defined_stores": {**good, "residual": []}})])
+
+    def test_tampered_step_bound_extra_instruction_rejected(self):
+        # A step-bound certificate counts instructions: one extra instruction
+        # in the emitted body breaks the exact limit the plan was built for.
+        fn = parse("  %y = add i32 %x, 1\n  ret i32 %y")
+        good = ssa.plans(fn)["step_bounds"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"step_bounds": good})])
+        tampered = emit(fn).replace("], term := Term.ret",
+            ", { result := some \"z\", body := Instr.binop (BinOp.add) { nsw := false, nuw := false, exact := false } 32 (Val.reg \"y\") (Val.int 32 (1)) }], term := Term.ret")
+        self.assertNotEqual(tampered, emit(fn))
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), tampered, {"step_bounds": good})])
+
+    def test_tampered_step_bound_limit_inflated_rejected(self):
+        # The limit is exact, not an upper bound the checker may loosen.
+        fn = parse("  %y = add i32 %x, 1\n  ret i32 %y")
+        good = ssa.plans(fn)["step_bounds"]
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"step_bounds": {**good, "limit": good["limit"] + 1}})])
+
+    def test_tampered_defined_stores_loads_flag_rejected(self):
+        fn = parse("  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret i32 %v",
+                   decl="define i32 @f(ptr %p)")
+        good = ssa.plans(fn)["defined_stores"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"defined_stores": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"defined_stores": {**good, "residual": []}})])
+
+    def test_tampered_defined_stores_registers_rejected(self):
+        fn = parse("  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret i32 %v",
+                   decl="define i32 @f(ptr %p)")
+        good = ssa.plans(fn)["defined_stores"]
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"defined_stores": {**good, "registers": []}})])
+
+    def test_tampered_defined_stores_emit_store_operand_rejected(self):
+        # Rewriting the emitted store to a parameter, or to poison, must not
+        # satisfy the certificate proposed for the loaded value.
+        fn = parse("  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret i32 %v",
+                   decl="define i32 @f(ptr %p)")
+        good = ssa.plans(fn)["defined_stores"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"defined_stores": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]),
+                        emit(fn).replace('Instr.store (Ty.i 32) (Val.reg "p") (Val.reg "v")',
+                                         'Instr.store (Ty.i 32) (Val.reg "p") (Val.reg "p")'),
+                        {"defined_stores": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]),
+                        emit(fn).replace('Instr.store (Ty.i 32) (Val.reg "p") (Val.reg "v")',
+                                         'Instr.store (Ty.i 32) (Val.reg "p") Val.poison'),
+                        {"defined_stores": good})])
+
+    def test_tampered_access_order_marked_rejected(self):
+        # Marking the entry block as already-stored contradicts the load that
+        # precedes every store in it.
+        fn = parse("  %v = load i32, ptr %p\n  store i32 %x, ptr %p\n  ret i32 %v",
+                   decl="define i32 @f(ptr %p, i32 %x)")
+        good = ssa.plans(fn)["access_order"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"access_order": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"access_order": {**good, "marked": ["entry"]}})])
 
     def test_tampered_store_operand_rejected(self):
         # Storing an undefined operand must not satisfy the defined-stores

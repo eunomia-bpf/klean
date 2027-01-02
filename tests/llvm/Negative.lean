@@ -397,3 +397,80 @@ example : evalBinary .sub { nsw := true } 8 (.word 128) (.word 1) = some .poison
 example : evalBinary .mul { nsw := true } 8 (.word 16) (.word 16) = some .poison := by decide
 example : evalBinary .and {} 8 .poison (.word 1) = some .poison := by decide
 example : evalBinary .xor {} 8 (.word 1) .poison = some .poison := by decide
+-- Comparisons with a poison operand defer to poison, never to a word.
+#guard (match applyInstr empty (some "c") (.icmp .ult 32 (.poison) (.int 32 1)) with
+  | some st => st.get "c" == some .poison | none => false)
+#guard (match applyInstr empty (some "c") (.icmp .eq 32 (.int 32 1) (.poison)) with
+  | some st => st.get "c" == some .poison | none => false)
+-- An unbound comparison operand is rejected.
+#guard (applyInstr empty (some "c") (.icmp .ult 32 (.reg "missing") (.int 32 1))).isNone
+
+-- A poison `select` condition defers to poison and still demands both arms.
+#guard (match applyInstr empty (some "v") (.select .poison (.i 32) (.int 32 1) (.int 32 2)) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (applyInstr empty (some "v") (.select .poison (.i 32) (.reg "missing") (.int 32 2))).isNone
+-- A word condition picks the chosen arm; a poisoned unchosen arm does not taint it.
+#guard (match applyInstr empty (some "v") (.select (.int 1 1) (.i 32) (.int 32 7) .poison) with
+  | some st => st.get "v" == some (.word 7) | none => false)
+#guard (match applyInstr empty (some "v") (.select (.int 1 0) (.i 32) .poison (.int 32 9)) with
+  | some st => st.get "v" == some (.word 9) | none => false)
+
+-- A poisoned GEP index defers to poison, and an unbound index is rejected.
+#guard (match applyInstr empty (some "q") (.gep (.i 32) (.int 64 0) [⟨.i 32, .poison⟩]) with
+  | some st => st.get "q" == some .poison | none => false)
+#guard (applyInstr empty (some "q") (.gep (.i 32) (.int 64 0) [⟨.i 32, .reg "missing"⟩])).isNone
+-- A `checked` overflow pair still reports both projections on overflow.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 127) (.int 8 1)) with
+  | some st => st.pairs == [("p", (.word 128, .word 1))] | none => false)
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 1)) with
+  | some st => st.pairs == [("p", (.word 2, .word 0))] | none => false)
+-- An unmodelled `extram` produces no state at all.
+#guard (applyInstr empty (some "v") (.extram "llvm.sideeffect" 32 (.int 32 1) (.int 32 2))).isNone
+
+-- `switch` on poison or on an unbound value has no successor.
+#guard (finish empty (.i 32) (.switch .poison "d" [⟨1, "one"⟩])).isNone
+#guard (finish empty (.i 32) (.switch (.reg "missing") "d" [⟨1, "one"⟩])).isNone
+-- A matching case wins over the default; a non-matching value falls through.
+#guard (match finish empty (.i 32) (.switch (.int 64 1) "d" [⟨1, "one"⟩, ⟨2, "two"⟩]) with
+  | some (.jump "one") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 3) "d" [⟨1, "one"⟩, ⟨2, "two"⟩]) with
+  | some (.jump "d") => true | _ => false)
+
+-- `alloca` always binds a fresh, initialised-free block: loading from it is
+-- uninitialised, and a store-then-load round trip returns the stored word.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => (applyInstr st (some "v") (.load (.i 32) (.reg "p") 4)).isNone
+  | none => false)
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st =>
+      match applyInstr st none (.store (.i 32) (.reg "p") (.int 32 42) 4) with
+      | some st' => (match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some (.word 42) | none => false)
+      | none => false
+  | none => false)
+-- A poison store poisons the bytes, so a later load defers to poison.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st =>
+      match applyInstr st none (.store (.i 32) (.reg "p") .poison 4) with
+      | some st' => (match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some .poison | none => false)
+      | none => false
+  | none => false)
+-- `freeze` of poison picks the choice witness rather than staying poison.
+#guard (match applyInstr empty (some "v") (.freeze (.i 8) .poison) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+-- `sext` of poison stays poison.
+#guard (match applyInstr empty (some "v") (.sext 8 32 .poison) with
+  | some st => st.get "v" == some .poison | none => false)
+-- `nsw` truncation dropping the sign bit is poison.
+#guard (match applyInstr empty (some "v") (.trunc 32 8 (.int 32 256) { nsw := true }) with
+  | some st => st.get "v" == some .poison | none => false)
+-- `nsw` truncation preserving the signed value is accepted.
+#guard (match applyInstr empty (some "v") (.trunc 32 8 (.int 32 1) { nsw := true }) with
+  | some st => st.get "v" == some (.word 1) | none => false)
+-- A loop bound that overflows `nuw` rejects the step instead of wrapping.
+private def nuwCount : Fn :=
+  { count with blocks := count.blocks.map fun b => if b.label = "body" then
+      ⟨"body", [⟨some "next", .binop .add { nuw := true } 32 (.reg "i") (.int 32 1)⟩], .br "head"⟩ else b }
+example : runEntry nuwCount 10 [3] = some 3 := by decide
+example : runEntry nuwCount 10 [4294967295] = none := by decide

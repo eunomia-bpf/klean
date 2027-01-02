@@ -1,4 +1,4 @@
-"""Replay conditional private readers alongside the scalar closure."""
+"""Replay private outputs, conditional readers and scalar closure separately."""
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -125,6 +125,12 @@ with TemporaryDirectory() as tmp:
     assert report["private_readers"]["conditional"] == 4
     assert report["private_readers"]["conditional_sites"] == 4
     assert report["private_readers"]["with_writes"] == 3
+    outputs = {r["name"]: r["private_output"] for r in report["functions"] if "private_output" in r}
+    assert report["mutable_memory_whole_certs"] == report["private_outputs"]["ClosedForProperty"] == 3
+    assert set(outputs) == {"modify", "clear", "update"}, outputs
+    assert outputs["update"] == dict(forwarded_loads=1, framed_sites=1)
+    assert report["private_outputs"]["with_forwarded_loads"] == 1
+    assert report["private_outputs"]["framed_sites"] == 3
     proofs = {row["name"]: row["private_reader"] for row in report["functions"]
               if "private_reader" in row}
     assert set(proofs) == {"read_pair", "modify", "update", "clear"}, proofs
@@ -147,4 +153,28 @@ with TemporaryDirectory() as tmp:
         assert call_closure.reader_plan(fn) is None, new
         if new != "ptr %p":
             assert call_closure.field_plan(fn) is None, new
+
+    # A conditional write is a valid field path. An overlapping write is
+    # neither a field path nor evidence of a fresh defined output.
+    path.write_text("""
+define void @conditional(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %left, label %end
+left:
+  store i16 0, ptr %p
+  br label %end
+end:
+  ret void
+}
+define void @clobber(ptr %p) {
+entry:
+  store i16 0, ptr %p
+  %q = getelementptr i8, ptr %p, i64 1
+  store i16 7, ptr %q
+  ret void
+}
+""")
+    rejected = call_closure.solve([(path.name, path)])
+    assert rejected["mutable_memory_whole_certs"] == 0
+    assert [r["name"] for r in rejected["functions"] if "private_reader" in r] == ["conditional"]
 print("private reader closure ok")

@@ -381,6 +381,19 @@ exchanges and the padding before SYSRETQ match the loaded kernel image.
 Every register except RAX therefore has its value from the trap. The
 generated proof also exhibits a kernel state which meets the premise below.
 
+That premise does not constrain any kernel execution. The body state it names
+is existential, so once one state meeting the frame obligation exists,
+`FullWrite.Handled` is equivalent to assuming the register file at SYSRETQ
+(`FullWrite.Handled.iff_ready`). The replayed entry and exit show that such a
+register file is consistent with the decoded frame. They do not show that the
+kernel produces it, and the count of open execution premises is unchanged.
+
+The client side has two limits of its own. This build has no applet which
+writes to standard output without first calling `xmalloc`: `echo` allocates
+even without arguments. The replayed user steps also store only into the
+virtual store, while the copied bytes are read from physical memory, so no
+theorem about the present machine can derive the payload from those stores.
+
 The handler body between those two sequences is not executed. It must
 return with the same frame pointer and a nonzero success byte, leave the
 saved slots alone and write the copy count into the RAX slot. It must also

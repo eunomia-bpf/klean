@@ -190,5 +190,40 @@ class Callees(unittest.TestCase):
                     callees.check(callees.render(0, keys, functions, forged), 1, guard)
 
 
+class Bounds(unittest.TestCase):
+    def run_replay(self, linked):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory = build(root, linked)
+            report = callees.replay_bounds(root, root, ROOT / "tests/extractor/preempt.toml",
+                                           root / "lock", inventory)
+            rows = (root / "step-bounds-callees.jsonl").read_text().splitlines()
+            return report, {row["name"]: row["limit"] for row in map(json.loads, rows)}
+
+    def test_trees_without_cycles(self):
+        # Stores are allowed. Recursion, unbound and weak callees get no bound.
+        report, rows = self.run_replay(["a.o", "b.o"])
+        self.assertEqual(rows, {"chain": 7, "middle": 4, "writes": 5})
+        self.assertEqual(report["tiers"]["ClosedForProperty"], 3)
+
+    def test_unlinked_units_do_not_bind(self):
+        self.assertEqual(self.run_replay(None)[1], {})
+
+    def test_smaller_budget_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory = build(root, ["a.o", "b.o"])
+            functions = callees.collect(root, root, ROOT / "tests/extractor/preempt.toml",
+                                        inventory["function_hashes"], callees.step_calls)
+            targets = callees.closure(functions, callees.linked_units(root))
+            plans, height = callees.budgets(functions, targets)
+            chain = next(key for key in targets if key[1] == "chain")
+            plans[chain] = plans[chain][0], plans[chain][1] - 1
+            code = callees.render_bounds(0, callees.reachable(chain, targets), functions,
+                                         targets, plans, height)
+            with self.assertRaises(subprocess.CalledProcessError):
+                callees.check(code, 1, (root / "lock").open("a"), "Budget")
+
+
 if __name__ == "__main__":
     unittest.main()

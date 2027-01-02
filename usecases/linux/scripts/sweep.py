@@ -187,7 +187,7 @@ def machine_replay(work, build, pack, lock):
                     yield unit, row["name"], row["proof"]
 
     verified = set()
-    header = "import Solver.EndToEnd.Flow\n" + flow_cache.SCAN_HEADER
+    header = "import Solver.Flow.Balance\n" + flow_cache.SCAN_HEADER
     with lock.open("a") as guard:
         for batch in flow_cache.shards(candidates(), 64):
             code = header + "".join(machine_certificate(i, proof)
@@ -413,6 +413,7 @@ def main():
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
     call_trees = callees.replay(work, build, pack, args.lock.resolve(), extract)
+    bounded_trees = callees.replay_bounds(work, build, pack, args.lock.resolve(), extract)
     linked = shadow = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
@@ -433,6 +434,7 @@ def main():
                   graph_sha256=sha256(graph).hexdigest(), dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
                   read_only_callees=call_trees,
+                  step_bound_callees=bounded_trees,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

@@ -1,6 +1,6 @@
 import Solver.Certificate.LoadMap
-import Solver.EndToEnd.LinkedBound
-import Solver.EndToEnd.LinkedTable
+import Solver.Certificate.LinkedGraph
+import Solver.Binary.LinkedTable
 
 /-! Absolute pointers and their destinations share a sequential x86-64 store.
 The table load selects RIP. No call-site reachability or runtime fixups are
@@ -117,14 +117,11 @@ theorem stable_of_frame {init : State p} {M : MachineSemantics (platform p)} {sl
     (target : (pointer slot).load init.memory 0 = pc)
     (frame : ∀ s l t, inv s → M.step s l t → inv t ∧ t.memory = s.memory) :
     ContractSatisfied M init (stable p slot pc) := by
-  let proj (s : State p) := (inv s, (pointer slot).load s.memory 0)
-  have safe := View.frameLift_sound (M := M) (init := init)
-    (Inv := fun a : Prop × Nat => a.1 ∧ a.2 = pc) proj
-    (fun a _ b => a.1 → b.1 ∧ b.2 = a.2)
-    (fun s l t step => .inr fun h => by
-      obtain ⟨next, eq⟩ := frame s l t h step
-      exact ⟨next, congrArg (fun m => (pointer slot).load m 0) eq⟩)
-    ⟨base, target⟩ (fun _ _ _ h move => ⟨(move h.1).1, (move h.1).2.trans h.2⟩)
+  have safe := Reachable.invariant_induction (M := M) (init := init)
+    (Inv := fun u => inv u ∧ (pointer slot).load u.memory 0 = pc) ⟨base, target⟩
+    (fun s l t h step => by
+      obtain ⟨next, eq⟩ := frame s l t h.1 step
+      exact ⟨next, by rw [eq, h.2]⟩)
   exact ⟨target, fun s l t reach step => (frame s l t (safe s reach).1 step).2,
     fun s reach => (safe s reach).2, fun _ _ _ => trivial⟩
 
@@ -187,8 +184,8 @@ private theorem runs {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : C
   refine ⟨stable_of_frame (M := machine p i true) (fun u => Good u i) good target ?_,
     verified good, run⟩
   intro u l v valid edge
-  have cert := verified valid
-  exact ⟨cert.reachPost v ⟨_, Steps.single edge⟩, (cert.stepGuar u l v (.refl _) edge).2⟩
+  obtain ⟨next, ⟨_, same⟩, _⟩ := consumption valid edge
+  exact ⟨next, same⟩
 
 /-- Branches and cycles preserve the loaded slot at every reachable cut.
 Every finite path has the same final state in the lifted graph. -/
@@ -215,10 +212,7 @@ theorem graphRuns {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : CpuI
   · intro u l v valid edge
     obtain ⟨next, _, same, _⟩ := LinkedGraph.advance valid edge
     exact ⟨next, same⟩
-  · intro tr t path
-    obtain ⟨_, lifted, _, rfl⟩ := (LinkedGraph.simulation p i g).sound_steps path
-      (s₂ := a) ⟨good, rfl⟩
-    exact lifted
+  · exact fun _ _ path => ((LinkedGraph.rule p i g).replay good path).1
 
 /-- An empty proposal claims only the landing step. The stronger contract
 uses the original loaded store, without copying a proposed body over it. -/

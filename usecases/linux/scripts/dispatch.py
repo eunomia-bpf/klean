@@ -33,12 +33,18 @@ def entry_facts(fn):
     casts = {"ptrtoint", "inttoptr"}
     supported = scalar | shifts | casts | {"udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
-                          "phi", "freeze", "call"}
+                          "phi", "freeze", "call", "call_asm"}
+    pairs = {i["result"] for block in blocks.values() for i in block if "checked" in i}
+    pairs |= {i["result"] for block in blocks.values() for i in block
+             if i["op"] == "insertvalue" and "idx" in i and i["v"] in pairs}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
         if (not body or body[-1]["op"] not in terms or
-                any(i["op"] not in supported or ("byte_offset" in i and i["byte_offset"] is None)
+                any((i["op"] not in supported and not (
+                    i["op"] in ("extractvalue", "insertvalue")
+                    and "idx" in i and i["v"] in pairs))
+                    or ("byte_offset" in i and i["byte_offset"] is None and "indexed" not in i)
                     # Only casts over integral 64-bit pointers are emitted as integer casts.
                     or (i["op"] in casts and "pointer_bits" not in i)
                     for i in body[:-1])):
@@ -61,7 +67,7 @@ def entry_facts(fn):
     blocks_in = {}
     joins = {label: set() for label in blocks}
     pending = set(blocks)
-    reads = answered = False
+    reads, answered = set(), False
     while pending:
         label = pending.pop()
         body = blocks[label]
@@ -92,7 +98,7 @@ def entry_facts(fn):
                         pending.add(source)
                 continue
             if op == "load":
-                reads = True
+                reads.add(name[1:])
                 continue
             # Mirror Dispatch.answered: intrinsics are effects of the caller.
             if op == "call" and "checked" not in ins and (
@@ -154,7 +160,7 @@ def entry_facts(fn):
                 pending.add(pred)
         blocks_in[label] = regs
     return [(label, sorted(n[1:] for n in blocks_in[label]))
-            for label in blocks if blocks_in[label]], reads, answered, [
+            for label in blocks if blocks_in[label]], sorted(reads), answered, [
                 (label, sorted(n[1:] for n in joins[label])) for label in blocks if joins[label]]
 
 
@@ -164,7 +170,7 @@ def candidate(unit, fn, returns_twice):
     llvm = flow_summary.extract
     counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
     # The return model does not cover a call that returns more than once.
-    if counts["call"] and returns_twice:
+    if (counts["call"] or counts["call_asm"]) and returns_twice:
         return None
     proof = entry_facts(fn)
     if proof is None:
@@ -172,26 +178,28 @@ def candidate(unit, fn, returns_twice):
     facts, reads, answered, joins = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
-    # The supported syntax has no assembly. Keep the function
-    # declaration and omit the separate empty site inventory.
+    # Keep the complete emitted body, including assembly calls. Only the
+    # separate site inventory is outside the SSA property.
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
     if not sep:
         raise ValueError("missing emitted function boundary: " + fn["name"])
     code += "\n"
     # Checked arithmetic is emitted as an instruction, not as a call.
-    returning = any(i["op"] == "call" and "checked" not in i
+    # Arbitrary returns cover assembly too. Its result is never a word fact.
+    returning = any(i["op"] in ("call", "call_asm") and "checked" not in i
                     for _, _, i in llvm.instructions(fn))
     residual = ["softwareContract"] if reads or answered else []
     return code, dict(unit=unit, name=fn["name"],
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
-                      loads=reads, call_results=answered, joins=joins, residual=residual)
+                      required_loads=reads, assembly_calls=counts["call_asm"],
+                      loads=bool(reads), call_results=answered, joins=joins, residual=residual)
 
 
 def certificates(batch):
     llvm = flow_summary.extract
-    chunks = ["import Solver.EndToEnd.Dispatch\n"
+    chunks = ["import Solver.Flow.Dispatch\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
     def table(rows):
         return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
@@ -205,6 +213,10 @@ def certificates(batch):
         goal, rule = (("VerifiedDefinedCalls", "verifiedDefinedCalls") if row["call_results"]
                       else ("VerifiedReturning", "verifiedReturning") if row["returning"]
                       else ("Verified", "verified"))
+        if row["required_loads"]:
+            reads += f' (some {json.dumps(row["required_loads"])})'
+            if not suffix:
+                rule += "Slice"
         chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
                       f"theorem cert_{i} : {goal} {name} {reads} :=\n"
                       f"  {rule}{suffix} (facts := [{facts}]){joins} (by decide +kernel)\n")
@@ -258,6 +270,8 @@ def replay(work, build, pack, lock, extract, units):
         raise ValueError("incomplete dispatch replay")
     return dict(property="defined branch and switch selectors", unit="emitted SSA function",
                 theorem="Solver.EndToEnd.Dispatch.verified",
+                conditional_theorem="Solver.EndToEnd.Dispatch.verifiedSlice",
+                returning_conditional_theorem="Solver.EndToEnd.Dispatch.verifiedReturningSlice",
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
                 call_results_theorem="Solver.EndToEnd.Dispatch.verifiedDefinedCalls",
                 call_results=totals["call_results"],

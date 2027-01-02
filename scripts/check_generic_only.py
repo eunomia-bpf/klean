@@ -48,6 +48,19 @@ if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"
 bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
 
 
+# A closed Lean 4 char literal: one non-quote/non-backslash character, a
+# simple escape, a hex escape, or a unicode escape.  Used only when the
+# opening quote is not part of an identifier, so prime identifiers such
+# as `h'` or `x'` are never mistaken for a char literal.
+CHAR_LIT_RE = re.compile(
+    r"'(?:[^'\\\n]|\\.|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})'"
+)
+
+
+def _is_ident_char(ch):
+    return ch.isalnum() or ch in "_'?"
+
+
 def lean_code_lines(lines, *, keep_strings=False):
     """Yield `(lineno, code)` for Lean source outside comments and strings.
 
@@ -77,6 +90,17 @@ def lean_code_lines(lines, *, keep_strings=False):
                 i += 2
             elif line.startswith("--", i):
                 break
+            elif (line[i] == "'" and (i == 0 or not _is_ident_char(line[i - 1]))
+                    and (m := CHAR_LIT_RE.match(line, i)) is not None):
+                # Consume a genuine char literal (e.g. `'"'`, `'\\''`) so a
+                # quote or escape inside it is never treated as a string
+                # opener.  A prime ending an identifier (`h'`, `x'`) does
+                # not match here and falls through as an ordinary char.
+                if keep_strings:
+                    code_parts.append(m.group())
+                else:
+                    code_parts.append("''")
+                i = m.end()
             elif line[i] == '"':
                 if keep_strings:
                     code_parts.append(line[i])
@@ -104,6 +128,15 @@ def lean_code_lines(lines, *, keep_strings=False):
             yield lineno, "".join(code_parts)
 
 
+# Lower layers may never import Solver.EndToEnd: zero exceptions.
+LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Binary", "CallGraph", "Certificate"}
+
+
+def check_layer(module, code):
+    for match in re.finditer(r"\bimport\s+(?:all\s+)?Solver\.EndToEnd\b([\w.]*)", code):
+        yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
+
+
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -113,7 +146,12 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
         if rel.endswith("AxiomSelftest.lean"):
             continue
         source_lines = lean_file.read_text(encoding="utf-8").splitlines()
-        for lineno, code in lean_code_lines(source_lines):
+        lines = list(lean_code_lines(source_lines))
+        if rel.startswith("solver/Solver/"):
+            module = rel.removeprefix("solver/Solver/").removesuffix(".lean")
+            if module.split("/")[0] in LOWER:
+                ERRORS.extend(check_layer(module, "\n".join(code for _, code in lines)))
+        for lineno, code in lines:
             if bad_kw.search(code):
                 ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
 
@@ -126,7 +164,7 @@ kernel_hardcode = re.compile(
     r'pvscsi|e1000|8139cp|0x3f[89a-f]|0x2f[89a-f]|0xffffffff8[0-9a-f]{7})\b|hello\s+world',
     re.IGNORECASE,
 )
-for top in ("extractor", "solver"):
+for top in ("extractor", "solver", "EnvSpec"):
     base = ROOT / top
     if not base.exists():
         continue

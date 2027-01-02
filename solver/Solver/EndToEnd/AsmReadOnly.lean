@@ -1,5 +1,6 @@
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.ReadOnly
 import Solver.Isa.ReadTemplate
+import Solver.EndToEnd.LinkedInline
 
 /-! Write exclusion across inline assembly that only reads.
 
@@ -18,7 +19,7 @@ variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
 
 open Solver.Isa
 
-def readTemplate (a : Call) : Option ReadTemplate.Kind :=
+def readTemplate (a : Call) : Option (List ReadTemplate.Kind) :=
   match a.callee with
   | .asm text _ => ReadTemplate.kind text
   | _ => none
@@ -39,9 +40,9 @@ private theorem acceptedTemplates {st : Stmt} (h : acceptsTemplates st = true) :
   cases eq : st.body <;> simp_all [acceptsTemplates, acceptsReturning, accepts, writesNothing]
 
 /-- The selected CPU is about to execute a recognized template. -/
-def Pending (c : CpuId) (s : System p d) (k : ReadTemplate.Kind) : Prop :=
+def Pending (c : CpuId) (s : System p d) (ks : List ReadTemplate.Kind) : Prop :=
   ∃ f name a rest, (s.cpus c).control = .running f ∧ f.block.body = ⟨name, .call a⟩ :: rest ∧
-    readTemplate a = some k
+    readTemplate a = some ks
 
 def Preserves (s t : System p d) : Prop := t.memory = s.memory ∧ t.memorySys = s.memorySys
 
@@ -49,7 +50,7 @@ def Preserves (s t : System p d) : Prop := t.memory = s.memory ∧ t.memorySys =
 def templated (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
     MachineSemantics (Dispatch.Target p d) :=
   ⟨fun s l t => (Dispatch.returning p d b c).step s l t ∧
-    ∀ k, Pending c s k → Dispatch.CallReturn c s l t → Preserves s t⟩
+    ∀ ks, Pending c s ks → Dispatch.CallReturn c s l t → Preserves s t⟩
 
 /-- How one implementation turns the x86 memory before and after an
 instruction into a change of system memory: equal x86 memories change nothing. -/
@@ -72,34 +73,64 @@ theorem Executes.preserves {commit : Commit p d} {k : ReadTemplate.Kind} {i : X8
   rw [ReadTemplate.frame encoded] at memory sys
   exact ⟨memory.trans (commit.unchanged x.mem s).1, sys.trans (commit.unchanged x.mem s).2⟩
 
+/-- A sequence of instructions executed in order from `s` to `t`: each step
+commits the step of one instruction from the system the previous step
+produced. -/
+def ExecutesList (commit : Commit p d) : List X86.Instr → System p d → System p d → Prop
+  | [], s, t => Preserves s t
+  | i :: is, s, t => ∃ u, Executes commit i s u ∧ ExecutesList commit is u t
+
+theorem ExecutesList.preserves {commit : Commit p d}
+    {ks : List ReadTemplate.Kind} {is : List X86.Instr}
+    (encoded : ReadTemplate.EncodesList ks is) {s t : System p d}
+    (run : ExecutesList commit is s t) : Preserves s t := by
+  cases ks with
+  | nil =>
+      cases is with
+      | nil => exact run
+      | cons _ _ => cases encoded
+  | cons k ks =>
+      cases is with
+      | nil => cases encoded
+      | cons i is =>
+          obtain ⟨head, tail⟩ := encoded
+          obtain ⟨u, step, rest⟩ := run
+          have h1 : Preserves s u := step.preserves head
+          have h2 : Preserves u t := ExecutesList.preserves tail rest
+          exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
+
 /-- Assembly and decoding correspondence: each template return executes one of
 the template's encodings. It states no property of that instruction. -/
 def templateBinding (commit : Commit p d) (M : MachineSemantics (Dispatch.Target p d))
     (b : Binding) (c : CpuId) : Assumption :=
   ⟨"read template binding", .binaryBinding,
     ∀ s l t, M.step s l t → (Dispatch.returning p d b c).step s l t ∧
-      ∀ k, Pending c s k → Dispatch.CallReturn c s l t →
-        ∃ i, ReadTemplate.Encodes k i ∧ Executes commit i s t⟩
+      ∀ ks, Pending c s ks → Dispatch.CallReturn c s l t →
+        ∃ is, ReadTemplate.EncodesList ks is ∧ ExecutesList commit is s t⟩
 
 theorem binding_refines {commit : Commit p d} {M : MachineSemantics (Dispatch.Target p d)}
     (bound : (templateBinding commit M b c).proposition) {s t : System p d} {l : Label}
     (step : M.step s l t) : (templated p d b c).step s l t := by
   obtain ⟨run, reads⟩ := bound s l t step
-  refine ⟨run, fun k pending returned => ?_⟩
-  obtain ⟨_, encoded, executed⟩ := reads k pending returned
+  refine ⟨run, fun ks pending returned => ?_⟩
+  obtain ⟨_, encoded, executed⟩ := reads ks pending returned
   exact executed.preserves encoded
+
+/-- Witness executions for `Commit.none` from any memory-preserving pair. -/
+theorem executesList_witness {ks : List ReadTemplate.Kind} {s t : System p d}
+    (h : Preserves s t) :
+    ExecutesList Commit.none (ks.map ReadTemplate.witness) s t := by
+  induction ks generalizing s t with
+  | nil => exact h
+  | cons k ks ih => exact ⟨s, ⟨{}, ⟨rfl, rfl⟩⟩, ih h⟩
 
 /-- The binding premise is satisfiable on every platform. -/
 theorem templated_binds :
     (templateBinding Commit.none (templated p d b c) b c).proposition := by
   intro s l t step
-  refine ⟨step.1, fun k pending returned => ?_⟩
-  have run : ∀ i, Executes Commit.none i s t :=
-    fun _ => ⟨{}, step.2 k pending returned⟩
-  cases k with
-  | load => exact ⟨⟨.mov .q (.reg .rax) (.reg .rax), 0⟩, ⟨_, _, _, _, rfl⟩, run _⟩
-  | scan => exact ⟨⟨.bitcnt .bsf .q .rax (.reg .rax), 0⟩, ⟨_, _, _, _, _, rfl⟩, run _⟩
-  | relax => exact ⟨⟨.hintop .pause, 0⟩, ⟨_, rfl⟩, run _⟩
+  refine ⟨step.1, fun ks pending returned => ?_⟩
+  refine ⟨ks.map ReadTemplate.witness, ReadTemplate.EncodesList_witness ks, ?_⟩
+  exact executesList_witness (step.2 ks pending returned)
 
 def templateContract (M : MachineSemantics (Dispatch.Target p d)) (b : Binding) (c : CpuId) :
     Contract (Dispatch.Target p d) where
@@ -107,7 +138,7 @@ def templateContract (M : MachineSemantics (Dispatch.Target p d)) (b : Binding) 
   post s :=
     (∀ l t, Step (DMA.platform p d) (Hardware.resolve b s c) (Handle p d b) c s l t →
       t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ readLabel l) ∧
-    ∀ k l t, Pending c s k → M.step s l t → Dispatch.CallReturn c s l t → Preserves s t
+    ∀ ks l t, Pending c s ks → M.step s l t → Dispatch.CallReturn c s l t → Preserves s t
   rely _ _ := True
   guarantee s t := valid acceptsTemplates (s.cpus c).control →
     valid acceptsTemplates (t.cpus c).control
@@ -159,6 +190,143 @@ theorem verifiedTemplates {f : Fn} (ok : checkTemplates f = true) : VerifiedTemp
       (Inv := fun u => valid acceptsTemplates (u.cpus c).control) initial
       (fun _ _ _ h edge => templateKeeps (binding_refines ledger.1 edge).1 h) a hr
     exact ⟨fun l t step => (cpu step (fun _ => acceptedTemplates) inv).2,
-      fun k l t pending step returned => (binding_refines ledger.1 step).2 k pending returned⟩
+      fun ks l t pending step returned => (binding_refines ledger.1 step).2 ks pending returned⟩
 
 end Solver.EndToEnd.ReadOnly
+
+/-! Resolve the instruction binding for a single read at a linked cutpoint.
+All equivalent keys must match the decoded allocation. No correspondence
+between source order and PC order is assumed. -/
+namespace Solver.EndToEnd.LinkedReadTemplate
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Machine.Arch.X86 Solver.Certificate.LinkedArray _root_.X86
+open Solver.Isa.ReadTemplate
+
+inductive Allocation where
+  | scan (op : BitCntKind) (sz : Size) (dst src : GPR)
+  | bt (ea : Ea) (src : GPR)
+  | lea (dst : GPR)
+
+def classify : _root_.X86.Op → Option Allocation
+  | .bitcnt op sz dst (.reg src false) => some (.scan op sz dst src)
+  | .bit .bt .q (.mem ea) (.reg src false) => some (.bt ea src)
+  | .lea .q dst _ => some (.lea dst)
+  | _ => none
+
+def Allocation.op : Allocation → _root_.X86.Op
+  | .scan op sz dst src => .bitcnt op sz dst (.reg src)
+  | .bt ea src => .bit .bt .q (.mem ea) (.reg src)
+  | .lea dst => .lea .q dst { ripRel := true }
+
+def Allocation.kind : Allocation → Kind
+  | .scan .. => .scan
+  | .bt .. => .bt
+  | .lea .. => .lea
+
+theorem Allocation.encodes (a : Allocation) (len : Nat) : Encodes a.kind ⟨a.op, len⟩ := by
+  cases a
+  · exact ⟨_, _, _, _, _, rfl⟩
+  · exact ⟨_, _, _, _, rfl⟩
+  · exact ⟨_, _, _, _, rfl⟩
+
+private def scanName : BitCntKind → Option String
+  | .bsr => some "bsr"
+  | .bsf => some "bsf"
+  | .tzcnt => some "tzcnt"
+  | .lzcnt => some "lzcnt"
+  | .popcnt => some "popcnt"
+  | _ => none
+
+def Allocation.accepts (a : Allocation) (s : EnvSpec.Asm.Site) : Bool :=
+  let cc := ["dirflag", "fpsr", "flags"]
+  let tail := ",~{dirflag},~{fpsr},~{flags}"
+  s.triple.startsWith "x86_64-" && !s.callbr && s.successors.isEmpty && s.result.isSome &&
+  Solver.Isa.ReadTemplate.kind s.text == some [a.kind] &&
+  match a with
+  | .scan op sz dst src =>
+    let ty := "i" ++ toString sz.bits
+    dst != .rsp && src != .rsp && sz != .b && s.flags.isEmpty && s.clobbers == cc &&
+    match scanName op, s.operands with
+    | some m, [input] =>
+      input.startsWith (ty ++ " ") && s.signature == ty && s.constraints == "=r,r" ++ tail &&
+      (s.text == m ++ " $1,$0" || s.text == m ++ LinkedInline.suffix sz ++ " $1,$0")
+    | some m, [input, tied] =>
+      let narrow := sz == .q && s.signature == "i32"
+      input.startsWith (ty ++ " ") && tied.startsWith (s.signature ++ " ") &&
+      (narrow || s.signature == ty) && s.constraints == "=r,r,0" ++ tail &&
+      s.text == m ++ LinkedInline.suffix sz ++ (if narrow then " $1,${0:q}" else " $1,$0")
+    | _, _ => false
+  | .bt ea src =>
+    src != .rsp && ea.seg.isNone && s.flags == ["sideeffect"] && s.signature == "i8" &&
+    s.clobbers == "memory" :: cc && s.constraints == "={@ccc},*m,Ir,~{memory}" ++ tail &&
+    words s.text.toList == ["btq".toList, "$2".toList, "$1".toList] &&
+    match s.operands with
+    | [base, index] => base.startsWith "ptr " && index.startsWith "i64 "
+    | _ => false
+  | .lea dst =>
+    dst != .rsp && s.flags.isEmpty && s.clobbers == cc && s.operands.isEmpty &&
+    s.signature == "i64" && s.constraints == "=r" ++ tail && s.text == "lea 0(%rip), $0"
+
+structure Binding where
+  keys : List EnvSpec.Asm.Key
+  fn : Symbol
+  code : Slice
+
+def Binding.matches (x : Binding) (a : Allocation) : Bool :=
+  !x.keys.isEmpty && x.keys.all fun k =>
+    x.fn.name == k.function.toUTF8.data.toList && a.accepts k.site
+
+def inspect (f : File) (r : Mapping) (x : Binding) : Bool :=
+  x.fn.matches f true &&
+  decide (x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+    r.base ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ r.base + r.len) &&
+  f.slice (r.off + (x.code.pc - r.base)) x.code.bytes.length == x.code.bytes &&
+  (decodeAs classify Allocation.op x.code.bytes).any x.matches
+
+def Closed (f : File) (img : Image) (x : Binding) : Prop :=
+  parse f.bytes false = some img ∧ x.fn.matches f true = true ∧
+  x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+  ∃ a : Allocation, x.matches a = true ∧
+    let op : Instr := ⟨a.op, x.code.bytes.length⟩
+    ∀ prior, let m := load img prior
+      fetch m x.code.pc x.code.bytes.length = x.code.bytes ∧
+      decode (fetch m x.code.pc x.code.bytes.length) = some (.user op) ∧
+      (∀ c, (X86.step op c).mem = c.mem) ∧
+      ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+        let u : State := (s.cpus i).arch
+        s.memory = m → u.isa.rip.toNat = x.code.pc → u.isa.stopped = false →
+        ∃ t, (machine p (fromBytes [x.code])).step s .tau t ∧
+          ∀ k ∈ x.keys, a.accepts k.site = true ∧
+            Solver.Isa.x86Rule (p := p) k.site (X86.step op) i (s.cpus i)
+              (Solver.Isa.marker k.site i) (t.cpus i)
+
+theorem replay {f : File} {img : Image} {r : Mapping} {x : Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : inspect f r x = true) :
+    Closed f img x := by
+  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨fn, start, stop, lo, hi⟩, raw⟩, accepted⟩ := ok
+  cases eq : decodeAs classify Allocation.op x.code.bytes with
+  | none => simp [eq] at accepted
+  | some a =>
+    have shape : x.matches a = true := by simpa [eq] using accepted
+    have dec := (decodeAs_exact eq).1
+    refine ⟨parsed, fn, start, stop, a, shape, ?_⟩
+    intro op prior m
+    have got := (fetch_slice valid mem (load_loaded (parse_check parsed) prior) lo hi).trans raw
+    refine ⟨got, got.symm ▸ dec, frame (a.encodes _), ?_⟩
+    intro p s i u store rip live
+    let t := replaceCpu s i { s.cpus i with arch := retire u (X86.step op u.isa) }
+    refine ⟨t, ⟨i, .user op, ⟨x.code, by simp, rip.symm, ?_⟩, ⟨live, by simp⟩, rfl, rfl⟩, ?_⟩
+    · rw [store, got]; exact dec
+    · intro k hk
+      simp only [Binding.matches, Bool.and_eq_true, List.all_eq_true] at shape
+      exact ⟨(shape.2 k hk).2, live, rfl, by simp [t, replaceCpu, u]⟩
+
+theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : xs.all (inspect f r) = true) :
+    ∀ x ∈ xs, Closed f img x :=
+  fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
+
+end Solver.EndToEnd.LinkedReadTemplate

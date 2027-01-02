@@ -33,6 +33,22 @@ def flagged(lines):
             if BAD_KW.search(code)]
 
 
+class LayerTest(unittest.TestCase):
+    def test_lower_layers(self):
+        for layer in check_generic_only.LOWER:
+            for code in ("import Solver.EndToEnd", "public import Solver.EndToEnd.Dispatch",
+                         "import all\n Solver.EndToEnd.LinkedPointer"):
+                self.assertTrue(list(check_generic_only.check_layer(f"{layer}/New", code)))
+
+    def test_no_endtoend_import_allowlist(self):
+        check = check_generic_only.check_layer
+        edge = "import Solver.EndToEnd.ReadOnly"
+        self.assertTrue(list(check("CallGraph/ReadOnly", edge)))
+        self.assertTrue(list(check("Llvm/ReducedProduct", "import Solver.EndToEnd.SSA")))
+        self.assertTrue(list(check("CallGraph/Linked", "import Solver.EndToEnd.LinkedPointer")))
+        self.assertFalse(list(check("CallGraph/ReadOnly", "import Solver.Flow.ReadOnly")))
+
+
 class LeanCodeLinesTest(unittest.TestCase):
     def test_nested_block_comment_keeps_depth(self):
         self.assertEqual(
@@ -60,6 +76,31 @@ class LeanCodeLinesTest(unittest.TestCase):
         self.assertEqual(flagged(["/- doc -/ def ok := 1", "def x := sorry"]), [2])
         self.assertEqual(flagged(["/- doc -/ def x := sorry"]), [1])
         self.assertEqual(flagged(["/- sorry -/", "def ok := 1"]), [])
+
+    def test_char_literal_does_not_open_string(self):
+        self.assertEqual(flagged(["def c := '\"'", "def x := sorry"]), [2])
+        self.assertEqual(flagged(["def c := '\\''", "def x := sorry"]), [2])
+        self.assertEqual(flagged(["def c := '\\\\'", "def x := sorry"]), [2])
+        self.assertEqual(flagged([r"def c := '\u0022'", "def x := sorry"]), [2])
+        self.assertEqual(flagged([r"def c := '\x22'", "def x := sorry"]), [2])
+        self.assertEqual(flagged(["def c := 'a'", "def x := sorry"]), [2])
+        # A forbidden construct after a char literal on the same line is code.
+        self.assertEqual(flagged(["def c := '\"'; def x := sorry"]), [1])
+        self.assertEqual(flagged(["def c := 'a' -- sorry", "def ok := 1"]), [])
+
+    def test_prime_identifier_does_not_swallow_rest_of_line(self):
+        # `h'` ends an identifier; the following `--`, string, and block
+        # comment delimiters must still take effect.
+        self.assertEqual(flagged(["have h' := x -- sorry"]), [])
+        self.assertEqual(flagged(["have h' := x -- sorry", "def x := sorry"]), [2])
+        self.assertEqual(flagged(['have h\' := "sorry"']), [])
+        self.assertEqual(flagged(['have h\' := "sorry"', "def x := sorry"]), [2])
+        self.assertEqual(flagged(["have h' := /- sorry -/ 1"]), [])
+        self.assertEqual(flagged(["have h' := /- outer /- inner -/ -/ def x := sorry"]), [1])
+        self.assertEqual(
+            flagged(["have h' := /- outer", "/- inner", "-/", "def ok := 1",
+                     "-/", "def x := sorry"]), [6])
+        self.assertEqual(flagged(["let x' := 1 -- sorry"]), [])
 
     def test_forbidden_words_in_strings_and_comments_are_not_code(self):
         self.assertEqual(flagged(['def s := "sorry"', "def ok := 1"]), [])
@@ -91,6 +132,20 @@ class KeepStringsTest(unittest.TestCase):
     def test_delimiter_in_string_does_not_open_comment(self):
         self.assertEqual(self.hardcode(['def s := "/-"', 'def x := "vmlinux"']), [2])
         self.assertEqual(self.hardcode(['def s := "--"', 'def x := "printk"']), [2])
+
+    def test_char_literal_does_not_open_string(self):
+        self.assertEqual(self.hardcode(["def c := '\"'", 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode(["def c := '\\''", 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode(["def c := '\\\\'", 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode([r"def c := '\u0022'", 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode([r"def c := '\x22'", 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode(["def c := 'a'", 'def x := "vmlinux"']), [2])
+
+    def test_prime_identifier_keeps_string_and_comment_state(self):
+        self.assertEqual(self.hardcode(["let x' := \"vmlinux\""]), [1])
+        self.assertEqual(self.hardcode(["have h' := x -- vmlinux"]), [])
+        self.assertEqual(self.hardcode(["have h' := \"vmlinux\""]), [1])
+        self.assertEqual(self.hardcode(["have h' := /- vmlinux -/ 1"]), [])
 
 
 if __name__ == "__main__":

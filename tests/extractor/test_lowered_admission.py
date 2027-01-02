@@ -3,7 +3,6 @@
 from pathlib import Path
 from io import StringIO
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +31,12 @@ CHECKED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
   %r = zext i32 %v to i64
   ret i64 %r
 """
+INSERTED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
+  %u = insertvalue { i32, i1 } %s, i1 1, 1
+  %v = extractvalue { i32, i1 } %u, 0
+  %r = zext i32 %v to i64
+  ret i64 %r
+"""
 
 
 class LoweredAdmission(unittest.TestCase):
@@ -56,8 +61,16 @@ class LoweredAdmission(unittest.TestCase):
                          [["read_only", "step_bounds"], ["read_only", "step_bounds"],
                           ["returning_read_only", "returning_step_bounds"],
                           ["returning_access_order", "returning_step_bounds"]])
-        with tempfile.NamedTemporaryFile() as guard:
-            ssa.check(batch, guard)
+        ssa.check(batch)
+
+    def test_inserted_pair_field_is_admitted(self):
+        fn = parse(INSERTED)
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        self.assertIn("Instr.insertvalue", definition)
+        self.assertNotIn("Instr.extram ", definition)
+        self.assertEqual(sorted(ssa.plans(fn)), ["read_only", "step_bounds"])
 
     def test_unmodelled_forms_stay_out(self):
         # A field of a pair returned by an ordinary call has no evaluator.

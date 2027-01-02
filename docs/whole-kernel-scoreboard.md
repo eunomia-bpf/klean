@@ -23,11 +23,12 @@ inline assembly inventories.
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
+| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -39,9 +40,9 @@ inline assembly inventories.
 | [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
-| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -118,7 +119,7 @@ Every finite execution has a matching graph trace. Every reachable
 nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-`LinkedBound.Closed.bounded` gives each straight-line range a step bound on
+`LinkedBlock.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
@@ -153,7 +154,7 @@ counts graph paths without testing flag feasibility.
 ### Store range execution
 
 Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
-also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWrites.lean)
 theorem, **414** on the minimal image. The longest has 66 instructions. From a
 live entry and for each `k` up to the recorded count, the selected processor
 has exactly one execution of `k` steps. It preserves bytes outside the spans of
@@ -161,6 +162,16 @@ those `k` instructions and, below the count, stops on the `k`-th recorded
 boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
+
+The shared decoder also reads the byte and one-bit or `CL` shift and rotate
+forms, byte `INC`/`DEC`, `POPCNT`, `TZCNT`, `LZCNT` and the `66`
+operand-size prefix into this fragment. On the same image the first-transfer
+check now accepts **3,142** ranges, 89 more than the sweep above: 37 use the
+operand-size prefix, 32 a bit count, 20 a byte shift or rotate and 6 a byte
+increment or decrement (a range may use more than one). All 3,142 first-transfer
+receipts passed the Lean kernel check and axiom audit. Memory destinations
+remain rejected. The other linked rows were not swept again and keep their
+recorded counts.
 
 ### Write exclusion through external conditional transfers
 
@@ -683,6 +694,30 @@ tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
 `python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
 --inventory W/extract.json --lock W/lock`.
 
+### Step bounds through direct callees
+
+[CallGraph.Budget.verified](../solver/Solver/CallGraph/Budget.lean)
+bounds the steps of the selected CPU from function entry, including every
+step of every callee, the call and the pop. The bound holds on unfinished
+executions and under interference from other CPUs and devices. It does not
+say that the function returns. Symbol binding follows the write exclusion
+search above. The search keeps a function only if its whole call tree has
+no call cycle, no CFG cycle, no indirect call, no inline assembly, no
+unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
+may store.
+
+On `23835f86` with the minimal build IR, 201 functions with direct calls
+are closed, 157 of them through a callee in another unit. The median bound
+is 32 steps, the largest 156, and the largest tree has 7 callees. The step
+bound row counts functions without returning calls, so the two rows are
+disjoint. A function here can also occur in the
+[returning call](#write-exclusion-and-access-order-across-returning-calls)
+count, which bounds only its own steps.
+
+To repeat the count, extract as above and run
+`python3 usecases/linux/scripts/callees.py --step-bounds --build-dir B
+--work-dir W --inventory W/extract.json --lock W/lock`.
+
 ### Pointer casts and checked arithmetic
 
 The write exclusion and step bound searches also accept `ptrtoint`,
@@ -704,6 +739,23 @@ of the full sweep, so the table above keeps its earlier measurement.
 
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
+
+### Step bounds for ranked loops
+
+The whole-build SSA replay also submits call-free functions with loops to
+`InductiveBound`, which the fixture replay in `solver/flow/forward.py`
+already used. Only certificates Lean can check from their edge rows are
+proposed; path enumeration is not. These functions have no acyclic rank,
+so the row does not overlap the step bound row above.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops | 96 |
+
+All 96 use linear ranking. A bound can be as large as the counter's word
+range and says nothing about successful return. Loops in functions that
+make calls are excluded. The replay did not repeat the inventory identity
+check of the full sweep, so the table above keeps its earlier measurement.
 
 ### Write exclusion across read-only inline assembly
 
@@ -782,6 +834,51 @@ at the same entry, preserving the caller's remaining obligations.
 
 Closure here ends at the emitted SSA definition. The sweep does not
 establish faithful lowering from the source or binding to linked bytes.
+
+### Selector load dependencies and guarded store payloads
+
+A separate Linux 7.4 minimal build replay used Clang 19.1.7 and checked
+the same 16,979 function identities from 773 C units before and after
+the change. The baseline search at `07f02929` already includes scalar
+intrinsics and later extraction changes. The historical tables above
+retain their original measurements.
+
+| Register search | Certified before | Closed before | Certified after | Closed after |
+| --- | ---: | ---: | ---: | ---: |
+| Branch and switch selectors | 1,989 | 298 | 2,813 | 400 |
+| Shared store payloads | 221 | 89 | 254 | 112 |
+| Caller store payloads with external returns | — | — | 482 | 482 |
+
+Every previous certificate was retained. The 102 additional closed selectors
+are newly admitted functions, including 70 with assembly. The emitted SSA
+treats assembly as a call that may return any value and change memory.
+No fact is inferred about its result. This says nothing about execution
+of the assembly itself.
+
+`Dispatch.verifiedSlice` and `verifiedReturningSlice` check the
+`required_loads` list in each conditional receipt. Removing a needed
+binding fails replay. Across the 1,691 baseline conditional functions,
+the load contract now covers 3,687 of 6,685 named loads. In the older
+1,676-function cohort it covers 3,628 of 6,613 loads, reducing obligations
+in 1,117 functions. Each still needs at least one load. The largest group
+has 917 functions whose required loads all use GEP results as addresses.
+
+Eight previously conditional store certificates closed and 15 newly
+admitted ones closed. A load followed immediately by a comparison and a
+branch on that comparison cannot carry poison into a successor. Poison
+would fault at the branch. This proves a store property only. It does
+not prove the branch selector itself defined. The separate returning-call
+row allows arbitrary return values and memory changes and excludes callee
+writes. Its coverage may overlap the reduced product below.
+
+[LoadFrame](../solver/Solver/EndToEnd/LoadFrame.lean) connects both load
+contracts to private and translated RAM bytes at the read. A defined
+store covers a private subrange. A non-escaping slot supports exact
+forwarding on the private-slot machine. On the ordinary hardware machine,
+private placement needs evidence from the embedding. Initialized globals
+and earlier RAM writes require preservation of the relevant physical
+poison marks across interference. The sweep leaves these obligations
+open wherever it lacks that evidence.
 
 ### Defined store payloads across returning calls
 

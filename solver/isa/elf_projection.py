@@ -364,7 +364,6 @@ def copy_entries(report, entries):
 
 def pair(report, work, build):
     """Check memory correspondence only for unambiguous symbol matches."""
-    from io import StringIO
     import sys
     sys.path.insert(0, str(ROOT / "solver/flow"))
     import cache
@@ -389,17 +388,10 @@ def pair(report, work, build):
                 sources[fn["name"]].append((unit, fn))
 
     def candidates():
-        for row in report["entries"]:
-            matches = [name for name in row["symbols"] if name in sources]
-            if row.get("residual") != [] or row.get("stack_pushes") or len(matches) != 1:
+        for row, name, (unit, fn) in linked_value.unique_pairs(report["entries"], addresses, sources):
+            if row.get("residual") != [] or row.get("stack_pushes"):
                 continue
-            name, = matches
-            if len(addresses[name]) != 1 or len(sources[name]) != 1:
-                continue
-            (unit, fn), = sources[name]
-            stream = StringIO()
-            extract.emit_lean_fn(stream, fn)
-            definition = stream.getvalue().partition("\ndef asmSites_")[0]
+            definition = linked_value.emit_definition(fn, extract)
             if any(op in definition for op in ("Instr.store", "Instr.call", "Instr.extram", "Term.callbr",
                                                    extract.UNSUPPORTED)):
                 continue

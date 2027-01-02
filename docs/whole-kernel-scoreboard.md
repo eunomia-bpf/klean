@@ -2,20 +2,20 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `31be82b9`. Two connected BusyBox
+This scoreboard is consolidated at `e9e15772`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The nine commits after `3d5ac6a1` are a scoreboard reconciliation
-(`4452e348`, #1831), tests and fixes that move no count cited here
-(`8ff5d597`, `ba565195`, `9459220b`, `6e3f624b`, `cc31d105`,
-`fc5808f8`), `d5bea3ef` (#1810), which adds ten lines to
-`StraightTemplate.lean` and moves only the two Solver-Lean line
-counts in the [#1015 audit table](#comparable-source-lines-for-1015),
-and `31be82b9` (#1818), which wires unwired Negative LLVM/resource
-soundness suites into CI and moves no cited count.
+The six commits after `31be82b9` are a `checkedWalk` fixture fix
+(`aaa02be0`, #1853), a scoreboard witness-table scoping edit
+(`10a2384e`), the `31be82b9` consolidation (`77ea5eca`, #1871), an
+asm-template classification fix (`6c3d1e60`, #1833) and its merge
+(`1b02a3d2`, #1874), and `e9e15772` (#1620), which binds the
+null-write handoff to named ELF targets, executes the final call and
+moves the closed-replay step and test counts and the
+[#1015 audit table](#comparable-source-lines-for-1015).
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -84,26 +84,26 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `31be82b9`.
+This refresh consolidates `origin/main` at revision `e9e15772`.
 The first six rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
-| [BusyBox writes and exit](#four-layer-busybox-replays) | `d270d80e` (#1797) | 1 → 2 closed executions, 1,052 and 1,494 steps |
+| [BusyBox writes and exit](#four-layer-busybox-replays) | `e9e15772` (#1620) | 1 → 2 closed executions, 1,053 and 1,494 steps |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs |
 | Inductive SSA loop bounds | `66962af2` (#1762) | 1,408 / 5,011 combined comparable; 2,347 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `31be82b9` | #1818 Negative-suite CI wiring, #1810 straight-template tightening, #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `e9e15772` | #1620 named-target null-write handoff, #1818 Negative-suite CI wiring, #1810 straight-template tightening, #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
 | Whole-function mutable-memory certificates | `66f74569` (PR #1237) | 127 unmodified functions |
-| 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
+| 4-layer closed null-write and exit-group handoff | `e9e15772` (PR #1620) | 1 / 1 / 1 / 1 over 1,053 linked ELF instructions, final call executed |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
 | External `eDieSeL` Lake dependency | `523a60f0` (PR #1285) | Pinned external dependency |
@@ -295,16 +295,19 @@ ELF bytes under fixed initial conditions without interrupts.
 
 | Execution and producer | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| `/dev/null`, 1,052 steps `5602f72f` | 1 | 1 | 1 | 1 |
+| `/dev/null`, 1,053 steps `e9e15772` | 1 | 1 | 1 | 1 |
 | `/proc/self/comm`, 1,494 steps `d270d80e` | 1 | 1 | 1 | 1 |
 | Both synchronous writes `d270d80e` | 2 | 2 | 2 | 2 |
 | Separate asynchronous [TTY](../usecases/busybox/scripts/console.py) `7ae35b3e` | 1 | 1 | 1 | 0 |
 
-- **Null write.** At `5602f72f` (#1554), `LinkedWrite.closed` and
+- **Null write.** At `e9e15772` (#1620), `LinkedWrite.closed` and
   `LinkedWrite.nonempty` connect `echo_main`, allocation, musl `write`,
   Linux `vfs_write` and `null_fops.write` (`write_null`) through `SYSRET`,
-  status 0, `free` and `_Exit(0)`. Execution stops at
-  `__x64_sys_exit_group + 13` with `RDI = 0` before `call do_group_exit`.
+  status 0, `free` and `_Exit(0)`. `LinkedWrite.Handoff.Bound` checks
+  the `null_fops` slot and the `__x64_sys_exit_group` call against the
+  kernel ELF and initial RAM, and execution performs the five-byte
+  `call` to the entry of `do_group_exit` with `RDI = 0`, one step
+  past the 1,052-step stop at `5602f72f` (#1554).
 - **Task name and exit.** At `d270d80e`, `LinkedWrite.closedOutput`
   follows `comm_write` into `_copy_from_user REP MOVSB`, reading `[10]`
   from user RAM. `__set_task_comm` changes `current->comm` from `"echo"`
@@ -315,9 +318,12 @@ ELF bytes under fixed initial conditions without interrupts.
   Visibility ends in kernel RAM. A later proc read and teardown remain open.
 
 [Closed replay tests](../usecases/busybox/ci/test_closed_replay.py) at
-`d270d80e` passed **12/12**. Both positive executions passed, and the
-Lean kernel rejected **4/4** retained null-write mutations and **6/6**
-new task-name mutations without OOM. The separate [console tests](../usecases/busybox/ci/test_console.py)
+`e9e15772` pass **17/17**: the two positive executions plus 15
+mutations, of which the Lean kernel rejects 4 retained (null-write,
+restore, status, exit) and 6 task-name mutations, and `Handoff.Bound`
+rejects 5 named-target mutations (removed call, retargeted call,
+masked slot, moved slot mapping, symbol evidence), all without OOM.
+The separate [console tests](../usecases/busybox/ci/test_console.py)
 at `7ae35b3e` retain the 9/9 fixture result with asynchronous closure **0**.
 
 #### Comparable source lines for #1015
@@ -327,19 +333,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `31be82b9` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 31be82b9`.
+at `e9e15772` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head e9e15772`.
 
-| Scope at `31be82b9` | Files | Physical lines | Delta | Reduction |
+| Scope at `e9e15772` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,538 | −38 | 0.260703% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,355 | +2,198 | −26.946181% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,420 | +2,491 | −25.088126% |
+| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,624 | +48 | −0.329308% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,441 | +2,284 | −28.000490% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,506 | +2,577 | −25.954275% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 2,942 | +233 | −8.600960% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 3,589 | +224 | −6.656761% |
-| Solver Lean | 417 → 277 | 94,199 → 89,362 | −4,837 | 5.134874% |
+| Solver Lean | 417 → 277 | 94,199 → 89,448 | −4,751 | 5.043578% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,362 | +18,711 | −26.483702% |
+| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,448 | +18,797 | −26.605427% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,122 lines. The totals

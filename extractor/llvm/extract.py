@@ -672,31 +672,57 @@ def parse_alloca(body):
     or a literal aggregate; the count is the second comma-separated operand
     (`i64 0`, `i64 %n`, `i32 4`). Anything else leaves `count` absent, so
     emission can fail closed instead of guessing a single element.
+
+    Every other part must be accounted for: a leading `inalloca`,
+    `swiftself` or `preallocated` modifier, a nonzero `addrspace(N)` or
+    any other comma-separated tail is recorded as
+    `unsupported_alloca_form`, so canonicalization and emission refuse
+    the instruction instead of dropping the distinction and allocating
+    an ordinary stack frame. `addrspace(0)` is the default space and
+    normalizes away.
     """
     body = body.strip()
+    unsupported = None
     for flag in ("inalloca", "swiftself", "preallocated"):
         if body.startswith(flag + " "):
+            unsupported = unsupported or flag
             body = body[len(flag) + 1:].strip()
     ty, i = read_ty(body, 0)
     rest = body[i:].strip()
     if rest.startswith(","):
         rest = rest[1:].strip()
+    out = {"ty": ty, "align": None}
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
     if not rest:
-        return {"ty": ty, "align": None}
-    # A bare `, align N` tail has no count operand.
-    if re.fullmatch(r"align [1-9]\d*", rest):
-        return {"ty": ty, "align": int(rest.split()[1])}
-    parts = split_top(rest)
-    if not parts or not parts[0].strip():
-        return {"ty": ty, "align": None}
-    count = parts[0].strip()
-    count_ty, k = read_ty(count, 0)
-    count = count[k:].strip()
-    align = None
-    for extra in parts[1:]:
-        if m := re.fullmatch(r"align ([1-9]\d*)", extra.strip()):
-            align = int(m[1])
-    return {"ty": ty, "count": count, "count_ty": count_ty, "align": align}
+        return out
+    parts = [part.strip() for part in split_top(rest)]
+    if not parts or not parts[0]:
+        return out
+    def is_tail(part):
+        return bool(re.fullmatch(r"align \d+", part)
+                    or re.fullmatch(r"addrspace\(\d+\)", part))
+    start = 0
+    if not is_tail(parts[0]):
+        count = parts[0]
+        count_ty, k = read_ty(count, 0)
+        out["count"] = count[k:].strip()
+        out["count_ty"] = count_ty
+        start = 1
+    for extra in parts[start:]:
+        if m := re.fullmatch(r"align ([1-9]\d*)", extra):
+            if out["align"] is None:
+                out["align"] = int(m[1])
+            else:
+                unsupported = unsupported or extra
+        elif m := re.fullmatch(r"addrspace\((\d+)\)", extra):
+            if m[1] != "0":
+                unsupported = unsupported or extra
+        else:
+            unsupported = unsupported or extra
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
+    return out
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
@@ -2279,7 +2305,9 @@ def canon_insn(ins):
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else "")
-                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else "")
+                + (f", unsupported form {ins['unsupported_alloca_form']}"
+                   if ins.get("unsupported_alloca_form") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -2764,29 +2792,33 @@ def emit_insn(ins, entry_slot=None):
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None or ins.get("unsupported_alloca_layout"):
+        if ins.get("unsupported_alloca_form"):
+            # A modifier, address space or tail the word model does not
+            # represent changes where the block lives; refuse rather
+            # than emit an ordinary stack allocation.
+            body = 'Instr.extram "unsupported alloca form" 0 Val.undef Val.undef'
+        elif (elem := lean_alloca_ty(ins.get("ty"))) is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
-            # A count is an integer operand; a pointer-typed (or otherwise
-            # non-integer) count has no word to read, so refuse rather
-            # than emit a register of an unchecked type.
+            width = re.fullmatch(r"i([1-9]\d*)", ins.get("count_ty", "i64"))
+            bits = int(width[1]) if width else None
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
-                c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
+            elif bits and re.fullmatch(r"-?\d+", count):
+                n = int(count)
+                c = f"(some (Val.int {bits} {n if n >= 0 else f'({n})'}))"
+            elif bits and re.fullmatch(rf"%{SYMBOL}", count):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'
                 c = None
             if c is not None:
                 body = f"Instr.alloca {elem} {c}"
+                if count is not None and bits != 64:
+                    body += f" {bits}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"

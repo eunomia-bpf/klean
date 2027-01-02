@@ -241,15 +241,112 @@ def compare_prior(previous, receipts):
         raise ValueError("guarded receipt regression")
 
 
+def _receipt_identities(receipts):
+    """Return the checked-in ledger lists: unique (pc, theorem) identities.
+
+    The baseline partition is the first ``retained`` receipts of a sweep;
+    the addition is every later receipt.  The two lists must be disjoint:
+    an entry present in both would let a summary count it twice, so the
+    sweep rejects it before anything is published.
+    """
+    seen = {}
+    for r in receipts:
+        key = (r["pc"], r["theorem"])
+        if key in seen:
+            raise ValueError(f"duplicate guarded identity {key}")
+        seen[key] = r
+    return seen
+
+
 def ledger(report):
     receipts = report["receipts"]
+    _receipt_identities(receipts)
     rows = [[r["symbol"], r["pc"], r["ir_hash"], r["theorem"]] for r in receipts]
     cut = report["retained"]
     return dict(elf_sha256=report["elf_sha256"], pack_sha256=report["pack_sha256"],
                 extracted=report["extracted"], active_functions=report["active_functions"],
-                active_certificates=report["active_certificates"], closed=report["closed"],
+                active_certificates=report["active_certificates"], closed=len(receipts),
                 fields=["symbol", "pc", "ir_hash", "theorem"],
                 retained=rows[:cut], added=rows[cut:], interleaved=report["interleaved"])
+
+
+def validate_preemption_ledger(data):
+    """Validate a checked-in ``preemption-identities.json``.
+
+    A ledger must describe a unique identity set: every receipt is keyed
+    by its ``(pc, theorem)`` pair, ``baseline`` and ``added`` count
+    disjoint receipt lists, and ``closed`` is the size of the union of
+    the two lists, never the sum of two lists that overlap.  No string
+    in the ledger may be a local absolute generation path.
+    """
+    required = {"property", "elf_sha256", "pack_sha256", "baseline_proof",
+                "extension_proof", "statuses", "extracted", "active_functions",
+                "active_certificates", "baseline", "added", "closed", "total",
+                "classes", "baseline_classes", "additional_classes",
+                "baseline_receipts", "additional_receipts", "interleaved_examples",
+                "sources"}
+    missing = required - set(data)
+    if missing:
+        raise ValueError(f"preemption ledger missing fields: {sorted(missing)}")
+
+    def walk(value, path=""):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                yield from walk(v, f"{path}/{k}")
+        elif isinstance(value, list):
+            for i, v in enumerate(value):
+                yield from walk(v, f"{path}[{i}]")
+        elif isinstance(value, str) and value.startswith("/"):
+            yield path, value
+
+    for path, value in walk(data):
+        raise ValueError(f"preemption ledger carries absolute path at {path}: {value}")
+
+    for name in ("baseline_receipts", "additional_receipts"):
+        receipts = data[name]
+        for r in receipts:
+            for field in ("symbol", "theorem", "pc"):
+                if field not in r:
+                    raise ValueError(f"{name} receipt missing {field}: {r!r}")
+    baseline = data["baseline_receipts"]
+    additional = data["additional_receipts"]
+    if data["baseline"] != len(baseline):
+        raise ValueError(f"baseline field {data['baseline']} != {len(baseline)} receipts")
+    if data["added"] != len(additional):
+        raise ValueError(f"added field {data['added']} != {len(additional)} receipts")
+    if data["total"] != data["active_certificates"]:
+        raise ValueError("total must equal active_certificates")
+
+    def key(r):
+        return (r["pc"], r["theorem"])
+
+    baseline_keys = [key(r) for r in baseline]
+    additional_keys = [key(r) for r in additional]
+    if len(set(baseline_keys)) != len(baseline_keys):
+        raise ValueError("duplicate identity in baseline_receipts")
+    if len(set(additional_keys)) != len(additional_keys):
+        raise ValueError("duplicate identity in additional_receipts")
+    overlap = set(baseline_keys) & set(additional_keys)
+    if overlap:
+        raise ValueError(f"receipts counted in both lists: {sorted(overlap)[:3]}")
+    if data["closed"] != len(baseline) + len(additional):
+        raise ValueError(f"closed field {data['closed']} != unique receipts "
+                         f"{len(baseline) + len(additional)}")
+    if data["closed"] > data["total"]:
+        raise ValueError("closed exceeds active certificates")
+    for field in ("classes", "baseline_classes", "additional_classes"):
+        if set(data[field]) != {"direct_calls", "calls_while_held",
+                                "balanced_nested", "locked", "switch",
+                                "repeated_condition", "over_two_blocks"}:
+            raise ValueError(f"{field} keys do not match the sweep breakdown")
+    for k, v in data["baseline_classes"].items():
+        if data["classes"][k] != v + data["additional_classes"][k]:
+            raise ValueError(f"{k}: classes != baseline_classes + additional_classes")
+    if sum(data["statuses"].values()) != data["extracted"]:
+        raise ValueError("statuses do not sum to extracted")
+    if data["active_functions"] != data["extracted"] - data["statuses"]["inactive"]:
+        raise ValueError("active_functions != extracted - inactive")
+    return True
 
 
 def write_ledger(path, report):

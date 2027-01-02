@@ -24,8 +24,8 @@ class TarjanOrderTest(unittest.TestCase):
         for good, bad in [
             ("ordered [(2, 8, 1), (1, 8, 0)] [0, 1, 2]",
              "ordered [(2, 8, 1), (1, 8, 2)] [0, 1, 2]"),
-            ('check [⟨"entry", [8], ["done"]⟩] ["done", "entry"]',
-             'check [⟨"entry", [8], ["entry"]⟩] ["done", "entry"]'),
+            ('check [⟨"entry", [8], ["done"], []⟩] ["done", "entry"]',
+             'check [⟨"entry", [8], ["entry"], []⟩] ["done", "entry"]'),
         ]:
             for term, status in [(good, 0), (bad, 1)]:
                 result = subprocess.run(
@@ -35,8 +35,9 @@ class TarjanOrderTest(unittest.TestCase):
                 log = result.stdout + result.stderr
                 self.assertEqual(result.returncode, status, log)
                 if status:
-                    self.assertIn("decide", log)
-                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+                    self.assertIn("Tactic `decide` proved that the proposition", log)
+                    self.assertIn("is false", log)
+                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier|timeout")
 
     def test_empty_and_isolated(self):
         self.assertEqual(components({}), [])

@@ -645,3 +645,135 @@ theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
   fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
 
 end Solver.EndToEnd.LinkedCall
+
+/-! Register-indexed bit strings and fixed encodings. A fault is a stopped
+ISA result at the original PC, never a successful fallthrough. -/
+namespace Solver.EndToEnd.LinkedSpecial
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Machine.Arch.X86 Solver.Certificate.LinkedArray _root_.X86
+open Solver.Isa.LockedAtomic
+
+inductive Action where
+  | update (set : Bool) (ea : Ea) (index : GPR)
+  | relax
+  | fault
+  deriving DecidableEq
+
+/-- AB/B3 share the ModRM and SIB layout of register BT (A3). Require
+REX.W and an actual memory base. Only F0 supplies the lock bit. -/
+def parseAction (bs : List UInt8) : Option Action := do
+  if bs == [0xf3, 0x90] then return .relax
+  if bs == [0x0f, 0x0b] then return .fault
+  guard (bs.length ≤ 15)
+  let locked := bs.head? == some 0xf0
+  let rex :: 0x0f :: op :: args := (if locked then bs.tail else bs) | none
+  guard (rex / 8 == 9 && (op == 0xab || op == 0xb3))
+  let some (.user ⟨.bit .bt .q (.mem e) (.reg r false), _⟩) :=
+    decode (rex :: 0x0f :: 0xa3 :: args) | none
+  guard (r != .rsp && e.base.isSome && !e.ripRel && e.seg.isNone)
+  return .update (op == 0xab) { e with lock := locked } r
+
+def Action.instr (a : Action) (len : Nat) : Instr :=
+  match a with
+  | .update set e r => ⟨.bit (if set then .bts else .btr) .q (.mem e) (.reg r), len⟩
+  | .relax => ⟨.hintop .pause, 2⟩
+  | .fault => ⟨.ud2, 2⟩
+
+def Action.result (a : Action) (len : Nat) (s : Cpu) : Cpu :=
+  match a with
+  | .update set e r => bitResult set e r len s
+  | .relax => s.advance 2
+  | .fault => s.halt (.byDesign "ud2: #UD is the instruction's meaning")
+
+theorem Action.effect (a : Action) (len : Nat) (s : Cpu) (live : s.stopped = false) :
+    step (a.instr len) s = a.result len s := by
+  cases a with
+  | update set e r => exact bit_effect set e r len s live
+  | relax => simp [instr, result, step, live, Cpu.advance, Cpu.setRip]
+  | fault => exact Klean.Isa.Transfer.trap s (by simpa [Cpu.stopped] using live)
+
+def Action.accepts (a : Action) (s : EnvSpec.Asm.Site) : Bool :=
+  let cc := ["dirflag", "fpsr", "flags"]
+  let tail := "~{dirflag},~{fpsr},~{flags}"
+  "x86_64-".toList.isPrefixOf s.triple.toList && !s.callbr && s.successors.isEmpty &&
+  s.flags == ["sideeffect"] && s.signature == "void" && s.result.isNone &&
+  match a, s.operands with
+  | .relax, [] => s.kind == .unknown && s.text == "pause" &&
+    s.constraints == "~{memory}," ++ tail && s.clobbers == "memory" :: cc
+  | .fault, [] => s.kind == .unknown && s.text == " ud2 " &&
+    s.constraints == tail && s.clobbers == cc
+  | .update set e _, [dst, idx] =>
+    s.kind == (if e.lock then .x86LockRmw else .unknown) &&
+    s.text == (if e.lock then "lock  " else " ") ++ (if set then "bts" else "btr") ++ "q  $1,$0" &&
+    s.constraints == "*m,Ir,~{memory}," ++ tail && s.clobbers == "memory" :: cc &&
+    ["ptr elementtype(i64) %", "ptr nonnull elementtype(i64) %"].any (fun p =>
+      p.toList.isPrefixOf dst.toList && dst.length > p.length) &&
+    "i64 %".toList.isPrefixOf idx.toList && idx.length > 5
+  | _, _ => false
+
+abbrev Binding := LinkedAtomic.Binding
+
+def accepts (x : Binding) (a : Action) : Bool :=
+  !x.keys.isEmpty && x.keys.all fun k =>
+    x.fn.name == k.function.toUTF8.data.toList && a.accepts k.site
+
+def inspect (f : File) (r : Mapping) (x : Binding) : Bool :=
+  x.fn.matches f true &&
+  decide (x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+    r.base ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ r.base + r.len ∧
+    x.code.pc + x.code.bytes.length ≤ 2^64) &&
+  f.slice (r.off + (x.code.pc - r.base)) x.code.bytes.length == x.code.bytes &&
+  (parseAction x.code.bytes).any (accepts x)
+
+def fromAction (code : Slice) : Select := fun m pc op =>
+  code.pc = pc ∧ ∃ a, parseAction (fetch m pc code.bytes.length) = some a ∧
+    op = .user (a.instr code.bytes.length)
+
+def Closed (f : File) (img : Image) (x : Binding) : Prop :=
+  parse f.bytes false = some img ∧ x.fn.matches f true = true ∧
+  x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+  ∃ a : Action, accepts x a = true ∧
+    (supported (a.instr x.code.bytes.length).op = true → Receipt (a.instr x.code.bytes.length)) ∧
+    ∀ prior, let m := load img prior
+      fetch m x.code.pc x.code.bytes.length = x.code.bytes ∧
+      parseAction (fetch m x.code.pc x.code.bytes.length) = some a ∧
+      ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+        let u : State := (s.cpus i).arch
+        s.memory = m → u.isa.rip.toNat = x.code.pc → u.isa.stopped = false →
+        ∃ t, (machine p (fromAction x.code)).step s .tau t ∧
+          ∀ k ∈ x.keys, a.accepts k.site = true ∧
+            Solver.Isa.x86Rule (p := p) k.site (a.result x.code.bytes.length)
+              i (s.cpus i) (Solver.Isa.marker k.site i) (t.cpus i)
+
+theorem replay {f : File} {img : Image} {r : Mapping} {x : Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : inspect f r x = true) :
+    Closed f img x := by
+  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨fn, start, stop, lo, hi, _⟩, raw⟩, accepted⟩ := ok
+  cases eq : parseAction x.code.bytes with
+  | none => simp [eq] at accepted
+  | some a =>
+    have shape : accepts x a = true := by simpa [eq] using accepted
+    refine ⟨parsed, fn, start, stop, a, shape, receipt _, ?_⟩
+    simp only [accepts, Bool.and_eq_true, List.all_eq_true] at shape
+    intro prior m
+    have got := (fetch_slice valid mem (load_loaded (parse_check parsed) prior) lo hi).trans raw
+    refine ⟨got, got.symm ▸ eq, ?_⟩
+    intro p s i u store rip live
+    let op := a.instr x.code.bytes.length
+    let t := replaceCpu s i { s.cpus i with arch := retire u (X86.step op u.isa) }
+    refine ⟨t, ⟨i, .user op, ⟨rip.symm, a, ?_, rfl⟩, ⟨live, by simp⟩, rfl, rfl⟩, ?_⟩
+    · change parseAction (fetch s.memory u.isa.rip.toNat _) = _
+      rw [store, rip, got, eq]
+    · intro k hk
+      have effect := a.effect x.code.bytes.length u.isa live
+      exact ⟨(shape.2 k hk).2, live, rfl, by simp [t, replaceCpu, op, effect, u]⟩
+
+theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : xs.all (inspect f r) = true) :
+    ∀ x ∈ xs, Closed f img x :=
+  fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
+
+end Solver.EndToEnd.LinkedSpecial

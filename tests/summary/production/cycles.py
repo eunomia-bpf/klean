@@ -13,14 +13,15 @@ sys.path[:0] = [str(ROOT / "usecases/linux/scripts"), str(ROOT / "solver/flow")]
 import forward
 import reduced_product as rp
 import ssa
+import pricing
 
 
-def candidate(unit, fn, exclude, form, visits, offset=False):
+def candidate(unit, fn, exclude, form, visits, offset=None):
     code = rp.declaration(fn).removesuffix("\n")
     if rp.extract.has_extram(code) or rp.extract.UNSUPPORTED in code or rp.extract.unresolved(code):
         return
     if offset:
-        plan = ssa.offset_plan(fn)
+        plan = offset(fn)
         if not plan:
             return
         ops = [i for _, body in fn["blocks"] for i in body]
@@ -54,13 +55,101 @@ def score(item):
             "localCycles" in plan, "byteLoops" not in plan, bool(plan.get("induction")))
 
 
+def transfer_score(row):
+    if not row:
+        return False, False, False
+    plans = row["plans"]
+    plan, = plans.values()
+    internal = "StepBound" in plans
+    return internal, plan.get("ranking") == "lexicographic", internal or "localCycles" in plan
+
+
+def transfers(best, unit, fn, expanded, exclude):
+    """Try pricing byte accesses within a surrounding loop, retaining
+    only an improvement in internal or nested coverage."""
+    current = transfer_score(best[1] if best else None)
+    if current[1]:
+        return best
+    for explicit, source in [(False, fn), (True, expanded)]:
+        moved = pricing.moves(source)
+        copied = rp.byte_loops(moved or source)
+        lowered = copied or moved
+        if not lowered:
+            continue
+        for method in (None, ssa.offset_plan, pricing.offset, pricing.selective):
+            item = candidate(unit, lowered, exclude, None, 0, offset=method)
+            if not item:
+                continue
+            value = transfer_score(item[1])
+            if value > current and (value[0] or value[1]):
+                plan, = item[1]["plans"].values()
+                if moved:
+                    plan["moveLoops"] = True
+                if copied:
+                    plan["byteLoops"] = True
+                if explicit:
+                    plan["explicitAddresses"] = True
+                best, current = item, value
+            if value[1]:
+                break
+        if current[1]:
+            break
+    return best
+
+
+def primary(unit, fn, expanded, exclude, visits):
+    best = candidate(unit, fn, exclude, None, visits)
+    if not best and expanded["blocks"] != fn["blocks"]:
+        best = candidate(unit, expanded, exclude, "explicitAddresses", visits)
+    if not best:
+        best = candidate(unit, fn, exclude, None, visits, offset=ssa.offset_plan)
+    if lowered := rp.byte_loops(fn):
+        other = candidate(unit, lowered, exclude, "byteLoops", visits)
+        if other and (not best or score(other) > score(best)):
+            best = other
+    if not best:
+        for form, form_fn in [(None, fn), ("explicitAddresses", expanded)]:
+            best = candidate(unit, form_fn, exclude, form, visits, offset=pricing.offset)
+            if best:
+                break
+    return best
+
+
+def improve(best, unit, fn, expanded, exclude):
+    has_transfer = any((i.get("callee") or "").startswith(("llvm.memset.", "llvm.memcpy.", "llvm.memmove."))
+                       for _, _, i in rp.extract.instructions(fn))
+    if has_transfer:
+        best = transfers(best, unit, fn, expanded, exclude)
+    current = transfer_score(best[1] if best else None)
+    if current[1]:
+        return best
+    for method in (pricing.selective, pricing.single):
+        for form, source in [(None, fn), ("explicitAddresses", expanded)]:
+            variants = [(source, {})]
+            if has_transfer and method is pricing.single:
+                moved = pricing.moves(source)
+                copied = rp.byte_loops(moved or source)
+                if moved or copied:
+                    flags = {k: True for k, v in [("moveLoops", moved), ("byteLoops", copied)] if v}
+                    variants.append((copied or moved, flags))
+            for variant, flags in variants:
+                item = candidate(unit, variant, exclude, form, 0, offset=method)
+                if item:
+                    value = transfer_score(item[1])
+                    if value[1] and value > current:
+                        next(iter(item[1]["plans"].values())).update(flags)
+                        return item
+    return best
+
+
 def propose(ir, output, visits):
     counts = {}
     with (output / "inventory.jsonl").open("w") as inventory, (output / "plans.jsonl").open("w") as out:
         for unit, path in rp.cache.inputs(ir, None):
             stats = counts.setdefault(unit.split("/")[0], Counter())
             stats["files"] += 1
-            source, expanded = path.read_text(), None
+            source = path.read_text()
+            expanded = {v["name"]: v for v in rp.extract.iter_functions(source, expand_addresses=True)}
             exclude = rp.extract.repeated_returns(source)
             for fn in rp.extract.iter_functions(source):
                 stats["extracted"] += 1
@@ -69,20 +158,9 @@ def propose(ir, output, visits):
                 stats["cyclic"] += 1
                 identity = sha1(rp.extract.canon_fn(fn).encode()).hexdigest()[:16]
                 print(json.dumps(dict(unit=unit, name=fn["name"], ir_hash=identity)), file=inventory)
-                best = candidate(unit, fn, exclude, None, visits)
-                if not best:
-                    if expanded is None:
-                        expanded = {v["name"]: v for v in rp.extract.iter_functions(
-                            source, expand_addresses=True)}
-                    alt = expanded[fn["name"]]
-                    if alt["blocks"] != fn["blocks"]:
-                        best = candidate(unit, alt, exclude, "explicitAddresses", visits)
-                if not best:
-                    best = candidate(unit, fn, exclude, None, visits, offset=True)
-                if lowered := rp.byte_loops(fn):
-                    other = candidate(unit, lowered, exclude, "byteLoops", visits)
-                    if other and (not best or score(other) > score(best)):
-                        best = other
+                alt = expanded[fn["name"]]
+                best = primary(unit, fn, alt, exclude, visits)
+                best = improve(best, unit, fn, alt, exclude)
                 if best:
                     print(json.dumps(best, ensure_ascii=False), file=out)
     print(counts, flush=True)
@@ -113,11 +191,19 @@ def retry(ir, row):
     # A large arithmetic table may exceed the replay heap. The alternative
     # must still establish the whole-body property on its own declaration.
     plan, = row["plans"].values()
-    if "flow" in plan:
-        return
-    source = (ir / row["unit"]).read_text()
-    fn = next(f for f in rp.extract.iter_functions(source) if f["name"] == row["name"])
-    return candidate(row["unit"], fn, rp.extract.repeated_returns(source), None, 0, offset=True)
+    unit = row["unit"]
+    source = (ir / unit).read_text()
+    exclude = rp.extract.repeated_returns(source)
+    def extract(expanded):
+        return next(f for f in rp.extract.iter_functions(source, expand_addresses=expanded)
+                    if f["name"] == row["name"])
+    fn = extract(False)
+    if plan.get("byteLoops") or plan.get("moveLoops"):
+        prior = primary(unit, fn, extract(True), exclude, 0)
+        if prior and prior[1]["ssa_sha256"] != row["ssa_sha256"]:
+            return prior
+    if "flow" not in plan:
+        return candidate(unit, fn, exclude, None, 0, offset=ssa.offset_plan)
 
 
 def replay(batch, out, ir):

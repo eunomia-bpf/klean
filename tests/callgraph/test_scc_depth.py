@@ -9,6 +9,20 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class RankEligibilityTest(unittest.TestCase):
+    def test_resolved_indirect_self_edge_declines_rank(self):
+        sys.path.insert(0, str(ROOT / "solver/flow"))
+        import scc_summary as scc
+        def row(sites): return {"name": "descend", "sites": sites}
+        direct = row([{"indirect": False, "operand": "@descend", "targets": [0]}])
+        self.assertTrue(scc.rank_eligible([direct], 0))
+        indirect = row([{"indirect": True, "operand": "%fp", "targets": [0]}])
+        self.assertFalse(scc.rank_eligible([indirect], 0))
+        alias = row([{"indirect": False, "operand": "@other", "targets": [0]}])
+        self.assertFalse(scc.rank_eligible([alias], 0))
+        self.assertEqual(scc.filter_ranked([indirect], {0: {"measure": "structural"}}), {})
+
+
 class ContinuationDepthTest(unittest.TestCase):
     def test_rank_and_return_kernel_decisions(self):
         """Keep the exact accepted certificate for each hostile edit."""

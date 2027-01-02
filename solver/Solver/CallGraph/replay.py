@@ -238,8 +238,7 @@ def propose(units, elf):
             i, = c["members"]
             # A rank follows only direct self calls. Decline when resolution
             # finds another way back into the implementation.
-            if i in bodies and all(not site["indirect"] and scc.self_call(rows[i]["name"], site["operand"][1:])
-                                   for site in rows[i]["sites"] if i in site["targets"]):
+            if i in bodies and scc.rank_eligible(rows, i):
                 pending[rows[i]["unit"]][rows[i]["name"]] = i
     ranked = {}
     for unit, names in pending.items():

@@ -63,6 +63,19 @@ def self_call(name, callee):
     return callee is not None and extract.symbol_identity(callee) == extract.symbol_identity(name)
 
 
+def rank_eligible(rows, i):
+    """Rank only when every resolved site targeting `i` is a direct self-call.
+
+    Indirect resolution (or a direct alias) that finds another way back into
+    the implementation must decline the rank, on every rank-producing path."""
+    return all(not s["indirect"] and self_call(rows[i]["name"], s["operand"][1:])
+               for s in rows[i]["sites"] if i in s["targets"])
+
+
+def filter_ranked(rows, ranked):
+    return {i: plan for i, plan in ranked.items() if rank_eligible(rows, i)}
+
+
 def ssa_body(fn, layout, edges):
     """Use the scalar emitter for all properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
@@ -1893,7 +1906,8 @@ def structural_imports(units, rows, components, bodies, ranked):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition = out.getvalue().split("\ndef asmSites_")[0]
-            if not extract.has_extram(definition) and not extract.open_operand(definition):
+            if (not extract.has_extram(definition) and not extract.open_operand(definition)
+                    and rank_eligible(rows, names[fn["name"]])):
                 i = names[fn["name"]]
                 ranked[i] = plan
                 bodies[i] = (definition, [])
@@ -1907,7 +1921,7 @@ def snapshot_inputs(units, elf):
     rows, components, bodies, ranked = modules.propose(units, None)
     if not elf:
         structural_imports(units, rows, components, bodies, ranked)
-        return rows, components, bodies, ranked
+        return rows, components, bodies, filter_ranked(rows, ranked)
     closed = (set(read_only_plan(rows, components, bodies)),
               set(step_plan(rows, components, {i: b[1] for i, b in bodies.items()})))
     indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows),
@@ -1952,7 +1966,7 @@ def snapshot_inputs(units, elf):
                         cfg = [(label, len(block), [])]
                 bodies[i] = (definition, cfg)
                 rows[i]["binding_only"] = True
-    return rows, components, bodies, ranked
+    return rows, components, bodies, filter_ranked(rows, ranked)
 
 
 def own_properties(rows, bodies, inputs):
@@ -2173,8 +2187,8 @@ def main():
             plans = step_plan(rows, components, cfgs)
             uses = discharged(rows, indices)
             bounded_uses = discharged(rows, plans)
-            ranked = {c["members"][0]: candidates[c["members"][0]] for c in components
-                      if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates}
+            ranked = filter_ranked(rows, {c["members"][0]: candidates[c["members"][0]] for c in components
+                      if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates})
             chosen = set(indices) | plans.keys() | ranked.keys()
             if args.slot_elf:
                 chosen |= set(slot_targets(rows, definitions))

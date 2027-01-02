@@ -232,6 +232,81 @@ class RequireGitOk(CheckGit):
         self.assertEqual(cs.main([str(outside), "--require-git-ok"]), 1)
 
 
+class LoopBoundSeries(unittest.TestCase):
+    """Comparable and expanded loop-bound totals must stay on their series."""
+
+    ANCHOR = ("| Inductive SSA loop bounds | `65fcca87` (PR #1489) | "
+              "871 / 5,011 combined comparable; 1,219 expanded |\n")
+
+    def test_correct_series_passes(self):
+        text = self.ANCHOR + "**871 (17.38%)** comparable combined and " \
+                             "**1,219 (24.33%)** expanded combined.\n"
+        self.assertEqual(cs.check_loop_bound_series(text), [])
+
+    def test_expanded_total_labeled_comparable_fails(self):
+        text = self.ANCHOR + "**1,219 (24.33%)** comparable combined.\n"
+        errors = cs.check_loop_bound_series(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+        self.assertIn("1,219", errors[0])
+        self.assertIn("comparable", errors[0])
+
+    def test_comparable_total_labeled_expanded_fails(self):
+        text = self.ANCHOR + "**871 (17.38%)** expanded combined.\n"
+        errors = cs.check_loop_bound_series(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("series mixup", errors[0])
+        self.assertIn("871", errors[0])
+        self.assertIn("expanded", errors[0])
+
+    def test_unanchored_fixture_passes(self):
+        self.assertEqual(
+            cs.check_loop_bound_series("**1,219** comparable.\n"), [])
+
+    def test_real_scoreboard_passes(self):
+        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(cs.check_loop_bound_series(text), [])
+
+
+class SubsystemConsistency(unittest.TestCase):
+    """SUBSYSTEM_REPORT.md must mark its superseded totals as superseded."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "docs").mkdir()
+        (self.root / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.root / "docs" / "whole-kernel-scoreboard.md"
+        self.path.write_text("# T\n", encoding="utf-8")
+        self.report = self.root / "usecases" / "linux" / "SUBSYSTEM_REPORT.md"
+
+    def test_unmarked_superseded_totals_fail(self):
+        self.report.write_text("**Total** | 22,069 | 334 | 15,818 | 10,732 |\n",
+                               encoding="utf-8")
+        errors = cs.check_subsystem_consistency(self.path)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("superseded", errors[0])
+
+    def test_marked_superseded_totals_pass(self):
+        self.report.write_text("334 PrivAsmTCB, 10,732 closed, superseded "
+                               "by 300 / 12,427.\n", encoding="utf-8")
+        self.assertEqual(cs.check_subsystem_consistency(self.path), [])
+
+    def test_retired_totals_and_missing_report_pass(self):
+        self.report.write_text("Current: 300 PrivAsmTCB, 12,427 closed.\n",
+                               encoding="utf-8")
+        self.assertEqual(cs.check_subsystem_consistency(self.path), [])
+        self.report.unlink()
+        self.assertEqual(cs.check_subsystem_consistency(self.path), [])
+
+    def test_tracked_report_is_marked(self):
+        self.assertEqual(
+            cs.check_subsystem_consistency(
+                ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
+
 class RequireLedger(unittest.TestCase):
     """--require-ledger: a canonical ledger needs rows and citations."""
 

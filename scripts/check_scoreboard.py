@@ -19,10 +19,20 @@ safe on shallow clones and outside a checkout. ``--require-git-ok``
 implies ``--check-git`` and fails whenever the git status is not
 ``ok`` (for example, skipped on a shallow clone), so CI can require
 verifiable history instead of accepting a skipped check.
-``--require-ledger`` additionally requires the canonical ledger to
-contain at least one parsed metric row and at least one recognized
-local commit citation, with a distinct diagnostic for each missing
-part, so an empty, citation-only, or table-only file cannot pass.
+* ``--require-ledger`` additionally requires the canonical ledger to
+  contain at least one parsed metric row and at least one recognized
+  local commit citation, with a distinct diagnostic for each missing
+  part, so an empty, citation-only, or table-only file cannot pass.
+* The inductive SSA loop-bound counts are kept on two separate series:
+  the comparable series (internal-body plus caller-only) and the
+  expanded series (all inductive receipts). A sentence that attaches
+  the expanded total to the word ``comparable`` (or the comparable
+  total to ``expanded``) is a series mixup and fails. When the
+  canonical ledger is checked, the companion
+  ``usecases/linux/SUBSYSTEM_REPORT.md`` must mark its superseded
+  inline-assembly totals (334 ``PrivAsmTCB`` / 10,732 closed) as
+  superseded by the ledger's current ``PrivAsmTCB`` / closed counts;
+  a silent mismatch fails.
 
 Usage: python3 scripts/check_scoreboard.py [--json] [--check-git] [--require-git-ok] [--require-ledger] [path]
 Exit status is 0 when the scoreboard is consistent, 1 otherwise.
@@ -46,6 +56,23 @@ FENCE_RE = re.compile(r"^\s*```")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
+# Loop-bound series guard. The canonical pair is anchored by the
+# provenance table row: `| Inductive SSA loop bounds | ... | <comparable>
+# / <denominator> combined comparable; <expanded> expanded |`. The
+# comparable total is internal-body plus caller-only ("direct")
+# receipts; the expanded total adds returning receipts. Prose that
+# labels the anchored expanded total "comparable" (or the comparable
+# total "expanded") swaps the series while keeping every number
+# plausible, so the guard keys on the anchored pair, not on either
+# value alone.
+PROVENANCE_PAIR_RE = re.compile(
+    r"Inductive SSA loop bounds.*?(\d[\d,]*)\s*/\s*\d[\d,]*\s+combined comparable;\s*(\d[\d,]*)\s+expanded",
+    re.IGNORECASE)
+# A number immediately followed by the series label, with an optional
+# percentage in between: "871 (17.38%)" comparable / "1,219 expanded".
+SERIES_LABEL_RE = re.compile(
+    r"(\d[\d,]*)\s*(?:\([\d.]+%\))?\s*\*?\*?\s*(comparable|expanded)\b",
+    re.IGNORECASE)
 NUMBER_RE = re.compile(r"^\d[\d,]*$")
 
 
@@ -218,6 +245,67 @@ def check_git(path, shas):
     return "ok", []
 
 
+def check_loop_bound_series(text):
+    """Reject a comparable/expanded series mixup in loop-bound prose.
+
+    The provenance table anchors the current pair (for example
+    ``871 / 5,011 combined comparable; 1,219 expanded``). Every other
+    prose mention of one of those two totals must carry its own
+    series' label: labeling the expanded total ``comparable`` -- or
+    the comparable total ``expanded`` -- swaps the series while
+    keeping every individual number plausible. Without an anchored
+    pair (a fixture with no provenance row) there is nothing to
+    contradict, so the check passes.
+    """
+    anchor = PROVENANCE_PAIR_RE.search(text)
+    if not anchor:
+        return []
+    comparable_total, expanded_total = (
+        anchor.group(1).replace(",", ""), anchor.group(2).replace(",", ""))
+    if comparable_total == expanded_total:
+        return []
+    errors = []
+    for lineno, line in prose_lines(text):
+        for match in SERIES_LABEL_RE.finditer(line):
+            value, label = match.group(1).replace(",", ""), match.group(2).lower()
+            if value == expanded_total and label == "comparable":
+                errors.append(
+                    f"line {lineno}: loop-bound series mixup: expanded total "
+                    f"{match.group(1)} labeled comparable (comparable total "
+                    f"is {anchor.group(1)})")
+            elif value == comparable_total and label == "expanded":
+                errors.append(
+                    f"line {lineno}: loop-bound series mixup: comparable total "
+                    f"{match.group(1)} labeled expanded (expanded total "
+                    f"is {anchor.group(2)})")
+    return errors
+
+
+def check_subsystem_consistency(path):
+    """Check SUBSYSTEM_REPORT.md against the ledger's current totals.
+
+    The companion report is a historical baseline: its 334
+    ``PrivAsmTCB`` / 10,732 closed totals are superseded by the
+    ledger's current inventory (300 remaining ``PrivAsmTCB`` sites,
+    12,427 closed). The report may keep the old numbers, but it must
+    say so -- a silent presentation of the superseded totals as
+    current is the staleness this check rejects.
+    """
+    path = Path(path)
+    report_path = path.parent.parent / "usecases" / "linux" / "SUBSYSTEM_REPORT.md"
+    try:
+        report = report_path.read_text(encoding="utf-8")
+    except OSError:
+        return []  # no companion report in this tree; nothing to reconcile
+    if "10,732" not in report:
+        return []  # old totals already retired; nothing stale to mark
+    if "superseded" in report.lower():
+        return []
+    return [f"{report_path}: presents superseded inline-assembly totals "
+            "(334 PrivAsmTCB / 10,732 closed) without marking them "
+            "superseded by the ledger's current totals"]
+
+
 def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                      require_ledger=False):
     """Run all checks; return a JSON-serialisable report dict.
@@ -236,7 +324,9 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 "git": {"checked": False, "status": "skipped", "shas": []}}
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
-    errors = row_errors + link_errors
+    errors = row_errors + link_errors + check_loop_bound_series(text)
+    if require_ledger:
+        errors += check_subsystem_consistency(path)
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

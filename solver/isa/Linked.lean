@@ -27,15 +27,16 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
   guard (Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g)
   let mut ns := List.replicate g.length 0
+  let nodes := Solver.EndToEnd.LinkedGraph.decoded g
   for k in [:g.length] do
     let r := Solver.EndToEnd.LinkedRange.ranks g ns
-    let updated := g.map fun (addr, b) =>
+    let updated := nodes.map fun (addr, next, op) =>
       if r addr != 0 then r addr else
-      match Solver.EndToEnd.LinkedGraph.decodeNode b with
+      match op with
       | none => 0
       | some a =>
         if Solver.EndToEnd.LinkedRange.successors e (fun dst => r dst != 0)
-            (addr + BitVec.ofNat 64 b.length) a then k+1 else 0
+            next a then k+1 else 0
     if updated == ns then break
     ns := updated
   guard (ns.headD 0 != 0)
@@ -58,6 +59,8 @@ def main (args : List String) : IO Unit := do
     if let some xs := candidate img pc widths then
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
+        if source && Solver.EndToEnd.LinkedGraph.acceptExit pc xs then
+          IO.println (Lean.toJson (pc, "exclusion", widths.sum, body.map (List.map UInt8.toNat))).compress
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome
           else (Solver.Binary.decode body.flatten).isSome
         if ok then

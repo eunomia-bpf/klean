@@ -1,5 +1,5 @@
-import Solver.EndToEnd.AccessOrder
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.AccessOrder
+import Solver.Flow.ReadOnly
 
 open Klean.Llvm Solver.EndToEnd
 
@@ -27,7 +27,7 @@ example : ReadOnly.checkReturning (withCall (.asm "movq $$0, (%rax)" true)) = fa
   decide +kernel
 example : AccessOrder.check (withCall (.fn "llvm.memset.p0.i64")) [] true = false := by
   decide +kernel
-example : AccessOrder.check (withCall (.asm "" true)) [] true = false := by decide +kernel
+example : AccessOrder.check (withCall (.asm "mfence" true)) [] true = false := by decide +kernel
 
 /-- A write before the call still forbids a later read. -/
 def writeThenRead : Fn :=

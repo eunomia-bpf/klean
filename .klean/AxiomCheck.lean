@@ -297,6 +297,12 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.UserSegment.read_written,
+    ``Solver.EndToEnd.UserSegment.follow_append,
+    ``Solver.EndToEnd.UserSegment.follow_head,
+    ``Solver.EndToEnd.UserSegment.project_jmp,
+    ``Solver.EndToEnd.LinkedWrite.bindClient,
+    ``Solver.EndToEnd.LinkedWrite.supply,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -1617,6 +1623,15 @@ run_cmd do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
+
+run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Solver.CallGraph.ObjectFrame.fieldCall]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
 
 run_meta do
   let env ← getEnv

@@ -23,9 +23,9 @@ inline assembly inventories.
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
-| [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
-| [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
-| [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
+| [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
+| [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
@@ -743,7 +743,7 @@ access a port or hold more than one instruction remain rejected.
 ### Write exclusion and access order across returning calls
 
 [ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and
-[AccessOrder.verifiedReturning](../solver/Solver/EndToEnd/AccessOrder.lean)
+[AccessOrder.verifiedReturning](../solver/Solver/Flow/AccessOrder.lean)
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
@@ -770,7 +770,7 @@ It emits one SSA definition per candidate and audits a separate theorem for each
 unsupported instruction placeholders are excluded. Each receipt records
 the definition digest, proof inputs and residual categories.
 
-The [control projection](../solver/Solver/EndToEnd/SSA.lean) distinguishes
+The [control projection](../solver/Solver/Flow/SSA.lean) distinguishes
 a step of the selected LLVM CPU from interference, even when the event
 labels coincide. `View.frameLift_sound` lifts each control invariant to
 reachable states. Other CPUs and devices may run between steps.

@@ -1,6 +1,6 @@
 import Solver.Llvm.Lifetime
 import Solver.EndToEnd.ReadOnly
-import Solver.EndToEnd.StepBound
+import Solver.Flow.StepBound
 
 /-!
 A lifetime marker keeps registers and other objects, and leaves the marked

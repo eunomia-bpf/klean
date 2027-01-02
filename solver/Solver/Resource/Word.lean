@@ -18,19 +18,33 @@ structure State (w : Nat) where
   count : BitVec w
   stack : List Frame
 
-/-- The moves of `Resource.Step` on a word, with no test of the counter. -/
+/-- The moves of `Resource.Step` on a word, with no test of the counter. A
+saved mark records the number read from the word, so a later restore writes
+that number back through the word. -/
 inductive Step (t : Tree) : State w → State w → Prop where
-  | acq {c f b n r k} :
-      Step t ⟨c, ⟨f, b, .acq n :: r⟩ :: k⟩ ⟨c + BitVec.ofNat w n, ⟨f, b, r⟩ :: k⟩
-  | rel {c f b n r k} :
-      Step t ⟨c, ⟨f, b, .rel n :: r⟩ :: k⟩ ⟨c - BitVec.ofNat w n, ⟨f, b, r⟩ :: k⟩
-  | need {c f b r k} : Step t ⟨c, ⟨f, b, .need :: r⟩ :: k⟩ ⟨c, ⟨f, b, r⟩ :: k⟩
-  | call {c f b r k g G B} : t.lookup g = some G → G.blocks[0]? = some B →
-      Step t ⟨c, ⟨f, b, .call g :: r⟩ :: k⟩ ⟨c, ⟨g, 0, B.acts⟩ :: ⟨f, b, r⟩ :: k⟩
-  | jump {c f b k j F B N} : t.lookup f = some F → F.blocks[b]? = some B → j ∈ B.succ →
-      F.blocks[j]? = some N → Step t ⟨c, ⟨f, b, []⟩ :: k⟩ ⟨c, ⟨f, j, N.acts⟩ :: k⟩
-  | ret {c f b k F B} : t.lookup f = some F → F.blocks[b]? = some B → B.ret = true →
-      Step t ⟨c, ⟨f, b, []⟩ :: k⟩ ⟨c, k⟩
+  | acq {c f b n r v k} :
+      Step t ⟨c, ⟨f, b, .acq n :: r, v⟩ :: k⟩ ⟨c + BitVec.ofNat w n, ⟨f, b, r, v⟩ :: k⟩
+  | rel {c f b n r v k} :
+      Step t ⟨c, ⟨f, b, .rel n :: r, v⟩ :: k⟩ ⟨c - BitVec.ofNat w n, ⟨f, b, r, v⟩ :: k⟩
+  | need {c f b r v k} :
+      Step t ⟨c, ⟨f, b, .need :: r, v⟩ :: k⟩ ⟨c, ⟨f, b, r, v⟩ :: k⟩
+  | save {c f b r v k} :
+      Step t ⟨c, ⟨f, b, .save :: r, v⟩ :: k⟩ ⟨c, ⟨f, b, r, some c.toNat⟩ :: k⟩
+  | restore {c f b r v k} :
+      Step t ⟨c, ⟨f, b, .restore :: r, some v⟩ :: k⟩
+        ⟨BitVec.ofNat w v, ⟨f, b, r, some v⟩ :: k⟩
+  | restoreUnset {c f b r k} :
+      Step t ⟨c, ⟨f, b, .restore :: r, none⟩ :: k⟩ ⟨c, ⟨f, b, r, none⟩ :: k⟩
+  | set {c f b n r v k} :
+      Step t ⟨c, ⟨f, b, .set n :: r, v⟩ :: k⟩ ⟨BitVec.ofNat w n, ⟨f, b, r, v⟩ :: k⟩
+  | call {c f b r v k g G B} : t.lookup g = some G → G.blocks[0]? = some B →
+      Step t ⟨c, ⟨f, b, .call g :: r, v⟩ :: k⟩
+        ⟨c, ⟨g, 0, B.acts, none⟩ :: ⟨f, b, r, v⟩ :: k⟩
+  | jump {c f b v k j F B N} : t.lookup f = some F → F.blocks[b]? = some B → j ∈ B.succ →
+      F.blocks[j]? = some N →
+      Step t ⟨c, ⟨f, b, [], v⟩ :: k⟩ ⟨c, ⟨f, j, N.acts, v⟩ :: k⟩
+  | ret {c f b v k F B} : t.lookup f = some F → F.blocks[b]? = some B → B.ret = true →
+      Step t ⟨c, ⟨f, b, [], v⟩ :: k⟩ ⟨c, k⟩
 
 inductive Steps (t : Tree) : State w → State w → Prop where
   | refl (s) : Steps t s s
@@ -39,7 +53,8 @@ inductive Steps (t : Tree) : State w → State w → Prop where
 /-- Each word move has a checked move from the same count and stack. If that
 move does not fail and its count fits, the word holds its count. -/
 theorem Step.mirror {t : Tree} {c c' : BitVec w} {k k' : List Frame}
-    (step : Step t ⟨c, k⟩ ⟨c', k'⟩) (h : Nat) (eq : c = BitVec.ofNat w h) :
+    (step : Step t ⟨c, k⟩ ⟨c', k'⟩) (h : Nat) (eq : c = BitVec.ofNat w h)
+    (small : h < 2 ^ w) :
     ∃ h' f', Resource.Step t ⟨h, false, k⟩ ⟨h', f', k'⟩ ∧
       (f' = false → h < 2 ^ w → c' = BitVec.ofNat w h') := by
   subst eq
@@ -47,19 +62,27 @@ theorem Step.mirror {t : Tree} {c c' : BitVec w} {k k' : List Frame}
   generalize after : (⟨c', k'⟩ : State w) = u at step
   cases step <;> simp only [State.mk.injEq] at before after <;>
     obtain ⟨rfl, rfl⟩ := before <;> obtain ⟨rfl, rfl⟩ := after
-  case acq n r k => exact ⟨h + n, false, .acq, fun _ _ => (BitVec.ofNat_add h n).symm⟩
-  case rel f b n r k =>
+  case acq n r v k => exact ⟨h + n, false, .acq, fun _ _ => (BitVec.ofNat_add h n).symm⟩
+  case rel f b n r v k =>
     by_cases le : n ≤ h
     · refine ⟨h - n, false, .rel le, fun _ fits => ?_⟩
       exact (BitVec.ofNat_sub_ofNat_of_le h n (by omega) le)
     · exact ⟨h, true, .relShort (by omega), nofun⟩
-  case need =>
+  case need f b r v k =>
     cases h with
     | zero => exact ⟨0, true, .needZero, nofun⟩
     | succ h => exact ⟨h + 1, false, .need, fun _ _ => rfl⟩
-  case call hg hB => exact ⟨h, false, .call hg hB, fun _ _ => rfl⟩
-  case jump hf hB hj hN => exact ⟨h, false, .jump hf hB hj hN, fun _ _ => rfl⟩
-  case ret hf hB hr => exact ⟨h, false, .ret hf hB hr, fun _ _ => rfl⟩
+  case save f b r v k =>
+    have hto : (BitVec.ofNat w h).toNat = h := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]
+    rw [hto]
+    exact ⟨h, false, .save, fun _ _ => rfl⟩
+  case restore f b r v k => exact ⟨v, false, .restore, fun _ _ => rfl⟩
+  case restoreUnset f b r k => exact ⟨h, true, .restoreUnset, nofun⟩
+  case set f b n r v k => exact ⟨n, false, .set, fun _ _ => rfl⟩
+  case call f b r v k hg hB => exact ⟨h, false, .call hg hB, fun _ _ => rfl⟩
+  case jump f b v k hf hB hj hN => exact ⟨h, false, .jump hf hB hj hN, fun _ _ => rfl⟩
+  case ret f b v k hf hB hr => exact ⟨h, false, .ret hf hB hr, fun _ _ => rfl⟩
 
 /-- The word is the exact count of an execution of the checked counter. -/
 def Tracks (t : Tree) (init : Resource.State) (s : State w) : Prop :=
@@ -68,13 +91,13 @@ def Tracks (t : Tree) (init : Resource.State) (s : State w) : Prop :=
 theorem tracks (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.lookup f = some F)
     (hb : F.blocks[0]? = some B) {c₀ : Nat} (req : F.sum.req ≤ c₀)
     (fits : c₀ + F.sum.peak < 2 ^ w) {s : State w}
-    (run : Steps t ⟨BitVec.ofNat w c₀, [⟨f, 0, B.acts⟩]⟩ s) :
+    (run : Steps t ⟨BitVec.ofNat w c₀, [⟨f, 0, B.acts, none⟩]⟩ s) :
     Tracks t (initial f B c₀) s := by
   induction run with
   | refl => exact ⟨c₀, rfl, by omega, .refl _⟩
   | tail _ step ih =>
     obtain ⟨n, count, small, checked⟩ := ih
-    obtain ⟨n', failed, next, exact⟩ := step.mirror n count
+    obtain ⟨n', failed, next, exact⟩ := step.mirror n count small
     have reached := checked.tail next
     have safe := Resource.sound ok hf hb req reached
     obtain rfl : failed = false := safe.noUnderflow
@@ -85,7 +108,7 @@ theorem tracks (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.look
 theorem sound (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.lookup f = some F)
     (hb : F.blocks[0]? = some B) {c₀ : Nat} (req : F.sum.req ≤ c₀)
     (fits : c₀ + F.sum.peak < 2 ^ w) {s : State w}
-    (run : Steps t ⟨BitVec.ofNat w c₀, [⟨f, 0, B.acts⟩]⟩ s) :
+    (run : Steps t ⟨BitVec.ofNat w c₀, [⟨f, 0, B.acts, none⟩]⟩ s) :
     Safe F.sum c₀ ⟨s.count.toNat, false, s.stack⟩ := by
   obtain ⟨n, count, small, checked⟩ := tracks ok hf hb req fits run
   rw [count, BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]
@@ -131,7 +154,7 @@ theorem shared_tracks (ok : check t = true) (valid : ∀ th ∈ threads, th.Chec
     obtain ⟨n, count, small, checked⟩ := ih
     cases step with
     | thread pre post one =>
-      obtain ⟨n', failed, next, exact⟩ := one.mirror n count
+      obtain ⟨n', failed, next, exact⟩ := one.mirror n count small
       -- The checked move acts on the whole counter, as the shared step does.
       have reached := checked.tail (.thread pre post next)
       have safe := Shared.sound_shared ok valid reached

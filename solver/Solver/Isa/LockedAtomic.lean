@@ -530,3 +530,47 @@ theorem Update.effect (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu)
         addr_setFlags, Cpu.advance, bitValue, Cpu.undefBit] <;> rfl
 
 end Solver.Isa.LockedAtomic
+
+/-! Memory bit strings with signed register offsets, with or without LOCK.
+The ISA checks the selected byte before changing flags or memory. -/
+namespace Solver.Isa.LockedAtomic
+open _root_.X86
+
+def bitResult (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu) : Cpu :=
+  let a := bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)
+  if !canonical a then
+    s.halt (.unimplemented "non-canonical bit-string byte address (#GP(0) in hardware)")
+  else
+    let old := s.readMem .b a
+    let n := (s.getReg .q r).toNat % 8
+    let (pf, t) := s.undefBit
+    let (af, t) := t.undefBit
+    let (sf, t) := t.undefBit
+    let (ofl, t) := t.undefBit
+    let t := t.setFlags { s.flags with cf := old.getLsbD n, pf, af, sf, «of» := ofl }
+    (t.writeMem .b a (bitValue (if set then .bts else .btr) .b old n)).advance len
+
+theorem bit_effect (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu)
+    (live : s.stopped = false) :
+    step ⟨.bit (if set then .bts else .btr) .q (.mem e) (.reg r), len⟩ s =
+      bitResult set e r len s := by
+  cases set <;> simp [bitResult, step, live, bitValue, Op.lockIllegal, Op.anyLocked,
+    Op.lockable, Operand.locked, Operand.isMem, Cpu.advance, Cpu.setRip]
+
+theorem bit_outcome (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu)
+    (live : s.stopped = false) :
+    let a := bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)
+    let t := bitResult set e r len s
+    let n := (s.getReg .q r).toNat % 8
+    let old := s.readMem .b a
+    if canonical a then
+      t.stopped = false ∧ t.flags.cf = old.getLsbD n ∧ t.rip = s.rip + BitVec.ofNat 64 len ∧
+      t.mem = s.mem.writeSize .b a (Value.trunc .b
+        (if set then old ||| ((1 : Val) <<< n) else old &&& ~~~((1 : Val) <<< n)))
+    else t.stopped = true ∧ t.rip = s.rip ∧ t.mem = s.mem ∧ t.flags = s.flags := by
+  have running : s.ms = none := by simpa [Cpu.stopped] using live
+  cases set <;> by_cases h : canonical (bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)) <;>
+    simp [bitResult, h, bitValue, Cpu.advance, Cpu.writeMem, Cpu.setFlags, Cpu.undefBit,
+      Cpu.stopped, Cpu.halt, running] <;> rfl
+
+end Solver.Isa.LockedAtomic

@@ -46,11 +46,11 @@ for top in ("Klean", "extractor", "solver", "EnvSpec"):
 # default (`update = none`), so normal worktrees and CI do not clone the
 # LLVM history. Every other .gitmodules entry, and any drift in the
 # pinned entry, is prohibited.
-_LLVM_SUBMODULE_PIN = "cd708029e0b2869e80abe31ddb175f7c35361f90"
+_LLVM_SUBMODULE_PIN = "c241e3801682a3e6efbdb664dd446c6e369ebc62"
 _LLVM_SUBMODULE_FIELDS = {
     "path": "toolchain/llvm-project",
     "url": "https://github.com/eunomia-bpf/llvm-project.git",
-    "branch": "leancc-llvm-19",
+    "branch": "main",
     "shallow": "true",
     "update": "none",
 }

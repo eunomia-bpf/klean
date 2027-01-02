@@ -111,7 +111,7 @@ jobs:
       - name: Install Python ISA dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends python3-capstone python3-pyelftools
+          sudo apt-get install -y -qq --no-install-recommends python3-capstone python3-pyelftools clang-19 llvm-19
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
@@ -198,6 +198,7 @@ jobs:
           python3 tests/binary/test_elf_projection_snapshot.py
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
+          PATH="/usr/lib/llvm-19/bin:$PATH" python3 -m unittest tests.binary.test_cutpoint_sources tests.binary.test_cutpoint_tv.ReductionTest
           python3 tests/binary/test_import_addend.py
           python3 tests/binary/test_address_move_rex.py
           lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean

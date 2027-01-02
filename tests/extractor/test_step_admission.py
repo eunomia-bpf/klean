@@ -108,6 +108,22 @@ class StepAdmission(unittest.TestCase):
                         self.assertEqual((counts["total"], counts["cyclic"]),
                                          (1, int(step_only and shape == "loop")))
 
+    def test_quoted_names_do_not_hide_unread_operands(self):
+        # The first name opens what looks like an external call, which would
+        # run on to the `ret :=` of the real one and hide the marker between.
+        for name in ("v", '"z { callee := Callee.asm y"'):
+            with self.subTest(name=name):
+                source = straight(SCALAR).replace(
+                    "  %v =", f"  %{name} = load volatile float, ptr %p\n"
+                    "  %s = call i64 @llvm.bswap.i64(i64 1)\n  %v =")
+                [(_, definition, proposed)] = self.ssa_rows(source)
+                self.assertTrue(K.unresolved(definition))
+                self.assertTrue(K.unshaped(definition))
+                self.assertFalse(set(proposed) & set(ssa.STEP_BOUNDS))
+                for step_only in (False, True):
+                    plans, _ = self.forward_plans(source, step_only)
+                    self.assertFalse({"StepBound", "CallerBound"} & plans)
+
     def test_unread_load_address_has_no_row(self):
         # The load lowers to an unmodelled instruction, which has no replay.
         source = straight("load volatile i32, ptr getelementptr (i32, ptr @g, i64 1)")

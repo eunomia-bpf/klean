@@ -13,10 +13,10 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayRetry
+import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -1587,6 +1587,10 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ReadOnly.binding_steps,
+    ``Solver.CallGraph.ReadOnly.templated_binds,
+    ``Solver.CallGraph.ReadOnly.combineAsm,
+    ``Solver.CallGraph.ReadOnly.verifiedTemplates,
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
@@ -1645,6 +1649,9 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Correlated.GSteps.trans,
+    ``Solver.Resource.Correlated.sound_correlated,
+    ``Solver.Resource.Correlated.verified_correlated,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,

@@ -125,6 +125,37 @@ class AllocaTypeTest(unittest.TestCase):
                     self.assertIn("Instr.extram", emitted(layout, ty)[0])
             self.assertIn("Instr.alloca", emitted(layout, "[64 x i8]")[0])
 
+    def test_comma_led_operands_join_the_alloca(self):
+        # A newline before the first comma does not end the instruction:
+        # the split spelling must parse, emit and canonicalize exactly
+        # like the single-line spelling.
+        split = module("  %p = alloca i8\n  , i64 2, align 8")
+        single = module("  %p = alloca i8, i64 2, align 8")
+        self.assertEqual(K.canon_fn(split), K.canon_fn(single))
+        self.assertEqual(K.emit_insn(split["blocks"][0][1][0]),
+                         K.emit_insn(single["blocks"][0][1][0]))
+        ins = split["blocks"][0][1][0]
+        self.assertEqual((ins["ty"], ins["count"], ins["align"]), ("i8", "2", 8))
+        self.assertEqual(len(split["blocks"][0][1]), 2)  # alloca + ret only
+        self.assertNotIn("Instr.extram", K.emit_insn(ins))
+
+    def test_split_count_keeps_its_distinction(self):
+        def canon(body):
+            return K.canon_fn(module(body))
+        self.assertNotEqual(canon("  %p = alloca i8\n  , i64 2"),
+                            canon("  %p = alloca i8\n  , i64 3"))
+
+    def test_split_addrspace_is_one_refused_allocation(self):
+        # Splitting before `, addrspace(1)` must refuse the whole
+        # allocation, not emit an ordinary one plus a synthetic instruction.
+        fn = module("  %p = alloca i8\n  , addrspace(1)")
+        insns = fn["blocks"][0][1]
+        self.assertEqual(len(insns), 2)  # alloca + ret only
+        self.assertEqual(insns[0].get("unsupported_alloca_form"), "addrspace(1)")
+        self.assertIn('Instr.extram "unsupported alloca form"',
+                      K.emit_insn(insns[0]))
+        self.assertNotIn("Instr.alloca", K.emit_insn(insns[0]))
+
     def test_unresolvable_types_have_no_result(self):
         # Opaque or forward-declared named types, vectors and floats must not
         # silently become a one-element `Ty.ptr` allocation.

@@ -87,8 +87,9 @@ class ClosedReplayTest(unittest.TestCase):
         return pc, (b"\xe8" + rel.to_bytes(4, "little", signed=True)).hex(" "), rel
 
     def test_removed_call(self):
+        # A jmp to the same target keeps the successor, so only the opcode differs.
         pc, call, _ = self.final_call()
-        self.reject(2, pc, call, "0f 1f 44 00 00")
+        self.reject(2, pc, call, "e9" + call[2:])
 
     def test_retargeted_call(self):
         pc, call, rel = self.final_call()

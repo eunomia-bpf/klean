@@ -638,9 +638,9 @@ def parse_call(body, result, op):
 
 SWITCH_HEAD = re.compile(
     r"switch\s+(i[1-9]\d?)\s+(%[A-Za-z0-9_.$-]+|-?\d+|true|false)\s*,\s*"
-    r"label\s+(%[A-Za-z0-9_.$-]+)\s*\[(.*)\]")
+    rf"label\s+(%{SYMBOL})\s*\[(.*)\]")
 SWITCH_CASE = re.compile(
-    r"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%[A-Za-z0-9_.$-]+)(?=\s|$)")
+    rf"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%{SYMBOL})(?=\s|$)")
 
 
 def parse_switch(s):
@@ -1287,6 +1287,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
+    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction."""
@@ -1306,6 +1307,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         ended = op in TERMINATORS
 
     def push_insn(t):
+        nonlocal last_src
+        last_src = t
         place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1320,13 +1323,26 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
 
     for raw in lines:
         st = raw.strip()
+        consumed = False
         # A call's trailing group or metadata may start on the next line.
         if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
+                # A comma-led operand line belongs to the `alloca` above it:
+                # re-parse the joined instruction so its count, alignment
+                # and unsupported form are decided together, not as a
+                # separate instruction. `place` already numbered it.
+                joined = last_src + "\n" + st
+                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    blocks[-1][1][-1] = reparsed
+                    last_src = joined
+                    consumed = True
+            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
+        if consumed:
+            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1349,6 +1365,71 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     if buf is not None:
         push_insn(buf)
     return [(l, ins) for l, ins in blocks]
+
+
+def map_block_refs(ins, ref):
+    """Apply `ref` to every block operand of a parsed instruction."""
+    op = ins["op"]
+    for key in {"br": ("target",), "cbr": ("t", "f"),
+                "switch": ("default",), "callbr": ("t",)}.get(op, ()):
+        ins[key] = ref(ins[key])
+    if op == "switch":
+        ins["cases"] = [(value, ref(to)) for value, to in ins["cases"]]
+    elif op == "callbr":
+        ins["other"] = [ref(to) for to in ins["other"]]
+    elif op == "phi":
+        ins["incoming"] = [(value, ref(pred)) for value, pred in ins["incoming"]]
+    elif "targets" in ins:  # an unsupported `indirectbr`
+        ins["targets"] = [ref(to) for to in ins["targets"]]
+
+
+def block_label(spelled):
+    """One spelling per LLVM block identity, for a definition or a reference.
+
+    `a`, `"a"` and `"\\61"` are one name. An unquoted number is a slot, which
+    differs from the quoted name with the same digits. Names take the
+    spelling LLVM prints: quotes only where the name needs them.
+    """
+    if not spelled.startswith('"'):
+        if spelled.isdigit():
+            return str(int(spelled))
+        name = spelled.encode()
+    else:
+        name = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                      lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                      spelled[1:-1].encode())
+    if re.fullmatch(rb"[A-Za-z$._-][A-Za-z0-9$._-]*", name):
+        return name.decode()
+    return '"' + "".join(chr(c) if 32 <= c < 127 and c not in b'"\\' else f"\\{c:02X}"
+                         for c in name) + '"'
+
+
+def resolve_block_labels(blocks, slot):
+    """Rewrite labels and block operands to one spelling per block identity.
+
+    `slot` is the numbered name of an unlabelled first block, else None; its
+    placeholder label is not a name that operands can refer to. An operand
+    with several definitions, or an undefined one that a label made up for
+    the first block could capture, gets a label starting with `#`, which no
+    block has, so it never becomes an edge. Other undefined operands match
+    no block as written.
+    """
+    labels = [block_label(label) for label, _ in blocks]
+    defined = [block_label(slot[1:]) if slot is not None and i == 0 else label
+               for i, label in enumerate(labels)]
+    counts = Counter(defined)
+
+    def ref(operand):
+        label = block_label(operand[1:])
+        made_up = re.fullmatch(r"entry(\.[0-9]+)?", label)
+        if counts[label] > 1 or (not counts[label] and made_up):
+            return "%#unresolved." + label
+        return "%" + label
+
+    for _, insns in blocks:
+        for ins in insns:
+            map_block_refs(ins, ref)
+    blocks[:] = [(label, insns) for label, (_, insns) in zip(labels, blocks)]
 
 
 def name_entry_block(blocks, slot):
@@ -1376,16 +1457,7 @@ def name_entry_block(blocks, slot):
                       for label, insns in blocks[1:]]
         for _, insns in blocks:
             for ins in insns:
-                op = ins["op"]
-                for key in {"br": ("target",), "cbr": ("t", "f"),
-                            "switch": ("default",), "callbr": ("t",)}.get(op, ()):
-                    ins[key] = rename(ins[key])
-                if op == "switch":
-                    ins["cases"] = [(value, rename(to)) for value, to in ins["cases"]]
-                elif op == "callbr":
-                    ins["other"] = [rename(to) for to in ins["other"]]
-                elif op == "phi":
-                    ins["incoming"] = [(value, rename(pred)) for value, pred in ins["incoming"]]
+                map_block_refs(ins, rename)
     blocks[0] = ("entry", blocks[0][1])
     return slot
 
@@ -2298,6 +2370,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            resolve_block_labels(blocks, entry_slot)
             entry_slot = name_entry_block(blocks, entry_slot)
             if asm_rules:
                 for _, block in blocks:
@@ -2715,8 +2788,17 @@ EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := 
 # The emitter writes an unsupported instruction as `Instr.extram "..." ...`
 # in a body slot. A register or string literal can spell the same text
 # (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
-# boundary and must not be quoted.
+# boundary and must not be quoted. A quoted LLVM name may itself contain
+# spaces (`%"keep Instr.extram here"`), so scan past string literals
+# instead of trusting a single preceding character.
 EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+ESCAPED_QUOTE = re.compile(r'\\"')
+
+
+def _outside_strings(text):
+    """`text` with every string literal blanked, keeping offsets."""
+    return STRING_LITERAL.sub(lambda m: " " * len(m.group(0)), text)
 
 
 def has_extram(definition):
@@ -2724,7 +2806,11 @@ def has_extram(definition):
 
     Identifiers and string literals spelling `Instr.extram` do not count.
     """
-    return EXTRAM.search(definition) is not None
+    # `json.dumps` escapes a quoted name's inner quotes as `\"`, which the
+    # literal regex would take for the end of the string. Unescape that
+    # pair to a bare quote, then blank every string literal as one unit.
+    definition = definition.replace('\\\\"', '"')
+    return EXTRAM.search(_outside_strings(definition)) is not None
 
 
 def emit_insn(ins, entry_slot=None):

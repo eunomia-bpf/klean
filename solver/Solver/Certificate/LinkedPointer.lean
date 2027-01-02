@@ -220,6 +220,8 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   parse f.bytes false = some img ∧
   ∀ prior, let m := store img prior
     Loaded img (mirror m) ∧ (pointer r.slot).load (mirror m) 0 = r.pc ∧
+    (r.body ≠ [] →
+      (fetch (mirror m) r.pc r.body.flatten.length).map UInt8.toBitVec = r.body.flatten) ∧
     ∀ (p : Platform) (s : State p) (i : CpuId),
       Lands (start m r.slot s i [landing]) i r.slot r.pc ∧
       (r.body ≠ [] → f.function r.table r.symbol r.pc r.body.flatten.length = true ∧
@@ -242,14 +244,18 @@ theorem batch {f : File} {img : Image} {data text : Mapping} {rows : List Row}
   have target : (pointer r.slot).load (mirror (store img prior)) 0 = r.pc := by
     change LinkedTable.unsigned (fetch _ r.slot 8) = r.pc
     rw [fetch_slice dv dm loaded dl dh, addr]
-  refine ⟨loaded, target, fun _ s i => ⟨lands s i target ?_, fun ne => ?_⟩⟩
+  have body : r.body ≠ [] →
+      (fetch (mirror (store img prior)) r.pc r.body.flatten.length).map UInt8.toBitVec =
+        r.body.flatten := fun ne => by
+    obtain ⟨_, eq⟩ := rest.resolve_left ne
+    exact (congrArg (List.map UInt8.toBitVec) (fetch_slice tv tm loaded tl bh)).trans eq
+  refine ⟨loaded, target, body, fun _ s i => ⟨lands s i target ?_, fun ne => ?_⟩⟩
   · rw [fetch_slice tv tm loaded tl th, first]
-  · obtain ⟨⟨sym, ck⟩, eq⟩ := rest.resolve_left ne
-    have hit := congrArg (List.map UInt8.toBitVec) (fetch_slice tv tm loaded tl bh)
+  · obtain ⟨⟨sym, ck⟩, _⟩ := rest.resolve_left ne
     refine ⟨sym, ?_⟩
     split
-    · exact runs s i target (by assumption) (hit.trans eq)
-    · exact graphRuns s i target (ck.resolve_left (by assumption)) (hit.trans eq)
+    · exact runs s i target (by assumption) (body ne)
+    · exact graphRuns s i target (ck.resolve_left (by assumption)) (body ne)
 
 /-- A landing alone supplies no bound. A graph must decrease the remaining
 node count on every step, including both successors of a conditional. -/
@@ -279,7 +285,7 @@ theorem Receipt.bounded {f : File} {img : Image} {r : Row} {n : Nat}
     next rank =>
       cases limit
       intro prior p s i init
-      have run := (((receipt.2 prior).2.2 p s i).2 ne).2
+      have run := (((receipt.2 prior).2.2.2 p s i).2 ne).2
       split
       next linear =>
         rw [ite_eq_left linear] at run

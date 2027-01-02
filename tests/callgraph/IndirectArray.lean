@@ -122,7 +122,7 @@ example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
     ∀ u, Reachable (machine p i true) init u →
       ∀ j, j < table.initial.length → read u j ∈ table.targets := by
   intro init
-  have land : Lands init i (slot k) pc := (((receipt hit).2 prior).2.2 p s i).1
+  have land : Lands init i (slot k) pc := (((receipt hit).2 prior).2.2.2 p s i).1
   have bound : Binding (machine p i true) init table read (fun _ _ => False) := by
     constructor
     · intro j target entry
@@ -140,7 +140,7 @@ private theorem resolvedAt {p : Platform} (s : State p) (i : CpuId) (prior : X86
     (reach : Reachable (machine p i true) (start (store img prior) (slot k) s i [landing]) u)
     {j : Nat} (lt : j < rows.length) :
     LinkedDispatch.Resolved (program table.initial) graph 0 call j (read u j) := by
-  have land := (((receipt hit).2 prior).2.2 p s i).1
+  have land := (((receipt hit).2 prior).2.2.2 p s i).1
   exact LinkedDispatch.resolve (slot := slot) (prior := prior) (name := none)
     (r := ⟨0, 1, 0, [], [.known 0 table], []⟩) (by decide +kernel) rfl (by decide)
     rfl (by decide +kernel) receipts (by decide +kernel) rfl land.1 reach lt
@@ -198,7 +198,7 @@ example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem) {u : State p}
   have eq : x = .running f := Option.some.inj entered.symm
   subst x
   have contract := sat p d bind i base
-  have land := (((receipt (k := 0) (pc := leftPC) rfl).2 prior).2.2 p s i).1
+  have land := (((receipt (k := 0) (pc := leftPC) rfl).2 prior).2.2.2 p s i).1
   have ordered : LinkedDispatch.matchesImport (bounded 5).image 0 call slot rows = true :=
     by decide +kernel
   have current : (root.cpus i).arch.2.current = 0 := by

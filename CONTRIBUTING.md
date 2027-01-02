@@ -8,6 +8,18 @@ coverage, documentation, and verified upstream bug patches.
 Before opening a pull request, please read [`AGENTS.md`](AGENTS.md),
 [`DESIGN.md`](DESIGN.md), and [`DECISIONS.md`](DECISIONS.md).
 
+## Getting Started & Picking an Issue
+
+```bash
+git clone https://github.com/eunomia-bpf/leancc.git && cd leancc
+elan default leanprover/lean4:v4.35.0   # or let lean-toolchain pin it
+lean --version && lake --version        # verify the toolchain
+```
+
+Check open PRs first to avoid duplicating in-flight work, then browse ready
+work with `gh issue list --state open --label status:ready`. Link your PR to
+the issue with `Fixes #N` (closes it on merge) or `Refs #N` (related only).
+
 ## Contribution License (Inbound = Outbound Apache-2.0)
 
 Leancc is licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
@@ -56,14 +68,24 @@ When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
 2. **Respect top-level separation** (ADR-002): extraction lives in `extractor/`
    (`klean-extract`); modeling, solving, and checking live in `solver/`
    (`klean-solve`).
-3. **Pass all local and CI gates before requesting merge**:
+3. **Respect one-way layering** (enforced by `scripts/check_generic_only.py`):
+   `Core`, `Binary`, `Machine`, `Isa`, `Certificate`, `Resource`, `Llvm`, and
+   `CallGraph` must not import `Solver.EndToEnd`; `Core` / `Machine` / `Isa`
+   must not import `Llvm` or `Extractor`; `Llvm` must not import `Isa`.
+4. **Pass all local and CI gates before requesting merge** (iterate with
+   single-threaded targeted builds to avoid OOM / CPU spikes):
    ```bash
+   LAKE_JOBS=1 LEAN_NUM_THREADS=1 lake build <ChangedModule>
+   lake env lean -j1 -DwarningAsError=true <file>
    python3 scripts/check_generic_only.py
-   lake build
-   lake build klean-extract klean-solve klean
-   lake env lean .klean/AxiomCheck.lean
+   lake env lean -j1 .klean/AxiomCheck.lean
+   python3 scripts/check_scoreboard.py --check-git --require-git-ok
    python3 scripts/run_lean_tests.py
    ```
+   Plus a full `lake build` and `lake build klean-extract klean-solve klean`
+   before opening the PR; use the focused test for the area touched (e.g.
+   `tests/binary/test_translation.py`, `tests/calls/reader_check.py`,
+   `tests/resource/test_tx.py`, `usecases/busybox/ci/test_console.py`).
 
 ## Pull Request & Review Process
 

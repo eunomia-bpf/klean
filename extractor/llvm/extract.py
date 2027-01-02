@@ -612,6 +612,49 @@ def parse_switch(s):
             "default": default, "cases": cases}
 
 
+def parse_alloca(body):
+    """Split an `alloca` body into element type, count operand and attributes.
+
+    The type may be an opaque named type (`%struct.…`), an array, a vector
+    or a literal aggregate; the count is the second comma-separated operand
+    (`i64 0`, `i64 %n`, `i32 4`). Anything else leaves `count` absent, so
+    emission can fail closed instead of guessing a single element.
+    """
+    body = body.strip()
+    for flag in ("inalloca", "swiftself", "preallocated"):
+        if body.startswith(flag + " "):
+            body = body[len(flag) + 1:].strip()
+    ty, i = read_ty(body, 0)
+    rest = body[i:].strip()
+    if rest.startswith(","):
+        rest = rest[1:].strip()
+    if not rest:
+        return {"ty": ty, "align": None}
+    # A bare `, align N` tail has no count operand.
+    if re.fullmatch(r"align [1-9]\d*", rest):
+        return {"ty": ty, "align": int(rest.split()[1])}
+    parts = split_top(rest)
+    if not parts or not parts[0].strip():
+        return {"ty": ty, "align": None}
+    count = parts[0].strip()
+    count_ty, k = read_ty(count, 0)
+    count = count[k:].strip()
+    align = None
+    for extra in parts[1:]:
+        if m := re.fullmatch(r"align ([1-9]\d*)", extra.strip()):
+            align = int(m[1])
+    return {"ty": ty, "count": count, "count_ty": count_ty, "align": align}
+
+
+def resolve_alloca_ty(ty, types):
+    """Expand a named type to its definition; leave other types as-is."""
+    seen = set()
+    while isinstance(ty, str) and ty.startswith("%") and ty in types and ty not in seen:
+        seen.add(ty)
+        ty = types[ty]
+    return ty
+
+
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
 
 
@@ -718,7 +761,7 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
-        return {"result": result, "op": "alloca", "raw": s}
+        return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
         # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
         body = s[len("getelementptr"):].strip()
@@ -783,6 +826,9 @@ def parse_one_insn(text, triple="", *, abi=None):
 
     if kw == "icmp":
         rest = s[len("icmp"):].strip()
+        samesign = re.match(r"samesign\s+", rest)
+        if samesign:
+            rest = rest[samesign.end():]
         m = re.match(r"^(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(.*)$", rest)
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
@@ -791,8 +837,11 @@ def parse_one_insn(text, triple="", *, abi=None):
         if len(parts) != 2 or not all(p.strip() for p in parts):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # Operands are untyped here. Preserve complete constant expressions.
-        return {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
-                "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        cmp = {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
+               "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        if samesign:
+            cmp["samesign"] = True
+        return cmp
     if kw == "select":
         rest = s[len("select"):].strip()
         m = re.match(r"^(i1|<[0-9]+ x i1>)\s+(.*)$", rest)
@@ -823,18 +872,49 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
-        if kw == "extractvalue":
-            ty, pos = read_ty(s, len(kw))
-            field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
-            if PAIR.fullmatch(ty) and field:
-                return {"result": result, "op": kw, "ty": ty, "v": field[1], "idx": int(field[2])}
-        return {"result": result, "op": kw, "raw": s}
+        ty, pos = read_ty(s, len(kw))
+        if PAIR.fullmatch(ty):
+            if kw == "extractvalue":
+                field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
+                if field:
+                    return {"result": result, "op": kw, "ty": ty,
+                            "v": field[1], "idx": int(field[2])}
+            else:
+                parts = split_top(s[pos:])
+                if len(parts) == 3:
+                    field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
+                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                        return {"result": result, "op": kw, "ty": ty,
+                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "idx": int(parts[2].strip())}
+        return {"result": result, "op": kw, "raw": s,
+                **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
         return {"result": result, "op": kw, "raw": s}
     if kw in ("landingpad", "resume", "catchswitch"):
         return {"result": result, "op": kw, "raw": s}
     return {"result": result, "op": "extram", "raw": s[:200]}
+
+
+def aggregate_operands(s, kw):
+    """Read the operands and first index of an aggregate member operation.
+
+    The solver does not track aggregate contents. The operands are kept so
+    that checks on value uses still see them.
+    """
+    parts = [part.strip() for part in split_top(s[len(kw):].strip())]
+    count = 2 if kw == "extractvalue" else 3
+    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
+                                     if not p.startswith("!")):
+        return None
+    values = []
+    for part in parts[:count - 1]:
+        _, end = read_ty(part, 0)
+        values.append(part[end:].strip())
+    if not all(values):
+        return None
+    return {"members": values, "member": int(parts[count - 1])}
 
 
 def balanced(s):
@@ -1558,7 +1638,8 @@ def iter_functions(text, *, asm_rules=None):
     callees = callee_sets(text)
     ranges = intrinsic_ranges(text)
     tags = declaration_tags(text)
-    abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
+    module_types = {"%" + name: body for name, body in parse_types(text)}
+    abi = DataLayout(text, module_types)
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
     widths.update(dict.fromkeys(abi.non_integral))
     while i < n:
@@ -1581,6 +1662,10 @@ def iter_functions(text, *, asm_rules=None):
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
             blocks = parse_fn_body(body, triple, callees, abi=abi)
+            for _, block in blocks:
+                for ins in block:
+                    if ins["op"] == "alloca" and "ty" in ins:
+                        ins["ty"] = resolve_alloca_ty(ins["ty"], module_types)
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
@@ -1681,8 +1766,15 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
+    if op == "alloca" and "ty" in ins:
+        # Type and count are part of the canonical form: `alloca i32, i64 0`
+        # and `alloca i8, i64 64` allocate different storage.
+        return (f"{ins['result']} = alloca {ins.get('ty')}"
+                + (f", {ins.get('count_ty', 'i64')} {norm(ins.get('count'))}"
+                   if ins.get("count") else "")
+                + (f", align {ins['align']}" if ins.get("align") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
+            or "call_ranges" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1706,7 +1798,8 @@ def canon_insn(ins, norm):
         fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
         return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "icmp":
-        return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+        flag = "samesign " if ins.get("samesign") else ""
+        return f"{ins['result']} = icmp {flag}{ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "select":
         return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
@@ -1726,8 +1819,6 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
-    if op == "alloca":
-        return f"{ins['result']} = alloca {ins.get('raw')}"
     if op in ("load", "store"):
         return f"{ins['result']} = {op} {ins.get('raw')}"
     if op in ("extractvalue", "insertvalue"):
@@ -1762,6 +1853,31 @@ def lean_ty(x):
     if x.startswith("<"):
         return "Ty.ptr"
     return "Ty.ptr"
+
+
+def lean_alloca_ty(x):
+    """Lean `Ty` for an allocation element, or None when it cannot be sized.
+
+    Integers and pointers size directly; arrays become `Ty.arr` and literal
+    aggregates `Ty.agg`. Named types are expanded by `iter_functions`, so a
+    remaining `%…` (opaque, forward-declared or recursive) has no usable
+    allocation. Vectors and float spellings fall back to `Ty.ptr` in
+    `lean_ty` for loads/stores, but an allocation of them must not silently
+    become one pointer element.
+    """
+    if not isinstance(x, str) or not x:
+        return None
+    x = x.strip()
+    if x == "ptr" or re.fullmatch(r"i[1-9]\d*", x):
+        return lean_ty(x)
+    if m := re.fullmatch(r"\[(\d+) x (.+)\]", x, re.S):
+        inner = lean_alloca_ty(m[2])
+        return f"(Ty.arr {int(m[1])} {inner})" if inner else None
+    if x.startswith("{") and x.endswith("}"):
+        fields = split_top(x[1:-1]) if x[1:-1].strip() else []
+        parts = [lean_alloca_ty(f) for f in fields]
+        return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
+    return None
 
 
 # LLVM names cannot spell this register, so reading it has no result.
@@ -1861,6 +1977,11 @@ def lean_asm_call(ins):
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
+def assumption(ins):
+    """A direct `llvm.assume` call."""
+    return not ins["indirect"] and ins.get("callee") == "llvm.assume"
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -1933,13 +2054,15 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
         operands = icmp_operands(ins)
-        if operands is None:
+        # The sign of a packed pointer word is not the sign of its address.
+        if operands is None or ins.get("samesign") and PTR_TYPE.fullmatch(ins["ty"]):
             body = 'Instr.extram "unsupported comparison" 0 Val.poison Val.poison'
         else:
             w = iw(ins["ty"])
             ty = "IcmpType.ptr" if PTR_TYPE.fullmatch(ins["ty"]) else w
             lhs, rhs = (lean_val(v, w) for v in operands)
-            body = f"Instr.icmp (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
+            ctor = "icmpSameSign" if ins.get("samesign") else "icmp"
+            body = f"Instr.{ctor} (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
     elif op == "select":
         body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
@@ -2000,10 +2123,24 @@ def emit_insn(ins, entry_slot=None):
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        raw = ins.get("raw", "")
-        m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)
-        ty = m.group(1) if m else "i8"
-        body = f"Instr.alloca {lean_ty(ty)} none"
+        elem = lean_alloca_ty(ins.get("ty"))
+        if elem is None:
+            # Unresolved, opaque, recursive or vector element type: no usable
+            # pointer, rather than a guessed 8-byte allocation.
+            body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
+        else:
+            count = ins.get("count")
+            if count is None:
+                c = "none"
+            elif re.fullmatch(r"-?\d+", count):
+                c = f"(some (Val.int 64 {int(count)}))"
+            elif re.fullmatch(rf"%{SYMBOL}", count):
+                c = f"(some {lean_val(count)})"
+            else:
+                body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'
+                c = None
+            if c is not None:
+                body = f"Instr.alloca {elem} {c}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"
@@ -2017,6 +2154,17 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.checked .{arithmetic} {str(signed).lower()} {bits} {x} {y}"
     elif op == "extractvalue" and "idx" in ins:
         body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
+    elif op == "insertvalue" and "idx" in ins:
+        body = f"Instr.insertvalue {lean_val(ins['v'])} {lean_val(ins.get('insert'))} {ins['idx']}"
+    elif op in ("extractvalue", "insertvalue") and "member" in ins:
+        # An operand that is not a register or global has no use to record.
+        operands = [lean_val(v) if v.startswith(("%", "@")) else "Val.undef"
+                    for v in ins["members"]]
+        body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
+    elif op == "call" and assumption(ins):
+        # Runs no code. Dropping the condition keeps every defined execution,
+        # and a result-free step keeps statement positions.
+        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":
@@ -2066,9 +2214,9 @@ def emit_block(blk, fn):
                         f"{json.dumps(ins['default'].lstrip('%'))} [{cs}]")
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
-                other = (ins.get("other") or [t])[0].lstrip("%")
+                others = [label.lstrip("%") for label in ins.get("other") or []]
                 call = lean_asm_call(ins) if "site" in ins else lean_call(ins)
-                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
+                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(others)}"
             else:
                 term = "Term.unreachable"
             continue

@@ -91,9 +91,9 @@ theorem twice_relies (n : Nat) (small : n < 2 ^ 32) :
     Wp prog (assume contracts) twice 1 (entryState twice [n] (init "twice" [n])) "entry"
       (fun _ v => v = .word n) := by
   refine ⟨_, by rfl, by rfl, ?_⟩
-  have plain : ScalarOp.parse "count" = none := by rfl
   have bound : n < 2 ^ (Ty.i 32).bits ∧ (Ty.i 32).bits ≤ 64 := ⟨small, by decide⟩
-  simp only [Body, twice, site, call, scalarCall, plain]
+  have plain : ∀ a, Effect.localCall ⟨.fn "count", [a], some (.i 32), false⟩ = false := fun _ => by rfl
+  simp only [Body, twice, site, call, plain]
   have got : ∀ (r : Rt) (name : String), receive r (some name) (some (Ty.i 32)) (.word n) =
       some (r.bindResult (some name) (.word n)) := by
     intro r name

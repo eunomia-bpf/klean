@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 
 /-! Word-sized, byte shift, rotate, bit count and byte increment forms in the
 linked write-exclusion fragment. Bytes are from the assembler. -/

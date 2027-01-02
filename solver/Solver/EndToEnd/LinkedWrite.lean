@@ -4,8 +4,9 @@ import Solver.Certificate.LinkedArrayReloc
 
 /-! A selected application entry, a client call through an installed import
 and two translated system calls. The client and library replays and the
-application path before them remain explicit hypotheses. Termination after the second
-trap is outside the statement. -/
+application path before them remain explicit hypotheses, as does the kernel handler
+body between its decoded register save and restore. Termination after the second trap
+is outside the statement. -/
 namespace Solver.EndToEnd.LinkedWrite
 open Solver.Core Solver.Machine Solver.Machine.Privilege
 open Solver.Machine.PolledOutput Solver.EndToEnd.WritePath FullWrite
@@ -282,13 +283,15 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     (array : Symbol) (targets : List Symbol) (idx : Fin targets.length)
     (rows : List Binary.Import.Row) (row : Binary.Import.Row)
     (site : UserCopy.Site) (bias : Nat) (r : Inputs) (v : Invocation) (device : Config)
-    (l : Layout) (setup route : List Binary.Slice) (src : Payload) (q : ReturnRoute) : Prop :=
+    (l : Layout) (setup route : List Binary.Slice) (src : Payload) (q : ReturnRoute)
+    (h : Handler) : Prop :=
   UserCopy.Receipt kernel site ∧
+  h.Checked ∧ h.Placed l ∧
   _root_.X86.canonical (v.output.resume bias) = true ∧
   (∀ a, SyscallEntry.args (Binary.Stub.shuffle (v.output.moves bias) a) = r.read a) ∧
   (∀ i d, observe device i d (trace device i d v.samples v.payload) = v.payload) ∧
   ∃ pi text, Image.parse kernel.bytes true = some pi ∧
-  (∀ before, l.Text (Image.load pi before)) ∧
+  (∀ before, l.Text (Image.load pi before) ∧ h.Text l (Image.load pi before)) ∧
   l.Valid site v.payload.length (v.output.resume bias) ∧
   installedText l pi lib text bias v.output ∧ installedText l pi lib text bias v.finish ∧
   installedCuts l pi lib text bias route ∧ Forwards route r v ∧
@@ -312,7 +315,7 @@ def Certificate (client lib kernel : File) (img : Image.Image)
       (cpu start x.i).rip.toNat = app → Steps (UserSegment.machine p x.space x.i cuts) start first entry →
       UserSegment.follow x.i (setup ++ route) entry = some x.s →
       x.arch.isa.rip.toNat = bias + v.output.pc → Prepared x v src entry →
-      Ready x b →
+      Handled x b h →
       (cpu start x.i).rip.toNat = targets[idx].addr ∧
       (∃ wrapper, UserSegment.follow x.i setup entry = some wrapper ∧
         (cpu wrapper x.i).rip = BitVec.ofNat 64 bias + BitVec.ofNat 64 row.pc ∧
@@ -352,14 +355,15 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     (codeMem : code.segment client ∈ img.segments)
     (setupText : clientCuts l pi client code text bias rows setup) {q : ReturnRoute}
     (returnText : installedCuts l pi lib text bias [q.resume, q.transfer])
-    (checked : q.Checked v bias) :
+    (checked : q.Checked v bias) {h : Handler} (frame : h.Checked) (placed : h.Placed l)
+    (handlerText : ∀ before, h.Text l (Image.load pi before)) :
     Certificate client lib kernel img array targets idx rows row site bias r v c l
-      setup route src q := by
-  refine ⟨copy, canonical, abi, fun i d => complete c i d _ _ enough, ?_⟩
+      setup route src q h := by
+  refine ⟨copy, frame, placed, canonical, abi, fun i d => complete c i d _ _ enough, ?_⟩
   obtain ⟨_, _, img', _, parsed', verified⟩ := copy
   have same : img' = pi := Option.some.inj (parsed'.symm.trans parsed)
   subst img'
-  refine ⟨pi, text, parsed, sites, layout, writeText, exitText, routeText, forward, head,
+  refine ⟨pi, text, parsed, fun before => ⟨sites before, handlerText before⟩, layout, writeText, exitText, routeText, forward, head,
     supplies, ⟨code, codeOk, codeMem, setupText⟩, returnText, checked, ?_⟩
   intro prior order perm m app fn
   have dispatchPC : app = targets[idx].addr := by
@@ -371,7 +375,8 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   have loaded := dispatch.1.2.2.2.1 prior
   refine ⟨dispatchPC, (dispatch.1.2.2.2.2 _ loaded idx.val idx.isLt).2.1, fnPC,
     binding, out, last, ?_⟩
-  intro p env cuts seed entry first x start b atApp left replayed pc prepared ready
+  intro p env cuts seed entry first x start b atApp left replayed pc prepared handled
+  have ready : Ready x b := handled.ready frame
   let before := provider lib text bias (mirror m)
   have initial : tlb start x.i = (fun _ => none) := by
     funext a; simp [start, launch, tlb, replaceCpu]

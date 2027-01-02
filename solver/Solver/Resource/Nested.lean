@@ -19,7 +19,8 @@ namespace Solver.Resource.Nested
 open Solver.Core
 
 /-- The summary condition on a handler. -/
-def balanced (s : Summary) : Bool := s.req == 0 && s.deltas.all (· == 0)
+def balanced (s : Summary) : Bool :=
+  s.req == 0 && s.deltas.all (· == 0) && s.consts.isEmpty
 
 structure Handler (t : Tree) (g : Nat) (G : Fn) (B : Block) : Prop where
   found : t.lookup g = some G
@@ -92,7 +93,7 @@ variable {t : Tree} {allowed : Nat → Prop} {f c₀ : Nat} {F : Fn} {B : Block}
 private theorem handlerSafe (ok : check t = true) {g : Nat} {G : Fn} {E : Block} {c : Nat}
     {u : State} (h : Handler t g G E) (run : Resource.Steps t (initial g E c) u) :
     Safe G.sum c u := by
-  have free := (Bool.and_eq_true_iff.mp h.balanced).1
+  have free := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp h.balanced).1).1
   exact Resource.sound ok h.found h.first (by simp_all) run
 
 /-- The running activation does not fail and stays below the active peaks. -/
@@ -128,9 +129,14 @@ private theorem preserve (ok : check t = true) (hf : t.lookup f = some F)
     | @handler hs _ _ _ g G E h run below =>
       have safe := handlerSafe ok h run
       have live := (below.safe ok hf hb req).1
-      obtain ⟨d, mem, value⟩ := safe.returned done
+      obtain ⟨net, free⟩ := Bool.and_eq_true_iff.mp h.balanced
+      obtain ⟨d, mem, value⟩ : ∃ d ∈ G.sum.deltas, (u.count : Int) = s.count + d := by
+        rcases safe.returned done with relative | constant
+        · exact relative
+        · rw [List.isEmpty_iff.mp free] at constant
+          cases constant
       have zero : d = 0 := by
-        simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp h.balanced).2 d mem
+        simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp net).2 d mem
       have same : (⟨u.count, u.failed || s.failed, s.stack⟩ : State) = s := by
         have count : u.count = s.count := by omega
         rw [count, safe.noUnderflow, Bool.false_or]

@@ -99,6 +99,70 @@ example {file} (link : Installed file shiftMask 4096 scaled) :
     (4103, .user ⟨.bin .and .d (.reg .rax) (.imm 127), 3⟩),
     (4106, .user ⟨.ret, 1⟩)]) link (by decide +kernel) (by tv_symbolic)
 
+-- A byte substitution invalidates the installed range, even when both
+-- sequences decode, use the same symbol, and have identical lengths.
+example {file} (link : Installed file choose 4096 (code)) :
+    ¬ Installed file choose 4096 (code 0x75) := by
+  rintro ⟨_, img, parsed, bad⟩
+  obtain ⟨_, img', parsed', good⟩ := link
+  rw [parsed] at parsed'
+  cases parsed'
+  have mismatch : (code).flatten = (code 0x75).flatten :=
+    (good (fun _ => 0)).symm.trans (bad (fun _ => 0))
+  exact (by decide +kernel : (code).flatten ≠ (code 0x75).flatten) mismatch
+
+-- The result was placed in ECX, leaving the actual ABI return register stale.
+example : checkInput identityFn 4096 [[0x89, 0xf9], [0xc3]] 2 (cpu 5) = none := by
+  decide +kernel
+
+-- Same symbol and bytes, but the supplied SSA now returns a different value.
+private def replaced : Fn := { identityFn with
+  blocks := [⟨"entry", [], .ret (some (.int 32 6))⟩] }
+
+example : checkInput replaced 4096 [[0x89, 0xf8], [0xc3]] 2 (cpu 5) = none := by
+  decide +kernel
+
+private def fetchWord : Fn :=
+  ⟨"fetchWord", [("p", .ptr)], .i 64,
+    [⟨"entry", [⟨some "r", .load (.i 64) (.reg "p") 0⟩],
+      .ret (some (.reg "r"))⟩], false⟩
+private def readCode : Chunks := [[72,139,7],[195]]
+private def readGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .q (.reg .rax) (.mem {base := some .rdi}), 3⟩), (4099, .user ⟨.ret,1⟩)]
+example : Symbolic.Load.Check fetchWord 4096 readCode none readGraph := by tv_symbolic
+private def one : Fn := ⟨"one", [], .i 32, [⟨"entry", [], .ret (some (.int 32 1))⟩], false⟩
+private def stackCode : Chunks := [[106,1],[88],[195]]
+private def stackGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.push .q (.imm 1), 2⟩), (4098, .user ⟨.pop .q (.reg .rax), 1⟩),
+   (4099, .user ⟨.ret,1⟩)]
+example : Symbolic.Spill.Check one 4096 stackCode 3 stackGraph (.imm 1) := by tv_symbolic
+
+example {file} (link : Installed file fetchWord 4096 readCode) :
+    Symbolic.Load.Universal file fetchWord 4096 readCode none :=
+  Symbolic.Load.sound (g := readGraph) link (by rfl) (by decide +kernel) (by tv_symbolic)
+
+example {file} (link : Installed file one 4096 stackCode) :
+    Symbolic.Spill.Universal file one 4096 stackCode :=
+  Symbolic.Spill.sound (fuel := 3) (g := stackGraph) (x := .imm 1) link
+    (by decide +kernel) (by decide +kernel) (by tv_symbolic)
+
+private def displaced : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .q (.reg .rax) (.mem {base := some .rdi, disp := 8}), 4⟩),
+   (4100, .user ⟨.ret,1⟩)]
+
+private def wrongOffset : Chunks := [[72,139,71,8],[195]]
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 wrongOffset) = some displaced := by
+  decide +kernel
+
+-- Even a correctly lifted graph must read the same address as the SSA load.
+example : ¬ Symbolic.Load.Check fetchWord 4096 wrongOffset none displaced := by
+  intro ok
+  let a := { cpu 32 with mem := X86.Mem.empty.writeN 32 42 8 }
+  have bad := (ok a).2.2.2.2
+  revert bad
+  decide +kernel
+
 open Solver.Core Solver.EndToEnd.Simulation
 
 example {w n v guardAt s u} (proof : Transferred w n v guardAt s u)

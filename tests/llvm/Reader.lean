@@ -89,11 +89,11 @@ example : ¬ Reader.Ready plan damaged (ptrOf 1 1) := by
 example : comparePtr caller.ptrOrder .eq (ptrOf 1 1) (ptrOf 2 1) = false := by decide +kernel
 
 namespace Mutable
-open Reader.Fields (Key Cell Layout Bases Inputs Bound Preserved check)
+open Reader.Fields (Key Layout Bases Inputs Bound Preserved check)
 
 private def root : Key := ("p", false)
-private def src : Cell := ⟨⟨root, 2⟩, 16⟩
-private def dst : Cell := ⟨⟨root, 4⟩, 16⟩
+private def src : Reader.Fields.Cell := ⟨⟨root, 2⟩, 16⟩
+private def dst : Reader.Fields.Cell := ⟨⟨root, 4⟩, 16⟩
 private def layout : Layout :=
   ⟨[root], [src], [dst], [src.toLocation, dst.toLocation]⟩
 
@@ -123,6 +123,25 @@ private def actual : Klean.Llvm.Call :=
   ⟨.fn "update", [.reg "actual"], some (.i 16), false⟩
 
 example : FieldPath [] layout good := fieldPath (by decide +kernel)
+example : ClosedForProperty [] layout good := closeWhole (by decide +kernel)
+
+/- The write list alone cannot establish an output, even when the ordinary
+path proof succeeds. Both return forms must check their own path state. -/
+private def maybeWrite (other : List Stmt) : Fn :=
+  ⟨"maybe", [("p", .ptr), ("cond", .i 1)], .void, [
+    ⟨"entry", [⟨some "out", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 4⟩]⟩],
+      .cbr (.reg "cond") "left" "right"⟩,
+    ⟨"left", [write 1], .ret none⟩,
+    ⟨"right", other, .ret none⟩], false⟩
+
+example : check [] layout (maybeWrite []) = true := by decide +kernel
+example : checkWhole [] layout (maybeWrite []) = false := by decide +kernel
+example : checkWhole [] layout (maybeWrite [write 2]) = true := by decide +kernel
+example : checkWhole [] { layout with inputs := [src, dst] } good = false := by decide +kernel
+example : checkWhole [] layout (update [write 3, write (-1)]) = false := by decide +kernel
+example : checkWhole [] { layout with writes := [dst, ⟨⟨root, 3⟩, 16⟩] } good = false := by
+  decide +kernel
+
 example : runEntry good 4 [ptrOf 1 1] caller = some 9 := by decide +kernel
 
 /- Supply the actual object and apply the frame rule to an untouched
@@ -158,6 +177,15 @@ private theorem untouched {u : Mem} (frame : Preserved layout bases seeded.mem u
 
 private def link (n : String) := if n = "update" then some good else none
 
+private theorem bound : Bound layout bases good (entryState good [ptrOf 1 1] seeded) := by
+  refine ⟨?_, ?_⟩
+  · intro n w h
+    contradiction
+  · intro key hk
+    simp [layout] at hk
+    subst key
+    exact ⟨by decide +kernel, rfl, by decide +kernel, rfl⟩
+
 example : ∃ depth, Call.Body link (Call.linked link (fun _ _ => seeded) (depth + 1))
     seeded [⟨some "v", .call actual⟩] (fun t => t.mem.loadLE 1 3 2 = some 513) ∧
     Call.Wp link (Call.linked link (fun _ _ => seeded) depth) good good.blocks.length
@@ -167,18 +195,31 @@ example : ∃ depth, Call.Body link (Call.linked link (fun _ _ => seeded) (depth
           u.mem.loadLE 1 3 2 = some 513) := by
   have use : FieldCall [] layout good (some "v") actual :=
     fieldCall (by decide +kernel) rfl rfl rfl (by decide +kernel)
-  have bound : Bound layout bases good (entryState good [ptrOf 1 1] seeded) := by
-    refine ⟨?_, ?_⟩
-    · intro n w h
-      contradiction
-    · intro key hk
-      simp [layout] at hk
-      subst key
-      exact ⟨by decide +kernel, rfl, by decide +kernel, rfl⟩
   obtain ⟨depth, run⟩ := use link (fun _ _ => seeded) seeded [ptrOf 1 1] bases
     (by intro n g h; contradiction) rfl rfl rfl input bound
   obtain ⟨saved, updated⟩ := run [] (fun t => t.mem.loadLE 1 3 2 = some 513)
   exact ⟨depth, saved (fun _ _ => rfl), updated (fun _ _ fr _ => (untouched fr).1)⟩
+
+/- Read the output of the invoked function from its returned memory.
+The saved caller has no bytes at this offset. -/
+example : seeded.mem.loadLE 1 5 2 = none := by decide +kernel
+
+example : ∃ depth, Call.Wp link (Call.linked link (fun _ _ => seeded) depth)
+    good good.blocks.length (entryState good [ptrOf 1 1] seeded) "entry"
+    (fun t v => Reader.Fields.Written layout bases seeded.mem t.mem ∧
+      ∃ u, Call.receive { seeded with mem := t.mem } (some "v") actual.ret v = some u ∧
+        (u.mem.loadLE 1 5 2).isSome = true ∧ u.mem.hasPoison 1 5 2 = false) := by
+  have cert : ClosedForProperty [] layout good := closeWhole (by decide +kernel)
+  have use : FieldCallWith (Reader.Fields.Written layout) [] layout good (some "v") actual :=
+    fieldCallWith cert.1 rfl rfl rfl (by decide +kernel)
+  obtain ⟨depth, run⟩ := use link (fun _ _ => seeded) seeded [ptrOf 1 1] bases
+    (by intro n g h; contradiction) rfl rfl rfl input bound
+  refine ⟨depth, (run [] (fun u =>
+    (u.mem.loadLE 1 5 2).isSome = true ∧ u.mem.hasPoison 1 5 2 = false)).2 ?_⟩
+  rintro m x ⟨_, c, member, _, _, value, load, clean, _⟩ _
+  simp only [layout, List.mem_singleton] at member
+  subst c
+  exact ⟨Option.isSome_iff_exists.mpr ⟨value, load⟩, clean⟩
 
 example : ¬ Inputs { layout with roots := [root, ("q", false)] } bases caller.mem := by
   intro h

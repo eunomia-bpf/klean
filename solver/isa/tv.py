@@ -442,8 +442,8 @@ def validate(path, ir, work, population=None):
             yield from replay(batch, work)
 
 
-def report(receipts, population=None):
-    """Count PCs once. Conditional jumps and moves can also occur in read proofs."""
+def _scoped_report(receipts):
+    """Count PCs once within one reporting scope."""
     by_kind = defaultdict(set)
     branching, flags, void = set(), set(), set()
     for row in receipts:
@@ -461,11 +461,29 @@ def report(receipts, population=None):
     symbolic = by_kind["universal_symbolic"] - constants - memory
     universal = constants | symbolic | memory
     specific = by_kind["specific_input"] - universal
-    return dict(population or {}, universal_const=len(constants), universal_symbolic=len(symbolic),
+    return dict(universal_const=len(constants), universal_symbolic=len(symbolic),
                 universal_branching=len(branching & universal), universal_memory=len(memory),
                 universal_setcc=len(flags & universal), universal_void=len(void & universal),
                 universal_total=len(universal), sample_only=len(specific),
                 contract_transfers=len(universal), receipts=len(receipts))
+
+
+def report(receipts, population=None):
+    """Count PCs once per scope. Projection-only receipts never enter default totals."""
+    default = [row for row in receipts if not row.get("body_only")]
+    body = [row for row in receipts if row.get("body_only")]
+    totals = _scoped_report(default)
+    body_totals = _scoped_report(body)
+    return dict(population or {}, **totals,
+                body_universal_const=body_totals["universal_const"],
+                body_universal_symbolic=body_totals["universal_symbolic"],
+                body_universal_branching=body_totals["universal_branching"],
+                body_universal_memory=body_totals["universal_memory"],
+                body_universal_setcc=body_totals["universal_setcc"],
+                body_universal_void=body_totals["universal_void"],
+                body_universal_total=body_totals["universal_total"],
+                body_sample_only=body_totals["sample_only"],
+                body_receipts=body_totals["receipts"])
 
 
 def main():

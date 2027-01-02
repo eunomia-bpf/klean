@@ -98,6 +98,25 @@ NUMBER_RE = re.compile(r"^\d[\d,]*$")
 # canonical ledger must carry exactly one such row; fixtures are
 # exempt (see check_loop_bound_series). Matching is on the joined
 # prose stream, so a row wrapped across lines still anchors.
+# Callee-sweep producer agreement: the two direct-callee rows in the main
+# metric table cite a producing commit in the row label, and their prose
+# sections restate the producer in the count-bearing sentence
+# ``On `<sha>` ..., <n> functions with direct calls are closed``. The two
+# sides must name the same commit and the same count. Other citations in
+# a section (e.g. the distinct conditional template run) are not
+# count-bearing and are exempt.
+CALLEE_PRODUCER_ANCHORS = (
+    "write-exclusion-through-direct-callees",
+    "step-bounds-through-direct-callees",
+)
+# `[^\`]` keeps the match inside one citation: an earlier non-count
+# citation in the same section (the conditional template run) must not
+# be paired with a later count-bearing sentence.
+CALLEE_CLOSED_RE = re.compile(
+    r"On `([0-9a-f]{7,12})`[^\`]*?(\d[\d,]*)\s+functions with direct calls"
+    r"\s+are closed")
+
+
 LOOP_ANCHOR_RE = re.compile(
     r"Inductive SSA loop bounds.*?(\d[\d,]*)\s*/\s*(\d[\d,]*)\s+combined"
     r"\s+comparable;\s*(\d[\d,]*)\s+expanded", re.IGNORECASE | re.DOTALL)
@@ -561,6 +580,80 @@ def check_loop_bound_anchor(text):
     return []
 
 
+def check_callee_producer_agreement(text):
+    """Table and prose must cite the same callee-sweep producer.
+
+    Resolving two commits (the git check) does not establish they are
+    the same sweep: the table once cited `16ac775f`/`637ce749` while
+    the sections cited unrelated valid commits. For each anchored row
+    present, the section named by the row's link must contain exactly
+    one count-bearing ``On `<sha>``` sentence, naming the row's
+    producer and the row's ClosedForProperty count. A fixture with
+    neither side is exempt; exactly one side is an error.
+    """
+    rows, _row_errors = check_rows(text)
+    anchored = {}
+    for row in rows:
+        for target in LINK_RE.findall(row["label"]):
+            if target.startswith("#") and target[1:] in CALLEE_PRODUCER_ANCHORS:
+                anchored[target[1:]] = row
+    sections = {}
+    current = None
+    for lineno, line in prose_lines(text):
+        if line.startswith("## "):
+            current = None
+        elif line.startswith("### "):
+            slug = github_slug(line[4:].strip())
+            current = slug if slug in CALLEE_PRODUCER_ANCHORS else None
+            if current is not None:
+                sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line)
+    errors = []
+    for anchor in CALLEE_PRODUCER_ANCHORS:
+        row = anchored.get(anchor)
+        body = sections.get(anchor)
+        if row is None and body is None:
+            continue
+        if row is None:
+            errors.append(f"section `### {anchor}` has no matching metric "
+                          "row: callee-sweep prose requires its table row")
+            continue
+        if body is None:
+            errors.append(f"line {row['line']}: metric row for `{anchor}` "
+                          "has no prose section: callee-sweep table "
+                          "citation requires its section")
+            continue
+        shas = SHA_RE.findall(row["label"])
+        if not shas:
+            errors.append(f"line {row['line']}: metric row for `{anchor}` "
+                          "cites no producing commit in its label")
+            continue
+        matches = list(CALLEE_CLOSED_RE.finditer(" ".join(body)))
+        if not matches:
+            errors.append(f"section `{anchor}` has no count-bearing "
+                          "`On `<sha>` ... functions with direct calls "
+                          "are closed` citation")
+            continue
+        if len(matches) > 1:
+            errors.append(f"section `{anchor}` has {len(matches)} "
+                          "count-bearing producer citations: exactly one "
+                          "is required")
+            continue
+        sha, count = matches[0].group(1), int(matches[0].group(2).replace(",", ""))
+        if sha != shas[-1]:
+            errors.append(f"section `{anchor}` cites producer `{sha}` "
+                          f"but the metric row at line {row['line']} "
+                          f"cites `{shas[-1]}`: table and prose must "
+                          "name the same callee-sweep producer")
+        if count != row["ClosedForProperty"]:
+            errors.append(f"section `{anchor}` cites {count} closed "
+                          f"functions but the metric row at line "
+                          f"{row['line']} closes "
+                          f"{row['ClosedForProperty']}")
+    return errors
+
+
 def _inline_asm_current(text):
     """(remaining PrivAsmTCB, closed, machine tier) from the canonical row.
 
@@ -997,7 +1090,8 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 "git": {"checked": False, "status": "skipped", "shas": []}}
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
-    errors = row_errors + link_errors + check_loop_bound_series(text)
+    errors = (row_errors + link_errors + check_loop_bound_series(text)
+              + check_callee_producer_agreement(text))
     if require_ledger:
         errors += check_subsystem_consistency(path)
         # Canonical-only requirements (anchor, consolidation revision)

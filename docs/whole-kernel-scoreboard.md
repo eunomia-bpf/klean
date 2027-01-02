@@ -1006,7 +1006,7 @@ with direct calls are `ConditionallyMachineVerified` under that premise. None
 is counted as `ClosedForProperty`. Their receipts are in
 `read-only-callees-templates.jsonl`.
 
-On `beeee83a` with the IR snapshot below, 241 functions with direct calls
+On `16ac775f` (#1038) with the IR snapshot below, 241 functions with direct calls
 are closed, 180 of them through a callee in another unit. The 1,545
 functions of the write exclusion row make no such call, so the two rows
 are disjoint. Symbol binding, like extraction, is an input to the theorem.
@@ -1029,7 +1029,7 @@ no call cycle, no CFG cycle, no indirect call, no inline assembly, no
 unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
 may store.
 
-On `23835f86` with the minimal build IR, 201 functions with direct calls
+On `637ce749` (#1196) with the minimal build IR, 201 functions with direct calls
 are closed, 157 of them through a callee in another unit. The median bound
 is 32 steps, the largest 156, and the largest tree has 7 callees. The step
 bound row counts functions without returning calls, so the two rows are

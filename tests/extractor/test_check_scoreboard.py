@@ -553,6 +553,57 @@ class LoopBoundAnchor(unittest.TestCase):
         self.assertEqual(cs.check_loop_bound_anchor(text), [])
 
 
+class CalleeProducerAgreement(unittest.TestCase):
+    """Callee-sweep table rows and prose sections cite one producer."""
+
+    ROW = ("| [Write exclusion with callee execution]"
+           "(#write-exclusion-through-direct-callees), SSA functions "
+           "with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |")
+    SECTION = ("### Write exclusion through direct callees\n\n"
+               "On `16ac775f` (#1038) with the IR snapshot below, 241 "
+               "functions with direct calls are closed.\n")
+
+    def test_agreeing_row_and_section_pass(self):
+        text = table(self.ROW) + "\n" + self.SECTION
+        self.assertEqual(cs.check_callee_producer_agreement(text), [])
+
+    def test_prose_producer_disagreement_fails(self):
+        text = table(self.ROW) + "\n" + self.SECTION.replace(
+            "On `16ac775f`", "On `beeee83a`")
+        errors = cs.check_callee_producer_agreement(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("beeee83a", errors[0])
+        self.assertIn("16ac775f", errors[0])
+
+    def test_prose_count_disagreement_fails(self):
+        text = table(self.ROW) + "\n" + self.SECTION.replace(
+            "241 functions with direct calls", "242 functions with direct calls")
+        errors = cs.check_callee_producer_agreement(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("242", errors[0])
+
+    def test_distinct_template_citation_is_exempt(self):
+        section = self.SECTION.replace(
+            "On `16ac775f`",
+            "On `3a2c62e9` with the same IR snapshot, 49 further functions "
+            "are `ConditionallyMachineVerified`. On `16ac775f`")
+        text = table(self.ROW) + "\n" + section
+        self.assertEqual(cs.check_callee_producer_agreement(text), [])
+
+    def test_row_without_section_fails(self):
+        errors = cs.check_callee_producer_agreement(table(self.ROW))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no prose section", errors[0])
+
+    def test_unanchored_fixture_passes(self):
+        self.assertEqual(cs.check_callee_producer_agreement("# T\n"), [])
+
+    def test_real_scoreboard_passes(self):
+        text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+            encoding="utf-8")
+        self.assertEqual(cs.check_callee_producer_agreement(text), [])
+
+
 class SubsystemConsistency(unittest.TestCase):
     """SUBSYSTEM_REPORT.md must mark superseded totals against the ledger."""
 
@@ -788,8 +839,14 @@ class ConsolidationAudit(unittest.TestCase):
 
     def test_tracked_table_passes_at_pin(self):
         text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(encoding="utf-8")
+        # The pin is the revision the tracked table is measured at;
+        # read it from the table header rather than hard-coding a
+        # snapshot that every provenance refresh makes stale.
+        pin = next(cs.AUDIT_HEADER_RE.match(line).group(1)
+                   for line in text.splitlines()
+                   if cs.AUDIT_HEADER_RE.match(line))
         self.assertEqual(cs.check_consolidation_audit(
-            ROOT / "docs" / "whole-kernel-scoreboard.md", text, "31be82b9"), [])
+            ROOT / "docs" / "whole-kernel-scoreboard.md", text, pin), [])
 
     def test_stale_count_fails_naming_row_and_field(self):
         rows = [r if r[0] != "Solver Lean" else

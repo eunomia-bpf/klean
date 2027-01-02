@@ -54,7 +54,7 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.Flow.StepBound
+import Solver.EndToEnd.StepBound
 import Solver.Flow.DefinedStores
 import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
@@ -157,6 +157,7 @@ import EDSL.ELF.Loader
 import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
+import Solver.CallGraph.Relocation
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
@@ -308,8 +309,23 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.append_cuts,
     ``Solver.EndToEnd.UserSegment.follow_sound,
     ``Solver.EndToEnd.UserSegment.return_live,
-    ``Solver.EndToEnd.UserSegment.run_eq,
-    ``Solver.EndToEnd.UserSegment.run_sound,
+    ``Solver.EndToEnd.UserSegment.coherent_steps,
+    ``Solver.EndToEnd.UserSegment.buffer_of_coherent,
+    ``Solver.EndToEnd.UserSegment.follow_run,
+    ``Solver.EndToEnd.UserSegment.replay,
+    ``Solver.EndToEnd.UserSegment.commit_mirrors,
+    ``Solver.EndToEnd.UserSegment.store_mirrors,
+    ``Solver.EndToEnd.UserSegment.commit_sealed,
+    ``Solver.EndToEnd.UserSegment.shuffle,
+    ``Solver.EndToEnd.FullWrite.Dispatch.exec1_sound,
+    ``Solver.EndToEnd.FullWrite.Dispatch.symStep_sound,
+    ``Solver.EndToEnd.FullWrite.Dispatch.symRun_sound,
+    ``Solver.EndToEnd.FullWrite.Dispatch.returns_sound,
+    ``Solver.EndToEnd.FullWrite.Dispatch.Code.models,
+    ``Solver.EndToEnd.FullWrite.Dispatch.Code.body,
+    ``Solver.EndToEnd.FullWrite.Dispatch.Code.loaded,
+    ``Solver.EndToEnd.FullWrite.Handler.entered,
+    ``Solver.EndToEnd.FullWrite.Handled.feasible,
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
@@ -483,6 +499,11 @@ run_meta do
     ``Solver.Isa.ReadTemplate.EncodesList_witness,
     ``Solver.EndToEnd.ReadOnly.ExecutesList.preserves,
     ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
+    ``Solver.EndToEnd.PrivateSlot.no_return_at_slot,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verified,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verifiedReturning,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verified,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verifiedReturning,
     ``Solver.EndToEnd.LinkedInline.effect,
     ``Solver.EndToEnd.LinkedInline.replayAll,
     ``Solver.EndToEnd.LinkedMask.effect,
@@ -1597,6 +1618,7 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Relocation.Column.bound,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,
@@ -1655,6 +1677,7 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,
     ``Solver.CallGraph.ReadOnly.templated_binds,
@@ -1726,8 +1749,11 @@ run_meta do
     ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,
+    ``Solver.Resource.maskedExchange_effect,
     ``Solver.Resource.sound,
+    ``Solver.Resource.observed_steps,
     ``Solver.Resource.verified,
+    ``Solver.Resource.verifiedNet,
     ``Solver.Resource.Correlated.GSteps.trans,
     ``Solver.Resource.Correlated.sound_correlated,
     ``Solver.Resource.Correlated.verified_correlated,

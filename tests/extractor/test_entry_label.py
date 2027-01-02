@@ -1,0 +1,106 @@
+"""Replay starts at a function's first block, whatever LLVM calls it."""
+
+from io import StringIO
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
+import extract as K
+
+# A later block is called `entry`; taken and untaken branches differ.
+LATER = """define i32 @later(i1 %c) {
+start:
+  br i1 %c, label %entry, label %other
+entry:
+  ret i32 7
+other:
+  ret i32 9
+}
+"""
+
+# The first block is a phi predecessor and no block is called `entry`.
+NAMED = """define i32 @named(i1 %c) {
+start:
+  br i1 %c, label %yes, label %join
+yes:
+  br label %join
+join:
+  %r = phi i32 [ 7, %yes ], [ 9, %start ]
+  ret i32 %r
+}
+"""
+
+# An unlabelled first block beside a later `entry`, reached by a switch and
+# named as a phi predecessor. `entry.1` is already taken.
+UNLABELLED = """define i32 @unlabelled(i1 %c) {
+  switch i1 %c, label %entry.1 [
+    i1 true, label %entry
+  ]
+entry:
+  br label %join
+entry.1:
+  br label %join
+join:
+  %r = phi i32 [ 7, %entry ], [ 9, %entry.1 ]
+  ret i32 %r
+}
+"""
+
+FIXTURES = {"later": LATER, "named": NAMED, "unlabelled": UNLABELLED}
+
+
+def parse(text):
+    fn, = K.parse_ll(text)
+    return fn
+
+
+class EntryLabelTest(unittest.TestCase):
+    def test_first_block_takes_the_entry_label(self):
+        for name, text in FIXTURES.items():
+            labels = [label for label, _ in parse(text)["blocks"]]
+            self.assertEqual(labels[0], "entry", name)
+            self.assertEqual(len(labels), len(set(labels)), name)
+        self.assertEqual([l for l, _ in parse(UNLABELLED)["blocks"]],
+                         ["entry", "entry.2", "entry.1", "join"])
+
+    @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
+    def test_fixtures_are_valid_llvm(self):
+        for name, text in FIXTURES.items():
+            run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")
+
+    def test_scalar_and_effect_replay(self):
+        out = StringIO()
+        out.write("import Solver.Llvm.Effect\nopen Klean.Llvm\n")
+        for name, text in FIXTURES.items():
+            fn = StringIO()
+            K.emit_lean_fn(fn, parse(text))
+            out.write(fn.getvalue().partition("\ndef asmSites_")[0] + "\n")
+            for arg, result in ((1, 7), (0, 9)):
+                out.write(f"#guard runEntry fn_{name} 8 [{arg}] == some {result}\n"
+                          f"#guard (Effect.runLocal fn_{name} 8 "
+                          f"(entryState fn_{name} [{arg}] {{ mem := Mem.empty }}))"
+                          f".bind Scalar.concrete == some {result}\n")
+        # No block, and a taken edge with no block, still give no result.
+        out.write('def empty : Fn := { name := "e", params := [], ret := .i 32, blocks := [] }\n'
+                  "#guard (runEntry empty 8 []).isNone\n"
+                  "#guard (Effect.enter empty [] { mem := Mem.empty }).isNone\n"
+                  'def dangling : Fn := { empty with blocks := '
+                  '[{ label := "entry", body := [], term := .br "gone" }] }\n'
+                  "#guard (runEntry dangling 8 []).isNone\n")
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "Entry.lean"
+            source.write_text(out.getvalue())
+            run = subprocess.run(["lake", "env", "lean", "-j1", str(source)], cwd=ROOT,
+                                 capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

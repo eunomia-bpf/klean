@@ -114,10 +114,33 @@ class ClosedReplayTest(unittest.TestCase):
         self.reject(2, slot, service.to_bytes(8, "little").hex(" "),
                     (service + 4).to_bytes(8, "little").hex(" "), handoff=True, edit=mask)
 
+    def test_moved_slot_mapping(self):
+        # Move only the virtual address of the slot's program header. The
+        # pointer, the symbols and the physical image are unchanged.
+        raw = self.paths[2].read_bytes()
+        found = replay.handoff(self.paths[2])
+        header = (int.from_bytes(raw[32:40], "little")
+                  + found["load"] * int.from_bytes(raw[54:56], "little"))
+        vaddr = int.from_bytes(raw[header+16:header+24], "little")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            copy = directory / self.paths[2].name
+            shutil.copyfile(self.paths[2], copy)
+            with copy.open("r+b") as elf:
+                elf.seek(header + 16)
+                elf.write((vaddr + 0x1000).to_bytes(8, "little"))
+            paths = self.paths[:2] + [copy]
+            source = replay.proof(paths, self.images, self.rows, self.names, self.witness[0],
+                                  found)
+            result = replay.lean(source, directory, "Moved.lean")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("proposition\n  handoff.Bound boot route\nis false", result.stdout)
+        self.assertNotIn("route.check", result.stdout)
+
     def test_symbol_evidence(self):
         # A symbol table index that names another entry.
-        found = replay.handoff(self.paths[2].read_bytes())
-        found["callee"][2] += 1
+        found = replay.handoff(self.paths[2])
+        found["callee"]["index"] += 1
         pc, call, _ = self.final_call()
         self.reject(2, pc, call, call, handoff=True, found=found)
 

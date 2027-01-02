@@ -19,8 +19,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import imports
+import linked_array
 import pointers
 import translated
+from extract_asm_regions import Elf
 
 
 BIAS = 0x70000000
@@ -49,39 +51,32 @@ HANDOFF = {"table": "null_fops", "service": "write_null",
            "caller": "__x64_sys_exit_group", "callee": "do_group_exit"}
 
 
-def handoff(raw):
-    """Propose the symbol table entries; Lean checks each against the file."""
-    shoff = int.from_bytes(raw[40:48], "little")
-    stride, count = (int.from_bytes(raw[i:i+2], "little") for i in (58, 60))
-    sections = [struct.unpack_from("<IIQQQQIIQQ", raw, shoff + i*stride) for i in range(count)]
-    wanted = {name.encode(): role for role, name in HANDOFF.items()}
-    found = {}
-    for table, (_, kind, _, _, start, size, link, _, _, entry) in enumerate(sections):
-        if kind != 2:
-            continue
-        strings = sections[link][4]
-        for index, (name, _, _, _, addr, length) in enumerate(
-                struct.iter_unpack("<IBBHQQ", raw[start:start+size])):
-            text = raw[strings+name:raw.index(b"\0", strings+name)]
-            if text in wanted:
-                found.setdefault(wanted[text], [text, table, index, addr, length])
-    if set(found) != set(HANDOFF):
-        raise ValueError("missing handoff symbols")
-    return found
+def handoff(path):
+    """Propose symbol entries and the slot's segment; Lean checks both."""
+    elf = Elf(path)
+    wanted = {name: 1 if role == "table" else 2 for role, name in HANDOFF.items()}
+    syms = linked_array.symbols(elf, wanted)
+    found = {role: syms[name] for role, name in HANDOFF.items()}
+    slot = found["table"]["addr"] + SLOT
+    off, = struct.unpack_from("<Q", elf.data, 32)
+    stride, count = struct.unpack_from("<HH", elf.data, 54)
+    for i in range(count):
+        kind, _, _, va, _, size = struct.unpack_from("<II4Q", elf.data, off + i*stride)
+        if kind == 1 and va <= slot and slot + 8 <= va + size:
+            return found | {"load": i}
+    raise ValueError("unbacked function-pointer slot")
 
 
 def handoff_source(found):
-    def literal(role):
-        name, table, index, addr, size = found[role]
-        return f"⟨{list(name)}, {table}, {index}, {addr}, {size}⟩"
-
+    literal = {role: linked_array.literal(found[role]) for role in HANDOFF}
     return f"""
 def handoff : LinkedWrite.Handoff where
-  table := {literal("table")}
+  table := {literal["table"]}
   offset := {SLOT}
-  service := {literal("service")}
-  caller := {literal("caller")}
-  callee := {literal("callee")}
+  load := {found["load"]}
+  service := {literal["service"]}
+  caller := {literal["caller"]}
+  callee := {literal["callee"]}
 """
 
 
@@ -247,7 +242,7 @@ def proof(paths, images, rows, names, proposal, found=None):
     receipts = ".nil"
     for i in reversed(range(len(rows))):
         receipts = f".cons match{i} ({receipts})"
-    lines.extend([proposal, handoff_source(found or handoff(paths[2].read_bytes())), f"""
+    lines.extend([proposal, handoff_source(found or handoff(paths[2])), f"""
 def boot := bootOf Client.obj Provider.obj Supervisor.obj
 theorem boot_valid : boot.valid :=
   ⟨Client.valid, Provider.valid, Supervisor.valid, {receipts},

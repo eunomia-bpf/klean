@@ -785,11 +785,13 @@ def Route.check (q : Route) (b : Boot) : Option Snapshot := do
 
 /-- Names for the observation points of a route. They are proposals until
 `Handoff.Bound` checks them against the kernel file. `table + offset` is the
-function-pointer slot that selects the service; `caller` holds the final call
+function-pointer slot that selects the service, in the segment of program
+header `load`; `caller` holds the final call
 to `callee`. -/
 structure Handoff where
   table : Symbol
   offset : Nat
+  load : Nat
   service : Symbol
   caller : Symbol
   callee : Symbol
@@ -797,6 +799,39 @@ structure Handoff where
 /-- The little-endian image of a function pointer. -/
 def pointerBytes (a : Nat) : List UInt8 :=
   (List.range 8).map fun i => UInt8.ofNat (a >>> (8 * i))
+
+/-- The file offset, both addresses and the file extent of a loadable segment. -/
+structure LoadHeader where
+  off : Nat
+  vaddr : Nat
+  paddr : Nat
+  filesz : Nat
+
+/-- Program header `i`, provided it is `PT_LOAD`. -/
+def loadHeader (f : File) (i : Nat) : Option LoadHeader := do
+  let table ← f.field 32 8
+  let stride ← f.field 54 2
+  let count ← f.field 56 2
+  let pos := table + i * stride
+  let kind ← f.field pos 4
+  guard (i < count ∧ 56 ≤ stride ∧ kind = 1)
+  return ⟨← f.field (pos + 8) 8, ← f.field (pos + 16) 8, ← f.field (pos + 24) 8,
+    ← f.field (pos + 32) 8⟩
+
+/-- The eight bytes at virtual address `va` are file backed in segment `p`,
+the kernel translation sends them to the physical addresses of the same
+segment, and both the file and initialized RAM hold `bytes` there. -/
+def SlotBound (b : Boot) (va : Nat) (bytes : List UInt8) (p : LoadHeader) : Prop :=
+  let pa := p.paddr + (va - p.vaddr)
+  p.vaddr ≤ va ∧ va + 8 ≤ p.vaddr + p.filesz ∧ p.off + p.filesz ≤ b.kernel.file.size ∧
+  b.layout.va ≤ va ∧ pa = b.layout.phys va ∧
+  (∀ i < 8, b.layout.space.kernel ⟨(va + i).toUInt64⟩ = some (pa + i).toUInt64) ∧
+  b.kernel.file.slice (p.off + (va - p.vaddr)) 8 = bytes ∧
+  Image.fetch b.ram pa 8 = bytes
+
+instance (b : Boot) (va : Nat) (bytes : List UInt8) (p : LoadHeader) :
+    Decidable (SlotBound b va bytes p) := by
+  unfold SlotBound; infer_instance
 
 /-- The route's addresses are the named entries of the same kernel file, and
 the service slot holds its target both in the file and in initialized RAM.
@@ -810,10 +845,8 @@ def Handoff.Bound (h : Handoff) (b : Boot) (q : Route) : Prop :=
   h.caller.addr ≤ q.site ∧ q.site + 5 ≤ h.caller.addr + h.caller.size ∧
   q.destination = h.callee.addr ∧
   h.offset + 8 ≤ h.table.size ∧
-  (let pa := b.layout.phys (h.table.addr + h.offset)
-   (∃ r ∈ b.kernel.loads, r.1.base ≤ pa ∧ pa + 8 ≤ r.1.base + r.1.len ∧
-      b.kernel.file.slice (r.1.off + (pa - r.1.base)) 8 = pointerBytes h.service.addr) ∧
-   Image.fetch b.ram pa 8 = pointerBytes h.service.addr)
+  (loadHeader b.kernel.file h.load).any (fun p => decide
+    (SlotBound b (h.table.addr + h.offset) (pointerBytes h.service.addr) p)) = true
 
 instance (h : Handoff) (b : Boot) (q : Route) : Decidable (h.Bound b q) := by
   unfold Handoff.Bound; infer_instance

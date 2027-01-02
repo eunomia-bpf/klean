@@ -205,6 +205,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeAggregates.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePtrtoint.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeWidths.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeZeroAndRestore.lean

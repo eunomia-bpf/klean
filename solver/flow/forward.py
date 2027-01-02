@@ -37,7 +37,8 @@ def cyclic(fn):
 def known(words, value):
     return value in words or (value and not value.startswith("%") and
                               extract.lean_val(value) not in
-                              ("Val.undef", "Val.poison", extract.UNSUPPORTED, extract.UNSIZED))
+                              ("Val.undef", "Val.poison", extract.UNSUPPORTED, extract.UNSIZED)
+                              and not extract.open_operand(extract.lean_val(value)))
 
 
 def produces(words, ins):
@@ -933,7 +934,7 @@ def direct_plan(fn, caller, definitions):
     if not isinstance(ranked, tuple):
         return None
     code = reduced_product.declaration(leaf)
-    if extract.has_extram(code) or extract.unresolved(code):
+    if extract.has_extram(code) or extract.open_operand(code) or extract.unresolved(code):
         return None
     blocks = dict(leaf["blocks"])
     graph = {l: edges(body[-1]) for l, body in blocks.items()}
@@ -973,7 +974,7 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
             plans = (step_plans(fn, loop_visits, is_loop) if step_only
                      else search(fn, loop_visits=loop_visits))
             definition = reduced_product.declaration(fn).removesuffix("\n") if plans else ""
-            retry_address = not plans or extract.UNSUPPORTED in definition or extract.unresolved(definition)
+            retry_address = not plans or extract.open_operand(definition) or extract.unresolved(definition)
             if is_loop and not loop_visits and retry_address:
                 # Keep prior proofs on their exact SSA. Retry missing bounds
                 # with address expressions made explicit at their use sites.
@@ -982,7 +983,7 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                 alt = expanded[fn["name"]]
                 if alt["blocks"] != fn["blocks"]:
                     code = reduced_product.declaration(alt).removesuffix("\n")
-                    if (not extract.has_extram(code) and extract.UNSUPPORTED not in code
+                    if (not extract.has_extram(code) and not extract.open_operand(code)
                             and not extract.unresolved(code)):
                         if retry := step_plans(alt, 0, True):
                             fn, plans, definition = alt, retry, code
@@ -996,7 +997,7 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                     del plans["CallerBound"]
                 elif step_only and (levels := local_cycles(fn)) is not None:
                     plans["CallerBound"]["localCycles"] = levels
-            if not plans or extract.has_extram(definition) or extract.UNSUPPORTED in definition:
+            if not plans or extract.has_extram(definition) or extract.open_operand(definition):
                 continue
             if extract.unresolved(definition):
                 for key in ("StepBound", "CallerBound", "Sentinel"):

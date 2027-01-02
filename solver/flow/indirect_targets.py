@@ -110,50 +110,58 @@ class FunctionSymbols:
     aliases: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
 
     def alias_chain(self, unit, name, types):
-        """Follow only exact, local pointer aliases of the requested scalar type."""
-        chain = {}
-        while (unit, name) in self.aliases:
-            ty, target = self.aliases[unit, name]
-            if name in chain or ty != types:
+        """Follow only exact, local pointer aliases of the requested scalar type.
+        Keys are symbol identities; the returned names keep their spelling."""
+        chain, seen = {}, set()
+        while (key := (unit, extract.symbol_identity(name))) in self.aliases:
+            alias, ty, target = self.aliases[key]
+            if key in seen or ty != types:
                 return None
-            chain[name] = target
+            seen.add(key)
+            chain[alias] = target
             name = target
         return name, chain
 
 
 def _global_index(units, symbols=None):
     """Collect imports and definitions in one pass, including conflicts with
-    aliases, mutable storage and interposable definitions of any type."""
-    seen, ambiguous = set(), set()
+    aliases, mutable storage and interposable definitions of any type.
+
+    Competitors are counted by symbol identity. Declarations and definitions
+    are keyed by it; the ambiguous set lists every defining spelling. A
+    numbered slot belongs to its unit and competes with no other unit."""
+    spellings, ambiguous = defaultdict(set), set()
     declarations, definitions = defaultdict(list), {}
     for unit, text in units:
         if symbols is not None:
             for name in re.findall(rf"^declare [^@\n]*@({extract.SYMBOL})\(", text, re.M):
-                symbols.declarations.add((unit, name))
+                symbols.declarations.add((unit, extract.symbol_identity(name)))
         for m, tokens in _globals(text):
             name, _, kind, item = m.groups()
+            key = extract.symbol_identity(name[1:])
             if tokens & LOCAL_LINKAGES:
                 if symbols is not None and kind == "alias" and tokens <= LOCAL_LINKAGES:
                     alias = re.fullmatch(rf"(.+ \(.*\)), ptr @({extract.SYMBOL})", item)
                     if alias:
-                        symbols.aliases[unit, name[1:]] = alias.groups()
+                        symbols.aliases[unit, key] = (name[1:], *alias.groups())
                 continue
             if "external" not in tokens:
                 if symbols is not None:
-                    symbols.conflicts.add(name[1:])
-                if name in seen:
-                    ambiguous.add(name)
-                seen.add(name)
+                    symbols.conflicts.add(key)
+                if not key[0]:
+                    if key in spellings:
+                        ambiguous.add(key)
+                    spellings[key].add(name)
             if kind != "constant" or tokens & {"thread_local", "addrspace", "externally_initialized"}:
                 continue
             if "external" in tokens:
                 ty, end = extract.read_ty(item, 0)
                 suffix = item[end:].lstrip()
                 if not suffix or suffix.startswith(","):
-                    declarations[name].append((unit, ty))
+                    declarations[key].append((unit, name, ty))
             elif not tokens & INTERPOSABLE_LINKAGES and "ptr @" in item:
-                definitions[name] = (unit, m[0])
-    return frozenset(ambiguous), declarations, definitions
+                definitions[key] = (unit, name, m[0])
+    return frozenset(n for key in ambiguous for n in spellings[key]), declarations, definitions
 
 
 def ambiguous_globals(texts):
@@ -215,22 +223,34 @@ def table_imports(units):
             schemas[unit] = target_layout(text), dict(extract.parse_types(text))
         return schemas[unit]
 
-    for name in (declarations.keys() & definitions.keys()) - ambiguous:
-        source, line = definitions[name]
+    for key in declarations.keys() & definitions.keys():
+        source, name, line = definitions[key]
+        if name in ambiguous:
+            continue
         roots, slots, _ = initializers(line, set())
         layout, types = schema(source)
         if source not in sources:
             sources[source] = digest(units[source])
         module = sources[source]
         qualified = {}
-        for key, value in slots.items():
+        for path, value in slots.items():
             target, = value.initial
-            qualified[key] = Targets.single(ImportedTarget(source, name, module, target), key)
-        for unit, ty in declarations[name]:
+            qualified[path] = Targets.single(ImportedTarget(source, name, module, target), path)
+        for unit, local_name, ty in declarations[key]:
             other_layout, other_types = schema(unit)
             if layout == other_layout and _same_types(roots.get(name), ty, types, other_types):
-                imports[unit].append((name, ty, qualified))
+                imports[unit].append((local_name, ty, respell(qualified, local_name)))
     return ambiguous, imports, symbols
+
+
+def respell(entries, name):
+    """Root initializer paths at the importing unit's spelling of the table."""
+    result = {}
+    for path, targets in entries.items():
+        local = (name, *path[1:])
+        target, = targets.initial
+        result[local] = Targets.single(target, local)
+    return result
 
 
 def initializers(text, owned, ambiguous=frozenset(), imports=(), *, nulls=None):

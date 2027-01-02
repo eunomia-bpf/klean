@@ -76,8 +76,76 @@ NUMBERED = """define i32 @numbered(i1 %0) {
 }
 """
 
-FIXTURES = {"later": LATER, "named": NAMED, "unlabelled": UNLABELLED,
+# Quoted and unquoted spellings name one block, with no entry renaming.
+MIXED_SPELLING = """define i32 @spelled(i1 %c) {
+entry:
+  br i1 %c, label %"yes", label %join
+yes:
+  br label %"join"
+"join":
+  %r = phi i32 [ 7, %"yes" ], [ 9, %"entry" ]
+  ret i32 %r
+}
+"""
+
+# Byte escapes in a reference or a definition, including in a switch.
+ESCAPED = """define i32 @escaped(i1 %c) {
+"st\\61rt":
+  switch i1 %c, label %"oth\\65r" [
+    i1 true, label %"ta\\69l"
+  ]
+tail:
+  br label %"a\\3Ab"
+"a:b":
+  ret i32 7
+other:
+  ret i32 9
+}
+"""
+
+# Slot %0 is the first block; %"0" is a different block with that name.
+QUOTED_NUMBER = """define i32 @quoted(i1 %c) {
+  br i1 %c, label %"0", label %join
+"0":
+  br label %join
+join:
+  %r = phi i32 [ 7, %"0" ], [ 9, %0 ]
+  ret i32 %r
+}
+"""
+
+FIXTURES = {"spelled": MIXED_SPELLING, "escaped": ESCAPED, "quoted": QUOTED_NUMBER,
+            "later": LATER, "named": NAMED, "unlabelled": UNLABELLED,
             "implicit": IMPLICIT, "numbered": NUMBERED}
+
+# No block is named `entry`, so these operands have no target. The label
+# given to the first block must not supply one. llvm-as rejects both.
+UNDEFINED = [
+    """define i32 @undefined(i1 %c) {
+start:
+  br i1 %c, label %entry, label %other
+other:
+  ret i32 9
+}
+""",
+    """define i32 @unnamed(i1 %c) {
+  br i1 %c, label %"entry", label %other
+other:
+  ret i32 9
+}
+""",
+]
+
+CALLBR = """define void @asmgoto() {
+"st":
+  callbr void asm sideeffect "", "!i"()
+    to label %"ne\\78t" [label %"a\\3Ab"]
+next:
+  ret void
+"a:b":
+  ret void
+}
+"""
 
 # Replay does not model `indirectbr`; the next block's return must not replace it.
 JUMP = """define i32 @jump(ptr %p) {
@@ -159,6 +227,30 @@ class EntryLabelTest(unittest.TestCase):
         self.assertEqual([l for l, _ in parse(UNLABELLED)["blocks"]],
                          ["entry", "entry.2", "entry.1", "join"])
 
+    def test_operands_resolve_by_block_identity(self):
+        labels = {name: [label for label, _ in parse(text)["blocks"]]
+                  for name, text in FIXTURES.items()}
+        self.assertEqual(labels["spelled"], ["entry", "yes", "join"])
+        self.assertEqual(labels["escaped"], ["entry", "tail", '"a:b"', "other"])
+        self.assertEqual(labels["quoted"], ["entry", '"0"', "join"])
+        call = parse(CALLBR)["blocks"][0][1][-1]
+        self.assertEqual((call["t"], call["other"]), ("%next", ['%"a:b"']))
+        # A different destination still changes the fingerprint.
+        self.assertNotEqual(K.canon_fn(parse(ESCAPED)), K.canon_fn(
+            parse(ESCAPED.replace('label %"ta\\69l"', "label %other"))))
+
+    def test_undefined_operands_get_no_edge(self):
+        for text in UNDEFINED:
+            fn = parse(text)
+            self.assertEqual(fn["blocks"][0][1][-1]["t"], "%#unresolved.entry")
+        # `entry.1` is the name a later `entry` block would move to.
+        fn = parse(UNDEFINED[0].replace("label %entry,", "label %entry.1,")
+                   .replace("other:", "entry:\n  ret i32 7\nother:"))
+        self.assertEqual(fn["blocks"][0][1][-1]["t"], "%#unresolved.entry.1")
+        # Two definitions of one identity leave a reference ambiguous.
+        fn = parse(MIXED_SPELLING.replace('"join":', '"yes":\n  ret i32 1\n"join":'))
+        self.assertEqual(fn["blocks"][0][1][-1]["t"], "%#unresolved.yes")
+
     def test_omitted_formals_take_numbered_slots(self):
         anon, explicit = parse(ANONYMOUS), parse(EXPLICIT)
         self.assertEqual((anon["ptypes"], anon["pnames"]), (["i32", "i32"], ["%0", "%1"]))
@@ -210,10 +302,14 @@ class EntryLabelTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
         for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS,
-                               compact=COMPACT).items():
+                               compact=COMPACT, callbr=CALLBR).items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")
+        for text in UNDEFINED:
+            run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0, text)
 
     def test_scalar_and_effect_replay(self):
         out = StringIO()
@@ -234,6 +330,13 @@ class EntryLabelTest(unittest.TestCase):
                   "#guard ((Effect.runLocal fn_jump 8 "
                   "(entryState fn_jump [1] { mem := Mem.empty }))"
                   ".bind Scalar.concrete).isNone\n")
+        for text in UNDEFINED:
+            fn = StringIO()
+            K.emit_lean_fn(fn, parse(text))
+            name = parse(text)["name"]
+            out.write(fn.getvalue().partition("\ndef asmSites_")[0] + "\n")
+            out.write(f"#guard (runEntry fn_{name} 8 [1]).isNone\n"
+                      f"#guard runEntry fn_{name} 8 [0] == some 9\n")
         # No block, and a taken edge with no block, still give no result.
         out.write('def empty : Fn := { name := "e", params := [], ret := .i 32, blocks := [] }\n'
                   "#guard (runEntry empty 8 []).isNone\n"

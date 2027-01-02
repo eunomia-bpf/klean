@@ -257,6 +257,9 @@ theorem evalScalar_below {r t : Rt} (h : StateBelow r t) (w : Nat) (v : Val) :
   | glob n =>
     have addr : t.globalAddr = r.globalAddr := by rw [h.rest]
     exact ⟨x, by simpa [evalScalar, addr] using hx, .refl x⟩
+  | globAddr n =>
+    have addr : t.globalAddr = r.globalAddr := by rw [h.rest]
+    exact ⟨x, by simpa [evalScalar, addr] using hx, .refl x⟩
   | arg i =>
     have args : t.args = r.args := by rw [h.rest]
     exact ⟨x, by simpa [evalScalar, args] using hx, .refl x⟩

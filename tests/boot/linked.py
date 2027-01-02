@@ -76,6 +76,12 @@ zero_fill: .zero 1
     report = summary["range_bound"]
     assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
+    # The full inventory (11) is distinct from the internal-JMP proposals (6):
+    # jump-free symbols such as `far_target` and the proposed-only `self_loop`
+    # contribute no verified bound, and the proposal count survives replay
+    # consuming `whole`. The unit must describe the inventory, not the subset.
+    assert report["internal_jump_proposals"] == 6
+    assert report["unit"] == "distinct nonempty STT_FUNC range"
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
         "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}

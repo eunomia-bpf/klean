@@ -18,7 +18,6 @@ import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
-import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -30,13 +29,11 @@ import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
-import Solver.EndToEnd.Refinement
+import Solver.Certificate.Path
 import Solver.Flow.CallFrame
 import Solver.Core.Simulation
-import Solver.EndToEnd.RelyGuarantee
+import Solver.Core.Order
 import Solver.EndToEnd.Boot
-import Solver.EndToEnd.CallResource
-import Solver.EndToEnd.Deadlock
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedRange
@@ -49,9 +46,8 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.EndToEnd.StepBound
+import Solver.Flow.StepBound
 import Solver.Flow.DefinedStores
-import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
 import Solver.EndToEnd.PrivateSlot
 import Solver.Flow.Balance
@@ -127,7 +123,6 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
-import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -331,7 +326,9 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.LinkedWrite.nonempty,
+    ``Solver.EndToEnd.LinkedWrite.Handoff.Bound,
     ``Solver.EndToEnd.LinkedWrite.closed,
+    ``Solver.EndToEnd.LinkedWrite.closedOutput,
     ``Solver.EndToEnd.UserSegment.opAt_decode,
     ``Solver.EndToEnd.UserSegment.run_one,
     ``Solver.EndToEnd.UserSegment.pushes,
@@ -342,6 +339,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     ``Solver.EndToEnd.FullWrite.leg_sound,
     ``Solver.EndToEnd.FullWrite.ServicePath.sound,
+    ``Solver.EndToEnd.FullWrite.Checkpoint.sound,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -1213,6 +1211,7 @@ run_meta do
     ``Klean.Llvm.Symbolic.Store.masked_lt,
     ``Klean.Llvm.Symbolic.Store.publish,
     ``Klean.Llvm.evalVal_of_cval,
+    ``Klean.Llvm.evalScalar_globAddr,
     ``Klean.Llvm.ptrtoint_tagged,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
@@ -1395,11 +1394,18 @@ run_meta do
     ``Solver.Certificate.InductiveBound.Linear.distanceStep_sound,
     ``Solver.Certificate.InductiveBound.Linear.directEntry,
     ``Solver.Certificate.InductiveBound.Sentinel.verified,
+    ``Solver.Certificate.InductiveBound.joinSegments,
+    ``Solver.Certificate.InductiveBound.ascendingRow,
+    ``Solver.Certificate.InductiveBound.Sentinel.complete,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.verified,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.responding,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.returning,
     ``Solver.Certificate.LoopBound.Direct.Local.drop,
     ``Solver.Certificate.LoopBound.Direct.Steps.bound,
     ``Solver.Certificate.LoopBound.Direct.Prefix.bound,
     ``Solver.Certificate.LoopBound.Direct.resume_word,
     ``Solver.Certificate.LoopBound.Direct.verified,
+    ``Solver.Certificate.LoopBound.Direct.Pair.verified,
     ``Solver.Certificate.InductiveBound.Linear.copies_sound,
     ``Solver.Certificate.InductiveBound.Linear.needs_sound,
     ``Solver.Certificate.InductiveBound.Linear.demanded_sound,
@@ -1810,6 +1816,7 @@ run_meta do
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
     ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,
     ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,
@@ -1864,8 +1871,7 @@ run_meta do
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,
     ``Solver.Certificate.CounterTransfer.connects_walk,
-    ``Solver.Certificate.CounterTransfer.Route.sound,
-    ``Solver.Certificate.CounterTransfer.routed]
+    ``Solver.Certificate.CounterTransfer.Route.sound]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"
@@ -1993,6 +1999,7 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.Load.external_eq_iff,
     ``Solver.Certificate.Translation.Symbolic.Load.external_compare,
     ``Solver.Certificate.Translation.Symbolic.Load.external_gep,
+    ``Solver.Certificate.Translation.Symbolic.Load.flat_cast,
     ``Solver.Certificate.Translation.Symbolic.Load.readGep,
     ``Solver.Certificate.Translation.Symbolic.Load.readStep_eq,
     ``Solver.Certificate.Translation.Symbolic.Load.readReturn_sound,
@@ -2003,6 +2010,30 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.Load.Universal,
     ``Solver.Certificate.Translation.Symbolic.Spill.Universal,
     ``Solver.Certificate.Translation.Symbolic.restoreStack,
+    ``Solver.Certificate.Translation.Symbolic.Check,
+    ``Solver.Certificate.Translation.Symbolic.Load.Check,
+    ``Solver.Certificate.Translation.Symbolic.Spill.Check,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Check,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Requires,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Written,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Finished,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Callee,
+    ``Solver.Certificate.Translation.Symbolic.Modular.ValidCut,
+    ``Solver.Certificate.Translation.Symbolic.Modular.binding,
+    ``Solver.Certificate.Translation.Symbolic.aboveCall,
+    ``Solver.Certificate.Translation.Symbolic.stackArg,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Reached,
+    ``Solver.Certificate.Translation.Symbolic.Modular.reached,
+    ``Solver.Certificate.Translation.Symbolic.cdqe,
+    ``Solver.Certificate.Translation.Symbolic.signedRange,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.Check,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.Called,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.dispatch,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.Universal,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.called,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.seek_sound,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.selected,
+    ``Solver.Certificate.Translation.Symbolic.Modular.Indirect.sound,
     ``Solver.Certificate.Translation.Symbolic.Modular.Universal,
     ``Solver.Certificate.Translation.Symbolic.Modular.deterministic,
     ``Solver.Certificate.Translation.Symbolic.Modular.trace_sound,

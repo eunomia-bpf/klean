@@ -153,6 +153,42 @@ def integer_table(text):
     return not stack and macro is None
 
 
+def local_fixup(text):
+    """One labelled instruction whose recovery entry is the next instruction.
+
+    The single record names the instruction and the label right after it.
+    Return the instruction, table section and either the numeric tag or the
+    error register with its tag expression. The handler is not interpreted.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 8:
+        return None
+    code, after, section, align, origin, dest, *body, end = lines
+    insn = re.fullmatch(r"(\d+):\s*(\S.*)", code)
+    label = re.fullmatch(r"(\d+):", after)
+    table = re.fullmatch(r'\.pushsection\s+([\w.]+),\s*"aM",\s*@progbits,\s*12', section)
+    if not insn or not label or label[1] == insn[1] or not table or end != ".popsection":
+        return None
+    if (not re.fullmatch(r"\.balign\s+4", align)
+            or not re.fullmatch(rf"\.long\s+\({insn[1]}b\)\s*-\s*\.", origin)
+            or not re.fullmatch(rf"\.long\s+\({label[1]}b\)\s*-\s*\.", dest)):
+        return None
+    if len(body) == 1 and (value := re.fullmatch(r"\.long\s+(\d+)", body[0])):
+        return insn[2], table[1], int(value[1]), None
+    calls = [i for i, line in enumerate(body) if re.match(r"\w+\s+reg=", line)]
+    if len(calls) != 1:
+        return None
+    call = re.fullmatch(
+        r"(\w+)\s+reg=\$(\d+),\s*type=\((\d+\s*\$\|\s*\(\(-?\d+\)\s*<<\s*16\))\)", body[calls[0]])
+    if not call:
+        return None
+    # Validate the surrounding macro with its register and tag abstracted.
+    body[calls[0]] = f"{call[1]} reg=$0, type=0"
+    if not integer_table("\n".join([section, *body, end])):
+        return None
+    return insn[2], table[1], " ".join(call[3].replace("$|", "|").split()), int(call[2])
+
+
 def relative_fixup(text):
     """Match one labelled instruction and a pair of relative references.
 

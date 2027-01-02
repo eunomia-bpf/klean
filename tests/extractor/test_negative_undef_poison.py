@@ -100,6 +100,41 @@ class NegativeUndefPoisonOperands(unittest.TestCase):
         self.assertIn("Instr.select Val.undef (Ty.i 32) (Val.int 64 (1)) (Val.int 64 (2))",
                       emit("%r = select i1 undef, i32 1, i32 2"))
 
+    def test_store_pointer_keeps_undef_and_poison(self):
+        # A store through `undef` or `poison` keeps that pointer kind, so
+        # the Lean `store` rejects the address instead of writing word 0.
+        self.assertIn("Instr.store (Ty.i 32) Val.poison (Val.reg \"x\") 0",
+                      emit("store i32 %x, ptr poison"))
+        self.assertIn("Instr.store (Ty.i 32) Val.undef (Val.reg \"x\") 0",
+                      emit("store i32 %x, ptr undef"))
+        self.assertIn('Instr.store (Ty.i 32) (Val.reg "p") (Val.reg "x") 0',
+                      emit("store i32 %x, ptr %p"))
+
+    def test_select_arms_keep_undef_and_poison(self):
+        # `poison`/`undef` in either arm stay that kind, so the Lean
+        # `select` defers on a poisoned chosen arm and takes the zero
+        # witness for `undef` instead of collapsing either to a word.
+        self.assertIn('Instr.select (Val.reg "c") (Ty.i 32) Val.poison (Val.int 64 (2))',
+                      emit("%r = select i1 %c, i32 poison, i32 2"))
+        self.assertIn('Instr.select (Val.reg "c") (Ty.i 32) (Val.int 64 (1)) Val.undef',
+                      emit("%r = select i1 %c, i32 1, i32 undef"))
+
+    def test_freeze_keeps_undef_and_poison(self):
+        # A `freeze` of `undef`/`poison` keeps the kind, so the Lean
+        # `freeze` resolves it through the choice witness instead of
+        # reading a concrete value.
+        self.assertIn("Instr.freeze (Ty.i 32) Val.poison",
+                      emit("%r = freeze i32 poison"))
+        self.assertIn("Instr.freeze (Ty.i 32) Val.undef",
+                      emit("%r = freeze i32 undef"))
+        self.assertIn('Instr.freeze (Ty.i 32) (Val.reg "a")',
+                      emit("%r = freeze i32 %a"))
+
+    def test_switch_selector_keeps_undef_and_poison_out(self):
+        # A non-register `switch` selector is not a 64-bit dispatch value:
+        # a poison selector degrades to `extram`, never a default branch.
+        self.assertEqual(K.parse_one_insn("switch i32 poison, label %d []")["op"], "extram")
+
 
 if __name__ == "__main__":
     unittest.main()

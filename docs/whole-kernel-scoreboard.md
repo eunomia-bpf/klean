@@ -75,6 +75,8 @@ inline assembly inventories.
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges `3140be61` | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges `9dac318a` | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges `bf253604` | 544 | 461 | 461 | 461 |
+| [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges `c68ff8d8` plus #900 | 27,318 | 25,710 | 25,710 | 25,710 |
+| [Both successors of a conditional branch reached by an internal direct jump](#internal-direct-jumps), linked x86-64 edges `c68ff8d8` plus #901 | 3 | 3 | 3 | 3 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
 
 The 2,530 SSA step bounds are the historical count published at
@@ -584,6 +586,31 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Internal direct jumps
+
+The minimal image has **27,318** distinct direct jumps whose destination
+lies in the same sized function symbol. Lean verified **25,710**, of which
+9,399 do not move forward. Another 112 failed the candidate check and 1,496
+had no source symbol bound to an executable load segment. Only **3** of the
+27,318 destinations are conditional branches, and all 3 have both successor
+instructions checked.
+
+[`LinkedExit.Jump`](../solver/Solver/EndToEnd/LinkedRange.lean) binds both
+instruction windows to one ELF64 function symbol and executable segment,
+with canonical first and last bytes. For a live CPU at the jump, the byte
+machine and lifted graph take two steps: the jump, then the destination
+instruction on the resulting state. `LinkedExit.Fork` adds that the flags at
+the jump select the taken or fall-through address, where the CPU is still
+live and a complete instruction in the same symbol is present. Neither
+successor is executed.
+
+The `internal_jumps` and `jump_branches` reports write
+`InternalJumps.jsonl` and `JumpBranches.jsonl`. The counts come from running
+those two parts of the linked sweep on the minimal image. The property gives
+no credit for reachability of the jump, termination, address translation or
+safety of the rest of the function. Instructions between a destination and a
+later conditional branch are not covered.
 
 ### Linked scalar store footprints
 

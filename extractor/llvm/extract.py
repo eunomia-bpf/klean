@@ -278,6 +278,29 @@ def strip_attrs(p):
     return out
 
 
+# Result attributes whose violation is poison or undefined behaviour and which
+# the scalar model does not check. `noundef` is absent: a checked return is a
+# defined word.
+RESULT_PROMISE = re.compile(
+    r"(?<![%@!.$\w-])(nonnull|noalias|align\s*\(?\s*\d+\s*\)?|"
+    r"dereferenceable(?:_or_null)?\s*\(\s*\d+\s*\)|"
+    r"(?:range|nofpclass)\s*\([^)]*\))(?![\w.$-])")
+
+
+def result_promises(prefix):
+    """Read the result promises written before a callee or function name."""
+    return RESULT_PROMISE.findall(re.sub(QUOTED, '""', prefix))
+
+
+def declared_promises(text):
+    """A declaration's result promises apply to the calls which name it."""
+    promises = {}
+    for m in re.finditer(rf'^[ \t]*declare\b([^@\n]*)@({SYMBOL})\s*\(', text, re.M):
+        if (found := result_promises(m[1])) and not m[2].startswith("llvm."):
+            promises[m[2]] = found
+    return promises
+
+
 # LLVM writes `0x...` only for floating point; integer hex is `u0x` or `s0x`.
 FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
 
@@ -553,6 +576,8 @@ def parse_call(body, result, op):
         # The return type is the first type after tail markers, calling
         # conventions and result attributes (e.g. `call i8 noundef @f`).
         prefix = body[:match.start()].strip()
+        if not (call["callee"] or "").startswith("llvm.") and (found := result_promises(prefix)):
+            call["ret_promises"] = found
         for _ in range(8):
             before = prefix
             prefix = re.sub(r"^(?:tail|musttail|notail|fastcc|ccc|coldcc|fastcallcc|"
@@ -802,6 +827,8 @@ def parse_one_insn(text, triple="", *, abi=None):
         # attributes disappear from the compact operand representation.
         if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
             ins["call_ranges"] = attrs
+        elif "callee" in ins and re.search(r"!range\b", decode_hex_escapes(re.sub(QUOTED, '""', text))):
+            ins.setdefault("ret_promises", []).append("!range")
         return with_bundles(ins, body)
     if kw in ("load", "store"):
         ins = {"result": result, "op": kw, "raw": s}
@@ -1726,6 +1753,7 @@ def iter_functions(text, *, asm_rules=None):
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
     ranges = intrinsic_ranges(text)
+    promises = declared_promises(text)
     tags = declaration_tags(text)
     module_types = {"%" + name: body for name, body in parse_types(text)}
     abi = DataLayout(text, module_types)
@@ -1759,6 +1787,8 @@ def iter_functions(text, *, asm_rules=None):
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
                         ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
+                    if found := promises.get(ins.get("callee")):
+                        ins.setdefault("ret_promises", []).extend(found)
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -1820,13 +1850,15 @@ def iter_functions(text, *, asm_rules=None):
                 if pre2 == pre:
                     break
                 pre = pre2
+            found = result_promises(pre)
             pre = strip_attrs(pre)
             rt, _ = read_ty(pre, 0)
             ret_ty = str(rt) if rt else "void"
             debug_id = re.search(r"!dbg (!\d+)\b", re.sub(QUOTED, "", line)) if tags else None
             yield {"name": name, "header": line, "body": body, "blocks": blocks,
                    "pointer_widths": widths, "btf_decl_tags": tags.get(debug_id[1], []) if debug_id else [],
-                   "ptypes": ptypes, "pnames": pnames, "ret": ret_ty, "entry_slot": entry_slot}
+                   "ptypes": ptypes, "pnames": pnames, "ret": ret_ty, "entry_slot": entry_slot,
+                   **({"ret_promises": found} if found else {})}
             i = j + 1
             continue
         i += 1
@@ -1840,6 +1872,8 @@ def canon_fn(fn):
     by position.
     """
     out = [json.dumps([fn.get("ptypes", []), fn.get("pnames", [])])]
+    if "ret_promises" in fn:
+        out.append(json.dumps(fn["ret_promises"]))
     for lbl, insns in fn["blocks"]:
         out.append(f"{lbl}:")
         for ins in insns:
@@ -1859,7 +1893,7 @@ def canon_insn(ins):
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)

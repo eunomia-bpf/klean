@@ -64,3 +64,55 @@ example : checkNet (.leaf 0 goodLock) = true := by decide
 example : Nested.admits (.fork 1 (.leaf 0 (line ⟨0, 1, [], [1]⟩ [.set 1] [0]))
     (.leaf 1 goodLock)) 0 = false := by decide
 example : Nested.admits (.fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)) 0 = true := by decide
+
+-- The first block must list height 0: a function whose only entry height is
+-- 1 is rejected, and so is one whose entry block is missing entirely.
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1, .rel 1] [1]))
+    (.leaf 1 goodLock)) = false := by decide
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1, .rel 1] [1]))
+    (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, []⟩) (.leaf 1 goodLock)) = false := by decide
+example : checkNet (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, []⟩) (.leaf 1 goodLock)) = false := by decide
+
+-- A successor that lists only plain heights misses the `save`/`restore`
+-- successor shape: the restore must be reached with the marked saved height.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩,
+    [⟨[.save, .acq 1], [1], false, [0], [], []⟩, ⟨[.restore], [], true, [0], [], []⟩]⟩)
+    (.leaf 1 goodLock)) = false := by decide
+-- A successor listing only a marked pair with the wrong saved height is
+-- rejected: the saved height is the one at the `save`, not the present one.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩,
+    [⟨[.save, .acq 1], [1], false, [0], [], []⟩, ⟨[.restore], [], true, [], [(1, 1)], []⟩]⟩)
+    (.leaf 1 goodLock)) = false := by decide
+
+-- A caller that claims a net delta of 1 from calling a balanced callee is
+-- rejected: the call changes nothing, so the return height is 0.
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [1], []⟩ [.call 1] [0]))
+    (.leaf 1 goodLock)) = false := by decide
+-- A callee whose `req` exceeds the caller's height is rejected even when the
+-- caller reports the same net change.
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.call 1] [0]))
+    (.leaf 1 (line ⟨2, 0, [0], []⟩ [.acq 1, .rel 1] [0]))) = false := by decide
+
+-- `Nested.balanced` rejects a nonzero requirement and a nonzero delta, and
+-- accepts only an empty-delta summary with `req` zero.
+example : Nested.balanced ⟨1, 0, [], []⟩ = false := by decide
+example : Nested.balanced ⟨0, 0, [1], []⟩ = false := by decide
+example : Nested.balanced ⟨0, 0, [-1], []⟩ = false := by decide
+
+-- `ofTrace` of a release-first trace requires one, and a release-only trace
+-- has net -1; the well-formedness bound is the peak, not the length.
+example : (Solver.Resource.ofTrace [false, true]).req = 1 := by decide
+example : (Solver.Resource.ofTrace [false]).delta = -1 := by decide
+example : (Solver.Resource.ofTrace [false, false]).req = 2 := by decide
+example : (Solver.Resource.ofTrace [true, false, true]).peak = 1 := by decide
+example : Tx.WellFormed (Solver.Resource.ofTrace [true, false]) := by
+  simp only [Solver.Resource.ofTrace, Tx.WellFormed]
+  decide
+example : ¬ Tx.WellFormed ⟨0, -1, 0⟩ := by simp [Tx.WellFormed]
+
+-- `run` from a nonzero start rejects a release sequence that would dip
+-- below zero, and accepts the same sequence from a higher start.
+example : run 1 [false, false] = none := by decide
+example : run 2 [false, false] = some 0 := by decide
+example : run 0 [true, true, false, false, false] = none := by decide

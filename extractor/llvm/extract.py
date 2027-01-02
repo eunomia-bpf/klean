@@ -178,6 +178,24 @@ def split_top(s, sep=","):
 
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
+# Quoted strings are consumed whole: an `@` inside one cannot start a name.
+GLOBAL_REF = re.compile(rf'(@{SYMBOL})|{QUOTED}')
+
+
+def global_name(symbol):
+    """The identity of a printed name without its sigil. LLVM spells one object
+    as g or "g", with hex byte escapes inside quotes."""
+    if not symbol.startswith('"'):
+        return symbol
+    raw = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                 lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                 symbol[1:-1].encode())
+    return raw.decode(errors="surrogateescape")
+
+
+def global_references(line):
+    """Match every global operand of one line, with its complete name."""
+    return (m for m in GLOBAL_REF.finditer(line) if m[1])
 META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
 
 

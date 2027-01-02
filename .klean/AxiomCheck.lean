@@ -214,6 +214,8 @@ run_meta do
     ``Solver.Certificate.heap_invariant_reachable,
     ``Solver.Certificate.heap_invariant_machine,
     ``Solver.Certificate.list_walk_total,
+    ``Solver.Certificate.segment_walk,
+    ``Solver.Certificate.Segment.length_unique,
     ``Solver.Certificate.worklist_total,
     ``Solver.Certificate.tree_dfs_total,
     ``Solver.Machine.Arch.X86.Halt.waiting,

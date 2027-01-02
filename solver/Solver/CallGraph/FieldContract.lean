@@ -305,23 +305,31 @@ theorem Bound.binding {obj img es} (h : Bound obj img f limit code es world)
   · exact .inr ⟨e, List.mem_append_right _ mem, touch, val⟩
   exact False.elim ((h.apart e mem a n access).elim (Nat.not_le.mpr left) (Nat.not_le.mpr right))
 
+private def elf64X86 (file : File) : Bool :=
+  file.slice 0 7 == [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1] && file.field 18 2 == some 62
+
 /-- Check a module's undefined symbol, absolute relocation, immutable
 table and corresponding linked definition. Resolution at load time and
 the runtime protection of the relocated section remain explicit. -/
 def imported (obj img : File) (e : Relocation.Entry) : Bool := Option.isSome do
-  guard (obj.field 16 2 == some 1 && obj.field 18 2 == some 62 && e.unique obj)
+  guard (elf64X86 img && (img.field 16 2 == some 2 || img.field 16 2 == some 3))
+  guard (elf64X86 obj && obj.field 16 2 == some 1 && e.unique obj)
   let sh ← obj.field 40 8
   let stride ← obj.field 58 2
   let total ← obj.field 60 2
   let rela := sh + stride * e.rela
   let sec ← obj.field (rela+44) 4
   let tab := e.inputTable.table
-  guard (sec < total && obj.field (rela+40) 4 == some tab &&
-    obj.field (rela+56) 8 == some 24 && obj.field (sh + stride * sec + 8) 8 == some 2)
+  let header := sh + stride * sec
+  guard (sec < total && tab == e.inputCode.table && obj.field (rela+40) 4 == some tab &&
+    obj.field (rela+56) 8 == some 24 && obj.field (header+4) 4 == some 1 &&
+    obj.field (header+8) 8 == some 2 && obj.field (header+16) 8 == some 0)
   let start ← obj.field (rela+24) 8
   let size ← obj.field (rela+32) 8
   let r := start + 24 * e.index
-  let data ← obj.field (sh + stride * sec + 24) 8
+  let data ← obj.field (header+24) 8
+  let span ← obj.field (header+32) 8
+  guard (data + span ≤ obj.size && e.inputTable.value + e.inputTable.size ≤ span)
   guard (0 < e.inputCode.slot && e.fileOffset == data + e.inputTable.value + e.offset &&
     e.fileOffset + 8 ≤ obj.size && (e.index+1)*24 ≤ size && e.offset + 8 ≤ e.inputTable.size &&
     obj.field r 8 == some (e.inputTable.value + e.offset) &&

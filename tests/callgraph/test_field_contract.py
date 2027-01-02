@@ -36,7 +36,7 @@ def compile_module(build, out):
 
 class FieldContractTest(unittest.TestCase):
     def check_lean(self, source):
-        return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+        return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--json", "--stdin"],
                               cwd=ROOT, input=source, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               env=dict(os.environ, LAKE_JOBS="1", LEAN_NUM_THREADS="1"), text=True)
 
@@ -44,23 +44,27 @@ class FieldContractTest(unittest.TestCase):
         result = self.check_lean(FIXTURE.read_text())
         self.assertEqual(result.returncode, 0, result.stdout)
 
-    def reject(self, before, after):
+    def reject(self, before, after, expected="base.effects = base.writers"):
         source = FIXTURE.read_text()
         self.assertEqual(source.count(before), 1)
         result = self.check_lean(source.replace(before, after))
-        log = result.stdout.lower()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("error:", log)
-        self.assertRegex(log, "is false|type mismatch|failed to prove|failed to synthesize|expected to have type")
-        for problem in ("excessive memory consumption", "out of memory", "stack overflow", "timeout",
-                        "unknown identifier", "unexpected token", "unknown module", "maximum recursion"):
-            self.assertNotIn(problem, log)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        # A later use can also fail. Require the intended proof to fail first,
+        # and reject parser, resource and infrastructure errors anywhere.
+        errors = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertTrue(errors, result.stdout)
+        for error in errors:
+            self.assertEqual(error["severity"], "error", result.stdout)
+            self.assertRegex(error["data"], r"(?s)^(Application type mismatch:|"
+                             r"Tactic `decide` proved that the proposition.*is false$)")
+        self.assertIn(expected, errors[0]["data"])
 
     def test_step_bound(self):
-        self.reject("⟨3, none, 0⟩", "⟨8, none, 0⟩")
+        self.reject("⟨3, none, 0⟩", "⟨8, none, 0⟩", "first.cost ≤ 7")
 
     def test_write_frame(self):
-        self.reject("⟨5, none, 0⟩", "⟨5, some 12, 0⟩")
+        self.reject("⟨5, none, 0⟩", "⟨5, some 12, 0⟩", "second.store = none")
 
     def test_hidden_store(self):
         self.reject("[initial, update]⟩", "[initial]⟩")
@@ -76,16 +80,18 @@ class FieldContractTest(unittest.TestCase):
                     '.cast, 3, some ⟨"Operations", 23⟩, 8')
 
     def test_offset(self):
-        self.reject('reader : FieldId := ⟨"Operations", 16⟩', 'reader : FieldId := ⟨"Operations", 8⟩')
+        self.reject('reader : FieldId := ⟨"Operations", 16⟩', 'reader : FieldId := ⟨"Operations", 8⟩',
+                    "writer_coverage baseInv")
 
     def test_type(self):
-        self.reject('reader : FieldId := ⟨"Operations", 16⟩', 'reader : FieldId := ⟨"Other", 16⟩')
+        self.reject('reader : FieldId := ⟨"Operations", 16⟩', 'reader : FieldId := ⟨"Other", 16⟩',
+                    "writer_coverage baseInv")
 
     def test_resource(self):
-        self.reject("⟨3, none, 0⟩", "⟨3, none, 1⟩")
+        self.reject("⟨3, none, 0⟩", "⟨3, none, 1⟩", "first.delta = 0")
 
     def test_bad_extension(self):
-        self.reject("⟨7, none, 0⟩", "⟨9, none, 0⟩")
+        self.reject("⟨7, none, 0⟩", "⟨9, none, 0⟩", "plugin.cost ≤ 7")
 
     @unittest.skipUnless(os.getenv("VMLINUX") or os.getenv("KLEAN_IR"), "external Linux artifacts required")
     def test_live(self):

@@ -2458,6 +2458,20 @@ def unresolved(definition):
 # Intrinsics may run inside the model, so their operands stay.
 EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := ')
 
+# The emitter writes an unsupported instruction as `Instr.extram "..." ...`
+# in a body slot. A register or string literal can spell the same text
+# (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
+# boundary and must not be quoted.
+EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+
+
+def has_extram(definition):
+    """True when an emitted body actually uses the `Instr.extram` constructor.
+
+    Identifiers and string literals spelling `Instr.extram` do not count.
+    """
+    return EXTRAM.search(definition) is not None
+
 
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")

@@ -966,6 +966,8 @@ def parse_one_insn(text, triple="", *, abi=None):
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
+        if len(parts) != 3 or not all(p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": s[:200]}
         c, _ = read_val(parts[0], 0)
         ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
@@ -2403,9 +2405,11 @@ def memory_operands(raw):
     kind, _, body = raw.partition(" ")
     body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
     parts = [part.strip() for part in split_top(body)]
-    if len(parts) < 2 or not parts[1].startswith("ptr "):
+    # LLVM accepts any whitespace between `ptr` and its operand.
+    ptr_match = re.match(r"ptr\s+(.+)$", parts[1]) if len(parts) >= 2 else None
+    if ptr_match is None:
         return None
-    address = parts[1][4:].strip()
+    address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
     suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
@@ -2539,8 +2543,16 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
     elif op == "load":
-        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
-        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+        operands = memory_operands(ins.get("raw", ""))
+        # An unparsed load has no established width or address, so inventing
+        # an 8-byte `undef` load would model a different access. The
+        # extractor's parser accepts spellings `llvm-as` rejects (a bare
+        # `ptr`, `nontemporal`), so the unparsed case is reachable.
+        if operands is None or lean_val(operands[2]) == UNSUPPORTED:
+            body = 'Instr.extram "unparsed load" 0 Val.undef Val.undef'
+        else:
+            ty, _, ptr = operands
+            body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
         operands = memory_operands(ins.get("raw", ""))
         # Address and value `undef` give an unread store no result.

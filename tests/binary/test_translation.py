@@ -209,7 +209,10 @@ join:
             population, universal_const=3, universal_symbolic=18, universal_branching=4,
             universal_memory=3, universal_setcc=1, universal_void=0,
             universal_total=24, sample_only=2, contract_transfers=24,
-            receipts=29)
+            receipts=29, body_universal_const=0, body_universal_symbolic=0,
+            body_universal_branching=0, body_universal_memory=0, body_universal_setcc=0,
+            body_universal_void=0, body_universal_total=0, body_sample_only=0,
+            body_receipts=0)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)

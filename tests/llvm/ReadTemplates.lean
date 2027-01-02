@@ -54,3 +54,33 @@ example : ReadTemplate.kind "" = none := by decide +kernel
 /- The checker without templates still rejects the same function. -/
 example : ReadOnly.checkReturning (calls "movq %gs:$1, $0") = false := by decide +kernel
 example : ReadOnly.checkTemplates (calls "lock incl $0") = false := by decide +kernel
+
+/- A flag-only test may read a memory operand. The modifying variants cannot. -/
+example : ReadOnly.VerifiedTemplates (calls " btq  $2,$1") :=
+  ReadOnly.verifiedTemplates (by decide +kernel)
+example : ReadOnly.VerifiedTemplates (calls "cmp $2,$1\\0A\\09cmove $3,$0") :=
+  ReadOnly.verifiedTemplates (by decide +kernel)
+example : ReadTemplate.kind "testq %rax,%rax; sete %al" = some [.test, .setcc] := by decide +kernel
+example : ReadTemplate.kind "lea 0(%rip), $0" = some [.lea] := by decide +kernel
+example : ReadTemplate.kind "movzbl $1,$0; movslq %eax,%rcx" = some [.extend, .extend] := by decide +kernel
+example : ReadTemplate.kind "xorq %rax,%rax; sbbq %rcx,%rdx; negq %rdx" =
+    some [.alu, .alu, .unary] := by decide +kernel
+example : ReadTemplate.kind "endbr64; nop; cdq; cqo; ud2" =
+    some [.landing, .nop, .convert, .convert, .trap] := by decide +kernel
+
+example : ReadTemplate.kind "movq %rax,(%rdi)" = none := by decide +kernel
+example : ReadTemplate.kind "pushq %rax" = none := by decide +kernel
+example : ReadTemplate.kind "stosq" = none := by decide +kernel
+example : ReadTemplate.kind "xchgq %rax,(%rdi)" = none := by decide +kernel
+example : ReadTemplate.kind "lock addq %rax,(%rdi)" = none := by decide +kernel
+example : ReadTemplate.kind "btsq $2,$1" = none := by decide +kernel
+example : ReadTemplate.kind "addq $1,$0" = none := by decide +kernel
+example : ReadTemplate.kind "notq $0" = none := by decide +kernel
+example : ReadTemplate.kind "setne $0" = none := by decide +kernel
+example : ReadTemplate.kind "pause\\0A\\09movq %rax,(%rdi)" = none := by decide +kernel
+
+/- Check the actual decoder as well as the text filter. -/
+open Solver.EndToEnd.LinkedReadTemplate in
+example : ([[0x48, 0x89, 0x07], [0x50], [0x48, 0xab], [0x48, 0x87, 0x07],
+            [0xf0, 0x48, 0x01, 0x07], [0x48, 0x0f, 0xab, 0x07]] : List (List UInt8)).all
+    (fun bs => (Solver.Binary.decodeAs classify Allocation.op bs).isNone) = true := by decide +kernel

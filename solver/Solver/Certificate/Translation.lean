@@ -1,3 +1,4 @@
+import Lean
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.LinkedStack
 import Solver.Binary.Artifact
@@ -105,7 +106,6 @@ theorem advance_sound {goal fuel x y} (ok : advance goal fuel x = some y)
           exact ⟨t, last, rfl, n+1, by rw [List.replicate_succ]; exact .step edge path⟩
 
 end SSA
-
 
 open Solver.Binary (Slice Bound)
 open Solver.Machine.Image Solver.Machine.Arch.X86
@@ -234,7 +234,6 @@ theorem replay_sound {g w fuel sp dst n ns v s u}
           rw [cpu]
           exact congrArg X86.Mem.mk frame
 
-
 /-- The result property is quantified over every reachable state. In
 addition to simulation we exhibit termination and bound every finite prefix. -/
 def Transferred (w n v : Nat) (guardAt : System → SSA.State → SSA.State → Prop)
@@ -250,13 +249,23 @@ def Transferred (w n v : Nat) (guardAt : System → SSA.State → SSA.State → 
   ∃ z, Steps machine s (List.replicate n .tau) z ∧ widths z = [] ∧
     returned ((arch s).isa.regs.get .rsp) (target (arch s)) z
 
+/-- Transfer any observable SSA contract that tolerates internal stutters. -/
+theorem transfer_return_contract {w guardAt s u pre post guarantee safe}
+    (start : (cutpoints machine SSA.source (agree w) guardAt).rel s u)
+    (stutter : ∀ x, guarantee x x)
+    (impl : ContractSatisfied (silent SSA.source) u
+      (observed SSA.result pre post guarantee safe)) :
+    ContractSatisfied machine s
+      (observed (output w) pre post guarantee fun tr => safe (mapTrace some tr)) :=
+  satisfied_observed (cutpoints machine SSA.source (agree w) guardAt) start
+    (observe := output w) (view := SSA.result) (fun _ _ r => Alignment.agrees r) stutter impl
+
 theorem transfer {w n v guardAt s u}
     (h : Witness ((arch s).isa.regs.get .rsp) (target (arch s)) w n v guardAt s u) :
     Transferred w n v guardAt s u := by
   obtain ⟨start, src, z, run, ret⟩ := h
   have impl := SSA.valid v u trivial src
-  have sat := satisfied_observed (cutpoints machine SSA.source (agree w) guardAt) start
-    (observe := output w) (view := SSA.result) (fun _ _ r => Alignment.agrees r)
+  have sat := transfer_return_contract (w := w) (guardAt := guardAt) start
     (pre := fun _ => True) (post := fun x => ∀ y, x = some y → y = v)
     (guarantee := fun _ _ => True) (safe := fun _ => True) (fun _ => trivial) impl
   refine ⟨start, impl, ⟨trivial, ?_, ?_, ?_⟩, z, run.steps, run.terminal, ret⟩
@@ -338,7 +347,6 @@ theorem closed {file f pc xs fuel a ns v} (link : Installed file f pc xs)
       (dst := a.readMem .q (a.regs.get .rsp)) (n := fuel) _ (Solver.Binary.Control.bound_chunks (raw before)) rfl
     simpa [SSA.control, SSA.set, Effect.setControl, initial, arch, widths, Ty.bits] using run
 
-
 /-- Straight-line constant returns need no concrete data-state sample.
 Keep the SSA entry until the final instruction, then match its RET. -/
 theorem align_return {w s z u t n}
@@ -408,5 +416,500 @@ theorem constant {file f pc xs v} (link : Installed file f pc xs)
     simp [agree, output, run.terminal, SSA.result, halt, post.2.2]
   rw [← Nat.sub_add_cancel (show 1 ≤ xs.length by omega)] at run
   exact align_return run (empty u) final path
+
+namespace Symbolic
+
+/-- Split open guards before taking either continuation. This keeps the
+successor PC and block label concrete even for an unknown register file. -/
+def fork (b : Bool) (yes no : Prop) : Prop :=
+  (b = true → yes) ∧ (b = false → no)
+
+def jump (f : Effect.Frame) (label : String) : Control :=
+  match f.fn.blocks.find? (fun b => b.label == label) with
+  | some b => .running ⟨f.fn, b, f.rt.arrive f.block.label⟩
+  | none => .faulted "missing target"
+
+/-- Put constants on the left of unsigned addition. Delta reduction
+of Nat.add otherwise recurses on a potentially full-width immediate. -/
+def localStep (f : Effect.Frame) : Effect.Outcome :=
+  match f.block.body with
+  | ⟨dst, .binop .add ⟨false, false, _, _⟩ w lhs (.int _ c)⟩ :: rest =>
+    let m := if w == 0 then 32 else w
+    match evalScalar f.rt m lhs with
+    | some (.word x) =>
+      let y := mask m c
+      let value := maskU m ((BitVec.ofNat m y).toNat + (BitVec.ofNat m x).toNat)
+      .tau (Effect.resume f rest (f.rt.bindResult dst (.word value)))
+    | _ => Effect.next SSA.resolve f
+  | _ => Effect.next SSA.resolve f
+
+private theorem localStep_eq (f : Effect.Frame) : localStep f = Effect.next SSA.resolve f := by
+  unfold localStep
+  split
+  · next dst _ _ w lhs bits c rest body =>
+    dsimp only
+    split
+    · next x val =>
+      simp only [Effect.next, body, Effect.internal, applyInstr, val]
+      simp [evalScalar, evalBinary, deferred, evalBinop, Nat.add_comm]
+    · rfl
+  · rfl
+
+def source (k : Nat → Prop) : Nat → Control → Prop
+  | fuel+1, .running f =>
+    match f.block.body, f.block.term with
+    | [], .cbr c t e =>
+      match evalVal f.rt 1 c with
+      | some v => fork (v != 0) (source k fuel (jump f t)) (source k fuel (jump f e))
+      | none => False
+    | _, _ =>
+      match localStep f with
+      | .tau y => source k fuel y
+      | .ret (.word v) => k v
+      | _ => False
+  | _, _ => False
+
+private theorem source_sound {k fuel x} (ok : source k fuel x)
+    (u : SSA.State) (ctrl : SSA.control u = x) :
+    ∃ v t, k v ∧ SSA.control t = .halted (.word v) ∧ (silent SSA.source).step u .tau t := by
+  induction fuel generalizing x u with
+  | zero => contradiction
+  | succ fuel ih =>
+    cases x with
+    | halted | faulted => contradiction
+    | running f =>
+      have follow (y) (edge : Effect.next SSA.resolve f = .tau y) (rest : source k fuel y) :
+          ∃ v t, k v ∧ SSA.control t = .halted (.word v) ∧ (silent SSA.source).step u .tau t := by
+        obtain ⟨v, t, good, halt, _, n, path⟩ := ih rest (SSA.set u y)
+          (by simp [SSA.control, SSA.set, Effect.setControl])
+        exact ⟨v, t, good, halt, rfl, n+1, by
+          rw [List.replicate_succ]
+          exact .step (.tau u f y ctrl edge) path⟩
+      simp only [source] at ok
+      split at ok
+      · next c t e body term =>
+        split at ok
+        · next v val =>
+          have go (label) (eq : (if v != 0 then t else e) = label) (rest : source k fuel (jump f label)) :
+              Effect.next SSA.resolve f = .tau (jump f label) := by
+            simp at eq
+            simp [Effect.next, body, term, Effect.localTerm, finish, val, eq, jump]
+            unfold jump at rest
+            split at rest <;> rename_i hit <;> rw [hit] <;> first | rfl | (cases fuel <;> contradiction)
+          cases h : v != 0
+          · exact follow _ (go e (by simp [h]) (ok.2 h)) (ok.2 h)
+          · exact follow _ (go t (by simp [h]) (ok.1 h)) (ok.1 h)
+        · contradiction
+      · rw [localStep_eq] at ok
+        split at ok
+        · next y edge => exact follow y edge ok
+        · next v edge =>
+          exact ⟨v, _, ok, by simp [SSA.control, Effect.setControl], rfl, 1,
+            Steps.single (.ret u f (.word v) ctrl edge)⟩
+        · contradiction
+
+def machineStep (i : X86.Instr) (a : X86.Cpu) : X86.Cpu :=
+  match i.op with
+  | .bin .add z (.reg r h) (.imm k) =>
+    let x := a.getReg z r h
+    let y := X86.Value.trunc z k
+    let t := a.setFlags (X86.Flags.add z x y a.flags)
+    (t.setReg z r (X86.Value.trunc z (y + x)) h).setRip (a.rip + BitVec.ofNat 64 i.len)
+  | .lea z r ea =>
+    if ea.lock then X86.step i a else
+    let nr := a.rip + BitVec.ofNat 64 i.len
+    let base := ea.base.map (a.regs.get ·) |>.getD 0
+    let index := ea.index.map (a.regs.get · * ea.scale.toVal) |>.getD 0
+    let addr := if ea.ripRel then nr + ea.disp else ea.disp + (base + index)
+    (a.setReg z r addr).setRip nr
+  | _ => X86.step i a
+
+private theorem machineStep_eq (i : X86.Instr) (a : X86.Cpu) (live : a.stopped = false) :
+    machineStep i a = X86.step i a := by
+  unfold machineStep
+  split
+  · next z r h k op =>
+    rcases i with ⟨o, n⟩
+    change o = _ at op
+    subst o
+    simp [X86.step, live, X86.wellFormed2, X86.Operand.isMem, X86.Cpu.readOperand, X86.Cpu.writeOperand,
+      X86.Flags.addResult, BitVec.add_comm]
+  · next z r ea op =>
+    rcases i with ⟨o, n⟩
+    change o = _ at op
+    subst o
+    split
+    · rfl
+    next unlocked =>
+      cases eb : ea.base <;> cases ei : ea.index <;>
+        simp [X86.step, live, unlocked, X86.Ea.offset, eb, ei, BitVec.add_comm]
+  · rfl
+
+/-- Evaluate the shared instruction semantics over an open CPU. Only RET
+consumes the return address. All other edges must preserve the data memory. -/
+def binary (g : Solver.Binary.Graph) (w v : Nat) (sp : X86.Val) : Nat → X86.Cpu → Prop
+  | 0, _ => False
+  | fuel+1, a =>
+    match g.find? (fun b => b.1 == a.rip.toNat) with
+    | none => False
+    | some b =>
+      match b.2 with
+      | .user i =>
+        match i.op with
+        | .ret => a.regs.get .rsp = sp ∧ maskU w (a.regs.get .rax).toNat = v
+        | .jcc cc d =>
+          let nr := a.rip + BitVec.ofNat 64 i.len
+          fork (cc.eval a.flags)
+            (X86.canonical (nr + d) = true ∧ binary g w v sp fuel (a.setRip (nr + d)))
+            (binary g w v sp fuel (a.setRip nr))
+        | .jmp (.rel d) =>
+          let dst := a.rip + BitVec.ofNat 64 i.len + d
+          X86.canonical dst = true ∧ binary g w v sp fuel (a.setRip dst)
+        | _ =>
+          let c := machineStep i a
+          let pc := BitVec.ofNat 64 b.1 + BitVec.ofNat 64 i.len
+          c.stopped = false ∧ c.mem = a.mem ∧ c.rip = pc ∧
+            binary g w v sp fuel { c with rip := pc, ms := none, mem := a.mem }
+      | _ => False
+
+private def Executes (w v fuel : Nat) (sp : X86.Val) (a : X86.Cpu) (mem : PhysicalMemory) : Prop :=
+  ∃ ns : List Nat, 0 < ns.length ∧ ns.length ≤ fuel ∧
+    ∀ s : System, s.memory = mem → (arch s).isa = a → widths s = ns →
+      ∃ z, Run s (List.replicate ns.length .tau) z ∧
+        returned sp (a.readMem .q sp) z ∧ output w z = some v
+
+private theorem binary_sound {g code w v fuel sp mem} {a : X86.Cpu}
+    (lift : Solver.Binary.lift code = some g) (bound : Bound code mem)
+    (live : a.stopped = false) (canon : X86.canonical (a.readMem .q sp) = true)
+    (ok : binary g w v sp fuel a) :
+    Executes w v fuel sp a mem := by
+  induction fuel generalizing a with
+  | zero => contradiction
+  | succ fuel ih =>
+    simp only [binary] at ok
+    split at ok
+    · contradiction
+    next b hit =>
+      split at ok
+      next i op =>
+        have rip : b.1 = a.rip.toNat := by simpa using List.find?_some hit
+        have member : (b.1, b.2) ∈ g := List.mem_of_find?_eq_some hit
+        rw [op, rip] at member
+        obtain ⟨block, memBlock, rip, dec⟩ := (Solver.Binary.lift_exact lift _ _).mp member
+        have fetched := bound block memBlock
+        rw [rip] at fetched
+        have edge (s : System) (ns : List Nat) (mem' : s.memory = mem)
+            (cpu : (arch s).isa = a) (lens : widths s = block.bytes.length :: ns) :
+            issue s = some (.tau, put s (retire (arch s) (X86.step i a)) ns) := by
+          subst a
+          exact issue_of_fetch lens live (mem' ▸ fetched) dec (.inl (by simp))
+        have follow (c : X86.Cpu) (eq : X86.step i a = c) (running : c.stopped = false)
+            (frame : c.mem = a.mem) (rest : binary g w v sp fuel c) :
+            Executes w v (fuel+1) sp a mem := by
+          obtain ⟨ns, _, len, tail⟩ := ih running (by simpa only [X86.Cpu.readMem, frame] using canon) rest
+          refine ⟨block.bytes.length :: ns, Nat.succ_pos _, Nat.succ_le_succ len, ?_⟩
+          intro s memory cpu lens
+          have step := edge s ns memory cpu lens
+          rw [eq] at step
+          obtain ⟨z, run, ret, val⟩ := tail (put s (retire (arch s) c) ns) memory
+            (show (arch (put s (retire (arch s) c) ns)).isa = c by simp [arch, put, retire])
+            (by simp [widths, put])
+          rw [List.length_cons, List.replicate_succ]
+          simp only [X86.Cpu.readMem, frame] at ret
+          exact ⟨z, .next step ⟨rfl, by simp [arch, put, retire, frame, ← cpu]⟩ run, ret, val⟩
+        split at ok
+        · next op =>
+          obtain ⟨stack, val⟩ := ok
+          have ret : X86.step i a = { a.setReg .q .rsp (sp + 8) with rip := a.readMem .q sp } := by
+            rcases i with ⟨o, n⟩
+            change o = _ at op
+            subst o
+            simp [X86.step, live, stack, canon]
+          refine ⟨[block.bytes.length], Nat.succ_pos _, Nat.succ_le_succ (Nat.zero_le _), ?_⟩
+          intro s memory cpu lens
+          have step := edge s [] memory cpu lens
+          rw [ret] at step
+          refine ⟨_, .next step ⟨rfl, ?_⟩ (.done ?_), ?_, ?_⟩
+          · simp [arch, put, retire, X86.Cpu.setReg, ← cpu]
+          · simp [widths, put]
+          · simp [returned, arch, put, retire, X86.Cpu.setReg, X86.Value.writeView]
+          · simp [output, arch, put, retire, widths, X86.Cpu.setReg, val]
+        · next cc d op =>
+          rcases i with ⟨o, n⟩
+          change o = _ at op
+          subst o
+          cases h : cc.eval a.flags
+          · exact follow (a.setRip (a.rip + BitVec.ofNat 64 n)) (by simp [X86.step, live, h]) live rfl (ok.2 h)
+          · obtain ⟨can, go⟩ := ok.1 h
+            exact follow (a.setRip (a.rip + BitVec.ofNat 64 n + d)) (by simp [X86.step, live, h, X86.Cpu.setRipChecked, can]; rfl) live rfl go
+        · next d op =>
+          rcases i with ⟨o, n⟩
+          change o = _ at op
+          subst o
+          obtain ⟨can, go⟩ := ok
+          exact follow (a.setRip (a.rip + BitVec.ofNat 64 n + d))
+            (by simp [X86.step, live, X86.Cpu.setRipChecked, can]; rfl) live rfl go
+        · obtain ⟨active, frame, pc, rest⟩ := ok
+          have run : (machineStep i a).ms = none := by simpa [X86.Cpu.stopped] using active
+          rw [← pc, ← run, ← frame] at rest
+          exact follow (machineStep i a) (machineStep_eq i a live).symm active frame rest
+      · contradiction
+
+/-- A proof obligation over open terms. The parameters are free CPU
+projections. The two evaluators share only the calling convention and the
+result comparison. Neither side may cross a visible event. -/
+def Check (f : Fn) (pc : Nat) (xs : Chunks) (fuel : Nat) (g : Solver.Binary.Graph) : Prop :=
+  ∀ (cpu : X86.Cpu) (rt : Rt),
+    let a := { cpu with ms := none, rip := BitVec.ofNat 64 pc }
+    match Effect.enter f (arguments f a) rt with
+    | none => False
+    | some x => source (fun v => binary g f.ret.bits v
+        (a.regs.get .rsp) xs.length a) fuel x
+
+def Universal (file : File) (f : Fn) (pc : Nat) (xs : Chunks) : Prop :=
+  Installed file f pc xs ∧
+  ∃ img, parse file.bytes false = some img ∧
+  ∀ a : X86.Cpu, a.stopped = false → a.rip.toNat = pc →
+    X86.canonical (a.readMem .q (a.regs.get .rsp)) = true →
+    ∀ rt, LinkedStack.AtEntry f (arguments f a) rt fun x =>
+      ∀ before u, ∃ (ns : List Nat) (v : Nat), ns.length ≤ xs.length ∧
+        Transferred f.ret.bits ns.length v (fun _ _ _ => True)
+          (initial (load img before) a ns) (SSA.set u x)
+
+theorem sound {file f pc xs fuel g} (link : Installed file f pc xs)
+    (lift : Solver.Binary.lift (Solver.Binary.layout pc xs) = some g)
+    (valid : Check f pc xs fuel g) : Universal file f pc xs := by
+  obtain ⟨img, parsed, raw⟩ := link.2
+  refine ⟨link, img, parsed, fun a live rip canon rt => ?_⟩
+  have ok := valid a rt
+  have eq : { a with ms := none, rip := BitVec.ofNat 64 pc } = a := by
+    have run : a.ms = none := by simpa [X86.Cpu.stopped] using live
+    rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← run]
+  dsimp only at ok
+  rw [eq] at ok
+  split at ok
+  · contradiction
+  next x enter =>
+    refine ⟨x, enter, fun before u => ?_⟩
+    obtain ⟨v, t, code, halt, path⟩ := source_sound ok (SSA.set u x)
+      (by simp [SSA.control, SSA.set, Effect.setControl])
+    obtain ⟨ns, pos, len, exec⟩ := binary_sound lift
+      (Solver.Binary.Control.bound_chunks (raw before)) live canon code
+    obtain ⟨z, run, ret, out⟩ := exec (initial (load img before) a ns) rfl rfl rfl
+    refine ⟨ns, v, len, transfer ⟨?_, ⟨t, ⟨_, path.2.choose_spec⟩, halt⟩, z, run, ret⟩⟩
+    have empty : SSA.result (SSA.set u x) = none := by
+      unfold Effect.enter at enter
+      simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, pure] at enter
+      obtain ⟨_, _, hx⟩ := enter
+      cases hx
+      simp [SSA.result, SSA.control, SSA.set, Effect.setControl]
+    rw [← Nat.sub_add_cancel pos] at run
+    exact align_return run empty (by simp [agree, out, SSA.result, halt]) path
+
+open Lean Meta Elab Tactic
+
+/-- Expose arithmetic on free register projections without unfolding
+bit operations into their implementations. The kernel checks conversion
+of the resulting proof back to the two original evaluators. -/
+private def normalize : Nat → Expr → MetaM Expr
+  | 0, _ => throwError "irreducible expression"
+  | n+1, e => do
+    let e ← whnfCore e
+    if let .proj name idx obj := e then
+      if let some r ← reduceProj? e then return ← normalize n r
+      return mkProj name idx (← whnf obj)
+    if e.isAppOfArity ``ite 5 then
+      let args := e.getAppArgs
+      let cond ← normalize n args[1]!
+      if cond.hasFVar then
+        return ← mkAppM ``ite #[cond, ← normalize n args[3]!, ← normalize n args[4]!]
+      let dec ← whnf (mkApp2 (mkConst ``decide) args[1]! args[2]!)
+      if dec.isAppOf ``Bool.true then return ← normalize n args[3]!
+      if dec.isAppOf ``Bool.false then return ← normalize n args[4]!
+    if e.isFVar || e.isRawNatLit then return e
+    if !e.hasFVar then
+      let ty ← whnf (← inferType e)
+      if ty.isConstOf ``Nat then
+        if let some v ← getNatValue? (← whnf e) then return mkNatLit v
+      if ty.isAppOf ``BitVec then
+        if let some w ← getNatValue? (← whnf ty.appArg!) then
+          if let some v ← getNatValue? (← whnf (← mkAppM ``BitVec.toNat #[e])) then
+            return toExpr (BitVec.ofNat w v)
+      if ty.isConstOf ``Bool || ty.isConstOf ``X86.Size then return ← whnf e
+    let fn := e.getAppFn
+    if e.isAppOfArity ``decide 2 then return ← mkDecide (← normalize n e.appFn!.appArg!)
+    if [``maskU, ``BitVec.toNat, ``X86.Value.trunc, ``X86.Value.isZero, ``BitVec.ofNat,
+        ``HAdd.hAdd, ``HSub.hSub, ``HMul.hMul, ``HAnd.hAnd, ``HOr.hOr, ``HXor.hXor,
+        ``HShiftRight.hShiftRight, ``HShiftLeft.hShiftLeft, ``ite, ``decide, ``BEq.beq,
+        ``OfNat.ofNat, ``HPow.hPow, ``LT.lt, ``LE.le, ``HDiv.hDiv, ``mask,
+        ``Bool.not, ``Bool.or, ``Bool.and, ``Ne, ``Eq, ``bne, ``Complement.complement,
+        ``X86.Value.msb, ``X86.Value.sext, ``X86.Value.sar, ``Int.fdiv, ``signedOf].contains (fn.constName?.getD .anonymous) then
+      let mut args := e.getAppArgs
+      let info ← getFunInfoNArgs fn args.size
+      for i in [:args.size] do
+        if info.paramInfo[i]!.isExplicit && !(← isType args[i]!) then
+          args ← args.modifyM i (normalize n)
+      return mkAppN fn args
+    if let some r ← unfoldDefinition? e then return ← normalize n r
+    return e
+
+private def discharge (ctx : LocalContext) (hs : Array Expr) : Nat → Expr → MetaM Expr
+  | 0, _ => throwError "expression depth exceeded"
+  | n+1, p => do
+    let t ← whnf p
+    if t.isAppOf ``And then
+      let a := t.appFn!.appArg!
+      let b := t.appArg!
+      return ← mkAppM ``And.intro #[← discharge ctx hs n a, ← discharge ctx hs n b]
+    if let .forallE _ test body _ := t then
+      let guard ← normalize 512 test
+      return ← withLocalDeclD `branch guard fun h => do
+        mkLambdaFVars #[h] (← discharge ctx (hs.push h) n body)
+    let some (ty, x, y) := t.eq? | throwError "unsupported path"
+    if !(← whnf ty).isConstOf ``Nat then
+      unless ← observing? (isDefEq x y) <&> (· == some true) do
+        let .ok true := Kernel.isDefEq (← getEnv) (← getLCtx) x y | throwError "invalid frame or control edge"
+        pure ()
+      return ← mkEqRefl (← whnf y)
+    let conclusion ← mkEq (← normalize 512 x) (← normalize 512 y)
+    let obligation ← mkForallFVars hs conclusion
+    let proof ← withLCtx ctx (← getLocalInstances) (mkFreshExprSyntheticOpaqueMVar obligation)
+    return mkAppN proof hs
+
+elab "tv_reduce" : tactic => withMainContext do
+  let goal ← getMainGoal
+  let term ← discharge (← getLCtx) #[] 512 (← goal.getType)
+  goal.assign term
+  replaceMainGoal (← getMVars term).toList
+
+theorem truncNat (z : X86.Size) (x : X86.Val) :
+    (X86.Value.trunc z x).toNat = x.toNat % 2^z.bits := by
+  rw [X86.Value.trunc, BitVec.toNat_and,
+    show z.mask.toNat = 2^z.bits - 1 by cases z <;> decide, Nat.and_two_pow_sub_one_eq_mod]
+
+theorem zeroTest (z : X86.Size) (x : X86.Val) :
+    X86.Value.isZero z x = decide (x.toNat % 2^z.bits = 0) := by
+  apply Bool.eq_iff_iff.mpr
+  simp [X86.Value.isZero, ← BitVec.toNat_inj, truncNat]
+
+theorem lowSub (z : X86.Size) (x y : X86.Val) :
+    X86.Value.isZero z (X86.Value.trunc z (x - y)) =
+      decide (x.toNat % 2^z.bits = y.toNat % 2^z.bits) := by
+  rw [zeroTest, truncNat, Nat.mod_mod, BitVec.toNat_sub,
+    Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow _ (show z.bits ≤ 64 by cases z <;> decide))]
+  have hy := BitVec.isLt y
+  apply Bool.eq_iff_iff.mpr
+  rw [decide_eq_true_iff, decide_eq_true_iff]
+  cases z <;> simp only [X86.Size.bits] <;> omega
+
+theorem signBit (z : X86.Size) (x : X86.Val) :
+    X86.Value.msb z x = decide (2^(z.bits-1) ≤ x.toNat % 2^z.bits) := by
+  have eq : X86.Value.msb z x = (x.setWidth z.bits).msb := by
+    rw [BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_setWidth]
+    cases z <;> rfl
+  rw [eq, BitVec.msb_eq_decide, BitVec.toNat_setWidth]
+
+theorem extend (z : X86.Size) (x : X86.Val) :
+    X86.Value.sext z x = (x.setWidth z.bits).signExtend 64 := by
+  have eq : X86.Value.msb z x = (x.setWidth z.bits).msb := by
+    rw [signBit, BitVec.msb_eq_decide, BitVec.toNat_setWidth]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_signExtend, X86.Value.sext, eq]
+  simp only [hi, decide_true, Bool.true_and, BitVec.getLsbD_setWidth]
+  have bit : z.mask[i] = decide (i < z.bits) := by rw [← BitVec.getLsbD_eq_getElem, X86.Size.mask_getLsbD]
+  split <;> rename_i h <;> by_cases low : i < z.bits <;> simp [X86.Value.trunc, bit, low, h, hi]
+
+theorem signedWidth (z : X86.Size) (x : X86.Val) :
+    (x.setWidth z.bits).toInt = signedOf z.bits (maskU z.bits x.toNat) := by
+  rw [BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, BitVec.toNat_setWidth]
+  simp [signedOf, maskU, ← Nat.not_lt]
+  rfl
+
+theorem lowSigned (z : X86.Size) (y : X86.Val) :
+    y.toNat % 2^z.bits = mask z.bits y.toInt := by
+  rw [BitVec.toInt_eq_msb_cond]
+  split <;> cases z <;> simp [mask, X86.Size.bits] <;> omega
+
+theorem signExtension (z sm : X86.Size) (x : X86.Val) :
+    (X86.Value.trunc z (X86.Value.sext sm x)).toNat =
+      mask z.bits (signedOf sm.bits (maskU sm.bits x.toNat)) := by
+  rw [truncNat, lowSigned, extend, BitVec.toInt_signExtend_of_le (by cases sm <;> decide), signedWidth]
+
+theorem subOffset (x k b : Nat) (h : b ≤ k) : x + k - b = k - b + x := by omega
+
+theorem maskBound (z : X86.Size) (x : Int) :
+    mask z.bits x % 2^z.bits = mask z.bits x := by
+  apply Nat.mod_eq_of_lt
+  cases z <;> simp [mask, X86.Size.bits] <;> omega
+
+
+theorem xorOnes {w : Nat} (x : BitVec w) (k : Nat) (h : k = 2^w - 1) :
+    x ^^^ BitVec.ofNat w k = ~~~x := by
+  subst k
+  have eq : BitVec.ofNat w (2^w - 1) = BitVec.allOnes w := by
+    rw [BitVec.toNat_eq, BitVec.toNat_ofNat, BitVec.toNat_allOnes, Nat.mod_eq_of_lt]
+    have := Nat.two_pow_pos w
+    omega
+  rw [eq]
+  exact BitVec.xor_allOnes
+
+theorem arithmeticShift (z : X86.Size) (x : X86.Val) (n : Nat) :
+    (X86.Value.sar z x n).toNat =
+      mask z.bits ((signedOf z.bits (maskU z.bits x.toNat)).fdiv (2^n)) := by
+  have same : X86.Value.signExt z x = X86.Value.sext z x := rfl
+  rw [X86.Value.sar, truncNat, lowSigned, same, extend, BitVec.toInt_sshiftRight,
+    BitVec.toInt_signExtend_of_le (by cases z <;> decide), signedWidth, Int.shiftRight_eq_div_pow]
+  simp [Int.fdiv_eq_ediv, Int.pow_nonneg (by decide : (0 : Int) ≤ 2)]
+
+theorem offsetBV {w : Nat} (a : BitVec w) (k : Nat) : a + BitVec.ofNat w k = BitVec.ofNat w k + a := BitVec.add_comm ..
+
+theorem reduceOffset (x k m : Nat) (_h : m ≤ k) (_pos : 0 < m) :
+    (k + x) % m = (k % m + x) % m := by
+  exact (Nat.mod_add_mod ..).symm
+
+macro "tv_simp" : tactic => `(tactic|
+  (simp (config := { failIfUnchanged := false }) only [↓ lowSub, offsetBV, ↓ signExtension]
+   simp (config := { failIfUnchanged := false }) (disch := decide) only [subOffset, xorOnes]
+   simp (config := { failIfUnchanged := false }) only [↓ maskBound, arithmeticShift,
+     zeroTest, maskU, signBit, extend, signedOf, BitVec.toNat_signExtend,
+     BitVec.toNat_setWidth, BitVec.msb_eq_decide, BitVec.toNat_sub, BitVec.toNat_not,
+     BitVec.xor_self, BitVec.and_self, BitVec.zero_and, BitVec.zero_or, BitVec.add_zero,
+     BitVec.zero_add, BitVec.mul_one, truncNat, BitVec.toNat_and, BitVec.toNat_or,
+     BitVec.toNat_xor, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ushiftRight,
+     BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, X86.Size.bits, Nat.mod_mod,
+     Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq, Nat.and_mod_two_pow, Nat.or_mod_two_pow,
+     Nat.xor_mod_two_pow, Nat.mod_add_mod, Nat.add_mod_mod, Nat.mod_mul_mod,
+     Nat.mul_mod_mod]
+   <;> simp (config := { failIfUnchanged := false }) (disch := decide) only [Nat.mod_mod_of_dvd, Nat.mod_mod_of_dvd']
+   <;> simp (config := { failIfUnchanged := false }) [Nat.and_comm, Nat.or_comm, truncNat, X86.Size.bits, Word]
+   <;> simp (config := { failIfUnchanged := false }) (disch := decide) only [reduceOffset]
+   <;> simp (config := { failIfUnchanged := false })))
+
+/-- Check each pair of feasible paths. Equality is a kernel obligation
+on the original semantics, including any poison and width checks. -/
+macro "tv_symbolic" : tactic => `(tactic|
+  (intro cpu rt
+   tv_reduce
+   all_goals intros
+   all_goals tv_simp
+   all_goals repeat' split
+   all_goals first
+     | rfl
+     | (simp_all [Word, lowSub, zeroTest, truncNat, X86.Size.bits, maskU, mask,
+           BitVec.and_self, Nat.and_comm, Nat.or_comm] <;>
+          first | omega | exact Nat.lt_of_le_of_lt Nat.and_le_left (by decide))
+     | omega))
+end Symbolic
+
+theorem transfer_readonly {w n v guardAt s u} (proof : Transferred w n v guardAt s u)
+    {t} (reach : Reachable machine s t) : same s t :=
+  (proof.2.2.1.reachPost t reach).1
+
+theorem transfer_step_bound {w n v guardAt s u} (proof : Transferred w n v guardAt s u) :
+    (∀ tr t, Steps machine s tr t → tr.length ≤ n) ∧
+    ∃ z, Steps machine s (List.replicate n .tau) z ∧ widths z = [] ∧
+      returned ((arch s).isa.regs.get .rsp) (target (arch s)) z :=
+  ⟨fun tr t path => (proof.2.2.1.traceOk tr t path).1, proof.2.2.2⟩
 
 end Solver.Certificate.Translation

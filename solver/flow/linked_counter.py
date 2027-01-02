@@ -690,7 +690,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
             receipts.append(dict(symbol=row["name"], ir_hash=row["ir_hash"], pc=hex(fn["addr"]),
                                  size=fn["size"], counter=counter["name"], slot=hex(counter["addr"]),
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="preempted", residual=[]))
         for row, key, fn, slot, j, literal, path, pcs, chunks, seed, calls, nested in general:
             i = len(receipts)
             out.write(fast_certificate(i, row, key, fn, slot, j, literal, path, seed))
@@ -699,7 +699,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
                                  pcs=list(map(hex, pcs)), lengths=list(map(len, chunks)),
                                  blocks=path, calls=calls, nested_updates=nested, witness=seed, domain=f"Fast.domain plan{i}",
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="sequential", residual=[]))
     if len({r["pc"] for r in receipts}) != len(receipts):
         raise ValueError("duplicate entry address")
     profile["executed_calls"] = sum(bool(r.get("calls")) for r in receipts)
@@ -726,8 +726,10 @@ def replay(elf, ir, pack, work, *, examples=samples):
                   pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1",
                                  "follow the recorded data branches where present"],
-                  preemption="acquire/release adequacy between selected instructions; outside "
-                             "steps are assumed to keep this CPU's registers, the text and the word",
+                  preemption=dict(
+                      receipts=sum(r["contract"] == "preempted" for r in receipts),
+                      property="acquire/release adequacy between selected instructions",
+                      assumption="outside steps keep this CPU's registers, the text and the word"),
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),
                              ClosedForProperty=len(receipts)), receipts=receipts)

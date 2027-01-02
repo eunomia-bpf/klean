@@ -554,8 +554,10 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, st
             return None
         name = ins.get("result")
         value = None
-        if ins["op"] == "extractvalue" and "idx" in ins:
-            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+        if ins["op"] == "extractvalue":
+            # Member-form extracts (no `idx`) lower to Instr.extractvalue,
+            # which keeps the pair source; only idx-form extracts project it.
+            if pair and "idx" in ins and ins["v"] == pair[0] and ins["idx"] in (0, 1):
                 value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
         else:
             pair = None

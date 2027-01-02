@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Instruction
+import Solver.Isa.Instruction
 
 /-! Sequential memory CMPXCHG. The ordinary instruction contract projects
 away flags. Keep the comparison and the accumulator result on the very

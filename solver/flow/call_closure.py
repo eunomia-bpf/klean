@@ -15,6 +15,12 @@ two definitions in one program rejects the caller. That binding is a premise
 which the kernel does not check, so a function relying on it is reported as
 ConditionallyMachineVerified and not as ClosedForProperty.
 
+Private integer readers have a separate conditional result. The caller
+must supply a private block with the listed fields initialized by stores
+and protected from overlapping writes. Offsets are bytes and widths are bits.
+Only scalar callees in the same unit can discharge imports here. These
+readers remain outside the unconditional LinkedReturn counts.
+
 This filter only rejects input which the SSA emitter would not render
 faithfully. It grants nothing.
 """
@@ -150,7 +156,7 @@ def screen(row, resolve):
     for _, body in fn["blocks"]:
         for ins in body[:-1]:
             if ins["op"] != "call" and not supported(ins):
-                return "unsupported-instruction", None
+                return "unsupported-instruction", sites
             if ins["op"] == "call" and "site" in ins:
                 return "assembly", None
     return None, sites
@@ -186,7 +192,7 @@ def exports(units, aliases):
 
 def screen_all(units, aliases, external):
     """Screen every definition and resolve the callees of those which pass."""
-    sites, rejected = {}, {}
+    sites, rejected, readers = {}, {}, {}
     for unit_name, unit in units.items():
         def resolve(name):
             if name in unit:
@@ -198,9 +204,12 @@ def screen_all(units, aliases, external):
             reason, found = screen(row, resolve)
             if reason:
                 rejected[unit_name, name] = reason
+                if reason == "unsupported-instruction" and found is not None:
+                    if plan := reader_plan(row["fn"]):
+                        readers[unit_name, name] = plan, found
             else:
                 sites[unit_name, name] = found
-    return sites, rejected
+    return sites, rejected, readers
 
 
 def program(unit_name, unit, sites, order):
@@ -255,12 +264,16 @@ def module(i, rows):
 
 def select(units):
     """Ask the evaluator which candidates are kept. The answer is untrusted."""
-    import os
-    import subprocess
-    from cache import LIB, ROOT
     code = HEADER + "".join(module(i, rows) for i, rows in enumerate(units))
     code += "".join(f'#eval IO.println (Lean.toJson ((select unit{i}).map (·.name))).compress\n'
                     for i in range(len(units)))
+    return evaluate(code)
+
+
+def evaluate(code):
+    import os
+    import subprocess
+    from cache import LIB, ROOT
     done = subprocess.run(["lean", "-j1", f"-M{MEMORY_MIB}", "--stdin"], input="import Lean\n" + code,
                           text=True, capture_output=True, cwd=ROOT,
                           env=dict(os.environ, LEAN_PATH=str(LIB)))
@@ -281,6 +294,132 @@ def replay(units, kept):
     run_lean(code, len(units), MEMORY_MIB)
 
 
+def reader_plan(fn):
+    """One private object, addressed directly or by constant byte GEPs.
+    Leave pointer loads, ordered accesses and escaping addresses open."""
+    roots = {n for n, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
+    fields = set()
+    base = None
+    for _, block in fn["blocks"]:
+        pending = None
+        for ins in block[:-1]:
+            op = ins["op"]
+            if pending and op != "load":
+                return None
+            if op == "gep":
+                steps = ins["steps"]
+                if (ins.get("addrspace") or ins["elem"] != "i8" or len(steps) != 1
+                        or steps[0][0] != "i64" or not steps[0][1].isdigit()
+                        or int(steps[0][1]) >= 2**63 or not ins["result"]):
+                    return None
+                pending = ins["result"], ins["base"], int(steps[0][1])
+            elif op == "load":
+                raw = ins["raw"]
+                ty, _, ptr = extract.memory_operands(raw) or (None, None, None)
+                if not integer(ty) or not raw.startswith("load i"):
+                    return None
+                offset = 0
+                if pending:
+                    tmp, root, offset = pending
+                    if ptr != tmp:
+                        return None
+                    ptr, pending = root, None
+                if (ptr not in roots and not re.fullmatch(rf"@{extract.SYMBOL}", ptr or "")):
+                    return None
+                if base is not None and base != ptr:
+                    return None
+                base = ptr
+                fields.add((offset, int(ty[1:])))
+            elif op == "call":
+                if "site" in ins:
+                    return None
+            elif not supported(ins):
+                return None
+        if pending:
+            return None
+    if fields:
+        return dict(base=base, fields=sorted(fields))
+
+
+def reader_uses(units, readers):
+    """Find ABI-matched direct sites even in callers with unrelated open paths."""
+    uses = {}
+    for unit in {u for u, _ in readers}:
+        for caller, row in units[unit].items():
+            calls = [(label, index, ins) for label, index, ins in extract.instructions(row["fn"])
+                     if ins["op"] in ("call", "invoke", "callbr") and "site" not in ins]
+            if len(calls) != len(row["calls"]):
+                continue
+            for (label, index, ins), (operand, sig, _) in zip(calls, row["calls"]):
+                key = unit, ins.get("callee")
+                if (key not in readers or ins["op"] != "call" or ins["indirect"]
+                        or ins["operand"] != operand or not values(*ins["args"])
+                        or sig != units[unit][key[1]]["abi"] or not integer(sig[1][0])):
+                    continue
+                dst = "some " + json.dumps(ins["result"][1:]) if ins["result"] else "none"
+                call = extract.lean_call(dict(ins, ret_ty=sig[1][0]))
+                uses.setdefault(key, []).append((dict(caller=caller, block=label, index=index), dst, call))
+    return uses
+
+
+def reader_programs(units, readers, sites, order, render):
+    """Include only the transitive scalar definitions used by each reader.
+    Keep the extra property local even when external linking is enabled."""
+    uses = reader_uses(units, readers)
+    for (unit, name), (plan, calls) in readers.items():
+        deps = set()
+        todo = [key for _, _, key in calls]
+        while todo:
+            key = todo.pop()
+            if key in deps:
+                continue
+            if key[0] != unit or key not in sites:
+                break
+            deps.add(key)
+            todo.extend(target for _, _, target in sites[key])
+        else:
+            body = emit(units[unit][name]["fn"], calls)
+            inputs = [(key[1], render(key), sites[key]) for key in sorted(deps, key=order.get)]
+            yield (unit, name), dict(**plan, calls=len(calls)), body, inputs, uses.get((unit, name), [])
+
+
+def replay_readers(programs):
+    """Check the conditional frame and execution theorems for each kept proposal."""
+    header = ("import Solver.CallGraph.ObjectFrame\n" + HEADER +
+              "open Solver.CallGraph.ObjectFrame Klean.Llvm.Symbolic.Reader\n")
+    for batch in shards(programs, 16):
+        code = header
+        goals = []
+        for i, ((_, name), plan, body, deps, _) in enumerate(batch):
+            base = json.dumps(plan["base"][1:])
+            glob = str(plan["base"].startswith("@")).lower()
+            code += module(i, deps)
+            code += (f"namespace Unit{i}\n{body}\nend Unit{i}\n"
+                     f"def plan{i} : Plan := ⟨{base}, {glob}, {plan['fields']}⟩\n")
+            goals.append(f"unit{i} plan{i} Unit{i}.fn_{extract.lean_symbol(name)}")
+        keep = evaluate(code + "".join(f"#eval Klean.Llvm.Symbolic.Reader.check {g}\n" for g in goals))
+        accepted = []
+        count = 0
+        for i, (goal, row, yes) in enumerate(zip(goals, batch, keep, strict=True)):
+            if not yes:
+                continue
+            key, plan, _, _, uses = row
+            code += (f"theorem checked_{i} : Klean.Llvm.Symbolic.Reader.check {goal} = true := "
+                     "by decide +kernel\n"
+                     f"theorem cert_{count} : Klean.Llvm.Symbolic.Reader.Returns {goal} ∧ "
+                     f"ReaderPath {goal} :=\n"
+                     f"  ⟨Klean.Llvm.Symbolic.Reader.verified checked_{i}, reader checked_{i}⟩\n")
+            count += 1
+            for _, dst, call in uses:
+                code += (f"theorem cert_{count} : Invokes {goal} ({dst}) {call} :=\n"
+                         f"  invoke checked_{i} rfl rfl rfl (by decide +kernel)\n")
+                count += 1
+            accepted.append((key, dict(**plan, sites=[info for info, _, _ in uses])))
+        if accepted:
+            run_lean(code, count, MEMORY_MIB)
+            yield from accepted
+
+
 def solve(files, link=False):
     report = dict(property=PROPERTY, linked=link, functions=[])
     reasons = Counter()
@@ -289,7 +428,7 @@ def solve(files, link=False):
         text = path.read_text()
         units[unit_name] = dict(definitions(text))
         aliases[unit_name] = set(ALIAS.findall(text))
-    sites, rejected = screen_all(units, aliases, exports(units, aliases) if link else {})
+    sites, rejected, readers = screen_all(units, aliases, exports(units, aliases) if link else {})
     edges = {key: sorted({t for _, _, t in found if t in sites}) for key, found in sites.items()}
     order = {key: i for i, key in enumerate(k for component in graph.tarjan(edges) for k in component)}
     rendered = {}
@@ -305,9 +444,17 @@ def solve(files, link=False):
         rejected.update((key, "link-name-collision") for key in colliding)
         if keys:
             pending.append((unit_name, [(key, render(key), sites[key]) for key in keys]))
+    framed = dict(replay_readers(reader_programs(units, readers, sites, order, render)))
+    report["private_readers"] = dict(conditional=len(framed),
+                                     conditional_sites=sum(len(p["sites"]) for p in framed.values()),
+                                     with_calls=sum(bool(p["calls"]) for p in framed.values()),
+                                     theorem="Solver.CallGraph.ObjectFrame.reader")
     for (unit_name, name), reason in rejected.items():
         reasons[reason] += 1
-        report["functions"].append(dict(unit=unit_name, name=name, status=reason))
+        row = dict(unit=unit_name, name=name, status=reason)
+        if (unit_name, name) in framed:
+            row["private_reader"] = framed[unit_name, name]
+        report["functions"].append(row)
     closed = conditional = calling = sites_closed = 0
     for batch in shards(pending, 16):
         programs = [[(key[1], definition, found) for key, definition, found in rows]

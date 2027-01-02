@@ -49,7 +49,8 @@ UNITS = {
             + define("grows", "  br label %loop\nloop:\n" + INC
                      + "  br i1 %c, label %loop, label %out\nout:\n  ret void\n")
             + straight("twice", call("either")),
-    "b.ll": straight("either", INC),
+    "b.ll": straight("either", INC)
+            + straight("handler_fn", INC, DEC) + straight("nonhandler_fn", INC),
     "c.ll": straight("either"),
     # LLVM instructions which write the counter or expose its address.
     "d.ll": straight("stores", "  store i64 5, ptr @__preempt_count\n")
@@ -153,8 +154,16 @@ class ResourceTest(unittest.TestCase):
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            "handler_fn": (0, 1, [0]), "nonhandler_fn": (0, 1, [1]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
             "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
+        # Handler-eligible: entry requirement 0 and no nonzero net change.
+        # nested, weighted, again, reads, other, handler_fn, and both either
+        # summaries qualify; lock and nonhandler_fn do not. Among the
+        # qualifying, those resting on assumed callees are the via_* and
+        # namesake functions.
+        self.assertEqual(report["stats"]["interrupt_handlers"], 11)
+        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 7)
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
@@ -176,6 +185,7 @@ class ResourceTest(unittest.TestCase):
         keys = {f["key"]: f["name"] for f in report["functions"]}
         self.assertEqual({keys[k] for k in listed if k in keys},
                          {"nested", "weighted", "again", "reads", "other", "namesake",
+                          "handler_fn",
                           "via_indirect", "via_undefined", "via_asm", "either"})
         # Lean rejects a list which names a function with a net change.
         lock = next(k for k, name in keys.items() if name == "lock")

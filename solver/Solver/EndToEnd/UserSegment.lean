@@ -71,6 +71,29 @@ theorem replay {s t : LinkedBlock.State p} {tr : Trace}
   have kept : frame i t = frame i s := (verified space i cuts s).reachPost t ⟨tr, path⟩
   exact ⟨run, by simpa only [frame, Prod.mk.injEq] using kept⟩
 
+/-- The user machine cannot program the syscall target or replace the
+proposed kernel instruction boundaries. -/
+theorem handler {s t : LinkedBlock.State p} {tr : Trace}
+    (path : Steps (machine p space i cuts) s tr t) :
+    (t.cpus i).arch.read .lstar = (s.cpus i).arch.read .lstar ∧
+    LinkedBlock.code t i = LinkedBlock.code s i := by
+  induction path with
+  | refl => exact ⟨rfl, rfl⟩
+  | step first _ ih =>
+    obtain ⟨_, _, _, _, rfl⟩ := first
+    simp only [LinkedBlock.code, replaceCpu, ↓reduceIte] at ih ⊢
+    exact ih
+
+theorem return_cache {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
+    (step : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u) :
+    tlb u i = tlb w i := by
+  obtain ⟨_, _, j, c, ⟨op, ⟨rfl, rfl⟩, _, exec⟩, rfl⟩ := step
+  have state := congrArg Prod.snd exec
+  change { w.cpus j with arch := Arch.X86.sysret (w.cpus j).arch } = c at state
+  subst c
+  funext v
+  simp [tlb, replaceCpu]
+
 /-- Construct the actual pre-trap path, including any virtual stack
 accesses. Each proposed move must be fetched again at its running PC. -/
 theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
@@ -127,5 +150,116 @@ theorem returned {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
   subst c
   simp only [replaceCpu, ↓reduceIte]
   exact ⟨rfl, ok.2.1⟩
+
+theorem append_cuts (more : List Binary.Slice) {s t : LinkedBlock.State p} {tr : Trace}
+    (run : Steps (machine p space i cuts) s tr t) :
+    Steps (machine p space i (cuts ++ more)) s tr t := by
+  induction run with
+  | refl => exact .refl _
+  | step h _ ih =>
+    obtain ⟨op, ⟨x, hx, fetch⟩, rest⟩ := h
+    exact .step ⟨op, ⟨x, List.mem_append_left _ hx, fetch⟩, rest⟩ ih
+
+/-- Execute an ordered list of user cuts. Branches use the actual flags,
+stack and TLS. The next proposed PC must agree with the ISA result.
+There is no postcondition check on the last state. -/
+def follow (i : CpuId) : List Binary.Slice → LinkedBlock.State p → Option (LinkedBlock.State p)
+  | [], s => some s
+  | x :: xs, s =>
+    if (cpu s i).rip.toNat = x.pc ∧ (cpu s i).stopped = false then
+      match Binary.decode x.bytes with
+      | some (.user op) => follow i xs (replaceCpu s i { s.cpus i with
+          arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) })
+      | _ => none
+    else none
+
+/-- Project away only RIP between cuts, retaining the effects of calls,
+loads and stores. A conditional jump can be skipped in this projection
+when its taken target is canonical. -/
+def project (c : _root_.X86.Cpu) (x : Binary.Slice) : _root_.X86.Cpu :=
+  let a := { c with rip := BitVec.ofNat 64 x.pc, ms := none }
+  match Binary.decode x.bytes with
+  | some (.user op) =>
+    let next := _root_.X86.step op a
+    let out := match op.op with
+      | .call (.rel d) =>
+        if _root_.X86.canonical (BitVec.ofNat 64 x.pc + BitVec.ofNat 64 op.len + d) then
+          a.push .q (a.rip + BitVec.ofNat 64 op.len) else next
+      | .jmp (.rel d) =>
+        if _root_.X86.canonical (BitVec.ofNat 64 x.pc + BitVec.ofNat 64 op.len + d) then a else next
+      | .jcc _ d =>
+        if _root_.X86.canonical (BitVec.ofNat 64 x.pc + BitVec.ofNat 64 op.len + d) then a else next
+      | _ => next
+    { out with rip := 0 }
+  | _ => c
+
+private theorem project_step {x : Binary.Slice} {op : _root_.X86.Instr} {c : _root_.X86.Cpu}
+    (dec : Binary.decode x.bytes = some (.user op))
+    (pc : c.rip.toNat = x.pc) (live : c.stopped = false) :
+    project { c with rip := 0 } x = { _root_.X86.step op c with rip := 0 } := by
+  have ms : c.ms = none := Option.isNone_iff_eq_none.mp (Option.isSome_eq_false_iff.mp live)
+  have eq : { c with rip := BitVec.ofNat 64 x.pc, ms := none } = c := by
+    simp [← pc, ← ms]
+  simp only [project, dec, eq]
+  split
+  · rename_i disp h
+    split
+    · rename_i canon
+      have legal : (_root_.X86.Op.call (.rel disp)).lockIllegal = false := rfl
+      simp [← pc] at canon
+      simp only [_root_.X86.step, live, legal, h, Bool.false_eq_true, ↓reduceIte,
+        canon]
+      simp [← pc, _root_.X86.Cpu.setRip]
+    · rfl
+  · rename_i disp h
+    split
+    · rename_i canon
+      have legal : (_root_.X86.Op.jmp (.rel disp)).lockIllegal = false := rfl
+      simp [← pc] at canon
+      simp only [_root_.X86.step, live, legal, h, Bool.false_eq_true, ↓reduceIte,
+        _root_.X86.Cpu.setRipChecked, canon]
+    · rfl
+  · rename_i cond disp h
+    split
+    · rename_i canon
+      have legal : (_root_.X86.Op.jcc cond disp).lockIllegal = false := rfl
+      simp [← pc] at canon
+      simp only [_root_.X86.step, live, legal, h, Bool.false_eq_true,
+        ↓reduceIte, _root_.X86.Cpu.setRipChecked, canon]
+      split <;> rfl
+    · rfl
+  · rfl
+
+theorem follow_sound {s t : LinkedBlock.State p} {xs : List Binary.Slice}
+    (path : follow i xs s = some t)
+    (bound : SyscallEntry.BoundText space (tlb s i) s.memory xs) (sub : xs ⊆ cuts) :
+    Steps (machine p space i cuts) s (List.replicate xs.length .tau) t ∧
+    xs.foldl project { cpu s i with rip := 0 } = { cpu t i with rip := 0 } := by
+  induction xs generalizing s with
+  | nil =>
+    simp only [follow, Option.some.injEq] at path
+    subst t
+    exact ⟨.refl _, rfl⟩
+  | cons x xs ih =>
+    rw [follow] at path
+    split at path <;> try contradiction
+    rename_i ok
+    split at path <;> try contradiction
+    rename_i op dec
+    obtain ⟨pa, maps, bytes⟩ := bound x (.head _)
+    obtain ⟨last, got⟩ := TranslatedBlock.read_mapped s.memory maps
+    rw [bytes, ← ok.1] at got
+    let u := replaceCpu s i { s.cpus i with
+      arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) }
+    have first : (machine p space i cuts).step s .tau u :=
+      ⟨op, ⟨x, sub (.head _), ok.1.symm, x.bytes, last, got, dec⟩, ok.2, rfl, rfl⟩
+    have cache : tlb u i = tlb s i := congrArg (fun f => f.2.1) (frame_step first)
+    obtain ⟨rest, result⟩ := ih (s := u) path
+      (by rw [cache]; exact fun y hy => bound y (.tail _ hy))
+      (fun _ h => sub (.tail _ h))
+    rw [List.length_cons, List.replicate_succ, List.foldl_cons, project_step dec ok.1 ok.2]
+    refine ⟨.step first rest, Eq.trans ?_ result⟩
+    simp only [u, cpu, replaceCpu, ↓reduceIte]
+    rfl
 
 end Solver.EndToEnd.UserSegment

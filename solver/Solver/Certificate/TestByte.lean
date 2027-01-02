@@ -1,5 +1,5 @@
 import Solver.Binary.Decode
-import Solver.EndToEnd.Instruction
+import Solver.Isa.Instruction
 
 /-! A byte TEST reads at a register plus a displacement and leaves the
 masked byte in neither operand. The ordinary instruction observation omits

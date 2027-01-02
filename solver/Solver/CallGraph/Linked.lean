@@ -1,6 +1,6 @@
 import Solver.CallGraph.SccSummary
 import Solver.Certificate.LinkedFlow
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Call summaries on the existing byte-to-graph simulation. A cut ends at
 the caller's continuation. Each nested call consumes stack space and passes

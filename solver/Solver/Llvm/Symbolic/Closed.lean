@@ -193,16 +193,16 @@ def body (a : Abs) : List Stmt → Option Abs
   | s :: rest => (step env a s).bind (body · rest)
 
 /-- Follow every path from `label`, at most `fuel` blocks long. -/
-def walk (f : Fn) : Nat → Abs → String → Bool
+def walkWith (scan : Abs → List Stmt → Option Abs) (f : Fn) : Nat → Abs → String → Bool
   | 0, _, _ => false
   | fuel + 1, a, label =>
     match f.blocks.find? (fun b => b.label == label) with
     | none => false
     | some blk =>
-      match body env a blk.body with
+      match scan a blk.body with
       | none => false
       | some out =>
-        let next := walk f fuel ⟨blk.label, out.regs, none⟩
+        let next := walkWith scan f fuel ⟨blk.label, out.regs, none⟩
         match blk.term with
         | .ret (some v) => operand out.regs f.ret.bits v
         | .ret none => true
@@ -211,6 +211,8 @@ def walk (f : Fn) : Nat → Abs → String → Bool
         | .switch v d cases =>
           operand out.regs 64 v && next d && cases.all fun c => next c.target
         | _ => false
+
+def walk := walkWith (body env)
 
 def entryRegs (f : Fn) : Regs := f.params.map fun p => (p.1, full p.2.bits)
 
@@ -892,34 +894,40 @@ theorem body_sound (provides : Provides env prog calls) {stmts : List Stmt} :
     obtain ⟨mid, first, tail⟩ := ok
     exact step_sound provides first holds fun t h => ih tail h post
 
-theorem walk_sound (provides : Provides env prog calls) {f : Fn} :
-    ∀ {fuel : Nat} {a : Abs} {label : String} {r : Rt}, walk env f fuel a label = true →
-      Holds a r → Wp prog calls f fuel r label (fun _ v => (signature f).post [] v) := by
+/-- A block interpreter may thread an additional invariant through the same
+branch and phi walk. The invariant is available at the point of return. -/
+theorem walkWith_sound {scan : Abs → List Stmt → Option Abs} {I : Rt → Prop}
+    (arrive : ∀ t label, I t → I (t.arrive label))
+    (sound : ∀ {stmts a out r} {Q : Rt → Prop}, scan a stmts = some out → Holds a r → I r →
+      (∀ t, Holds out t → I t → Q t) → Body prog calls r stmts Q) {f : Fn} :
+    ∀ {fuel : Nat} {a : Abs} {label : String} {r : Rt}, walkWith scan f fuel a label = true →
+      Holds a r → I r → Wp prog calls f fuel r label (fun t v => I t ∧ (signature f).post [] v) := by
   intro fuel
   induction fuel with
-  | zero => intro a label r ok; simp [walk] at ok
+  | zero => intro a label r ok; simp [walkWith] at ok
   | succ fuel ih =>
-    intro a label r ok holds
-    simp only [walk] at ok
+    intro a label r ok holds inv
+    simp only [walkWith] at ok
     split at ok <;> try contradiction
     next blk found =>
       split at ok <;> try contradiction
       next out checked =>
         have term : localTerm blk.term = true := by
           cases h : blk.term <;> first | rfl | (rw [h] at ok; simp at ok)
-        refine ⟨blk, found, term, body_sound provides checked holds fun t typed => ?_⟩
-        have goto : ∀ dest, walk env f fuel ⟨blk.label, out.regs, none⟩ dest = true →
-            Wp prog calls f fuel (t.arrive blk.label) dest (fun _ v => (signature f).post [] v) := by
+        refine ⟨blk, found, term, sound checked holds inv fun t typed kept => ?_⟩
+        have goto : ∀ dest, walkWith scan f fuel ⟨blk.label, out.regs, none⟩ dest = true →
+            Wp prog calls f fuel (t.arrive blk.label) dest (fun t v => I t ∧ (signature f).post [] v) := by
           intro dest sub
-          exact ih sub ⟨rfl, by simpa [Typed, Rt.get, Rt.arrive] using typed.regs, rfl⟩
+          exact ih (r := t.arrive blk.label) sub ⟨rfl, by simpa [Typed, Rt.get, Rt.arrive] using typed.regs, rfl⟩
+            (arrive _ _ kept)
         cases h : blk.term with
         | ret v =>
           rw [h] at ok
           cases v with
-          | none => exact ⟨.done (.word 0), rfl, 0, rfl, Nat.two_pow_pos _⟩
+          | none => exact ⟨.done (.word 0), rfl, kept, 0, rfl, Nat.two_pow_pos _⟩
           | some v =>
             obtain ⟨x, got, small⟩ := operand_sound typed.regs ok
-            exact ⟨.done (.word x), by simp [finish, got], x, rfl, small⟩
+            exact ⟨.done (.word x), by simp [finish, got], kept, x, rfl, small⟩
         | br dest =>
           rw [h] at ok
           exact ⟨.jump dest, rfl, goto _ ok⟩
@@ -946,6 +954,15 @@ theorem walk_sound (provides : Provides env prog calls) {f : Fn} :
             exact ⟨.jump case.target, by simp [finish, word, taken],
               goto _ (every case (List.mem_of_find?_eq_some taken))⟩
         | _ => rw [h] at ok; simp at ok
+
+theorem walk_sound (provides : Provides env prog calls) {f : Fn} :
+    ∀ {fuel : Nat} {a : Abs} {label : String} {r : Rt}, walk env f fuel a label = true →
+      Holds a r → Wp prog calls f fuel r label (fun _ v => (signature f).post [] v) := by
+  intro fuel a label r ok holds
+  have checked := walkWith_sound (prog := prog) (calls := calls) (I := fun _ => True)
+    (scan := body env) (fun _ _ h => h)
+    (fun h hr _ k => body_sound provides h hr fun t ht => k t ht trivial) ok holds trivial
+  simpa only [true_and] using checked
 
 theorem entry_holds {f : Fn} {args : List Word} (fits : Fits f.params args) (r : Rt) :
     Holds ⟨"", entryRegs f, none⟩ (entryState f args r) := by
@@ -1018,8 +1035,11 @@ def contracts (fns : List Fn) : Contracts := fun n => (find fns n).map signature
 
 def rank (fns : List Fn) (n : String) (_ : List Word) : Nat := fns.findIdx fun g => g.name == n
 
-theorem Ordered.discharges {fns : List Fn} (ok : Ordered fns) (init : String → List Word → Rt) :
-    Discharges (find fns) init (contracts fns) (rank fns) := by
+/-- Scalar definitions remain executable in any larger program with
+the same bindings for their names. -/
+theorem Ordered.dischargesIn {fns : List Fn} (ok : Ordered fns) (init : String → List Word → Rt)
+    (extends_ : ∀ n g, find fns n = some g → prog n = some g) :
+    Discharges prog init (contracts fns) (rank fns) := by
   intro n c args found pre
   obtain ⟨g, linked, rfl⟩ := Option.map_eq_some_iff.mp found
   obtain ⟨named, done, rest, split, _⟩ := List.find?_eq_some_iff_append.mp linked
@@ -1041,7 +1061,7 @@ theorem Ordered.discharges {fns : List Fn} (ok : Ordered fns) (init : String →
     unfold rank
     rw [split, index n done (name ▸ fresh)]
     simp [List.findIdx_cons, named]
-  have provides : Provides (find done) (find fns)
+  have provides : Provides (find done) prog
       (assumeWhen (contracts fns) fun m b => rank fns m b < rank fns n args) := by
     intro m h earlierFound
     have full : find fns m = some h := by
@@ -1049,7 +1069,7 @@ theorem Ordered.discharges {fns : List Fn} (ok : Ordered fns) (init : String →
       unfold find at earlierFound ⊢
       rw [List.find?_append, earlierFound]
       rfl
-    refine ⟨full, fun xs K fits post => ⟨signature h, by simp [contracts, full], ?_, fits, post⟩⟩
+    refine ⟨extends_ m h full, fun xs K fits post => ⟨signature h, by simp [contracts, full], ?_, fits, post⟩⟩
     rw [own]
     show fns.findIdx (fun k => k.name == m) < done.length
     have earlier : done.findIdx (fun k => k.name == m) < done.length :=
@@ -1058,8 +1078,12 @@ theorem Ordered.discharges {fns : List Fn} (ok : Ordered fns) (init : String →
           List.find?_some (p := fun k : Fn => k.name == m) earlierFound⟩
     rw [split, List.findIdx_append, ite_eq_left earlier]
     exact earlier
-  exact ⟨g, g.blocks.length, linked,
+  exact ⟨g, g.blocks.length, extends_ n g linked,
     walk_sound provides checked (entry_holds pre (init n args))⟩
+
+theorem Ordered.discharges {fns : List Fn} (ok : Ordered fns) (init : String → List Word → Rt) :
+    Discharges (find fns) init (contracts fns) (rank fns) :=
+  ok.dischargesIn init (fun _ _ h => h)
 
 /-- Every fitting invocation runs to a returned word on the machine, with each
 call answered by the execution of the linked body. -/

@@ -1,5 +1,5 @@
-import Solver.EndToEnd.AccessOrder
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.AccessOrder
+import Solver.Flow.ReadOnly
 
 /-! Function-local `alloca` slots whose address does not escape.
 

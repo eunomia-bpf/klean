@@ -602,6 +602,9 @@ def main():
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
+        interrupt_handlers=sum(handler(r) for r in certified),
+        interrupt_handlers_without_assumed_callees=sum(
+            handler(r) and not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
         assumed_callees_by_kind=dict(sorted(by_kind.items())),
         active_assumed_callees_by_kind=dict(sorted(active_by_kind.items())),

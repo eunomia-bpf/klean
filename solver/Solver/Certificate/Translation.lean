@@ -1,7 +1,7 @@
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.LinkedStackPair
 import Solver.Binary.Artifact
-import Solver.EndToEnd.Simulation
+import Solver.Core.Simulation
 import Solver.CallGraph.Match
 
 /-! Translation validation for scalar returns. The binary takes individual

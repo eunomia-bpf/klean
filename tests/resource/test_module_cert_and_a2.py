@@ -16,7 +16,10 @@ def platform : Platform :=
 abbrev S := MachineState platform
 
 def code : Solver.Machine.Image.Image :=
-  ⟨32, [⟨32, ⟨#[90]⟩, 1, false, true⟩]⟩
+  ⟨32, [⟨32, ⟨#[90]⟩, 2, false, true⟩]⟩
+
+-- The example control projection: one address per program point.
+def pcOf (s : S) : Nat := 32 + (show Fin 3 from s.memorySys).val
 
 def start : S :=
   ⟨fun _ => ⟨(), (), (), ()⟩, Solver.Machine.Image.load code (fun _ => 0),
@@ -42,9 +45,11 @@ def machine (a b : Label) : MachineSemantics platform where
 def sample (a b : Label) (atomic : Bool := false) (entry : Fin 3 := 0)
     (name : String := "entry") : ModuleImage (machine a b) where
   name := name
-  binary := code
+  binary := { code with entry := 32 + entry.val }
   init := { start with memorySys := entry }
-  loaded := Solver.Machine.Image.load_loaded (img := code) (by decide +kernel) _
+  loaded := Solver.Machine.Image.load_loaded (img := code) (by decide +kernel) (fun _ => 0)
+  pc := pcOf
+  atEntry := by rfl
   effects := by
     rintro s l t _ ⟨p, _, rfl⟩ addr changed
     exact (changed rfl).elim
@@ -110,6 +115,13 @@ example : ¬ PublicationInv 4 5 7 (bytes 1 0) := by
   contradiction
 example : GenuineViolation (sample acquire (release 9)) second :=
   counterexample_sound (by decide +kernel)
+-- A loaded image entered at 32 admits no supplied state away from that entry.
+example (i : ModuleImage (machine acquire (release 9))) (entry : i.binary.entry = 32)
+    (projection : i.pc = pcOf) : i.init ≠ { start with memorySys := (1 : Fin 3) } := by
+  intro supplied
+  have bound := i.atEntry
+  rw [entry, projection, supplied] at bound
+  exact absurd bound (by decide +kernel)
 example : diagnose (sample sleepCall .tau true) none (some initial) = .VIOLATION := by
   decide +kernel
 example : diagnose (sample .tau .tau) none none = .UNKNOWN := by decide +kernel
@@ -171,7 +183,7 @@ example : SafeWorld [caller, provider] := by
       (Inv := fun x => x = { start with memorySys := x.memorySys }) rfl ?_ s path
     rintro a l b eq ⟨p, _, rfl⟩
     rw [eq]
-  refine ⟨provider, by simp, rfl, ?_, rfl, rfl, ?_⟩
+  refine ⟨provider, by simp, rfl, ?_, rfl, rfl, rfl, ?_⟩
   · rw [shape]; rfl
   · intro _
     exact ⟨rfl, rfl, rfl, rfl, rfl⟩
@@ -217,6 +229,9 @@ example : SafeWorld [caller, provider] := by
 
     def test_reachable_safe_witness(self):
         self.reject("checkCounterexample (sample acquire (release 8)) second = true")
+
+    def test_non_entry_initial_state(self):
+        self.reject("pcOf { start with memorySys := (1 : Fin 3) } = code.entry")
 
     def test_non_decreasing_rank(self):
         self.reject("({ cert .tau .tau with rank := fun _ => 0 } : "

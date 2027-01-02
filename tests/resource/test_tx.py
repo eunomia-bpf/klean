@@ -116,6 +116,40 @@ ALIAS_UNITS = {
 }
 
 
+def trylock(name, ty, fail, ok):
+    """Acquire only on the arm which returns nonzero."""
+    return (f"define {ty} @{name}(i1 %c) {{\n  br i1 %c, label %take, label %out\ntake:\n" + INC
+            + f"  br label %out\nout:\n  %r = phi {ty} [ {ok}, %take ], [ {fail}, %0 ]\n"
+            + f"  ret {ty} %r\n}}\n")
+
+
+def guarded(name, callee, ty, test="", cond="%r", arms=("drop", "out")):
+    return define(name, f"  %r = call {ty} @{callee}(i1 %c)\n{test}"
+                  + f"  br i1 {cond}, label %{arms[0]}, label %{arms[1]}\ndrop:\n" + DEC
+                  + "  br label %out\nout:\n  ret void\n")
+
+
+PAIRED_UNITS = {
+    "p.ll": trylock("try", "i1", "false", "true") + trylock("count", "i32", "0", "1")
+            + trylock("maybe", "i1", "undef", "true")
+            + guarded("user", "try", "i1")
+            + guarded("compared", "count", "i32", "  %t = icmp eq i32 %r, 0\n", "%t", ("out", "drop"))
+            + guarded("widened", "try", "i1",
+                      "  %z = zext i1 %r to i32\n  %t = icmp ne i32 %z, 0\n", "%t")
+            # A wrapper passes the callee's class on.
+            + "define i32 @wrap(i1 %c) {\n  %r = call i32 @count(i1 %c)\n  ret i32 %r\n}\n"
+            + guarded("through", "wrap", "i32", "  %t = icmp ne i32 %r, 0\n", "%t")
+            + guarded("negated", "try", "i1", "  %t = xor i1 %r, true\n", "%t", ("out", "drop"))
+            + guarded("frozen", "try", "i1", "  %t = freeze i1 %r\n", "%t")
+            + guarded("unknown_user", "maybe", "i1")
+            + guarded("swapped", "try", "i1", arms=("out", "drop"))
+            # One flag guards both the acquisition and the release.
+            + define("repeated", "  br i1 %c, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  br i1 %c, label %drop, label %out\ndrop:\n"
+                     + DEC + "  br label %out\nout:\n  ret void\n"),
+}
+
+
 class ResourceTest(unittest.TestCase):
     def run_tool(self, *extra, units=None):
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,6 +162,8 @@ class ResourceTest(unittest.TestCase):
                 cwd=ROOT, text=True, capture_output=True)
             self.assertTrue((tmp / "r.json").exists(), done.stderr + done.stdout)
             self.source = (tmp / "out/ResourceReplay.lean").read_text()
+            returns = tmp / "out/ResourceReturns.lean"
+            self.returns_source = returns.read_text() if returns.exists() else ""
             return done.returncode, json.loads((tmp / "r.json").read_text())
 
     def listed_handlers(self):
@@ -206,6 +242,26 @@ class ResourceTest(unittest.TestCase):
         for name in ("via_loop", "via_dangling", "via_data"):
             self.assertEqual(found[name], (0, 0, [0], True), name)
         self.assertEqual(report["stats"]["unsummarized"], {})
+
+    def test_returned_class(self):
+        code, report = self.run_tool(units=PAIRED_UNITS)
+        self.assertEqual(code, 0)
+        found = {p["name"]: (p["req"], p["peak"], p["outs"]) for p in report["paired"]}
+        # The change is balanced only because the result selects the arm.
+        for name in ("user", "compared", "widened", "through", "negated", "repeated"):
+            self.assertEqual(found.pop(name, None), (0, 1, [[0, None]]), name)
+        # Releasing on the wrong arm stays unbalanced, and an `undef` failure
+        # value keeps both arms on that path. `freeze` removes nothing.
+        self.assertEqual(found, {"swapped": (1, 1, [[-1, None], [1, None]]),
+                                 "unknown_user": (1, 1, [[-1, None], [0, None]])})
+        plain = {f["name"]: f["deltas"] for f in report["functions"]}
+        self.assertEqual(plain["frozen"], [-1, 0, 1])
+        self.assertEqual(report["stats"]["paired_tightened"], 8)
+        source = self.returns_source
+        forged = source.replace("⟨1, some true⟩", "⟨1, some false⟩", 1)
+        self.assertNotEqual(forged, source)
+        done = self.check_source(forged)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

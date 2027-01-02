@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `0ea334eb`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `60126a1b`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -80,7 +80,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `0ea334eb`.
+This refresh consolidates `origin/main` at revision `60126a1b`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh.
@@ -96,7 +96,7 @@ audit. The proof replays were not rerun for this refresh.
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
-| Current `origin/main` HEAD | `0ea334eb` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `60126a1b` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -368,10 +368,10 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `0ea334eb` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 0ea334eb`.
+at `60126a1b` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 60126a1b`.
 
-| Scope at `0ea334eb` | Files | Physical lines | Delta | Reduction |
+| Scope at `60126a1b` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |

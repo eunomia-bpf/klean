@@ -1,6 +1,7 @@
 import Solver.Llvm.Syntax
 import Solver.CallGraph.Match
 import Solver.CallGraph.IndirectTarget
+import Solver.CallGraph.SymbolName
 
 namespace Solver.CallGraph
 open Solver.Core
@@ -219,6 +220,11 @@ theorem verified (ok : check g = true) : Verified g := by
 /-! Recursive control projection of a well-formed SSA definition. Other
 functions are atomic imports. Unknown branches are nondeterministic. A block
 has at most one self call and a continuation, both charged in the bound. -/
+/-- A direct call to the function being ranked, under any of its spellings. -/
+def selfCall (f : Klean.Llvm.Fn) : Klean.Llvm.Callee → Bool
+  | .fn name => SymbolName.same name f.name
+  | _ => false
+
 namespace Ranked
 open Klean.Llvm
 
@@ -399,7 +405,7 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
       if let .call c := st.body then
         if !(c.callee matches .fn _) then
           guard (s.measure == .guardedGap && (c.callee matches .indirect _))
-        if c.callee == .fn f.name then
+        if selfCall f c.callee then
           guard call.isNone
           let arg ← c.args[s.arg]?
           if let some (_, dst, val, target) := reset then
@@ -642,7 +648,7 @@ def project (f : Fn) (arg : Nat) : Option (List Node) := do
     for st in b.body do
       match st.body with
       | .call a =>
-        if a.callee == .fn f.name then
+        if selfCall f a.callee then
           fields := (← field f base (← a.args[arg]?)) :: fields
       | .store .. | .extram .. => none
       | _ => pure ()

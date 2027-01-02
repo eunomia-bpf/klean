@@ -779,8 +779,7 @@ def pointer_bound(blocks):
                             rows="⟨" + ", ".join(map(json.dumps, args)) + "⟩")
 
 
-def pairs(rows):
-    return "[" + ", ".join(f"({json.dumps(b)}, {json.dumps(v)})" for b, v in rows) + "]"
+pairs = reduced_product.pairs
 
 
 def linear_statement(i, fn, plan, prop, theorem):

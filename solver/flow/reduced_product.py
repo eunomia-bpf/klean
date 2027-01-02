@@ -101,6 +101,19 @@ SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
                       "call_asm", "extractvalue", "ptrtoint", "inttoptr",
                       "insertvalue", "extractelement", "insertelement",
                       "shufflevector", "bitcast", "fneg"}
+TERMS = ("ret", "br", "cbr", "switch", "unreachable")
+
+
+def terminated(fn, admit, *, entry_first=True):
+    """Blocks in order, or None unless each ends in a terminator and
+    admits every preceding instruction."""
+    blocks = fn["blocks"]
+    if not blocks or (entry_first and blocks[0][0] != "entry"):
+        return None
+    for _, body in blocks:
+        if not body or body[-1]["op"] not in TERMS or not all(admit(i) for i in body[:-1]):
+            return None
+    return blocks
 
 
 def read(env, value, width):
@@ -697,7 +710,7 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False, paramet
         return None
     thresholds = {0, 1}
     for body in blocks.values():
-        if not body or body[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
+        if not body or body[-1]["op"] not in TERMS:
             return None
         if any(dst not in blocks for dst in successors(body[-1])):
             return None
@@ -841,6 +854,10 @@ def bound(s):
     return "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
 
 
+def pairs(rows):
+    return "[" + ", ".join(f"({json.dumps(b)}, {json.dumps(v)})" for b, v in rows) + "]"
+
+
 def cutpoint(p, label, env):
     values = ", ".join(f"({json.dumps(n[1:])}, {bound(s)})" for n, s in sorted(env.items()))
     return f"⟨{json.dumps(p)}, {json.dumps(label)}, [{values}]⟩"
@@ -857,13 +874,26 @@ set_option maxHeartbeats 0
 """
 
 
-def declaration(fn):
+def emit(fn):
+    """Emit the function body and report whether its asm site list follows."""
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
-    if not sep:
+    return code, bool(sep)
+
+
+def declaration(fn):
+    code, marker = emit(fn)
+    if not marker:
         raise ValueError("missing emitted function boundary")
     return code + "\n"
+
+
+def tiers(total, counts):
+    if not 0 <= counts["closed"] <= counts["checked"] <= total:
+        raise ValueError("inconsistent SSA counts")
+    return dict(Extracted=total, LocallyCertified=counts["checked"],
+                ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
 
 
 @dataclass(frozen=True)

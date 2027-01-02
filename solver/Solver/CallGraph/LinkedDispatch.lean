@@ -14,6 +14,14 @@ open Klean.Llvm.Effect (Frame resume)
 The slot projection can also select a field from each record of an array. -/
 def matchesImport (program : ReadOnly.Image) (caller : Nat) (call : Call)
     (slot : Nat → Nat) (rows : List Solver.EndToEnd.LinkedPointer.Row) : Bool :=
+  -- The SSA call carries result type and arity. The graph checks the
+  -- complete ABI key, including parameter types and extension attributes.
+  !rows.isEmpty && (rows.all fun r => (program.lookup r.pc).any fun body =>
+    body.fn.params.length == call.args.length &&
+      match body.fn.ret, call.ret with
+      | .void, none | .ptr, some .ptr => true
+      | .i a, some (.i b) => a == b
+      | _, _ => false) &&
   rows.map (fun r => (r.slot, r.pc)) ==
     (ReadOnly.choices program caller call).mapIdx (fun k pc => (slot k, pc))
 
@@ -31,7 +39,7 @@ theorem loadAt {prior : X86.Mem} {entry pc : Nat}
     (stableRun : ContractSatisfied M init (stable p entry pc))
     (reach : Reachable M init u) {k : Nat} (lt : k < rows.length) :
     (ReadOnly.choices program caller call)[k]? = some ((pointer (slot k)).load u.memory 0) := by
-  have pairs := beq_iff_eq.mp ordered
+  have pairs := beq_iff_eq.mp (Bool.and_eq_true_iff.mp ordered).2
   have pair := congrArg (fun xs => xs[k]?) pairs
   simp only [List.getElem?_map, List.getElem?_eq_getElem lt, Option.map_some,
     List.getElem?_mapIdx] at pair

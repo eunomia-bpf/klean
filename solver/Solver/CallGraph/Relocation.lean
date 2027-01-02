@@ -78,14 +78,102 @@ def Entry.alone (obj : File) (e : Entry) (sh stride data slot i : Nat) : Bool :=
     | some _ => true
     | none => false
 
-def Entry.unique (obj : File) (e : Entry) : Bool := Option.isSome do
-  let relas ← sectionAt obj e.rela 4
-  let data ← obj.field (relas.header+44) 4
+private def directory (obj : File) (rela : Nat) : Option (Section × Nat × Nat × Nat × Nat) := do
+  let s ← sectionAt obj rela 4
+  let data ← obj.field (s.header+44) 4
   let sh ← obj.field 40 8
   let stride ← obj.field 58 2
   let count ← obj.field 60 2
-  guard ((List.range count).all
-    (e.alone obj sh stride data (e.inputTable.value + e.offset)))
+  return (s, data, sh, stride, count)
+
+def Entry.unique (obj : File) (e : Entry) : Bool :=
+  (directory obj e.rela).any fun (_, data, sh, stride, count) =>
+    (List.range count).all (e.alone obj sh stride data (e.inputTable.value + e.offset))
+
+/-- The same RELA section can cover many columns. Check adjacent offsets
+once, in independent intervals, then reuse the proof for every slot. -/
+def Spaced (obj : File) (off lo hi : Nat) : Prop :=
+  ∀ i, lo ≤ i → i < hi → ∃ x y, obj.field (off + 24*i) 8 = some x ∧
+    obj.field (off + 24*(i+1)) 8 = some y ∧ x + 8 ≤ y
+
+def spacing (obj : File) (off lo hi : Nat) : Bool :=
+  (List.range (hi-lo)).all fun k =>
+    let i := lo+k
+    (obj.field (off + 24*i) 8).any fun x =>
+      (obj.field (off + 24*(i+1)) 8).any fun y => x + 8 ≤ y
+
+variable {obj : File} {off lo mid hi : Nat}
+
+theorem spaced (ok : spacing obj off lo hi = true) : Spaced obj off lo hi := by
+  intro i lower upper
+  have h := List.all_eq_true.mp ok (i-lo) (List.mem_range.mpr (by omega))
+  simp only [Nat.add_sub_of_le lower, Option.any_eq_true, decide_eq_true_eq] at h
+  obtain ⟨x, hx, y, hy, le⟩ := h
+  exact ⟨x, y, hx, hy, le⟩
+
+theorem Spaced.join (l : Spaced obj off lo mid) (r : Spaced obj off mid hi) :
+    Spaced obj off lo hi := fun i a b =>
+  if h : i < mid then l i a h else r i (by omega) b
+
+private theorem Spaced.apart (h : Spaced obj off 0 hi) (i j : Nat) (lt : i < j) (le : j ≤ hi) :
+    ∃ x y, obj.field (off + 24*i) 8 = some x ∧ obj.field (off + 24*j) 8 = some y ∧ x + 8 ≤ y := by
+  induction j with
+  | zero => omega
+  | succ j ih =>
+    obtain ⟨x, y, hx, hy, gap⟩ := h j (by omega) le
+    by_cases eq : i = j
+    · exact eq.symm ▸ ⟨x, y, hx, hy, gap⟩
+    obtain ⟨a, b, ha, hb, _⟩ := ih (by omega) (by omega)
+    have := Option.some.inj (hb.symm.trans hx)
+    exact ⟨a, y, ha, hy, by omega⟩
+
+/-- A fast path for one sorted section with no competing relocation sections.
+The general checker also supports unordered and split sections. -/
+def sole (obj : File) (rela off n : Nat) : Bool :=
+  (directory obj rela).any fun (s, data, sh, stride, count) =>
+    s.off == off && s.len == n*24 && obj.field (sh + rela*stride + 4) 4 == some 4 &&
+    (List.range count).all fun i =>
+      i == rela || obj.field (sh + i*stride + 44) 4 != some data ||
+        (obj.field (sh + i*stride + 4) 4).any fun ty => ty != 4 && ty != 9 && ty != 0x40000014
+
+theorem Entry.uniqueOf {e : Entry} {n : Nat}
+    (one : sole obj e.rela off n = true) (sorted : Spaced obj off 0 (n-1))
+    (slot : e.index < n ∧ obj.field (off + 24*e.index) 8 = some (e.inputTable.value + e.offset)) :
+    e.unique obj = true := by
+  obtain ⟨⟨s, data, sh, stride, count⟩, dir, h⟩ := (Option.any_eq_true _ _).mp one
+  have sec : sectionAt obj e.rela 4 = some s := by
+    unfold directory at dir
+    cases eq : sectionAt obj e.rela 4 <;> simp [eq] at dir
+    simp [Option.bind_eq_some_iff] at dir
+    grind only
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨base, size⟩, kind⟩, all⟩ := h
+  simp only [unique, dir, Option.any_some]
+  apply List.all_eq_true.mpr
+  intro i mem
+  have other := List.all_eq_true.mp all i mem
+  unfold alone
+  by_cases same : i = e.rela
+  · subst i
+    simp only [kind, sec, Option.any_some, size, Nat.mul_mod_left, Nat.mul_div_cancel _ (by decide : 0 < 24),
+      base, beq_self_eq_true, Bool.or_eq_true]
+    right
+    apply List.all_eq_true.mpr
+    intro k hk
+    have lim := List.mem_range.mp hk
+    obtain ⟨atIndex, word⟩ := slot
+    rcases Nat.lt_trichotomy k e.index with lt | eq | gt
+    · obtain ⟨x, y, a, b, gap⟩ := sorted.apart k e.index lt (by omega)
+      rw [word] at b
+      simp [a, Option.some.inj b, gap]
+    · simp [eq]
+    · obtain ⟨x, y, a, b, gap⟩ := sorted.apart e.index k gt (by omega)
+      rw [word] at a
+      simp [b, Option.some.inj a, gap]
+  · simp [same, Option.any_eq_true] at other
+    rcases other with neq | ⟨t, ht, ⟨ht4, ht9⟩, htC⟩
+    · simp [neq]
+    · simp [ht]
 
 /-- The record relocates `offset` bytes into the named object with the
 absolute address of the named function. A section symbol plus addend is
@@ -165,19 +253,29 @@ structure Read where
   slots : List (List UInt8 × Nat)
 
 def Column.reads (rs : List Read) (c : Column) : Bool :=
-  (rs.find? fun r => r.caller == c.caller && r.ordinal == c.ordinal).any
-    fun r => r.slots == c.slots
+  let key := fun r : Read => r.caller == c.caller && r.ordinal == c.ordinal
+  (rs.filter key).length == 1 && (rs.find? key).any fun r => r.slots == c.slots
+
+def Column.agrees (g : Graph) (rs : List Read) (c : Column) : Bool :=
+  c.reads rs && !c.entries.isEmpty &&
+    (g.lookup c.caller).any fun row => row.sites[c.ordinal]?.any fun site =>
+      ReadOnly.matchesSite c.implementations site && checkSite g row site
 
 def Column.check (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Bool :=
-  c.reads rs &&
-  ((g.lookup c.caller).bind fun r => r.sites[c.ordinal]?).any
-      (ReadOnly.matchesSite c.implementations) &&
-    !c.entries.isEmpty && c.entries.all (Entry.check obj linked)
+  c.agrees g rs && c.entries.all (Entry.check obj linked)
+
+theorem checkedCons {linked : File} {e : Entry} {es : List Entry}
+    (unique : e.unique obj = true)
+    (entry : (e.relocates obj && e.placed linked &&
+      linked.field e.fileOffset 8 == some e.linkedCode.value) = true)
+    (rest : es.all (Entry.check obj linked) = true) :
+    (e :: es).all (Entry.check obj linked) = true := by
+  simpa only [List.all_cons, Entry.check, unique, rest, Bool.and_true] using entry
 
 def Column.Bound (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Prop :=
   (∃ r ∈ rs, r.caller = c.caller ∧ r.ordinal = c.ordinal ∧ r.slots = c.slots) ∧
   (∃ row site, g.lookup c.caller = some row ∧ row.sites[c.ordinal]? = some site ∧
-    ReadOnly.matchesSite c.implementations site = true) ∧
+    ReadOnly.matchesSite c.implementations site = true ∧ checkSite g row site = true) ∧
   ∀ (i : Nat) (e : Entry), c.entries[i]? = some e →
     e.relocates obj = true ∧ e.unique obj = true ∧ e.placed linked = true ∧
     linked.field e.fileOffset 8 = some e.linkedCode.value ∧
@@ -185,8 +283,8 @@ def Column.Bound (g : Graph) (rs : List Read) (obj linked : File) (c : Column) :
 
 theorem Column.bound {g : Graph} {rs : List Read} {obj linked : File} {c : Column}
     (ok : c.check g rs obj linked = true) : c.Bound g rs obj linked := by
-  simp only [check, Bool.and_eq_true] at ok
-  obtain ⟨⟨⟨read, site⟩, _⟩, all⟩ := ok
+  simp only [check, agrees, reads, Bool.and_eq_true] at ok
+  obtain ⟨⟨⟨⟨_, read⟩, _⟩, site⟩, all⟩ := ok
   refine ⟨?_, ?_, ?_⟩
   · obtain ⟨r, found, same⟩ := (Option.any_eq_true _ _).mp read
     have key := List.find?_some found

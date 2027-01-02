@@ -31,7 +31,8 @@ run_cmd do
   -- Check both the machine lift and the property-specific proof it uses.
   for (root, targets) in [
       (``LinkedCounter.closed, ownership ++ moves),
-      (``LinkedCounter.Fast.replay, ownership ++ moves),
+      (``LinkedCounter.Fast.replay,
+        ``Solver.Certificate.CounterTransfer.transfer :: (ownership ++ moves)),
       (``PreemptionClosure.replay, ownership ++ machine),
       (``Solver.Resource.verified, ``Solver.Resource.sound :: machine),
       (``verifiedNet, ``soundNet :: machine),

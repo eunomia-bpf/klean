@@ -1,4 +1,4 @@
-import Solver.EndToEnd.CopyReplay
+import Solver.EndToEnd.CopyOut
 
 namespace CopyReplayTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

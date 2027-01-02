@@ -978,6 +978,21 @@ def lifetimeMarker (c : Call) : Option Val :=
     then c.args.getLast? else none
   | _ => none
 
+/-- The void calls the word evaluator may step over without a callee model:
+debug intrinsics, alias scope declarations, `va_end` and `llvm.assume` with a
+true condition. Lifetime markers and memory intrinsics are modeled before this. -/
+def skipsVoid (callee : Callee) (args : List Scalar) : Bool :=
+  match callee with
+  | .fn n =>
+    if n == "llvm.assume" then
+      match args with
+      | [.word v] => maskU 1 v == 1
+      | _ => false
+    else "llvm.dbg.".toList.isPrefixOf n.toList ||
+      n == "llvm.experimental.noalias.scope.decl" ||
+      "llvm.va_end".toList.isPrefixOf n.toList
+  | _ => false
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -1056,14 +1071,18 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         guard c.ret.isNone
         return { r with mem := ← applyMem r n c.args }
       let args ← c.args.mapM (evalScalar r 64)
+      -- A void call has no return word to ask for, and an unknown callee,
+      -- assembly block or indirect target may write memory.
+      if c.ret.isNone then
+        guard (skipsVoid c.callee args)
+        return r
       if args.contains .poison then
         match c.callee with
         | .fn n => if n.startsWith "llvm." then return bind .poison
         | _ => pure ()
         failure
-      -- The local return oracle supplies words only. Void calls leave
-      -- registers unchanged. External side effects require Effect.next.
-      if c.ret.isNone then return r
+      -- The local return oracle supplies words only. External side effects
+      -- require Effect.next.
       let ws ← args.mapM Scalar.concrete
       let out ← match c.callee with
         | .fn n => r.callRet n ws
@@ -1097,6 +1116,30 @@ theorem applyInstr_varList {r : Rt} {name : Option String} {c : Call} {n : Strin
     (scalar : scalarCall c = none) (callee : c.callee = .fn n)
     (writes : writesVarList n = true) : applyInstr r name (.call c) = none := by
   simp [applyInstr, scalar, callee, writes, guard, failure]
+
+/-- A void call that is neither a lifetime marker nor a memory intrinsic
+succeeds only when admitted by `skipsVoid`, and then changes nothing. -/
+theorem applyInstr_voidCall {r t : Rt} {name : Option String} {c : Call}
+    (scalar : scalarCall c = none) (marker : lifetimeMarker c = none)
+    (memory : memCall c = none) (void : c.ret = none)
+    (h : applyInstr r name (.call c) = some t) :
+    t = r ∧ ∃ args, c.args.mapM (evalScalar r 64) = some args ∧
+      skipsVoid c.callee args = true := by
+  simp only [applyInstr, scalar] at h
+  split at h <;>
+  · simp only [marker, memory, void, Option.isNone_none, ite_true,
+      Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    first
+    | obtain ⟨_, -, args, evaluated, h⟩ := h
+      cases allowed : skipsVoid c.callee args
+      · simp [allowed, guard, failure] at h
+      · simp [allowed, guard] at h
+        exact ⟨h.symm, args, evaluated, allowed⟩
+    | obtain ⟨args, evaluated, h⟩ := h
+      cases allowed : skipsVoid c.callee args
+      · simp [allowed, guard, failure] at h
+      · simp [allowed, guard] at h
+        exact ⟨h.symm, args, evaluated, allowed⟩
 
 /-- Even if the result shadows a loop-carried operand, subsequent phis
 read exactly the same predecessor state, including its poison values. -/

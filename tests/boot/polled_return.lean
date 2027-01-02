@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PolledReturn
+import Solver.EndToEnd.PolledRoundtrip
 
 namespace PolledReturnTest
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath

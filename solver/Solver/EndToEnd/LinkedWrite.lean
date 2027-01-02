@@ -4,8 +4,8 @@ import Solver.Certificate.LinkedArrayReloc
 
 /-! A selected application entry, a client call through an installed import
 and two translated system calls. User stores reach RAM through the user view.
-The kernel handler runs its decoded save, dispatch and restore; only the system
-call service and the exit work are assumed to follow the calling convention.
+The kernel handler runs its decoded save, dispatch, exit work and restore; only
+the system call service is assumed to follow the calling convention.
 The client and library replays and the application path before them remain
 explicit hypotheses. Termination after the second trap is outside the
 statement. -/

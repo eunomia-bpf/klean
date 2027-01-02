@@ -1012,7 +1012,9 @@ def parse_one_insn(text, triple="", *, abi=None):
         c, _ = read_val(parts[0], 0)
         ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
-        if m[1] != "i1":
+        # A scalar condition may choose between whole vectors. `<{` is a
+        # packed struct, not a vector.
+        if m[1] != "i1" or re.match(r"<(?!\{)", ins["ty"]):
             ins["vector"] = True
         return ins
     if kw == "phi":

@@ -308,7 +308,7 @@ theorem Bound.binding {obj img es} (h : Bound obj img f limit code es world)
   exact False.elim ((h.apart e mem a n access).elim (Nat.not_le.mpr left) (Nat.not_le.mpr right))
 
 private def elf64X86 (file : File) : Bool :=
-  file.slice 0 7 == [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1] && file.field 18 2 == some 62
+  file.elf64 62
 
 /-- Check a module's undefined symbol, absolute relocation, immutable
 table and corresponding linked definition. Resolution at load time and

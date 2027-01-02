@@ -143,11 +143,20 @@ theorem linkedDirection {f : File} {img : Image} {r : Mapping} {pc size : Nat} {
     (closed : Direction.Closed pc size xs) : LinkedDirection f pc size xs :=
   ⟨closed, installed parsed valid mem extent raw closed.2.1⟩
 
+/-- ELF64 little-endian identification bytes, shared by artifact and relocation
+readers. File-kind guards are checked separately at each use. -/
+def File.elf64LE (f : File) : Bool :=
+  f.field 0 4 == some 0x464c457f && f.field 4 1 == some 2 && f.field 5 1 == some 1 &&
+  f.field 6 1 == some 1
+
+/-- ELF64 little-endian image for the named machine. -/
+def File.elf64 (f : File) (machine : Nat) : Bool :=
+  f.elf64LE && f.field 18 2 == some machine
+
 /-- Reduce the fixed-width fields separately from the shared program-header
 reader. The bytes at offsets 16 and 18 distinguish linked x86-64 images. -/
 def File.ident (f : File) (entry off stride count : Nat) : Bool :=
-  f.field 0 4 == some 0x464c457f && f.field 4 1 == some 2 && f.field 5 1 == some 1 &&
-  (f.field 16 2 == some 2 || f.field 16 2 == some 3) && f.field 18 2 == some 62 &&
+  f.elf64 62 && (f.field 16 2 == some 2 || f.field 16 2 == some 3) &&
   f.field 24 8 == some entry && f.field 32 8 == some off &&
   f.field 54 2 == some stride && f.field 56 2 == some count && decide (56 ≤ stride)
 
@@ -156,8 +165,8 @@ theorem File.parsed {physical : Bool} {f : File} {entry off stride count : Nat} 
     (hdr : headers f.bytes physical off stride count = some segs)
     (valid : check ⟨entry, segs⟩ = true) :
     parse f.bytes physical = some ⟨entry, segs⟩ := by
-  simp only [ident, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨magic, cls⟩, order⟩, _⟩, _⟩, e⟩, o⟩, s⟩, n⟩, strideOk⟩ := ok
+  simp only [ident, elf64, elf64LE, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨magic, cls⟩, order⟩, _⟩, _⟩, _⟩, e⟩, o⟩, s⟩, n⟩, strideOk⟩ := ok
   simp [parse, File.le_eq, magic, cls, order, e, o, s, n, Nat.not_lt.mpr strideOk, hdr, valid]
 
 /-- Check an allocated ELF64 object or function. When a name is supplied,

@@ -1,6 +1,7 @@
 """Replay exact symbols, reject wrong argument and branch, and count functions once."""
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -10,6 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import tv
+
+CLANG = shutil.which("clang") or shutil.which("clang-19") or "clang"
 
 
 def test_unique_pairs():
@@ -157,7 +160,7 @@ join:
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
         work = Path(tmp)
         image = work / "example"
-        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
+        subprocess.run([CLANG, "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
                         "-Wl,-e,choose", "-x", "assembler", "-", "-o", image],
                        input=assembly, text=True, check=True)
         ir = ['target triple = "x86_64-linux-gnu"\n@field = external global i32']
@@ -262,7 +265,7 @@ def check_pairs(pairs, args, targets=(), layout=None, eligible=None):
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
         work = Path(tmp)
         image = work / "guards"
-        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
+        subprocess.run([CLANG, "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
                         f"-Wl,-e,{next(iter(pairs))}", "-x", "assembler", "-", "-o", image],
                        input="".join(assembly), text=True, check=True)
         (work / "input.ll").write_text("".join(ir))
@@ -461,6 +464,18 @@ def test_stores():
         "field": ("void", good, "mov %rsi,16(%rdi); ret", source),
         "width": ("void", good, "mov %esi,8(%rdi); ret", source),
         "payload": ("void", good, "mov %rdi,8(%rdi); ret", source),
+        "conditional": ("void", "test %rsi,%rsi; je 1f; mov %rsi,(%rdi); 1: ret",
+                        "test %rsi,%rsi; jne 1f; mov %rsi,(%rdi); 1: ret",
+                        """%zero = icmp eq i64 %y, 0
+  br i1 %zero, label %end, label %put
+put:
+  store i64 %y, ptr %x
+  br label %end
+end:
+  ret void"""),
+        "ordered": ("void", "mov %rsi,(%rdi); movb $7,(%rdi); ret",
+                    "movb $7,(%rdi); mov %rsi,(%rdi); ret",
+                    "store i64 %y, ptr %x\n  store i8 7, ptr %x\n  ret void"),
         "zero": ("void", "movb $0,(%rdi); ret", "movb $1,(%rdi); ret",
                  "store i8 0, ptr %x\n  ret void"),
     }
@@ -541,6 +556,41 @@ entry:
     }
 
 
+def divergent_observation(case, graphs):
+    """Execute both decoded programs through RET from one shared state."""
+    field, steps, original, changed = {
+        "store_address": ("a.readMem .q 128", 2, 2**32 + 2, 42),
+        "store_value": ("a.readMem .q 128", 2, 2**32 + 2, 128),
+        "store_width": ("a.readMem .q 128", 2, 2**32 + 2, 2),
+        "load_address": ("a.regs.get .rax", 2, 42, 0),
+        "return_register": ("a.regs.get .rax", 2, 42, 0),
+        "guard_polarity": ("a.regs.get .rax", 4, 7, 0),
+        "callee_target": ("a.regs.get .rax", 3, 0, 7),
+        "stack_restore": ("a.regs.get .rsp", 5, 4112, 4104),
+    }[case]
+    arg = 0 if case == "guard_polarity" else 128
+    # Adjacent entries return different values. The second executes MOV before RET.
+    changed_steps = steps + int(case == "callee_target")
+    return f"""
+def initialCPU : X86.Cpu :=
+  {{ rip := 4096, regs := {{ rsp := 4104, rdi := {arg}, rsi := 4294967298 }},
+    mem := (sample 4096 0).mem.writeSize .q 128 42 }}
+
+def observe (g : Solver.Binary.Graph) : Nat → X86.Cpu → Option X86.Val
+  | 0, a => if a.stopped then none else some ({field})
+  | n+1, a => do
+    let some (_, .user i) := g.find? (fun b => b.1 == a.rip.toNat) | none
+    observe g n (X86.step i a)
+
+def leaves : Chunks := [[195], [184, 7, 0, 0, 0], [195]]
+def returning := (Solver.Binary.lift (Solver.Binary.layout 4104 leaves)).getD []
+theorem different :
+    observe ({graphs[0]} ++ returning) {steps} initialCPU = some {original} ∧
+    observe ({graphs[1]} ++ returning) {changed_steps} initialCPU = some {changed} ∧
+    ({original} : X86.Val) ≠ {changed} := by decide +kernel
+"""
+
+
 def reject_mutation(case):
     ir, original, mutant = mutation_cases()[case]
     fn, = tv.extract.iter_functions(ir + "\n")
@@ -572,6 +622,7 @@ def reject_mutation(case):
 def obligation{i} : Prop := {ns}.Check {tv.arguments(i, r)} {param} {witness}
 """
         code += "theorem accepted : obligation0 := by unfold obligation0; tv_symbolic\n"
+        code += divergent_observation(case, graphs)
         tv.lean(code, work)
         # Bypass elaborator coercions and submit the unchanged proof term
         # directly to the declaration checker at the mutated type.
@@ -624,13 +675,19 @@ def production_cases(elf, rows):
     """Select by instruction and effect shape, independent of symbol names."""
     cases = {}
     for row in rows:
+        if row.get("global_slot"):
+            continue
         if row.get("indirect"):
             cases.setdefault("indirect", row)
         elif row.get("direct") and not row.get("optional") and not row["obj"]:
             offset = row["target"] - elf.base
-            if (elf.text[offset:offset+1] == b"\xc3" and "bounds" not in row
-                    and all(chunk[0] not in range(80, 88) for chunk in row["chunks"])):
-                cases.setdefault("direct", row)
+            # A counting loop with a byte comparison, increment and back edge.
+            body = elf.text[offset:offset + row["target_size"]]
+            chunks = [body[i:j] for i, j in ((0, 4), (4, 11), (11, 16), (16, 20), (20, 22), (22, 23))]
+            if (len(body) == 23 and chunks[0] == tv.pointers.LANDING and
+                    chunks[2].startswith(b"\x80") and chunks[4] == b"\x75\xf5" and
+                    chunks[-1] == b"\xc3" and "bounds" not in row):
+                cases.setdefault("direct", dict(row, leaf=[list(b) for b in chunks]))
         elif row.get("write") and not row["obj"] and row["chunks"][-2:] == [[72, 199, 7, 0, 0, 0, 0], [195]]:
             cases.setdefault("write", row)
         elif (row["branch"] and row["load"] and "callee" not in row and not row["obj"]
@@ -657,6 +714,8 @@ def caller : X86.Cpu :=
     regs := startCPU.regs.set .rdi {(row["pointer"] - disp) % 2**64},
     mem := startCPU.mem.writeSize .q {row["pointer"]} {row["target"]} }}
 """
+    elif kind == "direct":
+        src += "def caller := { startCPU with mem := startCPU.mem.writeSize .b 1 42 }\n"
     else:
         src += "def caller := startCPU\n"
     src += f"""
@@ -723,16 +782,82 @@ theorem actualCall :
       (Input0.code.length + 1) false caller := by
   repeat' first | apply And.intro | rfl
 """
-        chunks = [[195]]
-        graph = f"[({target}, .user ⟨.ret, 1⟩)]"
-        first = """  obtain ⟨n, edge⟩ := fetched lift bound (a := chosen.cpu) rfl
-    (i := ⟨.ret, 1⟩) (by decide +kernel)
-  exact ⟨⟨n, [], edge, rfl, rfl⟩, fun _ => rfl⟩"""
+        chunks = row["leaf"]
+        graph = f"((Solver.Binary.lift (Solver.Binary.layout {target} leaf)).getD [])"
+        src += """
+def advance (g : Solver.Binary.Graph) (a : X86.Cpu) : Option X86.Cpu := do
+  if a.stopped then return ← (none : Option X86.Cpu)
+  let some (_, .user i) := g.find? (fun b => b.1 == a.rip.toNat) | none
+  return Symbolic.machineStep i a
+
+def follow (g : Solver.Binary.Graph) : Nat → X86.Cpu → Option X86.Cpu
+  | 0, a => some a
+  | n+1, a => (advance g a).bind (follow g n)
+
+theorem follows {mem g code n a b}
+    (lift : Solver.Binary.lift code = some g) (bound : Solver.Binary.Bound code mem)
+    (run : follow g n a = some b) : ∃ ns, Segment mem a b ns ∧ ns.length = n := by
+  induction n generalizing a with
+  | zero =>
+    have eq : a = b := Option.some.inj run
+    exact eq ▸ ⟨[], Segment.refl _ _, rfl⟩
+  | succ n ih =>
+    rw [follow, Option.bind_eq_some_iff] at run
+    obtain ⟨next, step, tail⟩ := run
+    cases live : a.stopped with
+    | true => simp [advance, live] at step
+    | false =>
+      cases hit : g.find? (fun c => c.1 == a.rip.toNat) with
+      | none => simp [advance, live, hit] at step
+      | some c =>
+        have member := List.mem_of_find?_eq_some hit
+        obtain ⟨pc, ins⟩ := c
+        have rip : pc = a.rip.toNat := by simpa using List.find?_some hit
+        subst pc
+        cases ins <;> simp [advance, live, hit] at step
+        next i =>
+          subst next
+          obtain ⟨w, edge⟩ := fetched lift bound live member
+          obtain ⟨ns, rest, len⟩ := ih tail
+          exact ⟨_, edge.trans rest, by simp [len]⟩
+"""
+        first = """  have ran : follow calleeGraph 9 chosen.cpu = some computed := by
+    have ok : (follow calleeGraph 9 chosen.cpu).isSome = true := by decide +kernel
+    unfold computed
+    exact present _ _ ok
+  obtain ⟨ns, edges, len⟩ := follows (g := calleeGraph) lift bound ran
+  change Callee _ chosen.cpu (resume computed chosen.cpu _) ∧ _
+  have same : resume computed chosen.cpu (chosen.back.getD (dst caller)) = computed :=
+    restore computed chosen.cpu _ (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) (by decide +kernel)
+  simp only [same]
+  cases ns with
+  | nil => contradiction
+  | cons n ns =>
+    exact ⟨⟨n, ns, edges, counted.2.2, by decide +kernel⟩, fun _ => by decide +kernel⟩"""
+    post = "computed" if kind == "direct" else "chosen.cpu"
+    computation = "" if kind != "direct" else f"""
+theorem restore (b a : X86.Cpu) (pc : X86.Val)
+    (live : b.stopped = false) (ip : b.rip = pc) (stack : sp b = sp a + 8)
+    (saved : b.regs.get .rbx = a.regs.get .rbx) : resume b a pc = b := by
+  have ms : b.ms = none := by simpa [X86.Cpu.stopped] using live
+  unfold resume
+  rw [← ip, ← stack, ← saved, ← ms]
+  rfl
+
+def calleeGraph : Solver.Binary.Graph := {graph}
+theorem present (x : Option X86.Cpu) (d : X86.Cpu) (h : x.isSome = true) :
+    x = some (x.getD d) := by cases x <;> first | rfl | contradiction
+def computed := (follow calleeGraph 9 chosen.cpu).getD chosen.cpu
+theorem counted : chosen.cpu.regs.get .rax = 0 ∧ computed.regs.get .rax = 1 ∧
+    computed.rip = dst chosen.cpu := by decide +kernel
+"""
     return src + f"""
 def leaf : Chunks := {chunks}
+{computation}
 theorem inhabitedCall : ∃ a post, Live a ∧ ∀ before,
     Requires (load ⟨{row["image_entry"]}, virt⟩ before) a post chosen := by
-  refine ⟨caller, chosen.cpu, live, fun before => ?_⟩
+  refine ⟨caller, {post}, live, fun before => ?_⟩
   have bytes : fetch (load ⟨{row["image_entry"]}, virt⟩ before) {target} leaf.flatten.length =
       leaf.flatten := by
     rw [fetch_slice virt{seg}Valid virt{seg}Mem (load_loaded (parse_check virtParsed) before)
@@ -760,7 +885,23 @@ def test_production_witnesses():
                 proposals = list(tv.propose([row], work))
                 assert len(proposals) == 1 and "graph" in proposals[0][0], kind
                 case = dict(proposals[0][0], image_entry=header[0])
-                tv.lean(tv.replay_source(proposals) + production_witness(kind, case, loads), work)
+                witness = {"read": "inhabitedEntry", "write": "inhabitedStore"}.get(kind, "inhabitedCall")
+                names = ["cert_0", witness]
+                if kind == "direct":
+                    names.extend(["actualCall", "counted"])
+                if kind == "indirect":
+                    names.extend(["selectedSlot", "actualPointer"])
+                code = tv.replay_source(proposals) + production_witness(kind, case, loads)
+                code += "".join(f"\n#print axioms {name}\n" for name in names)
+                result = tv.lean(code, work)
+                for name in names:
+                    printed = re.search(rf"'{name}' (?:depends on axioms: \[(.*?)\]|does not depend on any axioms)",
+                                        result, re.S)
+                    assert printed, result
+                    if printed[1]:
+                        deps = set(re.split(r",\s*", printed[1]))
+                        assert deps <= {"propext", "Quot.sound", "Classical.choice"}, result
+                print(f"{kind} {row['name']}: replay and #print axioms passed", flush=True)
                 completed.add(kind)
     assert completed == {"read", "write", "direct", "indirect"}
 

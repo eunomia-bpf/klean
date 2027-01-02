@@ -14,8 +14,8 @@ import extract as K
 GLOBAL = "ptr getelementptr inbounds (i8, ptr @g, i64 8)"
 
 
-def rows(body, explicit=True):
-    source = ('target datalayout = "e-p:64:64-i64:64"\n'
+def rows(body, explicit=True, layout="e-p:64:64-i64:64"):
+    source = (f'target datalayout = "{layout}"\n'
               f"define i64 @read(ptr %p) {{\nentry:\n{body}}}\n")
     fn, = K.iter_functions(source)
     product = ssa.rp.ReducedProduct(fn)
@@ -42,6 +42,12 @@ class ExplicitAddressSweep(unittest.TestCase):
         self.assertIn("read_only", plans)
         self.assertIn("step_bounds", plans)
         ssa.check(checked)
+
+    def test_padded_i8_stride_keeps_the_address_unread(self):
+        body = f"  %v = load i8, {GLOBAL}, align 1\n  ret i64 0\n"
+        (row, definition, _), = rows(body)
+        self.assertIn("Instr.gep (Ty.i 8)", definition)
+        self.assertEqual([], rows(body, layout="e-p:64:64-i8:32"))
 
     def test_compact_proofs_are_not_replaced(self):
         body = "  %v = load i64, ptr %p, align 8\n  ret i64 %v\n"

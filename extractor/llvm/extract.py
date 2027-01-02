@@ -2358,6 +2358,9 @@ def explicit_addresses(lines, header, abi, *, constants_only=False):
     source = header + "\n" + "\n".join(lines)
     while stem in source:
         stem += "."
+    # The model strides `i8` by one byte. A module that pads it keeps the
+    # constant address unread.
+    byte_stride = abi.layout("i8")["size_bits"] == 8
     if not constants_only and abi.little_endian and " x i" in source:
         lines = scalar_copies(lines, stem)
     out = []
@@ -2370,7 +2373,7 @@ def explicit_addresses(lines, header, abi, *, constants_only=False):
             if re.match(r"^(?:%[-\w.$]+ = )?(?:load|store) ", text):
                 match = re.search(r", ptr (getelementptr (inbounds )?\(i8, ptr (@[-\w.$]+), "
                                   r"i64 ([0-9]+)\))(?=,|$)", text)
-                if match and int(match[4]) < 1 << 63:
+                if byte_stride and match and int(match[4]) < 1 << 63:
                     out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {match[4]}")
                     line = line.replace(match[1], tmp)
             elif re.match(r"^%[-\w.$]+ = (add|sub) (?:n[us]w )*i64 ", text):

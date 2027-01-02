@@ -186,6 +186,16 @@ def strip_meta(s):
     return META.sub(lambda m: m.group(1) or "", s).strip()
 
 
+ATTACHMENT = re.compile(rf'{QUOTED}|(?:^|,)\s*!([-A-Za-z0-9_.$\\]+)(?=\s*!)')
+# These record provenance only. Any other attachment may constrain execution.
+DIAGNOSTIC = frozenset(("dbg", "DIAssignID", "annotation", "nosanitize"))
+
+
+def semantic_attachments(s):
+    """Name the attachments that `strip_meta` would otherwise lose."""
+    return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
@@ -759,7 +769,10 @@ def parse_one_insn(text, triple="", *, abi=None):
             ins["call_ranges"] = attrs
         return ins
     if kw in ("load", "store"):
-        return {"result": result, "op": kw, "raw": s}
+        ins = {"result": result, "op": kw, "raw": s}
+        if kw == "load" and (names := semantic_attachments(text)):
+            ins["attachments"] = names
+        return ins
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
@@ -992,6 +1005,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
             prev = blocks[-1][1][-1]
             if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
+            if prev["op"] == "load" and (names := semantic_attachments(st)):
+                prev.setdefault("attachments", []).extend(names)
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:

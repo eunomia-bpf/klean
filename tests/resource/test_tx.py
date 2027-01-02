@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "tests/resource/preempt.toml"
 sys.path.insert(0, str(ROOT / "solver" / "flow"))
-from resource_tx import blockers
+from resource_tx import blockers, counters
 from summary import load_pack
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n@__preempt_count = external global i64\n'
 
@@ -503,6 +503,34 @@ example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
                                          units=units, pack=pack)
             self.assertEqual(code, 0)
             self.assertEqual(sorted(f["name"] for f in report["functions"]), accepted, claimed)
+
+    def test_counter_binding_covers_every_changing_rule(self):
+        # With flag bit 1, `incq` takes the word 1 to 2, whose count is 0.
+        head = '[asm_globals]\n__preempt_count = "preempt"\n[flag_masks]\n__preempt_count = 2\n'
+        extra = ('[asm.preemptInc]\nrequires = ["pinned"]\nacquire = "pinned"\n'
+                 '[asm.preemptDec]\nrelease = "pinned"\n')
+        units = {"f.ll": straight("unit", INC) + straight("idle", "")}
+        code, report = self.run_tool("--propose-only", units=units, pack=head + extra)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["idle"])
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 1})
+        # With a low field the extra requirement stays part of the summary.
+        code, report = self.run_tool("--propose-only", units=units,
+                                     pack=head.replace("= 2", "= 0x8000000000000000") + extra)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"]: (f["req"], f["deltas"]) for f in report["functions"]},
+                         {"unit": (1, [1]), "idle": (0, [0])})
+        # Rules which change the resource without an acquiring increment are
+        # refused, since nothing would check the instructions against them.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pack.toml"
+            for rules in ('[asm.preemptDec]\nrelease = "pinned"\n',
+                          '[asm.preemptAdd]\nacquire = "pinned"\n',
+                          '[asm.preemptInc]\nrelease = "pinned"\n'):
+                path.write_text(head + rules)
+                with self.assertRaisesRegex(ValueError, "unsupported counter binding"):
+                    counters(load_pack(path), "pinned")
+                self.assertEqual(counters(load_pack(path), "other"), set())
 
     def test_rejected_function_does_not_narrow_the_counter_limit(self):
         # `mixed` has an accepted 32-bit add but no summary.

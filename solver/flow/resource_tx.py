@@ -79,6 +79,8 @@ from scc_summary import tarjan
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = {"acq": "acq", "rel": "rel", "req": "need"}
+# Operations `extract.asm_selector` can name on a declared global.
+ASM_OPS = ("Inc", "Dec", "Add", "Sub", "Xadd", "Cmpxchg", "And", "Or", "Read")
 # A height which is a constant. A plain integer is a net change since entry.
 Fixed = namedtuple("Fixed", "value")
 
@@ -108,9 +110,27 @@ def primitive(kind, n):
 
 
 def counters(rules, resource):
-    """Globals whose unit increment the pack declares to acquire the resource."""
-    return {key[1] for key, role in rules.items() if key[0] == "asm_globals"
-            and effects_of(rules.get(("asm", role + "Inc"), []), resource) == ["acq"]}
+    """Globals whose increment the pack declares to acquire the resource.
+
+    A declared global with any rule that acquires or releases the resource gets
+    its writes checked only if it is one of these, so other bindings are
+    refused. Extra requirements on the increment do not change the binding.
+    """
+    changes = (f"acq:{resource}", f"rel:{resource}")
+    bound = set()
+    for key, role in rules.items():
+        if key[0] != "asm_globals":
+            continue
+        # The role selects `asm.<role><Op>` rules.
+        selected = {name[len(role):]: [e for e in rule if e in changes]
+                    for (section, name), rule in rules.items()
+                    if section == "asm" and name in {role + op for op in ASM_OPS}}
+        if selected.get("Inc") == [changes[0]]:
+            bound.add(key[1])
+        elif any(selected.values()):
+            raise ValueError(f"unsupported counter binding: {key[1]} changes {resource} "
+                             "but its increment does not acquire it")
+    return bound
 
 
 def flag_masks(rules):

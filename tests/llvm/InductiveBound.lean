@@ -290,6 +290,28 @@ example : guarded (diamondPlan[9]'(by decide)) (combined .and) (some (.reg "ok",
 example : guarded (diamondPlan[9]'(by decide)) (combined .or) (some (.reg "ok", true)) = false :=
   by decide +kernel
 
+-- Shared operands are expanded once per prefix. A search that follows
+-- every path needs at least 2^64 visits on either rejected block below.
+private def shared (key : String) (links : List Stmt) : List Stmt :=
+  ⟨some "a", .icmp .ne 8 (.reg key) (.int 8 0)⟩ :: (List.replicate 64 links).flatten
+
+private def both (dst lhs rhs : String) : Stmt := ⟨some dst, .binop .and {} 1 (.reg lhs) (.reg rhs)⟩
+private def chain := [both "b" "a" "a", both "a" "b" "b"]
+private def diamonds := [both "b" "a" "a", both "c" "a" "a", both "a" "b" "c"]
+
+example : guarded (diamondPlan[9]'(by decide)) (shared "j" chain) (some (.reg "a", true)) = false :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "j" diamonds) (some (.reg "a", true)) = false :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "i" chain) (some (.reg "a", true)) = true :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (shared "i" diamonds) (some (.reg "a", true)) = true :=
+  by decide +kernel
+-- A later write to the ranked register invalidates the shared comparison.
+example : guarded (diamondPlan[9]'(by decide))
+    (shared "i" diamonds ++ [⟨some "i", .binop .add {} 8 (.reg "i") (.int 8 1)⟩])
+    (some (.reg "a", true)) = false := by decide +kernel
+
 -- A prefix call does not make a cycle external, and it still prevents
 -- the stronger whole-function internal classification.
 private def prefixCall : Fn :=
@@ -341,6 +363,57 @@ example : LoopBound.Direct.Verified (withCall (.fn "f") "v")
 example : tableOK (leaf (.br "entry")) leafPlan 1 = false := by decide +kernel
 example : LoopBound.Direct.boundTo (withCall (.fn "other") "v") (leaf (.ret none)) = false :=
   by decide +kernel
+
+-- A transitive receipt needs the caller to receive the callee's exact value.
+private def returning (ret : Ty) (call : Ty) : Fn × Fn :=
+  ({ name := "observe", params := [], ret := .i 64, blocks := [
+      ⟨"entry", [⟨some "v", .call ⟨.fn "f", [], some call, false⟩⟩,
+        ⟨some "t", .icmp .eq 64 (.reg "v") (.int 64 3)⟩], .cbr (.reg "t") "yes" "no"⟩,
+      ⟨"yes", [], .ret (some (.reg "v"))⟩,
+      ⟨"no", [], .ret (some (.int 64 0))⟩] },
+   { name := "f", params := [], ret := ret, blocks := [⟨"entry", [], .ret (some (.int 64 3))⟩] })
+
+private def bound (pair : Fn × Fn) : Bool := LoopBound.Direct.boundTo pair.1 pair.2
+
+example : bound (returning (.i 64) (.i 64)) = true := by decide +kernel
+example : bound (returning (.i 128) (.i 64)) = false := by decide +kernel
+example : bound (returning (.i 128) (.i 128)) = false := by decide +kernel
+example : bound (returning (.i 32) (.i 64)) = false := by decide +kernel
+example : bound (returning .ptr (.i 64)) = false := by decide +kernel
+example : bound (returning .void (.i 64)) = false := by decide +kernel
+
+-- One prefix stops inside the callee. Another pops, takes the branch that
+-- reads the returned word, and returns it after three counted steps.
+example (rt : Rt) : ∃ f k,
+    Effect.enter (returning (.i 64) (.i 64)).1 [] rt = some (.running f) ∧
+    Effect.next (fun _ _ _ => none) f = .vis (.call "f") k ∧
+    LoopBound.Direct.Prefix (returning (.i 64) (.i 64)).2 (.running f) 1 ∧
+    LoopBound.Direct.Prefix (returning (.i 64) (.i 64)).2 (.running f) 6 ∧
+    LoopBound.Direct.Steps (k (.word 3)) 3 (.halted (.word 3)) := by
+  let leaf := (returning (.i 64) (.i 64)).2
+  let caller := (returning (.i 64) (.i 64)).1
+  let frame : Effect.Frame :=
+    ⟨caller, caller.blocks.head (by decide), Klean.Llvm.entryState caller [] rt⟩
+  obtain ⟨k, call, resumed⟩ := LoopBound.Direct.resume_word (leaf := leaf) (f := frame)
+    (fun _ _ _ => none) (w := 3) (b := 64) rfl rfl rfl rfl rfl (by decide)
+  refine ⟨frame, ?_⟩
+  have entry : Effect.enter leaf [] rt = some (.running
+    ⟨leaf, ⟨"entry", [], .ret (some (.int 64 3))⟩, Klean.Llvm.entryState leaf [] rt⟩) := rfl
+  have ret : LoopBound.Direct.Steps (.running
+      ⟨leaf, ⟨"entry", [], .ret (some (.int 64 3))⟩, Klean.Llvm.entryState leaf [] rt⟩)
+      1 (.halted (.word 3)) := .step (.ret (fun _ _ _ => none) rfl) (.stop _)
+  have branch : LoopBound.Direct.Steps (k (.word 3)) 3 (.halted (.word 3)) := by
+    have word : Nat.toUInt64 3 = (3 : UInt64) := rfl
+    rw [← word, resumed]
+    exact .step (.tau (fun _ _ _ => none) rfl)
+      (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
+  have after : LoopBound.Direct.Prefix leaf (k (.word 3)) 3 := by
+    have word : Nat.toUInt64 3 = (3 : UInt64) := rfl
+    rw [← word, resumed]
+    exact .step (.tau (fun _ _ _ => none) rfl)
+      (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
+  exact ⟨k, rfl, call, .push _ call entry (.stop _),
+    .pop _ call entry ret (.inr rfl) after, branch⟩
 
 open InductiveBound.Sentinel
 

@@ -767,10 +767,12 @@ def pointer_bound(blocks):
     if not all(v.startswith("%") for v in (base, stop, cur, nxt)):
         return None
     for init, op in enumerate(entry):
-        if op["op"] != "gep" or op["base"] != base or op["result"] != stop:
+        if (op["op"] != "gep" or op["base"] != base or op["result"] != stop
+                or op.get("unsupported_index_width")):
             continue
         for step, inc in enumerate(body):
             if (inc["op"] == "gep" and inc["base"] == cur and inc["result"] == nxt
+                    and not inc.get("unsupported_index_width")
                     and inc["elem"] == "i8" and len(inc["steps"]) == 1
                     and inc["steps"][0][1] == "1"):
                 args = (head, latch, exits, base[1:], stop[1:], cur[1:], nxt[1:], init, step)
@@ -919,6 +921,12 @@ def direct_plan(fn, caller, definitions):
         return None
     leaf = definitions.get(names.pop())
     if not leaf or leaf is fn or cyclic(leaf):
+        return None
+    # A used result must reach the caller unchanged. The extractor records a
+    # call's type only for integers that fit in one reply word.
+    if any(i.get("result") and (not i.get("ret_ty") or i["ret_ty"] != leaf["ret"])
+           for _, body in fn["blocks"] for i in body
+           if i["op"] == "call" and "checked" not in i and not intrinsic(i)):
         return None
     ranked = solve(leaf).get("StepBound")
     if not isinstance(ranked, tuple):

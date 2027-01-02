@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `fd5a8393`. Two connected BusyBox
+This scoreboard is consolidated at `7e000fe4`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The twenty commits after `e9e15772` are negative-soundness tests for
+The twenty-six commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -30,7 +30,13 @@ negative-soundness test for malformed `ret`, `unreachable` and
 result-named branch terminators (`411bf92a`, #1791), and
 `fd5a8393` (#1919), which respects AArch64 statement boundaries
 in inline-assembly site classification, without moving a count
-cited here. The other commits move no count cited here.
+cited here, the `76684f03` consolidation of this scoreboard at
+`fd5a8393` (#1926, merged by `5b45e36d`), a negative-soundness test
+for cast flags (`nneg`/`nsw`/`nuw`) (`a6a0cbb4`, #1905), rejection of
+changed IR bytes before publishing a sweep summary (`cb684e5b`,
+#1927), and validation of the #1015 relocation subtotal against the
+pinned snapshot (`ab5f45d6`, #1933, merged by `7e000fe4`). The other
+commits move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -101,7 +107,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `fd5a8393`.
+This refresh consolidates `origin/main` at revision `7e000fe4`.
 The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -116,7 +122,7 @@ snapshot. Check citations, ancestry and coverage with
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `fd5a8393` | #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `7e000fe4` | #1933 #1015 relocation-subtotal guard, #1927 changed-IR sweep rejection, #1905 cast-flags negative test, #1926 scoreboard consolidation at `fd5a8393`, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -351,10 +357,10 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `fd5a8393` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head fd5a8393`.
+at `7e000fe4` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 7e000fe4`.
 
-| Scope at `fd5a8393` | Files | Physical lines | Delta | Reduction |
+| Scope at `7e000fe4` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,733 | +157 | −1.077113% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,682 | +2,525 | −30.955008% |

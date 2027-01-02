@@ -28,6 +28,20 @@ def test_prevailing():
         assert tv.prevailing(pair) == pair
 
 
+def test_positional_abi():
+    def accepts(head, params="i32 %x"):
+        return tv.positional_abi({"header": f"define {head} @f({params}) {{"})
+
+    assert accepts("dso_local i32") and accepts("internal fastcc i32") and accepts("ccc i32")
+    assert accepts("i32", "ptr %nest, ptr align 8 %byval, ptr byref(%struct.inreg) %p")
+    assert tv.positional_abi({"header": 'define i32 @"a(b"(i32 %x) section "nest" {'})
+    for convention in ("coldcc", "cc 10", "x86_fastcallcc", "win64cc", "preserve_mostcc"):
+        assert not accepts(f"{convention} i32"), convention
+    for params in ("ptr nest %c, i32 %x", "ptr byval(i32) align 4 %p", "i32 inreg noundef %x",
+                   "ptr swiftself %s", "ptr swifterror %e", "i64 alignstack(16) %x"):
+        assert not accepts("i32", params), params
+
+
 def test_translation():
     bodies = {
         "choose": "test %edi,%edi; je 1f; mov %edi,%eax; ret; 1: mov $7,%eax; ret",
@@ -64,6 +78,11 @@ def test_translation():
         "attrrange_noundef": "mov $7,%eax; ret",
         "attrnonnull": "mov $7,%eax; ret",
         "attrnonnull_noundef": "mov $7,%eax; ret",
+        # The static chain travels in R10, so %x is in EDI and not in ESI.
+        "nestwrong": "mov %esi,%eax; ret",
+        "nestright": "mov %edi,%eax; ret",
+        "second": "mov %esi,%eax; ret",
+        "fast": "mov %esi,%eax; ret",
     }
     assembly = "".join(f".globl {name}\n.type {name},@function\n{name}: {body}\n"
                        f".size {name}, .-{name}\n" for name, body in bodies.items())
@@ -108,6 +127,7 @@ join:
   %r = sext i8 %b to i32
   ret i32 %r""",
         "sixth": "  ret i32 %six",
+        **dict.fromkeys(("nestwrong", "nestright", "second", "fast"), "  ret i32 %x"),
         "complement": """  %r = xor i32 %x, -1
   ret i32 %r""",
         "poison": """  %r = add nuw i32 %x, 1
@@ -146,6 +166,10 @@ join:
                                   "i32 noundef range(i32 0, 8) %x"),
             "attrnonnull": ("define i32", "ptr nonnull %x"),
             "attrnonnull_noundef": ("define i32", "ptr noundef nonnull %x"),
+            "nestwrong": ("define i32", "ptr nest %chain, i32 %x"),
+            "nestright": ("define i32", "ptr nest %chain, i32 %x"),
+            "second": ("define i32", "i32 %a, i32 %x"),
+            "fast": ("define fastcc i32", "i32 %a, i32 %x"),
         }
         for name in bodies:
             term = expressions.get(name, "  ret i32 7")
@@ -163,18 +187,18 @@ join:
         population = {}
         rows = list(tv.validate(image, work, work, population))
         assert population == dict(total_elf_symbols=len(bodies), matched_llvm_functions=len(bodies),
-                                  eligible_candidates=len(bodies) - 3)
+                                  eligible_candidates=len(bodies) - 5)
         assert {r["name"] for r in rows if r["kind"] == "universal_memory"} == {
             "slot", "readword", "globalword"}
         rejected = {"flipped", "wrong", "wrongreg", "badslot", "offset", "otherfield", "unexpected_write",
-                    "ranged", "attrrange", "attrnonnull"}
+                    "ranged", "attrrange", "attrnonnull", "nestwrong", "nestright"}
         assert rejected.isdisjoint(r["name"] for r in rows)
         assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {
             "literal", "attrrange_noundef", "attrnonnull_noundef"}
         assert {r["name"] for r in rows if r["kind"] == "universal_symbolic"} == {
             "choose", "diamond", "selectval", "isequal", "scaled", "shifted",
             "arithmetic", "byte", "signedbyte", "negative", "increase", "decrease", "product",
-            "sixth", "complement", "bounded"}
+            "sixth", "complement", "bounded", "second", "fast"}
         # The three seeds miss a mismatch at 37. No universal claim is possible.
         specific = [r for r in rows if r["kind"] == "specific_input"]
         assert {r["name"] for r in specific} == {"missed", "poison"}
@@ -182,9 +206,9 @@ join:
         # A no-wrap violation has no scalar witness at the maximum input.
         assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
         assert tv.report(rows, population) == dict(
-            population, universal_const=3, universal_symbolic=16, universal_branching=4,
-            universal_memory=3, universal_total=22, sample_only=2, contract_transfers=22,
-            receipts=27)
+            population, universal_const=3, universal_symbolic=18, universal_branching=4,
+            universal_memory=3, universal_total=24, sample_only=2, contract_transfers=24,
+            receipts=29)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)
@@ -216,4 +240,5 @@ join:
 if __name__ == "__main__":
     test_unique_pairs()
     test_prevailing()
+    test_positional_abi()
     test_translation()

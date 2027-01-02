@@ -727,7 +727,7 @@ def recursion_plan(fn, cfg):
 def render_ranked(rows, ranked):
     if not ranked:
         return ""
-    lines = ["namespace Recursion", "open Ranked"]
+    lines = ["namespace Recursion", "open Solver.CallGraph.Ranked"]
     for i, plan in ranked.items():
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
         loop = "none"
@@ -737,8 +737,8 @@ def render_ranked(rows, ranked):
         spec = f'⟨{plan["arg"]}, .{plan["measure"]}⟩'
         cert = f'⟨{json.dumps(plan["positive"])}, {json.dumps(plan["order"])}⟩'
         steps = str(bool(plan["order"])).lower()
-        lines.extend([f"theorem ranked{i} : Ranked.Verified {name} {spec} {loop} {cert} {steps} :=",
-                      "  Ranked.verified (by decide +kernel)",
+        lines.extend([f"theorem ranked{i} : Solver.CallGraph.Ranked.Verified {name} {spec} {loop} {cert} {steps} :=",
+                      "  Solver.CallGraph.Ranked.verified (by decide +kernel)",
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
                       '  throwError "recursive proof failed"'])
     return "\n".join([*lines, "end Recursion"])

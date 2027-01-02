@@ -95,7 +95,7 @@ def bound_names(fn):
 
 def step_calls(fn):
     """Callee names for the step bound, whose bodies may store."""
-    return bound_names(fn) if ssa.step_plan(fn, calls=True) else None
+    return bound_names(fn) if ssa.step_plan(fn, calls=True, assembly=True) else None
 
 
 def collect(work, build, pack, inventory, names=direct_calls):

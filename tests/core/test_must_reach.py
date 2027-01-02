@@ -131,30 +131,66 @@ DATALAYOUT = ('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:6
 TRIPLE = 'target triple = "x86_64-pc-linux-gnu"'
 ALIAS = "@strchrnul = weak dso_local alias ptr (ptr, i32), ptr @__strchrnul"
 PLAIN_BYTE_LOAD = re.compile(r"%[\w.]+ = load i8, ptr %[\w.]+, align 1")
+ATTR_DEF = re.compile(r"attributes #(\d+) = \{ ?(.*?) ?\}")
+ATTR_TOKEN = re.compile(r'"[^"]*"|\S+')
+
+
+def attribute_groups(module):
+    """Collect attribute-group definitions and the remaining module lines."""
+    groups, kept = {}, []
+    for line in module:
+        match = ATTR_DEF.fullmatch(line)
+        if match is None:
+            kept.append(line)
+            continue
+        name, body = match.groups()
+        if name in groups:
+            raise ValueError(f"duplicate attribute group #{name}")
+        groups[name] = tuple(sorted(ATTR_TOKEN.findall(body)))
+    return groups, kept
+
+
+def canonical_attribute_refs(line, groups, ranks):
+    """Replace #N references by their content rank, rejecting unknown groups."""
+    def replace(match):
+        name = match.group(1)
+        if name not in groups:
+            raise ValueError(f"unknown attribute group #{name}")
+        return f" #attr{ranks[groups[name]]}"
+    return re.sub(r" #(\d+)", replace, line)
 
 
 def source_subject(ir):
     """Check the modeled premises on the input text and return the function
-    bodies, without comments, attribute groups or alias and loop metadata."""
+    bodies, with attribute groups canonicalized up to group renumbering and
+    alias and loop metadata dropped."""
     import extract
 
     module, bodies, inside = [], [], False
     for line in extract.strip_comment(ir).splitlines():
-        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+| #\d+", "", line).strip()
+        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", line).strip()
         if not line:
             continue
         inside = inside or line.startswith("define ")
         (bodies if inside else module).append(line)
         inside = inside and line != "}"
+    groups, module = attribute_groups(module)
+    ranks = {body: i for i, body in enumerate(sorted(set(groups.values())))}
+    module = [canonical_attribute_refs(line, groups, ranks) for line in module]
+    bodies = [canonical_attribute_refs(line, groups, ranks) for line in bodies]
     for kind, expected in (("target datalayout", DATALAYOUT), ("target triple", TRIPLE),
                            ("@strchrnul ", ALIAS)):
         found = [line for line in module if line.startswith(kind)]
         if found != [expected]:
             raise ValueError(f"expected {expected!r}, found {found}")
+    extra = [line for line in module if not line.startswith(
+        ("target datalayout", "target triple", "@strchrnul ", "!"))]
+    if extra:
+        raise ValueError(f"unexpected module lines: {extra}")
     for line in bodies:
         if re.search(r"\b(?:load|store)\b", line) and not PLAIN_BYTE_LOAD.fullmatch(line):
             raise ValueError(f"unmodeled memory access: {line}")
-    return bodies
+    return bodies + ["attributes " + repr(sorted(set(groups.values())))]
 
 
 def emit(ir):
@@ -262,6 +298,33 @@ class MustReachTests(unittest.TestCase):
                 self.assertIn(old, SSA)
                 with self.assertRaises(ValueError):
                     emit(SSA.replace(old, new, 1))
+        group = ("attributes #0 = { nofree norecurse nosync nounwind "
+                 "memory(read, inaccessiblemem: none)")
+        self.assertIn(group, SSA)
+        semantic = {
+            "null pointer": " null_pointer_is_valid",
+            "noreturn": " noreturn",
+            "willreturn": " willreturn",
+            "memory none": None,
+        }
+        for name, attr in semantic.items():
+            with self.subTest("attribute " + name):
+                if attr is None:
+                    changed = SSA.replace(
+                        group, group.replace("memory(read, inaccessiblemem: none)",
+                                             "memory(none)"), 1)
+                else:
+                    changed = SSA.replace(group, group + attr, 1)
+                self.assertNotEqual(changed, SSA)
+                with self.assertRaises(ValueError):
+                    emit(changed)
+
+    def test_attribute_renumbering_control(self):
+        changed = (SSA.replace("attributes #0 = ", "attributes #1 = ")
+                      .replace("local_unnamed_addr #0 {", "local_unnamed_addr #1 {")
+                      .replace("noundef %c) #0 {", "noundef %c) #1 {"))
+        self.assertNotEqual(changed, SSA)
+        self.assertEqual(emit(changed), emit(SSA))
 
     def test_missing_nul(self):
         self.reject("strlen_total", "B1.LoadedInput", "Unterminated", """

@@ -157,6 +157,7 @@ import EDSL.ELF.Loader
 import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
+import Solver.CallGraph.Relocation
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
@@ -1597,6 +1598,7 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Relocation.Column.bound,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,

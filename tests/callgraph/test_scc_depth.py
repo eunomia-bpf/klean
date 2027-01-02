@@ -33,13 +33,29 @@ done:
             subprocess.run([sys.executable, "solver/flow/scc_summary.py", "--ir", path,
                             "--json", report, "--out-lean", proof], cwd=ROOT, stdout=subprocess.PIPE, check=True)
             # A forged proposal must fail even if the producer is bypassed.
+            # Forge one ranked function at a time: the depth-only (`down`,
+            # steps = true) and block-bound (`spin`, steps = false) checkers
+            # must each reject their own forgery, not merely one of them.
+            import re as _re
             code = proof.read_text()
-            forged = code.replace('args := [(Val.reg "smaller")]', 'args := [(Val.reg "n")]')
-            self.assertNotEqual(code, forged)
-            rejected = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
-                                      cwd=ROOT, input=forged, text=True, capture_output=True)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn("recursive proof failed", rejected.stdout)
+            accepted = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+                                      cwd=ROOT, input=code, text=True, capture_output=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            for name in ("down", "spin"):
+                match = _re.search(r"theorem ranked\d+ : Solver\.CallGraph\.Ranked\.Verified "
+                                   r"Input(\d+)\.fn_" + name + r" ", code)
+                self.assertIsNotNone(match, name)
+                parts = code.split("\nnamespace Input")
+                segment = parts[int(match.group(1)) + 1]
+                self.assertEqual(segment.count('args := [(Val.reg "smaller")]'), 1, name)
+                parts[int(match.group(1)) + 1] = segment.replace(
+                    'args := [(Val.reg "smaller")]', 'args := [(Val.reg "n")]', 1)
+                rejected = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+                                          cwd=ROOT, input="\nnamespace Input".join(parts),
+                                          text=True, capture_output=True)
+                self.assertNotEqual(rejected.returncode, 0, name)
+                self.assertEqual(rejected.stdout.count("recursive proof failed"), 1, name)
+                self.assertIn(f'Input{match.group(1)}.fn_{name}', rejected.stdout, name)
             result = json.loads(report.read_text())
         rows = {r["name"]: r for r in result["rows"]}
         self.assertEqual(result["stats"]["ranked"]["candidates"], 4)

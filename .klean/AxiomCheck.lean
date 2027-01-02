@@ -1894,6 +1894,11 @@ run_cmd do
 run_meta do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Resource.Correlated.branchFacts_neg,
+    ``Solver.Resource.Correlated.branchFacts_source,
+    ``Solver.Resource.Correlated.forget_self,
+    ``Solver.Resource.Correlated.dropNeg_neg,
+    ``Solver.Resource.Correlated.dropNeg_source,
     ``Solver.Resource.Tx.seq_assoc,
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,

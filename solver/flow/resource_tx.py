@@ -63,6 +63,61 @@ def primitive(kind, n):
     return {"acq": (0, n, (n,)), "rel": (n, 0, (-n,)), "need": (1, 0, (0,))}[kind]
 
 
+def negations_before(block):
+    """Negation relations defined before this block's terminator.
+
+    Only `xor i1 %x, true` (either operand order) counts, and only when
+    both values still hold the definition seen here: a later definition of
+    either value in the block, or a `freeze` of either value, drops the
+    relation, since nothing may be inferred through `freeze` or across a
+    redefinition. SSA names are unique in well-formed IR, so a redefinition
+    can only appear in malformed input, where dropping is the safe choice.
+    """
+    neg = {}
+    for ins in block[:-1]:
+        if ins.get("op") == "xor" and ins.get("ty") == "i1" and ins.get("result"):
+            lhs, rhs = ins.get("lhs"), ins.get("rhs")
+            if rhs == "true" and isinstance(lhs, str) and lhs.startswith("%"):
+                neg[ins["result"]] = lhs
+            elif lhs == "true" and isinstance(rhs, str) and rhs.startswith("%"):
+                neg[ins["result"]] = rhs
+            continue
+        if ins.get("result"):
+            if ins["result"] in neg.values():
+                neg = {k: v for k, v in neg.items() if v != ins["result"]}
+            neg.pop(ins["result"], None)
+        if ins.get("op") == "freeze" and ins.get("v"):
+            if ins["v"] in neg.values():
+                neg = {k: v for k, v in neg.items() if v != ins["v"]}
+            neg.pop(ins["v"], None)
+    return neg
+
+
+def branch_facts(cond, taken, neg):
+    """Facts about `cond` and its negation after taking this branch edge.
+
+    Taking the true edge of a branch on a value defined as
+    `xor i1 %x, true` says the value is true and `%x` is false; the false
+    edge reverses both. The same holds, mirrored, for a branch on `%x`.
+    """
+    facts = {cond: taken}
+    if cond in neg:
+        facts[neg[cond]] = not taken
+    for dst, src in neg.items():
+        if src == cond:
+            facts[dst] = not taken
+    return facts
+
+
+def prune_edges(term, neg):
+    """Successor indices of a `cbr` with no fact to prune, plus the facts
+    each successor inherits. Non-conditional terminators keep all edges
+    with no facts."""
+    if term.get("op") != "cbr":
+        return None
+    return {term["t"]: branch_facts(term["cond"], True, neg),
+            term["f"]: branch_facts(term["cond"], False, neg)}
+
 def counters(rules, resource):
     """Globals whose unit increment the pack declares to acquire the resource."""
     return {key[1] for key, role in rules.items() if key[0] == "asm_globals"
@@ -149,6 +204,7 @@ def scan(unit, path, rules, resource, flags=0):
                     or any(i["op"] in ("extram", "invoke") for i in block)):
                 row["reason"] = "unsupported control flow"
                 break
+            facts = prune_edges(term, negations_before(block))
             acts = []
             for ins in block:
                 if "site" in ins:
@@ -185,10 +241,15 @@ def scan(unit, path, rules, resource, flags=0):
                     acts.append(("call", ins["callee"]))
             if row["reason"]:
                 break
-            blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
+            blocks.append(dict(acts=acts, succ=[], ret=op == "ret", facts=facts))
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
+            for block in blocks:
+                if block.get("facts"):
+                    # Successor facts are keyed by label; rekey by index.
+                    block["facts"] = {labels[k.lstrip("%")]: v for k, v in block["facts"].items()
+                                      if k.lstrip("%") in labels}
             row["blocks"] = blocks
         yield row
 
@@ -285,21 +346,30 @@ def resolve(rows, aliases=None):
 
 def choice(name, found):
     """A function which calls any one of several definitions and returns."""
-    arms = [dict(acts=[("call", j)], succ=[], ret=True) for j in found]
-    entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False)
+    arms = [dict(acts=[("call", j)], succ=[], ret=True, facts=None) for j in found]
+    entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False, facts=None)
     return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False,
                 assumptions=set(), local=False)
 
 
 def explore(blocks, summaries, limit):
-    """Reachable block heights under the given callee summaries."""
+    """Reachable block heights under the given callee summaries.
+
+    Each work item also carries the branch facts established on the path
+    taken so far. A successor edge whose fact contradicts a carried fact
+    is unreachable and is not explored, so a second branch on the same
+    value, or on its `xor i1 ..., true` negation, prunes the spurious
+    heights. Heights recorded for Lean are the union over all fact
+    states, so the Lean check stays the authority on the result.
+    """
     heights = [set() for _ in blocks]
     heights[0].add(0)
-    todo = [(0, 0)]
+    seen = {(0, 0, ())}
+    todo = [(0, 0, ())]
     low = high = 0
     deltas = set()
     while todo:
-        b, h = todo.pop()
+        b, h, facts = todo.pop()
         block = blocks[b]
         now = {h}
         for kind, callee in block["acts"]:
@@ -309,16 +379,29 @@ def explore(blocks, summaries, limit):
             now = {x + d for x in now for d in out}
             if len(now) > limit:
                 return None
+        known = dict(facts)
         for x in now:
             high = max(high, x)
             if block["ret"]:
                 deltas.add(x)
             for j in block["succ"]:
+                incoming = (block.get("facts") or {}).get(j)
+                if incoming:
+                    if any(k in known and known[k] != v for k, v in incoming.items()):
+                        continue
+                    merged = frozenset({**known, **incoming}.items())
+                else:
+                    merged = facts
+                if (j, x, merged) in seen:
+                    continue
+                if len(seen) > limit * 64:
+                    return None
+                seen.add((j, x, merged))
                 if x not in heights[j]:
                     if len(heights[j]) >= limit:
                         return None
                     heights[j].add(x)
-                    todo.append((j, x))
+                todo.append((j, x, merged))
     return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
 
 

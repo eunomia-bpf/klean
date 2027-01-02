@@ -4,3 +4,4 @@ import Solver.Resource.FlowLift
 import Solver.Resource.MoverBridge
 import Solver.Resource.Shared
 import Solver.Resource.Nested
+import Solver.Resource.Correlated

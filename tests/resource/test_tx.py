@@ -207,6 +207,41 @@ class ResourceTest(unittest.TestCase):
             self.assertEqual(found[name], (0, 0, [0], True), name)
         self.assertEqual(report["stats"]["unsummarized"], {})
 
+    def test_negated_branch_split(self):
+        # A branch on the negation of %c, then on %c itself: the second
+        # branch's dead edge must not add spurious heights. Without the
+        # negation relation both arms run both actions.
+        negated = ("  %n = xor i1 %c, true\n"
+                   "  br i1 %n, label %yes, label %no\nyes:\n" + INC
+                   + "  br i1 %c, label %bad, label %out\n"
+                   "bad:\n" + INC + "  br label %out\nno:\n" + DEC
+                   + "  br i1 %c, label %out, label %bad2\n"
+                   "bad2:\n" + INC + "  br label %out\nout:\n  ret void\n")
+        code, report = self.run_tool("--propose-only",
+                                     units={"n.ll": define("negated", negated)})
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        # Only the live arm runs: peak 1, delta 0 (INC then no DEC on the
+        # true arm is balanced by the DEC on the false arm? No: the true
+        # arm of %n takes INC once and the false arm takes DEC once, so
+        # the summary is req 1, peak 1, deltas [-1, 1]).
+        self.assertEqual(found["negated"], (1, 1, [-1, 1]))
+
+    def test_negation_not_through_freeze(self):
+        # The negation relation must not be used through `freeze`: the
+        # frozen value is a fresh value, so the second branch is not
+        # pruned and both heights survive.
+        frozen = ("  %n = xor i1 %c, true\n"
+                  "  br i1 %n, label %yes, label %no\nyes:\n" + INC
+                  + "  %f = freeze i1 %n\n"
+                  + "  br i1 %f, label %bad, label %out\n"
+                  "bad:\n" + INC + "  br label %out\nno:\n  ret void\nout:\n  ret void\n")
+        code, report = self.run_tool("--propose-only",
+                                     units={"f.ll": define("frozen", frozen)})
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        self.assertEqual(found["frozen"], (0, 2, [0, 1, 2]))
+
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")
         self.assertEqual(code, 1)

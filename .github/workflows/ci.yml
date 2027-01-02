@@ -225,6 +225,7 @@ jobs:
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_decimal_literal.py
+          python3 tests/extractor/test_define_header_comment.py
           python3 tests/extractor/test_ir_hash.py
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_operands.py

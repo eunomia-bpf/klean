@@ -134,12 +134,18 @@ def ranked_plan(fn, cfg, previous):
             header = term["t"][1:]
             inc = defs.get(cmp["lhs"], {})
             phi = defs.get(inc.get("lhs"), {})
-            if (inc.get("op") == "add" and inc["rhs"] == "1" and inc in body
-                    and phi.get("op") == "phi" and phi in blocks[header]
+            # The checker's counted guard requires one width for the test,
+            # increment and phi, in 1..64.
+            if not re.fullmatch(r"i\d+", cmp.get("ty", "")):
+                continue
+            if not 1 <= (width := int(cmp["ty"][1:])) <= 64:
+                continue
+            if (inc.get("op") == "add" and inc["rhs"] == "1" and inc.get("ty") == cmp["ty"] and inc in body
+                    and phi.get("op") == "phi" and phi.get("ty") == cmp["ty"] and phi in blocks[header]
                     and len(phi["incoming"]) == 2 and (cmp["lhs"], "%" + latch) in phi["incoming"]
                     and any(v == "0" and pred != "%" + latch for v, pred in phi["incoming"])
                     and (labels := order((latch, header)))):
-                return dict(previous, order=labels, loop=(header, latch, (1 << int(cmp["ty"][1:])) - 1))
+                return dict(previous, order=labels, loop=(header, latch, (1 << width) - 1))
         return previous
 
     calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
@@ -165,9 +171,13 @@ def ranked_plan(fn, cfg, previous):
             if not param or any(arg >= len(call["args"]) for _, call in calls):
                 continue
             values = [call["args"][arg] for _, call in calls]
-            if test["lhs"] == param and test["pred"] == "slt" and test["rhs"] == "1" and all(
-                    defs.get(v, {}).get("lhs") == param and defs[v]["op"] == "add" and defs[v]["rhs"] == "-1"
-                    for v in values):
+            # The checker's guardArm requires 1 < w for the slt form, and
+            # the test width to match the parameter width.
+            if (test["lhs"] == param and test["pred"] == "slt" and test["rhs"] == "1"
+                    and test.get("ty") == fn["ptypes"][arg]
+                    and re.fullmatch(r"i\d+", fn["ptypes"][arg]) and int(fn["ptypes"][arg][1:]) > 1
+                    and all(defs.get(v, {}).get("lhs") == param and defs[v]["op"] == "add"
+                            and defs[v]["rhs"] == "-1" for v in values)):
                 measure = "unsigned"
             elif test["lhs"] == param and test["pred"] == "eq" and test["rhs"] == "null" and all(
                     v == "null" for v in values):

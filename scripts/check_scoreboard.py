@@ -572,6 +572,72 @@ def check_loop_bound_anchor(text):
     return []
 
 
+CALLEE_SWEEP_PRODUCERS = (
+    ("#write-exclusion-through-direct-callees", "241"),
+    ("#step-bounds-through-direct-callees", "201"),
+)
+
+
+def _section_first_backtick_count(text, anchor, count):
+    """First backticked SHA on the line stating ``<count> functions``.
+
+    Returns ``(sha, lineno)`` or ``None`` when the section is absent,
+    no such statement appears, or the statement names no commit. The
+    statement is the section's producer citation: it states the closed
+    count the metric row publishes.
+    """
+    lines = list(prose_lines(text))
+    for idx, (_, line) in enumerate(lines):
+        if line.startswith("### ") and github_slug(line[4:]) == anchor.lstrip("#"):
+            for n, nxt in lines[idx + 1:]:
+                if nxt.startswith("### "):
+                    break
+                if f"{count} functions" in nxt:
+                    shas = re.findall(r"`([0-9a-f]{7,40})`", nxt)
+                    return (shas[0], n) if shas else None
+            return None
+    return None
+
+
+def check_callee_sweep_producer_agreement(text):
+    """The callee-sweep sections must cite the metric row's producer.
+
+    The metric table names a producing commit for the 241 write
+    exclusions and the 201 step bounds. Each anchored section states
+    the same count but used to name a different (unrelated) commit,
+    and resolving both SHAs to real commits let the contradiction
+    pass. The section's producer statement must name the row's SHA.
+    Only the two anchored producer statements are checked: other SHAs
+    in a section (e.g. the distinct conditional template run) are
+    not producers of the row.
+    """
+    lines = list(prose_lines(text))
+    errors = []
+    for anchor, count in CALLEE_SWEEP_PRODUCERS:
+        row_sha = None
+        for _, line in lines:
+            if line.startswith("|") and f"]({anchor})" in line:
+                # The row's label links the section and names the
+                # producing commit in backticks; the link target itself
+                # contains no backticks.
+                label = line.split("|")[1]
+                match = re.search(r"`([0-9a-f]{7,40})`", label)
+                if match:
+                    row_sha = match.group(1)
+                break
+        if row_sha is None:
+            continue  # fixture without this metric row: not applicable
+        found = _section_first_backtick_count(text, anchor, count)
+        if found is None:
+            errors.append(f"section {anchor}: no producer statement naming "
+                          f"{count} functions")
+        elif found[0] != row_sha:
+            errors.append(f"section {anchor} line {found[1]}: producer "
+                          f"`{found[0]}` disagrees with metric row "
+                          f"producer `{row_sha}`")
+    return errors
+
+
 def _inline_asm_current(text):
     """(remaining PrivAsmTCB, closed, machine tier) from the canonical row.
 
@@ -1067,6 +1133,7 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
     errors = row_errors + link_errors + check_loop_bound_series(text)
+    errors += check_callee_sweep_producer_agreement(text)
     if require_ledger:
         errors += check_subsystem_consistency(path)
         # Canonical-only requirements (anchor, consolidation revision)

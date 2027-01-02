@@ -553,6 +553,51 @@ class LoopBoundAnchor(unittest.TestCase):
         self.assertEqual(cs.check_loop_bound_anchor(text), [])
 
 
+class CalleeSweepProducerAgreement(unittest.TestCase):
+    """Metric rows and callee-sweep sections name one producer (#1855)."""
+
+    DOC = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
+        encoding="utf-8")
+
+    def test_real_scoreboard_agrees(self):
+        self.assertEqual(cs.check_callee_sweep_producer_agreement(self.DOC), [])
+
+    def test_section_producer_swap_is_rejected(self):
+        text = self.DOC.replace(
+            "On `16ac775f` with the minimal build IR, 241 functions",
+            "On `beeee83a` with the minimal build IR, 241 functions")
+        errors = cs.check_callee_sweep_producer_agreement(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("beeee83a", errors[0])
+        self.assertIn("16ac775f", errors[0])
+
+    def test_row_producer_swap_is_rejected(self):
+        text = self.DOC.replace("`16ac775f` | 16,979 | 241",
+                                "`beeee83a` | 16,979 | 241")
+        self.assertEqual(len(cs.check_callee_sweep_producer_agreement(text)), 1)
+
+    def test_step_bound_section_swap_is_rejected(self):
+        text = self.DOC.replace(
+            "On `637ce749` with the minimal build IR, 201 functions",
+            "On `23835f86` with the minimal build IR, 201 functions")
+        self.assertEqual(len(cs.check_callee_sweep_producer_agreement(text)), 1)
+
+    def test_missing_producer_statement_is_rejected(self):
+        text = self.DOC.replace(
+            "On `637ce749` with the minimal build IR, 201 functions",
+            "On the minimal build IR, 201 functions")
+        errors = cs.check_callee_sweep_producer_agreement(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no producer statement", errors[0])
+
+    def test_unrelated_section_sha_is_not_a_producer(self):
+        # The write-exclusion section also cites the distinct conditional
+        # template run (3a2c62e9); changing only that citation must not
+        # be read as changing the row's producer.
+        text = self.DOC.replace("On `3a2c62e9`", "On `beeee83a`")
+        self.assertEqual(cs.check_callee_sweep_producer_agreement(text), [])
+
+
 class SubsystemConsistency(unittest.TestCase):
     """SUBSYSTEM_REPORT.md must mark superseded totals against the ledger."""
 

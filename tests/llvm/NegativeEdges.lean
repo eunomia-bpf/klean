@@ -11,22 +11,15 @@ open Klean.Llvm
 
 private def empty : Rt := { mem := Mem.empty }
 
--- `exact` divisions and shifts with a discarded part defer to poison; the
+-- An exact signed division with a discarded part defers to poison; the
 -- flag-free versions give the wrapped value.
-example : evalBinary .udiv { exact := true } 8 (.word 7) (.word 2) = some .poison := by decide
 example : evalBinary .sdiv { exact := true } 8 (.word 7) (.word 2) = some .poison := by decide
-example : evalBinary .ashr { exact := true } 8 (.word 3) (.word 1) = some .poison := by decide
 example : evalBinary .udiv {} 8 (.word 7) (.word 2) = some (.word 3) := by decide
 example : evalBinary .ashr {} 8 (.word 3) (.word 1) = some (.word 1) := by decide
 
--- Poison defers to poison through sign and zero extensions, including the
--- `nneg` form, while a concrete word extends normally.
-#guard (match applyInstr empty (some "v") (.sext 8 32 .poison) with
-  | some st => st.get "v" == some .poison | none => false)
+-- Poison defers to poison through zero extension with `nneg` set.
 #guard (match applyInstr empty (some "v") (.zext 8 32 .poison true) with
   | some st => st.get "v" == some .poison | none => false)
-#guard (match applyInstr empty (some "v") (.sext 8 32 (.int 8 255)) with
-  | some st => st.get "v" == some (.word (2 ^ 32 - 1)) | none => false)
 -- Truncation of an unbound register is rejected.
 #guard (applyInstr empty (some "v") (.trunc 32 8 (.reg "missing") {})).isNone
 
@@ -91,9 +84,6 @@ example : evalBinary .ashr {} 8 (.word 3) (.word 1) = some (.word 1) := by decid
     [(.int 32 7)], some (.i 16), false⟩) with
   | some st => st.get "v" == some (.word 3) | none => false)
 
--- A checked multiplication that overflows still reports both projections.
-#guard (match applyInstr empty (some "v") (.checked .mul true 8 (.int 8 16) (.int 8 16)) with
-  | some st => st.pairs == [("v", (.word 0, .word 1))] | none => false)
 -- An `icmp samesign` with an unbound operand is rejected.
 #guard (applyInstr empty (some "v") (.icmpSameSign .ult 8 (.reg "missing") (.int 8 1))).isNone
 

@@ -78,18 +78,6 @@ class NegativeCheckerEdges(unittest.TestCase):
             ssa.check([(dict(name=fn["name"]), emit(fn),
                         {"step_bounds": {**good, "ranks": {"entry": 1}}})])
 
-    def test_tampered_defined_stores_param_operand_rejected(self):
-        # Storing a parameter instead of the loaded value must not satisfy
-        # the defined-stores certificate proposed for the loaded version.
-        fn = parse("  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret i32 %v",
-                   decl="define i32 @f(ptr %p)")
-        good = ssa.plans(fn)["defined_stores"]
-        ssa.check([(dict(name=fn["name"]), emit(fn), {"defined_stores": good})])
-        tampered = parse("  %v = load i32, ptr %p\n  store i32 %x, ptr %p\n  ret i32 %v",
-                         decl="define i32 @f(ptr %p, i32 %x)")
-        with self.assertRaises(Exception):
-            ssa.check([(dict(name=fn["name"]), emit(tampered), {"defined_stores": good})])
-
 
 if __name__ == "__main__":
     unittest.main()

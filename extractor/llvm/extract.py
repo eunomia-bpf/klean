@@ -681,6 +681,13 @@ def parse_call(body, result, op):
         ret, _ = read_ty(prefix, 0)
         if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
             call["ret_ty"] = ret
+        if call["callee"] == "llvm.assume" and result is None and len(parts) == 1 and inputs:
+            # Read the condition from the original tokens: the compact operand
+            # drops a surplus word or a type other than `i1`.
+            value = re.fullmatch(rf"i1\s+(%{SYMBOL}|true|false|poison|undef)", strip_attrs(inputs[0]))
+            if (value and re.fullmatch(r"void(?:\s*\(\s*i1\s*\))?", prefix)
+                    and re.fullmatch(r"(?:\s*#\d+)*(?:\s*\[.*)?", body[end + 1:].rstrip())):
+                call["condition"] = value[1]
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -963,14 +970,20 @@ def with_bundles(ins, text):
     """Keep operand bundles. No consumer models their effects, so the call
     becomes unsupported; bundles of `llvm.assume` only state facts. A
     residual entry marks a bundle list that did not parse completely."""
-    if bundles := operand_bundles(text):
+    bundles = operand_bundles(text)
+    if not bundles and ins.get("callee") == "llvm.assume" and \
+            re.search(r"\)\s*(?:#\d+\s*)*\[", text):
+        # A bracket suffix that is not a bundle list (e.g. `[i32 1]`) must
+        # not be read as absent: fail closed for an assumption.
+        bundles = [["__residual__", [text.strip()]]]
+    if bundles:
         ins["bundles"] = bundles
         if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":
             ins["call_op"], ins["op"] = ins["op"], "extram"
     return ins
 
 
-def parse_one_insn(text, triple="", *, abi=None):
+def parse_one_insn(text, triple="", *, abi=None, attr_groups=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
@@ -1069,6 +1082,12 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "call":
         body = s[len(kw):].strip()
         ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        if (ins.get("callee") == "llvm.assume" and attr_groups
+                and any(n in attr_groups for n in re.findall(r"#(\d+)\b", text))):
+            # `strip_meta` removed the group reference before parse_call saw
+            # it; a noreturn group makes the call unreachable, so the plain
+            # guard would allow paths LLVM proves dead.
+            ins.pop("condition", None)
         # Inspect the original instruction before metadata and argument
         # attributes disappear from the compact operand representation.
         if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
@@ -1400,6 +1419,28 @@ def incomplete(buf):
     return not re.search(end, code)
 
 
+# A later line which only carries a call's attribute groups or opens its bundles.
+CALL_SUFFIX = re.compile(r'(?:#\d+\s*)+$|(?:#\d+\s*)*\[\s*(?:"|$)')
+
+
+def join_call_suffixes(lines):
+    """Attach attribute-group and operand-bundle lines to the line they follow.
+
+    A call with balanced parentheses is otherwise complete, so a bundle list on
+    the next line would be dropped.
+    """
+    out, last = [], None
+    for raw in lines:
+        code = strip_comment(raw).strip()
+        if last is not None and CALL_SUFFIX.match(code):
+            out[last] = strip_comment(out[last]) + "\n" + code
+            continue
+        if code:
+            last = len(out)
+        out.append(raw)
+    return out
+
+
 def join_comma_lines(lines):
     """Append each comma-led line to the instruction line before it.
 
@@ -1421,7 +1462,7 @@ def join_comma_lines(lines):
     return out
 
 
-def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
+def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0, attr_groups=None):
     """Split function body lines into labelled blocks of parsed instructions.
 
     A block ends at its terminator, whether or not replay models it. Unnamed
@@ -1460,7 +1501,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
 
     def push_insn(t):
         implicit = place(t)
-        ins = parse_one_insn(t, triple, abi=abi)
+        ins = parse_one_insn(t, triple, abi=abi, attr_groups=attr_groups)
         if ins is None:
             return
         if implicit is not None:
@@ -1473,7 +1514,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
 
-    for raw in join_comma_lines(lines):
+    for raw in join_comma_lines(join_call_suffixes(lines)):
         st = raw.strip()
         # A call's trailing attribute group may start on the next line.
         if buf is None and st.startswith("#") and blocks and blocks[-1][1]:
@@ -2464,7 +2505,10 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         next_slot += 1
             if expand_addresses:
                 body = explicit_addresses(body, line, abi)
-            blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
+            blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot,
+                                   attr_groups={m[1] for m in re.finditer(
+                                       r"^[ \t]*attributes\s+#(\d+)\s*=\s*\{([^{}]*)\}[ \t]*$", text, re.M)
+                                       if re.search(r"\bnoreturn\b", m[2])})
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
@@ -2849,6 +2893,28 @@ def assumption(ins):
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
 
 
+def assumed_condition(ins):
+    """The operand `assume_step` may test, or None when the call is not a plain
+    result-free `void (i1)` with one unconstrained operand and no bundles."""
+    if ins.get("bundles") or ins.get("call_ranges"):
+        return None
+    return ins.get("condition")
+
+
+def assume_step(ins):
+    """The result-free step of a direct `llvm.assume`.
+
+    A false or poison condition is undefined behavior, as is a zero or poison
+    divisor, so dividing one by the condition keeps it for the evaluator and
+    leaves the step pure for the checkers. Bundle facts have no evaluator, and
+    neither has a call which `assumed_condition` does not read completely.
+    """
+    condition = assumed_condition(ins)
+    if condition is None:
+        return 'Instr.extram "unsupported assumption" 0 Val.undef Val.undef'
+    return f"Instr.binop .udiv {{}} 1 (Val.int 1 1) {lean_val(condition, 1)}"
+
+
 MEMORY_INTRINSIC = re.compile(
     r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
 
@@ -3137,9 +3203,7 @@ def emit_insn(ins, entry_slot=None):
                     for v in ins["members"]]
         body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
     elif op == "call" and assumption(ins):
-        # Runs no code. Dropping the condition keeps every defined execution,
-        # and a result-free step keeps statement positions.
-        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+        res, body = "none", assume_step(ins)
     elif op == "call" and mistyped_memory_call(ins):
         # Not a call either: no summary or external response may continue it.
         body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'

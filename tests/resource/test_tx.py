@@ -468,6 +468,65 @@ out:
         self.assertFalse({"bad_first", "swapped", "narrow"} & set(found))
         self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 3})
 
+    def test_masked_exchange_delta(self):
+        def exchange(name, expr, mask=2**63 - 1, flag_source="%old"):
+            return reset(name, "%new").replace(
+                "%other = or disjoint i64 %flags, 2",
+                f"%next = {expr}\n  %low = and i64 %next, {mask}\n"
+                "  %new = or disjoint i64 %low, %flags").replace(
+                "and i64 %old,", f"and i64 {flag_source},")
+
+        add = "add i64 %old, 2"
+        body = (exchange("increase", add) + exchange("decrease", "sub i64 %old, 3")
+                + reset("identity", "%old") + straight("caller", call("increase"))
+                + exchange("dynamic", "add i64 %old, %v")
+                + exchange("wrong_value", "add i64 %first, 2")
+                + exchange("wrong_flags", add, flag_source="%first")
+                + exchange("wrong_mask", add, 255)
+                + exchange("wrong_op", "xor i64 %old, 2")
+                + exchange("unchecked", add).replace("br i1 %ok", "br i1 %c")
+                + exchange("mismatch", add).replace("i64 %new, i64 %old", "i64 %new, i64 %first"))
+        code, report = self.run_tool(units={"delta.ll": body})
+        self.assertEqual(code, 0)
+        found = {f["name"]: f for f in report["functions"]}
+        self.assertEqual({n: (r["req"], r["peak"], r["deltas"]) for n, r in found.items()},
+                         {"increase": (0, 2, [2]), "decrease": (3, 0, [-3]),
+                          "identity": (0, 0, [0]), "caller": (0, 2, [2])})
+        self.assertEqual(found["identity"]["assumptions"], [])
+        self.assertEqual(found["caller"]["assumptions"], ["counter-no-wrap"])
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 7})
+
+    def test_atomic_flags_and_other_object(self):
+        def rmw(name, op, value):
+            return straight(name, f"  %x = atomicrmw {op} ptr @__preempt_count, i64 {value} seq_cst\n")
+
+        foreign = raw_exchange("foreign", "cmpxchgq $3, %gs:$2", "%v").replace(
+            "@__preempt_count", "@other")
+        mixed = foreign.replace("@foreign", "@mixed").replace(
+            "i64 %old, ptr elementtype(i64) @other", "i64 %old, ptr elementtype(i64) @__preempt_count")
+        foreign = foreign.replace("elementtype(i64)", "elementtype(ptr)")
+        alias = foreign.replace("@foreign", "@via_alias").replace("@other", "@alias")
+        body = ("@other = internal global ptr null\n@alias = alias i64, ptr @__preempt_count\n"
+                + foreign + alias + mixed + rmw("set_flag", "or", FLAG) + rmw("clear_flag", "and", ~FLAG)
+                + rmw("dynamic", "and", "%v") + rmw("counter", "or", 1) + rmw("clear", "and", 0))
+        code, report = self.run_tool(units={"atom.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"]: r["assumptions"] for r in report["functions"]},
+                         {"set_flag": [], "clear_flag": [], "foreign": ["assembly"]})
+
+    def test_literal_counter_argument(self):
+        update = straight("adjust", "  %d = sub i32 1, %arg\n  %wide = sext i32 %d to i64\n",
+                          site("addq", "%wide"), DEC).replace("i64 %v", "i32 %arg")
+        body = (update + straight("a", "  call void @adjust(i1 true, i32 512)\n")
+                + straight("b", "  call void @adjust(i1 true, i32 513)\n")
+                + straight("variable", "  %arg = trunc i64 %v to i32\n",
+                           "  call void @adjust(i1 true, i32 %arg)\n"))
+        code, report = self.run_tool(units={"args.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"]: (r["req"], r["deltas"]) for r in report["functions"]},
+                         {"a": (512, [-512]), "b": (513, [-513])})
+        self.assertEqual(report["stats"]["unsummarized_blockers"][0]["affected"], 1)
+
     def test_narrow_restore_bound_is_open(self):
         # `restores` uses the shl/ashr-32 form, so its restore is valid only
         # while the saved counter stays below 2^31. No checked bound proves

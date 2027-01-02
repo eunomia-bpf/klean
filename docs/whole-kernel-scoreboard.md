@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `fc2a1d7e`. Two connected BusyBox
+This scoreboard is consolidated at `f4086968`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The thirty-one commits after `e9e15772` are negative-soundness tests for
+The thirty-two commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -41,7 +41,10 @@ inline-assembly counts below, and `2d495ee8` (#1937), which
 re-measures the inductive SSA loop bounds and the memory-dependent
 traversals below, and `fc2a1d7e` (#1945), which rejects malformed
 `getelementptr` flags and pins `inrange` handling, without moving a
-count cited here. The other commits move no count cited here.
+count cited here, and `f4086968` (#1936), which validates ordered
+memory effects and global indirect calls and adds the per-entry
+translation-validation ledger below. The other commits move no count
+cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -112,22 +115,22 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `fc2a1d7e`.
-The first seven rows report merged proofs. The last row identifies the audit
-snapshot. Check citations, ancestry and coverage with
+This refresh consolidates `origin/main` at revision `f4086968`.
+The rows above the last one report merged proofs. The last row identifies
+the audit snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
 | [BusyBox writes and exit](#four-layer-busybox-replays) | `e9e15772` (#1620) | 1 → 2 closed executions, 1,053 and 1,494 steps |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
-| [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs |
+| [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs; ledger extended at `f4086968` (#1936) to 2,229 strict and 2,374 body |
 | Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `fc2a1d7e` | #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `f4086968` | #1936 ordered memory effects and global indirect calls with the per-entry translation-validation ledger (2,229 strict / 2,374 body), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -283,13 +286,32 @@ track eligibility and proof separately. There is no measured set of
 **633** identities. The earlier archive had 706 candidates and 609 proofs.
 At `1114eb18` (#1373), 584 of those proofs remained strict and 25 were
 body-only. **987** strict and **1,064** body candidates yielded **851**
-and **910** universal proofs respectively. At `d116b91b` (#1499) all
-survived, with 412 strict and 441 body additions. At `a74402b6` the strict
+and **910** universal proofs respectively. At `d116b91b` (#1499) all survived, with 412 strict and 441 body additions. At `a74402b6` the strict
 count rose **1,263 → 1,953** (+690) and the body count rose
 **1,351 → 2,165** (+814), with zero identities lost in either scope.
 
-The [AxiomGate audit](../.klean/AxiomCheck.lean) at `a74402b6` covers
-107 symbolic translation statements. [Translation tests](../tests/binary/test_translation.py)
+At `f4086968` (#1936) the [per-entry ledger](../docs/tv-identity-ledger.json)
+pins revision 3 over the same three images and denominators
+(19,081 sized ELF entries, 16,895 matched LLVM functions). The strict
+count rose **1,953 → 2,229** (+276) and the body count rose
+**2,165 → 2,374** (+209), again with zero identities lost in either
+scope. Eligible candidates without a receipt are 591 strict and 603
+body, of which the sample-only exclusions are 12 strict and 31 body.
+The **633** unmeasured identities remain unmeasured: the ledger
+records them as a value with no measured population or identity
+list, distinct from the 591 / 603 measured eligible candidates
+without receipts above.
+
+| Image at `f4086968` | Strict eligible | Strict universal | Body eligible | Body universal |
+| --- | ---: | ---: | ---: | ---: |
+| Linux 7.4 | 2,456 | 1,917 | 2,620 | 2,054 |
+| musl 1.2.5 | 355 | 295 | 355 | 300 |
+| BusyBox 1.37.0 | 21 | 17 | 33 | 20 |
+| Total | 2,832 | 2,229 | 3,008 | 2,374 |
+
+The [AxiomGate audit](../.klean/AxiomCheck.lean) at `f4086968` covers
+139 symbolic translation statements (102 at `fc2a1d7e`; +37
+registered names in #1936). [Translation tests](../tests/binary/test_translation.py)
 passed **21/21**, including **8/8** non-OOM kernel refusals and **4/4**
 constructive production witnesses. The loaded indirect call requires a
 checked selector and a returning callee. Its fixed slot establishes
@@ -378,21 +400,21 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `fc2a1d7e` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head fc2a1d7e`.
-The intervening `fc2a1d7e` commit touches only the extractor and its
-tests, so every row is unchanged from the `2d495ee8` measurement.
+at `f4086968` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head f4086968`.
+The intervening `f4086968` commit touches the translation checker
+and its tests, moving only the two Solver Lean scopes below.
 
-| Scope at `fc2a1d7e` | Files | Physical lines | Delta | Reduction |
+| Scope at `f4086968` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,865 | +289 | −1.982711% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,814 | +2,657 | −32.573250% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,024 | +3,095 | −31.171316% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 3,843 | +478 | −14.205052% |
-| Solver Lean | 417 → 278 | 94,199 → 90,107 | −4,092 | 4.343995% |
+| Solver Lean | 417 → 278 | 94,199 → 90,587 | −3,612 | 3.834436% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,107 | +19,456 | −27.538181% |
+| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,587 | +19,936 | −28.217577% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

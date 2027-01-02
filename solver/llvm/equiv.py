@@ -110,6 +110,40 @@ def call_pattern(pattern, section):
     return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
 
 
+def pattern_for(pattern, section, fns):
+    """Render a pattern at the width its call site declares.
+
+    Emitted bodies carry each call argument at its declared type width
+    (`extract.lean_arg`), and `Val.int` equality includes that width, so a
+    pattern rendered at the default width never matches an `i8`/`i32` call.
+    Look the pattern up in the given functions and reuse the site's widths;
+    a pattern with no call site, or with sites of different widths, is a
+    pack error rather than a proof that fails in Lean.
+    """
+    call_pattern(pattern, section)
+    sites = set()
+    for fn in fns:
+        for _, body in fn["blocks"]:
+            for ins in body:
+                if (ins.get("op") == "call" and not ins.get("indirect")
+                        and ins.get("callee") == pattern[0]
+                        and list(ins.get("args", [])) == pattern[1:]
+                        and len(ins.get("arg_tys", [])) == len(pattern) - 1):
+                    sites.add(tuple(ins["arg_tys"]))
+    if len(sites) == 1:
+        (arg_tys,) = sites
+        args = [extract.lean_arg(arg, ty) for arg, ty in zip(pattern[1:], arg_tys)]
+        return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
+    if len(sites) > 1:
+        raise ValueError(f"{section} pattern {pattern} matches "
+                         f"{len(sites)} distinct call-site widths")
+    # A pattern with no site in the searched functions is not a handoff
+    # proof obligation: `Handoff.effect` treats a missing readback as
+    # never draining, and `handoff_table` never sees it. Keep the
+    # 64-bit rendering for that case.
+    return call_pattern(pattern, section)
+
+
 def io_certificate(section, spec, pairs, functions, index, simulation):
     """Bind direct call operands in both typed bodies to one instruction simulation."""
     publication = section == "publication"
@@ -119,17 +153,17 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
         required.add("writes" if isinstance(spec, dict) and "writes" in spec else "write")
     if not isinstance(spec, dict) or set(spec) != required or spec["pair"] not in pairs:
         raise ValueError(f"{section} requires {', '.join(sorted(required))} with a selected pair")
+    pos = pairs.index(spec["pair"])
     seen = set()
 
     def encode(key, pattern):
-        rendered = call_pattern(pattern, section)
+        rendered = pattern_for(pattern, section, [functions[pos][0]])
         if tuple(pattern) in seen:
             raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
         return rendered
 
     rules = [f"{k} := {encode(k, spec[k])}" for k in keys]
-    pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     if publication:
         writes = spec["writes"] if "writes" in spec else [spec["write"]]
@@ -450,7 +484,7 @@ def handoff_certificate(spec, pairs, before, index):
     readback = spec.get("readback")
     pattern = "none"
     if "readback" in spec:
-        pattern = "some " + call_pattern(readback, "handoff readback")
+        pattern = "some " + pattern_for(readback, "handoff readback", before.values())
         if readback[0] in fences:
             raise ValueError("handoff readback cannot also be a fence")
 

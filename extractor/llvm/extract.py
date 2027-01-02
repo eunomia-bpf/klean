@@ -721,13 +721,20 @@ def resolve_alloca_ty(ty, types, active=frozenset()):
 
 def has_nested_name(ty, types, nested=False, active=frozenset()):
     """Whether an array or record reaches another named type."""
-    if ty in types:
-        return nested or (ty not in active and
-                          has_nested_name(types[ty], types, False, active | {ty}))
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-        return has_nested_name(m[2], types, True, active)
-    if ty.startswith("{") and ty.endswith("}"):
-        return any(has_nested_name(f.strip(), types, True, active) for f in split_top(ty[1:-1]))
+    stack = [(ty, nested, active)]
+    while stack:
+        payload, inner, act = stack.pop()
+        if payload in types:
+            if inner or payload not in act:
+                if inner:
+                    return True
+                stack.append((types[payload], False, act | {payload}))
+            continue
+        if m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+            stack.append((m[2], True, act))
+        elif payload.startswith("{") and payload.endswith("}"):
+            for f in split_top(payload[1:-1]):
+                stack.append((f.strip(), True, act))
     return False
 
 
@@ -2210,20 +2217,37 @@ def lean_alloca_ty(x):
     allocation. Vectors and float spellings fall back to `Ty.ptr` in
     `lean_ty` for loads/stores, but an allocation of them must not silently
     become one pointer element.
+
+    Iterative: the resolved form of a deep named-type chain is a deeply
+    nested string, and the recursive form overflowed the stack on it.
     """
     if not isinstance(x, str) or not x:
         return None
-    x = x.strip()
-    if x == "ptr" or re.fullmatch(r"i[1-9]\d*", x):
-        return lean_ty(x)
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", x, re.S):
-        inner = lean_alloca_ty(m[2])
-        return f"(Ty.arr {int(m[1])} {inner})" if inner else None
-    if x.startswith("{") and x.endswith("}"):
-        fields = split_top(x[1:-1]) if x[1:-1].strip() else []
-        parts = [lean_alloca_ty(f) for f in fields]
-        return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
-    return None
+    stack = [("eval", x.strip())]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            inner = results.pop()
+            results.append(f"(Ty.arr {int(action[1])} {inner})" if inner else None)
+        elif action[0] == "record":
+            parts = [results.pop() for _ in range(action[1])][::-1]
+            results.append(f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None)
+        else:
+            payload = action[1]
+            if payload == "ptr" or re.fullmatch(r"i[1-9]\d*", payload):
+                results.append(lean_ty(payload))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload, re.S):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2]))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1]) if payload[1:-1].strip() else []
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip()))
+            else:
+                results.append(None)
+    return results[0]
 
 
 # The fixed layout of `Solver.Llvm.allocSize`, written as an LLVM data layout.

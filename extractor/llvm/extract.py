@@ -1048,6 +1048,14 @@ def parse_one_insn(text, triple="", *, abi=None):
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
                                 "idx": int(parts[2].strip())}
+            # A pair-shaped aggregate with a surplus operand does not fit
+            # the pair grammar at all: refuse it as `extram` instead of
+            # letting it degrade to the untracked aggregate form, which
+            # would keep a stale first index and drop the surplus operand.
+            # An in-arity out-of-range index still degrades to the
+            # untracked (havoc) form below.
+            if len(split_top(s[pos:])) > (2 if kw == "extractvalue" else 3):
+                return {"result": result, "op": "extram", "raw": s[:200]}
         return {"result": result, "op": kw, "raw": s,
                 **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",

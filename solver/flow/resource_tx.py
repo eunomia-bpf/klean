@@ -52,6 +52,12 @@ Under the same conditions on its result, a compare-and-exchange which writes
 `(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
 counter to `K` on the success edge.
 
+A summary is a single number, so one function and everything it calls must act
+on at most one counter object. Distinct bound globals, and internal globals of
+one name in different units, are distinct objects; a function which mixes them
+gets no summary. Calls which a pack rule covers name no object and are not
+checked here.
+
 An add of a sign-extended i32 difference K - argument may be specialized
 at a direct call with a literal i32. These graph nodes are not additional
 functions. The unspecialized definition still has no summary.
@@ -442,6 +448,9 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
     bound = counters(rules, resource)
     masks = flag_masks(rules) if masks is None else masks
     text = path.read_text()
+    # An internal global of the same name in another unit is another object.
+    internal = {extract.global_name(symbol) for symbol in re.findall(
+        rf"^@({extract.SYMBOL}) = (?:internal|private)\b", text, re.MULTILINE)}
     private_words = set(re.findall(r"^@([a-zA-Z_.$][\w.$]*) = (?:internal|private) global ptr ",
                                    text, re.MULTILINE)) - bound
     for fn in extract.iter_functions(text):
@@ -449,7 +458,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")
         row = dict(unit=unit, name=name, blocks=None, reason=None, open=False,
-                   assumptions=set(),
+                   assumptions=set(), objects=set(),
                    local=bool(re.match(r"define\s+(?:internal|private)\s", fn["header"])))
         labels = {label: i for i, (label, _) in enumerate(fn["blocks"])}
         cfg = flow.cfg_of_fn(fn)
@@ -481,6 +490,17 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             saved = set()
         row["assumptions"].update(w[3] for ids in writes.values() for _, w in ids if w[3])
         row["open"] = bool(row["assumptions"])
+        def observe(operands, actions):
+            """Record which counters these actions of one instruction are on."""
+            if any(active_effect(kind, value) for kind, value in actions):
+                row["objects"].update(
+                    (unit if n in internal else "", n) for n in bound
+                    if any(names_global(o, n) for o in operands))
+
+        for src, ids in writes.items():
+            for i, (action, _, _, _) in ids:
+                observe(next(x for x in fn["blocks"][src][1] if id(x) == i)["site"]["operands"],
+                        [action])
         blocks = []
         for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
@@ -556,6 +576,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                                 or not additive(ins["site"], selector, found)):
                             row["reason"] = "unmodeled counter update"
                             break
+                        observe(ins["site"]["operands"], found)
                     acts += found
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
@@ -567,6 +588,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         if found is None or not additive(ins["site"], selector, found):
                             row["reason"] = "unmodeled counter update"
                             break
+                        observe(ins["site"]["operands"], found)
                         acts += found
                     else:
                         row["assumptions"].add("assembly")
@@ -794,7 +816,7 @@ def choice(name, found):
     arms = [dict(acts=[("call", j)], succ=[], ret=True) for j in found]
     entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False)
     return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False,
-                assumptions=set(), local=False)
+                assumptions=set(), objects=set(), local=False)
 
 
 def order(height):
@@ -892,6 +914,21 @@ def no_weaker(new, old):
     """Every caller satisfied by `old` is satisfied by `new`."""
     return (new[0] <= old[0] and new[1] <= old[1] and set(new[2]) <= set(old[2])
             and set(new[3]) <= set(old[3]))
+
+
+def separate_counters(rows, graph):
+    """A summary is one number, so a function and everything it calls must act
+    on at most one counter object. Refuse the rest before any inference."""
+    for members in tarjan(graph):
+        inside = set(members)
+        below = [rows[j]["objects"] for i in members for j in graph[i] if j not in inside]
+        objects = set().union(*(rows[i]["objects"] for i in members), *below)
+        for i in members:
+            rows[i]["objects"] = objects
+            if len(objects) > 1:
+                inherited = any(len(found) > 1 for found in below)
+                rows[i]["reason"] = rows[i]["reason"] or (
+                    "callee without summary" if inherited else "mixed counter objects")
 
 
 def infer(rows, graph, limit):
@@ -1211,6 +1248,7 @@ def analyze(paths, rules, resource, limit, flags=0):
         aliases.update({(unit, extract.symbol_identity(name)): value
                         for name, value in aliases_of(path.read_text()).items()})
     graph = resolve(rows, aliases)
+    separate_counters(rows, graph)
     blocked = {i for i, row in enumerate(rows) if row["reason"]}
     infer(rows, graph, limit)
     infer_net(rows, graph, limit, blocked)
@@ -1224,7 +1262,7 @@ def analyze(paths, rules, resource, limit, flags=0):
 # Reasons set by `scan`, before any callee is consulted. A function with one
 # of these fails on its own; callers inherit "callee without summary".
 ROOT_CAUSES = {"unsupported control flow", "unmodeled counter update",
-               "rule is not a counter action"}
+               "rule is not a counter action", "mixed counter objects"}
 
 
 def blockers(rows):

@@ -546,6 +546,31 @@ example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
                     counters(load_pack(path), "pinned")
                 self.assertEqual(counters(load_pack(path), "other"), set())
 
+    def test_one_counter_object_per_summary(self):
+        pack = '[asm_globals]\n__preempt_count = "preempt"\nother_count = "preempt"\n'
+        pack += ('[asm.preemptInc]\nacquire = "preempt"\n'
+                 '[asm.preemptDec]\nrelease = "preempt"\n')
+        other = DEC.replace("@__preempt_count", "@other_count")
+        units = {"f.ll": straight("up", INC) + straight("down_other", other)
+                 + straight("local_mix", INC, other)
+                 + straight("call_mix", call("up"), call("down_other"))
+                 + straight("above", call("call_mix"))
+                 + straight("add_other", INC, call("down_other"))
+                 + straight("same", INC, DEC) + straight("call_same", call("up"), DEC)}
+        code, report = self.run_tool("--propose-only", units=units, pack=pack)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(f["name"] for f in report["functions"]),
+                         ["call_same", "down_other", "same", "up"])
+        self.assertEqual(report["stats"]["unsummarized"],
+                         {"mixed counter objects": 3, "callee without summary": 1})
+        # Internal globals which share a name are one object per unit.
+        internal = "@__preempt_count = internal global i64 0\n"
+        units = {"a.ll": internal + straight("up", INC),
+                 "b.ll": internal + straight("down", DEC) + straight("both", call("up"), DEC)}
+        code, report = self.run_tool("--propose-only", units=units, pack=pack)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(f["name"] for f in report["functions"]), ["down", "up"])
+
     def test_rejected_function_does_not_narrow_the_counter_limit(self):
         # `mixed` has an accepted 32-bit add but no summary.
         units = {"f.ll": straight("unit", INC)

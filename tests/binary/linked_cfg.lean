@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBound
+import Solver.Certificate.LinkedGraph
 
 open Solver.Core
 open Solver.EndToEnd.LinkedBlock (State)

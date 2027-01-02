@@ -93,13 +93,7 @@ theorem execute {p : Platform} (valid : c.valid = true) (s : Memory.State p .sc)
   exact ⟨ok, path, bs, src, len, checked, by rw [flatten, PostedOutput.observed_schedule],
     complete_iff c i d ok len batches, run⟩
 
-end Solver.EndToEnd.PostedBudget
-
 /-! Pause a finite polling schedule at a drained batch boundary. -/
-namespace Solver.EndToEnd.PostedBudget
-open Solver.Core Solver.Machine PolledOutput
-
-variable (c : Config) (i : CpuId) (d : DeviceId)
 
 /-- The next batch starts with the suffix left by earlier ready polls. -/
 theorem attempts_append (bs : List UInt8) (xs ys : List (List UInt8)) :
@@ -111,6 +105,7 @@ theorem attempts_append (bs : List UInt8) (xs ys : List (List UInt8)) :
     simp only [List.cons_append, attempts, ih, List.flatten_cons, List.countP_append,
       List.drop_drop]
 
+section
 variable {p : Platform} {z t : DMA.State p (c.registerBank true).spec}
 
 private theorem cut (xs ys : List (List Trace))
@@ -222,13 +217,9 @@ theorem execute_resume (valid : c.valid = true) (s : Memory.State p .sc)
   · rw [PostedRetry.check, replay, retry]
   · rw [retry, List.flatten_append, List.countP_append, ← List.drop_drop]
 
-end Solver.EndToEnd.PostedBudget
+end
 
 /-! Exact DMA step counts for finite posted polling schedules. -/
-namespace Solver.EndToEnd.PostedBudget
-open Solver.Core Solver.Machine PolledOutput
-
-variable (c : Config)
 
 /-- Stop at the first poll that exhausts the payload, or at the end of the
 offered samples if they cannot transfer every byte. -/
@@ -267,8 +258,6 @@ theorem polls_exhausted (vs : List UInt8) (n : Nat) (short : vs.countP c.ready <
   intro enough
   rw [← List.take_append_drop (polls c vs n) vs, List.countP_append] at short
   omega
-
-variable (i : CpuId) (d : DeviceId)
 
 private theorem cost (vs bs : List UInt8) :
     (trace c i d vs bs).filterMap sample = vs.take (polls c vs bs.length) ∧
@@ -344,13 +333,7 @@ theorem execute_cost {p : Platform} (valid : c.valid = true) (s : Memory.State p
   exact ⟨path, bs, t, copy, size, src, len, drained, dma, clear, ram, checked,
     by rw [seen, List.length_take, len], steps⟩
 
-end Solver.EndToEnd.PostedBudget
-
 /-! Recover consumed status samples from independently drained captures. -/
-namespace Solver.EndToEnd.PostedBudget
-open Solver.Core Solver.Machine PolledOutput
-
-variable (c : Config) (i : CpuId) (d : DeviceId)
 
 /-- Project candidate status bytes while retaining all attempt boundaries.
 Even an empty attempt contributes one batch. -/
@@ -447,13 +430,8 @@ theorem execute_recovered {p : Platform} (valid : c.valid = true) (s : Memory.St
   simpa only [seen, List.flatten_flatten, List.map_map, Function.comp_def,
     List.flatten_cons, List.flatten_nil, List.append_nil] using full
 
-end Solver.EndToEnd.PostedBudget
-
 /-! Two finite posted schedules on different devices share the same final DMA state. -/
-namespace Solver.EndToEnd.PostedBudget
-open Solver.Core Solver.Machine PolledOutput
-
-variable (c : Config) {p : Platform}
+variable {p : Platform}
 
 /-- The drained schedule updates one bank with the prefix covered by ready polls. -/
 def finish (d : DeviceId) (bs : List UInt8) (batches : List (List UInt8))
@@ -512,11 +490,7 @@ theorem execute_pair (valid : c.valid = true) (i j : CpuId) (distinct : a ≠ b)
   · simp [t, finish, DMA.update, Ne.symm distinct]
     rfl
 
-end Solver.EndToEnd.PostedBudget
-
 /-! Interleaving whole drained attempts on two distinct devices. -/
-namespace Solver.EndToEnd.PostedBudget
-open Solver.Core Solver.Machine PolledOutput
 
 /-- Each choice appends one complete attempt, preserving local retry order. -/
 inductive Interleave : List (List Trace) → List (List Trace) → Trace → Prop where
@@ -525,8 +499,6 @@ inductive Interleave : List (List Trace) → List (List Trace) → Trace → Pro
       Interleave (x :: xs) ys (x.flatten ++ tr)
   | right {xs ys tr} (y : List Trace) (rest : Interleave xs ys tr) :
       Interleave xs (y :: ys) (y.flatten ++ tr)
-
-variable (c : Config) {p : Platform}
 
 private theorem finish_nil (d : DeviceId) (bs : List UInt8)
     (s : DMA.State p (c.registerBank true).spec) : finish c d bs [] s = s := by

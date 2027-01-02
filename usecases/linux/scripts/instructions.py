@@ -35,7 +35,7 @@ def replay(cases, counts, asm, lock, cache):
     direct, barriers = {}, {}
     hashes = []
     for batch in cache.shards(cases.items(), 32):
-        code = "import Solver.EndToEnd.Instruction\n" + discharge.PRELUDE
+        code = "import Solver.Isa.Instruction\n" + discharge.PRELUDE
         for i, (name, case) in enumerate(batch):
             if not isinstance(case, discharge.Case):
                 barriers[name] = counts[name]

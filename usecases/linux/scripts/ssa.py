@@ -87,7 +87,9 @@ def external_call(ins):
 
 # Mirror SSA.writeFree.
 WRITE_FREE = {"llvm.returnaddress", "llvm.frameaddress.p0", "llvm.prefetch.p0", "llvm.trap",
-              "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing"}
+              "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing",
+              "llvm.read_register.i32", "llvm.read_register.i64",
+              "llvm.write_register.i32", "llvm.write_register.i64"}
 
 
 def may_return(ins):

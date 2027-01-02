@@ -34,11 +34,15 @@ theorem jump {rt : Rt} {ty : Ty} {term : Term} {dest : String}
           ⟨c, List.mem_of_find?_eq_some found, h⟩)
   | _ => simp [finish, failure] at h <;> simp [targets, h]
 
-/-- LLVM intrinsics that write no memory: address queries, a cache hint and
-trap markers. The names are exact, so another overload stays excluded. -/
+/-- LLVM intrinsics that write no memory: address queries, named register
+access, a cache hint and trap markers. A register write changes no RAM or MMIO,
+and the returning machine already lets such a call change only its result
+register. The names are exact, so another overload stays excluded. -/
 def writeFree : List String :=
   ["llvm.returnaddress", "llvm.frameaddress.p0", "llvm.prefetch.p0", "llvm.trap",
-    "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing"]
+    "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing",
+    "llvm.read_register.i32", "llvm.read_register.i64",
+    "llvm.write_register.i32", "llvm.write_register.i64"]
 
 /-- A call with no own effect to account for before it returns. Inline assembly
 and other LLVM intrinsics are effects of the calling function, so they are

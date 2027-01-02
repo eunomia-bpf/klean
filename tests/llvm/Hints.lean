@@ -20,6 +20,14 @@ theorem query_ordered :
 theorem trap_excludes : ReadOnly.VerifiedReturning (intrinsicCall "llvm.trap" none) :=
   ReadOnly.verifiedReturning (by decide +kernel)
 
+theorem register_excludes :
+    ReadOnly.VerifiedReturning (intrinsicCall "llvm.read_register.i64" (some (.i 64))) :=
+  ReadOnly.verifiedReturning (by decide +kernel)
+
+theorem register_ordered :
+    AccessOrder.VerifiedReturning (intrinsicCall "llvm.write_register.i64" none) :=
+  AccessOrder.verifiedReturning (m := []) (by decide +kernel)
+
 /- The machine without returns still rejects the call. Writing intrinsics and
 unlisted names stay excluded. -/
 example : ReadOnly.check (intrinsicCall "llvm.trap" none) = false := by decide +kernel
@@ -28,6 +36,10 @@ example : ReadOnly.checkReturning (intrinsicCall "llvm.memset.p0.i64" none) = fa
 example : ReadOnly.checkReturning (intrinsicCall "llvm.va_start.p0" none) = false := by
   decide +kernel
 example : ReadOnly.checkReturning (intrinsicCall "llvm.trapezoid" none) = false := by
+  decide +kernel
+example : ReadOnly.check (intrinsicCall "llvm.write_register.i64" none) = false := by
+  decide +kernel
+example : ReadOnly.checkReturning (intrinsicCall "llvm.write_register.i128" none) = false := by
   decide +kernel
 example : AccessOrder.check (intrinsicCall "llvm.memset.p0.i64" none) [] true = false := by
   decide +kernel

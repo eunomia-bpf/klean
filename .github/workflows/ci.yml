@@ -182,6 +182,7 @@ jobs:
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_private_slot_sweep.py
+          python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_entry_label.py
@@ -191,6 +192,9 @@ jobs:
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
+          python3 tests/extractor/test_negative_returns.py
+          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

@@ -27,7 +27,7 @@ def edges(term):
 def known(words, value):
     return value in words or (value and not value.startswith("%") and
                               extract.lean_val(value) not in
-                              ("Val.undef", "Val.poison", extract.UNSUPPORTED))
+                              ("Val.undef", "Val.poison", extract.UNSUPPORTED, extract.UNSIZED))
 
 
 def produces(words, ins):

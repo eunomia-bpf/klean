@@ -372,7 +372,7 @@ def certificate(i, name, key, plan):
 
 
 def check(batch, guard=None):
-    code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
+    code = [f"import Solver.Flow.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:

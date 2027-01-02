@@ -71,6 +71,29 @@ theorem replay {s t : LinkedBlock.State p} {tr : Trace}
   have kept : frame i t = frame i s := (verified space i cuts s).reachPost t ⟨tr, path⟩
   exact ⟨run, by simpa only [frame, Prod.mk.injEq] using kept⟩
 
+/-- The user machine cannot program the syscall target or replace the
+proposed kernel instruction boundaries. -/
+theorem handler {s t : LinkedBlock.State p} {tr : Trace}
+    (path : Steps (machine p space i cuts) s tr t) :
+    (t.cpus i).arch.read .lstar = (s.cpus i).arch.read .lstar ∧
+    LinkedBlock.code t i = LinkedBlock.code s i := by
+  induction path with
+  | refl => exact ⟨rfl, rfl⟩
+  | step first _ ih =>
+    obtain ⟨_, _, _, _, rfl⟩ := first
+    simp only [LinkedBlock.code, replaceCpu, ↓reduceIte] at ih ⊢
+    exact ih
+
+theorem return_cache {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
+    (step : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u) :
+    tlb u i = tlb w i := by
+  obtain ⟨_, _, j, c, ⟨op, ⟨rfl, rfl⟩, _, exec⟩, rfl⟩ := step
+  have state := congrArg Prod.snd exec
+  change { w.cpus j with arch := Arch.X86.sysret (w.cpus j).arch } = c at state
+  subst c
+  funext v
+  simp [tlb, replaceCpu]
+
 /-- Construct the actual pre-trap path, including any virtual stack
 accesses. Each proposed move must be fetched again at its running PC. -/
 theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)

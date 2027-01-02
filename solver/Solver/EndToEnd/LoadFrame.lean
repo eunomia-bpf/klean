@@ -1,4 +1,4 @@
-import Solver.EndToEnd.DefinedStores
+import Solver.Flow.DefinedStores
 import Solver.Llvm.Private
 import Solver.EndToEnd.PrivateSlot
 

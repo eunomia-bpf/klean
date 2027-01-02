@@ -207,7 +207,8 @@ join:
         assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
         assert tv.report(rows, population) == dict(
             population, universal_const=3, universal_symbolic=18, universal_branching=4,
-            universal_memory=3, universal_total=24, sample_only=2, contract_transfers=24,
+            universal_memory=3, universal_setcc=1, universal_void=0,
+            universal_total=24, sample_only=2, contract_transfers=24,
             receipts=29)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
@@ -237,8 +238,116 @@ join:
         assert list(tv.validate(image, work, work)) == []
 
 
+def check_pairs(pairs, args):
+    assembly, ir = [], []
+    for name, (ty, good, bad, term) in pairs.items():
+        for sym, code in ((name, good), (name + "_bad", bad)):
+            assembly.append(f".globl {sym}\n.type {sym},@function\n{sym}: {code}\n.size {sym}, .-{sym}\n")
+            ir.append(f"define {ty} @{sym}({args}) {{\nentry:\n  {term}\n}}\n")
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
+        work = Path(tmp)
+        image = work / "guards"
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-no-pie",
+                        f"-Wl,-e,{next(iter(pairs))}", "-x", "assembler", "-", "-o", image],
+                       input="".join(assembly), text=True, check=True)
+        (work / "input.ll").write_text("".join(ir))
+        population = {}
+        rows = list(tv.validate(image, work, work, population))
+        assert population["eligible_candidates"] == 2 * len(pairs)
+        return rows
+
+
+def test_read_paths():
+    # The mutations change only the second address, flag polarity, or data width.
+    pairs = {
+        "second": ("mov 8(%rdi),%eax; ret", "mov 4(%rdi),%eax; ret",
+                   """%p = getelementptr i8, ptr %x, i64 8
+  %v = load i32, ptr %p, align 4
+  ret i32 %v"""),
+        "pair": ("xor %eax,%eax; mov (%rdi),%ecx; cmp (%rsi),%ecx; sete %al; ret",
+                 "xor %eax,%eax; mov (%rdi),%ecx; cmp (%rdi),%ecx; sete %al; ret",
+                 """%a = load i32, ptr %x
+  %b = load i32, ptr %y
+  %c = icmp eq i32 %a, %b
+  %r = zext i1 %c to i32
+  ret i32 %r"""),
+        "signed": ("xor %eax,%eax; cmpw $3,8(%rdi); setl %al; ret",
+                   "xor %eax,%eax; cmpw $3,8(%rdi); setge %al; ret",
+                   """%p = getelementptr i8, ptr %x, i64 8
+  %v = load i16, ptr %p
+  %c = icmp slt i16 %v, 3
+  %r = zext i1 %c to i32
+  ret i32 %r"""),
+        "narrow": ("movzbl 2(%rdi),%eax; ret", "movzwl 2(%rdi),%eax; ret",
+                   """%p = getelementptr i8, ptr %x, i64 2
+  %v = load i8, ptr %p
+  %r = zext i8 %v to i32
+  ret i32 %r"""),
+        "lowword": ("mov 8(%rdi),%eax; ret", "mov 12(%rdi),%eax; ret",
+                    """%p = getelementptr i8, ptr %x, i64 8
+  %v = load i64, ptr %p
+  %r = trunc i64 %v to i32
+  ret i32 %r"""),
+        "selectread": ("xor %eax,%eax; cmpl $2,8(%rdi); jne 1f; mov (%rsi),%eax; 1: ret",
+                       "xor %eax,%eax; cmpl $2,8(%rdi); je 1f; mov (%rsi),%eax; 1: ret",
+                       """%p = getelementptr i8, ptr %x, i64 8
+  %v = load i32, ptr %p
+  %c = icmp eq i32 %v, 2
+  %w = load i32, ptr %y
+  %r = select i1 %c, i32 %w, i32 0
+  ret i32 %r"""),
+    }
+    rows = check_pairs({k: ("i32", *v) for k, v in pairs.items()}, "ptr %x, ptr %y")
+    assert {r["name"] for r in rows} == set(pairs)
+    assert all(r["kind"] == "universal_memory" for r in rows)
+    assert tv.report(rows)["universal_branching"] == 1
+    assert tv.report(rows)["universal_setcc"] == 2
+
+
+def test_scalar_guards_and_frames():
+    pairs = {
+        "frame": ("void", "endbr64; push %rbp; mov %rsp,%rbp; pop %rbp; ret",
+                  "endbr64; push %rbp; mov %rsp,%rbp; nop; ret", "ret void"),
+        "spill": ("i32", "endbr64; push %rdi; pop %rax; ret",
+                  "endbr64; push %rsi; pop %rax; ret", "ret i32 %x"),
+        "minimum": ("i32", "mov %edi,%eax; cmp %esi,%edi; cmovg %esi,%eax; ret",
+                    "mov %edi,%eax; cmp %esi,%edi; cmovle %esi,%eax; ret",
+                    """%c = icmp sgt i32 %x, %y
+  %r = select i1 %c, i32 %y, i32 %x
+  ret i32 %r"""),
+        "variable": ("i32", "mov %esi,%ecx; mov %edi,%eax; shr %cl,%eax; ret",
+                     "mov %esi,%ecx; mov %edi,%eax; shl %cl,%eax; ret",
+                     """%n = and i32 %y, 31
+  %r = lshr i32 %x, %n
+  ret i32 %r"""),
+    }
+    rows = check_pairs(pairs, "i32 %x, i32 %y")
+    assert {r["name"] for r in rows if r["kind"].startswith("universal")} == set(pairs)
+    assert {r["name"] for r in rows if r["kind"] == "universal_memory"} == {"frame", "spill"}
+    assert tv.report(rows)["universal_branching"] == 1
+    assert tv.report(rows)["universal_void"] == 1
+
+
+def test_result_ranges():
+    # Even identical bytes need a proof of the declared return interval.
+    choose = "mov $1,%eax; mov $-1,%ecx; test %edi,%edi; cmove %ecx,%eax; ret"
+    term = """%c = icmp eq i32 %x, 0
+  %r = select i1 %c, i32 -1, i32 1
+  ret i32 %r"""
+    rows = check_pairs({
+        "wrap": ("range(i32 -1, 2) i32", choose, choose.replace("cmove", "cmovne"), term),
+        "outside": ("range(i32 0, 2) i32", choose, choose.replace("cmove", "cmovne"), term),
+        "upper": ("range(i32 -1, 1) i32", choose, choose.replace("cmove", "cmovne"), term),
+    }, "i32 %x")
+    assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
+        ("wrap", "universal_symbolic", (2**32 - 1, 2))]
+
+
 if __name__ == "__main__":
     test_unique_pairs()
     test_prevailing()
     test_positional_abi()
     test_translation()
+    test_read_paths()
+    test_scalar_guards_and_frames()
+    test_result_ranges()

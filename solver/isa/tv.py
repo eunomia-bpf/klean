@@ -1,4 +1,4 @@
-"""Check scalar SSA returns against complete named ELF64 functions at link addresses.
+"""Check scalar and empty void SSA returns against complete named ELF64 functions at link addresses.
 
 Run after building Solver.Certificate.Translation. Supply the same build's
 unmodified linked image and extracted .ll directory. Universal proofs cover arbitrary
@@ -107,23 +107,63 @@ def positional_abi(fn):
             and MOVES_ARGUMENT.isdisjoint(re.findall(r"\w+", header[open_paren + 1:close])))
 
 
-def direct_load(fn):
-    """One plain scalar load from an SSA register or named object.
+def result_range(fn):
+    """Discharge one integer result range only. Never drop parameter obligations."""
+    head = fn["header"]
+    match = re.search(r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0])
+    if not match or fn["ret"] != "i" + match[1]:
+        return None
+    if poisonable_signature(dict(fn, header=head[:match.start()] + head[match.end():])):
+        return None
+    modulus = 1 << int(match[1])
+    lo, hi = int(match[2]) % modulus, int(match[3]) % modulus
+    return (lo, hi) if lo != hi else None
 
-    An attachment such as `!range` can make the result poison. The certificate
-    states no such obligation, so only unannotated loads qualify.
-    """
+
+def plain_reads(fn):
+    """Straight-line scalar reads, excluding volatile, atomic and constant expressions."""
     if len(fn["blocks"]) != 1:
+        return None
+    reads = []
+    for ins in fn["blocks"][0][1]:
+        if ins["op"] == "load":
+            match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
+                                 r"(?:, align [0-9]+)?", ins["raw"])
+            if not match:
+                return None
+            reads.append(match[1])
+    return reads
+
+
+def direct_load(fn):
+    """A single unannotated scalar load followed by a return."""
+    reads = plain_reads(fn)
+    if not reads:
         return None
     ops = fn["blocks"][0][1]
     if [ins["op"] for ins in ops] != ["load", "ret"] or ops[0].get("attachments"):
         return None
-    match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
-                         r"(?:, align [0-9]+)?", ops[0]["raw"])
-    return match[1] if match else None
+    return reads[0]
 
 
 def candidates(elf, ir, loads, population=None):
+    """Require the extracted body to cover all signature and load obligations."""
+    for row in body_candidates(elf, ir, loads, population):
+        if row["body_only"]:
+            if not row["result_range"]:
+                continue
+            row = dict(row, body_only=False, bounds=row["result_range"])
+        if population is not None:
+            population["eligible_candidates"] += 1
+        yield row
+
+
+def body_candidates(elf, ir, loads, population=None):
+    """Enumerate the scalar Fn projection for coverage comparisons.
+
+    Fn has no signature refinements or load attachments. Mark such projections
+    explicitly so they never become receipts for the annotated definition.
+    """
     rows, addresses, sources = [], defaultdict(set), defaultdict(list)
     global_names = set()
     for (pc, size), symbols in sorted(elf.functions.items()):
@@ -148,28 +188,26 @@ def candidates(elf, ir, loads, population=None):
         # Count raw sized STT_FUNC entries, including aliases and both tables.
         population.update(total_elf_symbols=sum(map(len, elf.functions.values())),
                           matched_llvm_functions=len(pairs), eligible_candidates=0)
-    wanted = {ptr[1:]: 1 for _, _, (_, fn) in pairs
-              if (ptr := direct_load(fn)) and ptr.startswith("@")}
+    wanted = {name: 1 for _, _, (_, fn) in pairs if len(fn["blocks"]) == 1
+              for ins in fn["blocks"][0][1] for value in ins.values() if isinstance(value, str)
+              for name in re.findall(r"@([-.$A-Za-z0-9_]+)", value)}
     objects = linked_array.symbols(elf, wanted, strict=False) if wanted else {}
     base, widths = elf_projection.boundaries(elf.path)
     for row, name, (unit, fn) in pairs:
-        if not positional_abi(fn) or poisonable_signature(fn):
+        if not positional_abi(fn):
             continue
-        if not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
+        ops = [ins["op"] for _, insns in fn["blocks"] for ins in insns]
+        void = fn["ret"] == "void" and ops == ["ret"]
+        if not void and not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue
         if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):
             continue
-        ops = [ins["op"] for _, insns in fn["blocks"] for ins in insns]
-        ptr = direct_load(fn)
-        if "load" in ops and not ptr:
-            continue
-        obj = None
-        if ptr and ptr.startswith("@"):
-            obj = objects.get(ptr[1:])
-            if obj is None:
-                continue
         if set(ops) & {"store", "call", "call_asm", "extram", "callbr", "switch"}:
             continue
+        reads = plain_reads(fn)
+        if "load" in ops and reads is None:
+            continue
+        ptr = reads[0] if reads else None
         pc, size = row["pc"], row["size"]
         segment = translated.executable(loads, pc, size)
         if segment is None or not base <= pc < pc + size <= base + len(widths):
@@ -187,12 +225,19 @@ def candidates(elf, ir, loads, population=None):
         body = linked_value.emit_definition(fn, extract)
         if extract.UNSUPPORTED in body:
             continue
+        globals_used = set(re.findall(r'Val.glob "([^"]+)"', body))
+        obj = objects.get(next(iter(globals_used))) if len(globals_used) == 1 else None
+        if ptr and globals_used and obj is None:
+            continue
         literal = (ops == ["ret"] and
                    re.fullmatch(r"-?[0-9]+|null|true|false", str(fn["blocks"][0][1][0].get("v"))) is not None)
-        if population is not None:
-            population["eligible_candidates"] += 1
-        yield dict(name=name, unit=unit, pc=pc, size=size, segment=segment, table=table,
-                   literal=literal, select="select" in ops, load=ptr, obj=obj,
+        annotated = any(
+            ins.get("attachments") for _, block in fn["blocks"] for ins in block if ins["op"] == "load")
+        signature = poisonable_signature(fn)
+        interval = result_range(fn) if signature and not annotated else None
+        yield dict(name=name, body_only=signature or annotated, result_range=interval,
+                   unit=unit, pc=pc, size=size, segment=segment, table=table,
+                   literal=literal, void=void, compare="icmp" in ops, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
                    fuel=max(len(ops), len(chunks)), body=body)
 
@@ -238,7 +283,7 @@ def arguments(i, row):
 
 def proof_args(row, graph):
     """Supply the same witness to open-term search and file-bound replay."""
-    if row["load"]:
+    if row["load"] or row["obj"]:
         obj = row["obj"]
         binding = "none" if obj is None else (
             f'(some ⟨{json.dumps(obj["name"])}, {obj["addr"]}, {obj["size"]}, '
@@ -249,10 +294,17 @@ def proof_args(row, graph):
     return "Symbolic", str(row["fuel"]), graph
 
 
+def bounds_arg(row):
+    if "bounds" not in row:
+        return ""
+    lo, hi = row["bounds"]
+    return f" (some ({lo}, {hi}))"
+
+
 def symbolic(rows, graphs, work):
     """Try open-term proofs. A successful search must still pass file-bound replay."""
     for batch in cache.shards(sorted(graphs), 6):
-        code = PRELUDE + "set_option maxHeartbeats 800000\n"
+        code = PRELUDE + "set_option maxHeartbeats 2400000\n"
         lines = {}
         for i in batch:
             row = rows[i]
@@ -260,7 +312,7 @@ def symbolic(rows, graphs, work):
             lines[code.count("\n") + 1] = i
             ns, param, witness = proof_args(row, graphs[i])
             code += (f"example : {ns}.Check {arguments(i, row)} {param} "
-                     f"{witness} := by tv_symbolic\n")
+                     f"{witness}{bounds_arg(row)} := by tv_symbolic\n")
         failed = lean(code, work, search=True)
         if failed - lines.keys():
             # An interrupted batch can report errors on later declarations.
@@ -282,16 +334,23 @@ def propose(batch, work):
         code.append(declarations(i, row))
         code.append(f"""run_cmd do
   if let some (.ret v) := Solver.Certificate.LinkedValue.check {pc} none {chunks} then
-    if returns {fn} v then
+    if {str("bounds" not in row).lower()} && returns {fn} v then
       IO.println s!"tv [{i},null,[],{{v}}]"
       return
   if let some g := Solver.Binary.lift (Solver.Binary.layout {pc} {chunks}) then
-    if let (_, .user ⟨.push .q x, _⟩) :: _ := g then
+    let body := g.dropWhile fun inst => match inst.2 with
+      | .user ⟨.endbr64, _⟩ => true
+      | _ => false
+    if let (_, .user ⟨.push .q x, _⟩) :: _ := body then
       IO.println ("push {i} " ++ (reprStr x).replace "\\n" " ")
     if g.any (fun inst => match inst.2 with
         | .user ⟨.cmov .., _⟩ | .user ⟨.jcc .., _⟩ => true
         | _ => false) then
       IO.println "conditional {i}"
+    if g.any (fun inst => match inst.2 with
+        | .user ⟨.setcc .., _⟩ => true
+        | _ => false) then
+      IO.println "setcc {i}"
     IO.println ("graph {i} " ++ (reprStr g).replace "\\n" " ")
   for seed in [0, 1, 18446744073709551615] do
     if let some (ns, v) := checkInput {args} {row['fuel']} (sample {pc} seed) then
@@ -302,6 +361,8 @@ def propose(batch, work):
         if line.startswith("push "):
             _, i, operand = line.split(" ", 2)
             batch[int(i)]["push"] = operand.replace("ripWf := _", "ripWf := by decide")
+        if line.startswith("setcc "):
+            batch[int(line.split()[1])]["setcc"] = True
         if line.startswith("conditional "):
             batch[int(line.split()[1])]["conditional"] = True
         if line.startswith("graph "):
@@ -311,11 +372,13 @@ def propose(batch, work):
         if line.startswith("tv "):
             i, seed, widths, value = json.loads(line[3:])
             inputs[i].append((batch[i], seed, widths, value))
+    # Framed stores have a separate theorem without a result-range premise.
+    graphs = {i: g for i, g in graphs.items() if not ("bounds" in batch[i] and "push" in batch[i])}
     universal = set(symbolic(batch, graphs, work))
     for i, row in enumerate(batch):
         if i in universal:
             yield dict(row, graph=graphs[i]), None, None, None
-        else:
+        elif "bounds" not in row:
             yield from inputs[i]
 
 
@@ -329,13 +392,15 @@ def replay(batch, work):
   install (tab := {row['table']}) (slot := {row['slot']}) virtParsed virt{seg}Valid virt{seg}Mem
     (by decide +kernel) (by decide +kernel) (by decide +kernel)
 """)
+        if "bounds" in row and ("graph" not in row or "push" in row):
+            raise ValueError("a result range needs a universal return proof")
         if "graph" in row:
             ns, param, _ = proof_args(row, row["graph"])
-            extra = f" {param}" if row["load"] else ""
-            fuel = "" if row["load"] else f" (fuel := {param})"
-            push = f' (x := {row["push"]})' if "push" in row and not row["load"] else ""
+            extra = f" {param}" if ns == "Symbolic.Load" else ""
+            fuel = "" if extra else f" (fuel := {param})"
+            push = f' (x := {row["push"]})' if ns == "Symbolic.Spill" else ""
             check = " (by decide +kernel)" if extra or push else ""
-            code.append(f"""theorem cert_{i} : {ns}.Universal binary {args}{extra} :=
+            code.append(f"""theorem cert_{i} : {ns}.Universal binary {args}{extra}{bounds_arg(row)} :=
   {ns}.sound{fuel}{push} (g := {row['graph']}) bytes_{i}
     (by decide +kernel){check} (by tv_symbolic)
 """)
@@ -378,11 +443,17 @@ def validate(path, ir, work, population=None):
 
 
 def report(receipts, population=None):
-    """Count PCs once. Branching is a subset of universal symbolic results."""
+    """Count PCs once. Conditional jumps and moves can also occur in read proofs."""
     by_kind = defaultdict(set)
-    branching = set()
+    branching, flags, void = set(), set(), set()
     for row in receipts:
         by_kind[row["kind"]].add(row["pc"])
+        if row["kind"] == "specific_input":
+            continue
+        if row.get("void"):
+            void.add(row["pc"])
+        if row.get("setcc") and row.get("compare"):
+            flags.add(row["pc"])
         if row.get("conditional") and (row["branch"] or row["select"]):
             branching.add(row["pc"])
     constants = by_kind["universal_constant"]
@@ -391,7 +462,8 @@ def report(receipts, population=None):
     universal = constants | symbolic | memory
     specific = by_kind["specific_input"] - universal
     return dict(population or {}, universal_const=len(constants), universal_symbolic=len(symbolic),
-                universal_branching=len(branching & symbolic), universal_memory=len(memory),
+                universal_branching=len(branching & universal), universal_memory=len(memory),
+                universal_setcc=len(flags & universal), universal_void=len(void & universal),
                 universal_total=len(universal), sample_only=len(specific),
                 contract_transfers=len(universal), receipts=len(receipts))
 

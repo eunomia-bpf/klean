@@ -2068,6 +2068,20 @@ def assumption(ins):
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
 
 
+def assume_step(ins):
+    """The result-free step of a direct `llvm.assume`.
+
+    A false or poison condition is undefined behavior, as is a zero or poison
+    divisor, so dividing one by the condition keeps it for the evaluator and
+    leaves the step pure for the checkers. Bundle facts have no evaluator, and
+    neither has a condition which is not a register or a literal.
+    """
+    condition = ins["args"][0]
+    if ins.get("bundles") or not re.fullmatch(rf"%{SYMBOL}|true|false|poison|undef", condition):
+        return 'Instr.extram "unsupported assumption" 0 Val.undef Val.undef'
+    return f"Instr.binop .udiv {{}} 1 (Val.int 1 1) {lean_val(condition, 1)}"
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2248,9 +2262,7 @@ def emit_insn(ins, entry_slot=None):
                     for v in ins["members"]]
         body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
     elif op == "call" and assumption(ins):
-        # Runs no code. Dropping the condition keeps every defined execution,
-        # and a result-free step keeps statement positions.
-        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+        res, body = "none", assume_step(ins)
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

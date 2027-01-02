@@ -132,6 +132,21 @@ and the correspondence between SSA and x86 data predicates are outside
 Lean. Compiler equivalence, zero-entry scheduling, wraparound and
 executions outside the selected paths remain open.
 
+## Preemption between the instructions
+
+`LinkedCounter.Receipt` also carries `LinkedCounter.Preempted`, proved by
+`LinkedCounter.preempt` from the same decoded bytes. It instantiates
+`Resource.Shared.Adequate` with a block whose actions are `acq 1` and `rel 1`.
+Each selected instruction maps to zero or one shared counter step. This holds
+for every split of the entry word into an outside frame and an own share, and
+the share is returned when the call stack empties. Between two selected
+instructions an outside step may change other data memory and other CPUs.
+
+The following are assumptions of that statement, not consequences of the bytes:
+outside steps keep this CPU's registers and flags, the text, and the counter
+word. Selected steps stop once RSP leaves its entry value. There is no fairness
+claim, and no atomicity claim against another writer of the word.
+
 ## Reproduce
 
 Set `BUILD` to the reference kernel build and `WORK` to a fresh directory.

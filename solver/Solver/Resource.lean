@@ -5,3 +5,4 @@ import Solver.Resource.Correlated
 import Solver.Resource.MoverBridge
 import Solver.Resource.Shared
 import Solver.Resource.Nested
+import Solver.Resource.Net

@@ -465,4 +465,128 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
       cases r <;> first | rfl | contradiction
     · decide +kernel
 
+-- CMP RAX,12; JNE failure; XOR EDI,EDI; JMP finish.
+-- Short writes take a different edge and retain the nonzero status.
+private def cmpCount : Solver.Binary.Slice := ⟨0x1000, [0x48, 0x83, 0xf8, 12]⟩
+private def branch : Solver.Binary.Slice := ⟨0x1004, [0x75, 7]⟩
+private def clearStatus : Solver.Binary.Slice := ⟨0x1006, [0x31, 0xff]⟩
+private def transfer : Solver.Binary.Slice := ⟨0x1008, [0xeb, 8]⟩
+private def success := [cmpCount, branch, clearStatus, transfer]
+private def resultCpu (n : X86.Val) : X86.Cpu :=
+  { rip := 0x1000, regs := (({} : X86.Regs).set .rax n).set .rdi 1 }
+
+example : UserSegment.run success (resultCpu 11) = none := by rfl
+example : (UserSegment.run [cmpCount, branch] (resultCpu 11)).map
+    (fun a => (a.rip.toNat, a.regs.get .rdi)) = some (0x100d, 1) := by decide +kernel
+example : UserSegment.run [⟨0x1000, [0x0f, 5]⟩] (resultCpu 12) = none := by rfl
+
+example : UserSegment.Lands transfer [] 0x1012 := by
+  intro a
+  refine ⟨_, rfl, ?_⟩
+  simp only [X86.step, X86.Cpu.stopped, Option.isSome, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨rfl, rfl⟩
+
+example : ¬ UserSegment.Lands transfer [] 0x1013 := by
+  intro h
+  obtain ⟨b, result, pc, _⟩ := h (resultCpu 12)
+  have actual : (UserSegment.run [transfer] { resultCpu 12 with rip := 0x1008 }).map
+      (fun a => a.rip.toNat) = some 0x1012 := by decide +kernel
+  change UserSegment.run [transfer] { resultCpu 12 with rip := 0x1008 } = some b at result
+  rw [result, Option.map_some, pc] at actual
+  contradiction
+
+-- The same computation must be fetched through the installed mapping.
+private def codeFile : Solver.Binary.Artifact.File := ⟨10, .leaf 0x08ebff3107750cf88348⟩
+private def codeText : Solver.Binary.Artifact.Mapping := ⟨0, 10, 0x800, 10, false⟩
+private def returnedState : LinkedBlock.State base :=
+  FullWrite.launch { entry with cpus := fun i => { entry.cpus i with arch :=
+      { before with isa := resultCpu 12 } } } 0 layout
+    (Image.load image (LinkedWrite.provider codeFile codeText 0x800 ram)) before.isa.mem
+
+example : ∃ y, Steps (UserSegment.machine base layout.space 0 success)
+    returnedState (List.replicate success.length .tau) y ∧
+    (LinkedBlock.cpu y 0).rip.toNat = 0x1012 ∧ (LinkedBlock.cpu y 0).regs.get .rdi = 0 ∧
+    (LinkedBlock.cpu y 0).stopped = false := by
+  have checked : LinkedWrite.installedCuts layout image codeFile codeText 0x800 success := by
+    unfold LinkedWrite.installedCuts TranslatedBlock.Maps
+    decide +kernel
+  have bound : SyscallEntry.BoundText layout.space (TranslatedBlock.tlb returnedState 0)
+      returnedState.memory success := by
+    rw [show TranslatedBlock.tlb returnedState 0 = (fun _ => none) by
+          funext v; simp [returnedState, FullWrite.launch, TranslatedBlock.tlb, replaceCpu]]
+    exact LinkedWrite.bindCuts checked ram
+  have result : (UserSegment.run success (LinkedBlock.cpu returnedState 0)).map
+      (fun a => (a.rip.toNat, a.regs.get .rdi, a.stopped)) = some (0x1012, 0, false) := by
+    decide +kernel
+  obtain ⟨a, run, good⟩ := Option.map_eq_some_iff.mp result
+  obtain ⟨y, path, eq⟩ := UserSegment.run_sound run bound (List.Subset.refl _)
+  refine ⟨y, path, ?_⟩
+  rw [eq]
+  simpa only [Prod.mk.injEq] using good
+
+example : ¬ LinkedWrite.installedCuts layout image codeFile codeText 0x800
+    [⟨0x1008, [0xeb, 9]⟩] := by
+  unfold LinkedWrite.installedCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- A client sequence: constant descriptor, then payload address and length.
+private def clientSetup (fd : UInt8) : List Solver.Binary.Slice :=
+  [⟨0x1000, [0xbf, fd, 0, 0, 0]⟩, ⟨0x1005, [0x48, 0x89, 0xde]⟩, ⟨0x1008, [0x4c, 0x89, 0xfa]⟩]
+private def payload : LinkedWrite.Payload := ⟨.rbx, .r15⟩
+private def request : LinkedWrite.Invocation := ⟨1, 1, 231, data, [], output, output⟩
+
+private theorem full (v : X86.Val) : X86.Value.trunc .q v = v := by
+  change v &&& BitVec.allOnes 64 = v
+  exact BitVec.and_allOnes
+
+example : LinkedWrite.Supplies (clientSetup 1) payload request := by
+  intro a
+  refine ⟨?_, ?_, ?_⟩
+  · change X86.Value.trunc .d (X86.Value.trunc .d 1) = 1
+    decide +kernel
+  · change X86.Value.trunc .q (a.regs.get .rbx) = a.regs.get .rbx
+    simp only [full]
+  · change X86.Value.trunc .q (a.regs.get .r15) = a.regs.get .r15
+    simp only [full]
+
+-- A changed descriptor immediate no longer supplies the requested call.
+example : ¬ LinkedWrite.Supplies (clientSetup 2) payload request := by
+  intro h
+  have bad := (h {}).1
+  revert bad
+  decide +kernel
+
+-- Passing the address where the length belongs is rejected as well.
+example : ¬ LinkedWrite.Supplies (clientSetup 1) ⟨.rbx, .rbx⟩ request := by
+  intro h
+  have bad := (h { regs := ({} : X86.Regs).set .r15 1 }).2.2
+  revert bad
+  decide +kernel
+
+private def clientFile : Solver.Binary.Artifact.File := ⟨5, .leaf 0x00000001bf⟩
+private def clientCode : Solver.Binary.Artifact.Mapping := ⟨0, 5, 0x1000, 5, false⟩
+
+example : LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000 []
+    [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- The proposed client bytes must be the file's bytes.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000 []
+    [⟨0x1000, [0xbf, 2, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- A relocation slot over the instruction removes the binding.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000
+    [⟨0, 0, 0x1000, 7, 0, 0, 0, 0, [], 0, 0⟩] [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- So does a provider range overlaid on the client text.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode
+    ⟨0, 7, 0x1000, 7, false⟩ 0 [] [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
 end WritePathCheck

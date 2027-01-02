@@ -23,6 +23,7 @@ inline assembly inventories.
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
+| [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
@@ -39,9 +40,9 @@ inline assembly inventories.
 | [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
-| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -118,7 +119,7 @@ Every finite execution has a matching graph trace. Every reachable
 nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-`LinkedBound.Closed.bounded` gives each straight-line range a step bound on
+`LinkedBlock.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
@@ -153,7 +154,7 @@ counts graph paths without testing flag feasibility.
 ### Store range execution
 
 Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
-also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWrites.lean)
 theorem, **414** on the minimal image. The longest has 66 instructions. From a
 live entry and for each `k` up to the recorded count, the selected processor
 has exactly one execution of `k` steps. It preserves bytes outside the spans of
@@ -669,7 +670,18 @@ a direct call to a non-weak definition in the same unit, or else to the
 one strong definition among the objects in `vmlinux.a`. It keeps the
 functions whose whole call tree stores nothing. Indirect calls, inline
 assembly, LLVM intrinsics without a scalar evaluator and unbound symbols
-exclude a function.
+exclude a function from this count.
+
+[CallGraph.ReadOnly.verifiedTemplates](../solver/Solver/CallGraph/AsmReadOnly.lean)
+also admits blank templates and the read templates of
+[Isa.ReadTemplate](../solver/Solver/Isa/ReadTemplate.lean) anywhere in the
+tree. It keeps a `binaryBinding` premise: while such a statement is pending,
+the implementation takes a hardware interleaving step or returns from it. A
+blank template executes no instruction and a read template executes one of
+its encodings. On `3a2c62e9` with the same IR snapshot, 49 further functions
+with direct calls are `ConditionallyMachineVerified` under that premise. None
+is counted as `ClosedForProperty`. Their receipts are in
+`read-only-callees-templates.jsonl`.
 
 On `beeee83a` with the IR snapshot below, 241 functions with direct calls
 are closed, 180 of them through a callee in another unit. The 1,545
@@ -681,6 +693,30 @@ To repeat the count, extract with `klean-extract llvm --pack
 tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
 `python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
 --inventory W/extract.json --lock W/lock`.
+
+### Step bounds through direct callees
+
+[CallGraph.Budget.verified](../solver/Solver/CallGraph/Budget.lean)
+bounds the steps of the selected CPU from function entry, including every
+step of every callee, the call and the pop. The bound holds on unfinished
+executions and under interference from other CPUs and devices. It does not
+say that the function returns. Symbol binding follows the write exclusion
+search above. The search keeps a function only if its whole call tree has
+no call cycle, no CFG cycle, no indirect call, no inline assembly, no
+unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
+may store.
+
+On `23835f86` with the minimal build IR, 201 functions with direct calls
+are closed, 157 of them through a callee in another unit. The median bound
+is 32 steps, the largest 156, and the largest tree has 7 callees. The step
+bound row counts functions without returning calls, so the two rows are
+disjoint. A function here can also occur in the
+[returning call](#write-exclusion-and-access-order-across-returning-calls)
+count, which bounds only its own steps.
+
+To repeat the count, extract as above and run
+`python3 usecases/linux/scripts/callees.py --step-bounds --build-dir B
+--work-dir W --inventory W/extract.json --lock W/lock`.
 
 ### Pointer casts and checked arithmetic
 

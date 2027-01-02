@@ -36,6 +36,24 @@ def good : Tree := table unlock lock nested again attempt
 
 theorem good_checked : check good = true := by decide
 
+/-- Holds the counter across its own recursive call: no peak covers it. -/
+def deeper : Fn :=
+  ⟨⟨0, 0, [0]⟩, [⟨[], [1, 2], false, [0]⟩, ⟨[], [], true, [0]⟩,
+    ⟨[.acq 1, .call 0, .rel 1], [1], false, [0]⟩]⟩
+
+example : check (.leaf 0 deeper) = false := by decide
+theorem deeper_net : checkNet (.leaf 0 deeper) = true := by decide
+
+/-- Every execution from entry is free of underflow and returns the entry value. -/
+example (c₀ : Nat) (u : State)
+    (run : Steps (.leaf 0 deeper) (initial 0 ⟨[], [1, 2], false, [0]⟩ c₀) u) :
+    NetSafe ⟨0, 0, [0]⟩ c₀ u :=
+  soundNet deeper_net (f := 0) (F := deeper) rfl rfl (Nat.zero_le _) run
+
+-- A release before the recursive call is not a zero requirement.
+example : checkNet (.leaf 0 ⟨⟨0, 0, [0]⟩, [⟨[.rel 1, .call 0], [], true, [0]⟩]⟩) = false := by
+  decide
+
 /-- The caller discharges the requirement of `unlock`. -/
 example : (good.lookup 2).map (fun f => f.sum.req) = some 0 := by decide
 

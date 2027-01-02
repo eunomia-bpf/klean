@@ -268,9 +268,10 @@ private theorem start (ok : checkPart g code part = true) (found : part.lookup i
     obtain ⟨r, _, ⟨_, blk, entry⟩, all⟩ := ok
     refine ⟨.running ⟨e.fn, blk, entryState e.fn args rt⟩, by simp [enter, entry],
       atBlock ?_ rfl (List.mem_of_find?_eq_some entry) all⟩
-    intro x mem _
-    obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
-    simp
+    intro n _ bad
+    obtain ⟨x, found, eq⟩ := Option.map_eq_some_iff.mp bad
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp (List.mem_of_find?_eq_some found)
+    contradiction
 
 private theorem transfer (ok : checkPart g code code = true) (h : inv g code c s)
     (step : Transfer code.image c s l t) : inv g code c t := by

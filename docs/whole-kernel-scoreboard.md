@@ -36,6 +36,7 @@ inline assembly inventories.
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
+| [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
@@ -475,8 +476,9 @@ and execution at the transfer destination.
 The [sweep](../solver/isa/shadow.py) found 301 CLI and 375 STI addresses
 in this image. Lean closed 277 CLI and 339 STI windows. Each window
 includes the next instruction. Of the 60 open proposals, 39 lacked a
-single executable file-backed segment and 21 needed other successor
-semantics, including locked operations and halt.
+single executable file-backed segment, 20 needed other successor
+semantics, including locked operations, and one is followed by HLT and
+has the separate receipt below.
 
 GNU objdump proposes boundaries. The kernel checks the full ELF literal
 with `Binary.Artifact`, checks the executable mapping and both fetches,
@@ -497,6 +499,19 @@ This property uses link-time addresses and local ISA data. It does not
 establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
+
+### Wake-up across linked STI and HLT
+
+The same sweep lists adjacent `fb f4` bytes separately. Its one pair is at
+`0xffffffff81300be4`. The kernel checks both bytes against the load map.
+Each theorem starts a running CPU in kernel mode with IF clear and an empty
+local service stack, and assumes that the raised request wins arbitration.
+There is a run which issues STI, raises the request, issues HLT, sleeps and
+delivers the request, saving the address after HLT. After STI, every finite
+sequence of controller steps leaves that CPU unchanged and keeps a pending
+request routed only to it. This sequence does not include memory events.
+The receipt covers no handler, eventual delivery, reachability from boot,
+NMI or virtualization.
 
 ### Defined branch and switch selectors
 
@@ -756,6 +771,51 @@ at the same entry, preserving the caller's remaining obligations.
 
 Closure here ends at the emitted SSA definition. The sweep does not
 establish faithful lowering from the source or binding to linked bytes.
+
+### Selector load dependencies and guarded store payloads
+
+A separate Linux 7.4 minimal build replay used Clang 19.1.7 and checked
+the same 16,979 function identities from 773 C units before and after
+the change. The baseline search at `07f02929` already includes scalar
+intrinsics and later extraction changes. The historical tables above
+retain their original measurements.
+
+| Register search | Certified before | Closed before | Certified after | Closed after |
+| --- | ---: | ---: | ---: | ---: |
+| Branch and switch selectors | 1,989 | 298 | 2,813 | 400 |
+| Shared store payloads | 221 | 89 | 254 | 112 |
+| Caller store payloads with external returns | — | — | 482 | 482 |
+
+Every previous certificate was retained. The 102 additional closed selectors
+are newly admitted functions, including 70 with assembly. The emitted SSA
+treats assembly as a call that may return any value and change memory.
+No fact is inferred about its result. This says nothing about execution
+of the assembly itself.
+
+`Dispatch.verifiedSlice` and `verifiedReturningSlice` check the
+`required_loads` list in each conditional receipt. Removing a needed
+binding fails replay. Across the 1,691 baseline conditional functions,
+the load contract now covers 3,687 of 6,685 named loads. In the older
+1,676-function cohort it covers 3,628 of 6,613 loads, reducing obligations
+in 1,117 functions. Each still needs at least one load. The largest group
+has 917 functions whose required loads all use GEP results as addresses.
+
+Eight previously conditional store certificates closed and 15 newly
+admitted ones closed. A load followed immediately by a comparison and a
+branch on that comparison cannot carry poison into a successor. Poison
+would fault at the branch. This proves a store property only. It does
+not prove the branch selector itself defined. The separate returning-call
+row allows arbitrary return values and memory changes and excludes callee
+writes. Its coverage may overlap the reduced product below.
+
+[LoadFrame](../solver/Solver/EndToEnd/LoadFrame.lean) connects both load
+contracts to private and translated RAM bytes at the read. A defined
+store covers a private subrange. A non-escaping slot supports exact
+forwarding on the private-slot machine. On the ordinary hardware machine,
+private placement needs evidence from the embedding. Initialized globals
+and earlier RAM writes require preservation of the relevant physical
+poison marks across interference. The sweep leaves these obligations
+open wherever it lacks that evidence.
 
 ### Defined store payloads across returning calls
 

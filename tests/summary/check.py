@@ -38,9 +38,19 @@ import overflow_pair
 def loop_bounds():
     text = (HERE / "loops.ll").read_text()
     batch = []
+    linear = {}
     for fn in rp.extract.iter_functions(text):
-        assert "StepBound" not in forward.solve(fn)
-        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=forward.search(fn, loop_visits=16))))
+        plans = forward.search(fn, loop_visits=16)
+        # Linear ranking takes precedence over the bounded walk. Replay both
+        # certificates so a new ranking cannot suppress the exact path tests.
+        step = plans["StepBound"]
+        if step.get("ranking") == "linear":
+            linear[fn["name"]] = step
+            plans["StepBound"] = {"visits": 16}
+        else:
+            assert step == {"visits": 16}
+        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=plans)))
+    assert set(linear) == {"choose_trip_count", "copy_twice", "poison_count"}
     proposed = forward.loop_bounds(batch)
     limits = {row["name"]: row["plans"]["StepBound"]["limit"] for _, row in proposed
               if "StepBound" in row["plans"]}
@@ -54,6 +64,8 @@ def loop_bounds():
         chunks.append(definition)
         name = row["name"]
         fn = f"fn_{name}"
+        if name in linear:
+            checks.append(forward.statement(len(checks), fn, "StepBound", linear[name]))
         if name in limits:
             checks.append(forward.statement(len(checks), fn, "StepBound", row["plans"]["StepBound"]))
             checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 ≠ some {limits[name]-1} "
@@ -76,7 +88,8 @@ def loop_bounds():
         checks.append(f"theorem cert_{len(checks)} : {ns}.bound Changed{i}.fn_{name} 16 = none "
                       ":= by decide +kernel\n")
     rp.cache.run_lean("".join(chunks + checks), len(checks), rp.cache.MEMORY_MIB)
-    print(f"Checked {len(limits)} loop bounds and {len(checks) - len(limits)} negative cases")
+    print(f"Checked {len(linear)} linear and {len(limits)} path bounds, "
+          f"{len(checks) - len(limits) - len(linear)} negative cases")
 
 
 def store_payloads():

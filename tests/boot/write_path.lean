@@ -1,6 +1,6 @@
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.PostedRoundtrip
-import Solver.EndToEnd.FullWrite
+import Solver.EndToEnd.LinkedWrite
 
 namespace WritePathCheck
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath
@@ -256,11 +256,32 @@ private theorem boundFor (view : Privilege.Space) (which : view = hole ∨ view 
 private theorem bound : SyscallEntry.BoundText hole (TranslatedBlock.tlb entry 0)
     entry.memory (Solver.Binary.layout 0xff3 stub) := boundFor hole (.inl rfl)
 
+private theorem lifted : Solver.Binary.lift (Solver.Binary.layout 0xff3 stub) =
+    some (Solver.Binary.chain 0xff3 (Solver.Binary.Stub.entry moves)) := by decide +kernel
+
 private theorem decoded : Solver.Binary.summarize 0xff3 stub = some (.entry moves) := by
-  have lifted : Solver.Binary.lift (Solver.Binary.layout 0xff3 stub) =
-      some (Solver.Binary.chain 0xff3 (Solver.Binary.Stub.entry moves)) := by decide +kernel
   rw [Solver.Binary.summarize, lifted]
   rfl
+
+-- Fetch and execute MOV before the trap. Replay it on the translated
+-- machine and read the full payload through the preserved frame.
+example : ∃ t, Steps (SyscallEntry.stubMachine base space (TranslatedBlock.tlb entry 0)
+    (Solver.Binary.layout 0xff3 stub)) entry [.tau] t ∧
+    buffer space (TranslatedBlock.tlb t 0) t.memory (t.cpus 0).arch = some data := by
+  obtain ⟨t, path, arch⟩ := UserSegment.shuffle (a := before) lifted moves
+    (List.Subset.refl _) rfl rfl (boundFor space (.inr rfl))
+  obtain ⟨run, ram, cache, _⟩ := UserSegment.replay path
+  refine ⟨t, run, ?_⟩
+  rw [arch, ram, cache]
+  decide +kernel
+
+-- A successful call cannot hide the missing translation on page two.
+example : ¬ FullWrite.Call hole (fun _ => none) entry.memory
+    (Solver.Binary.Stub.shuffle moves before) 0 0 data := by
+  intro call
+  have hit := call.readable.2 6 (by decide +kernel)
+  revert hit
+  decide +kernel
 
 private theorem alias : CopyOut.Alias dst.table dst.permit dst.cache dst.base dst short.done := by
   refine ⟨by decide +kernel, fun j _ b hit => ⟨?_, rfl⟩⟩
@@ -349,42 +370,73 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec)
   exact ⟨entered, recover _ (by decide +kernel), ⟨f, dma, drained, ram, bank⟩,
     u, step, resumed.trans ram, pc, result, full.trans (read.symm.trans (by decide +kernel)), visible⟩
 
--- A full write crosses both frames. Extra busy samples and unused ready
--- samples cannot add bytes. Omitting the last ready sample loses the newline.
-private def full := UserCopy.run (request space (fun _ => none) caller dst) initial.memory 12
+-- Identity-mapped user data crosses a page boundary. Fetch the stub
+-- from a biased file mapping and the two supervisor sites from RAM.
+private def layout : FullWrite.Layout := ⟨0x2000, 0x700, 0x900, 0x820, 0x2000, 0x2100⟩
+private def output : LinkedWrite.Fragment := ⟨0xff3 - 0x800, stub⟩
+private def lib : Solver.Binary.Artifact.File := ⟨7, .leaf 0x050f0000000cba⟩
+private def text : Solver.Binary.Artifact.Mapping := ⟨0, 7, output.pc, 7, false⟩
+private def image : Image.Image := ⟨0, []⟩
+private def ram : PhysicalMemory := fun a =>
+  if 0x700 ≤ a ∧ a < 0x704 then [0xf3, 0x0f, 0x1e, 0xfa][a.toNat - 0x700]?.getD 0
+  else if 0xffa ≤ a ∧ a < 0x1006 then data[a.toNat - 0xffa]?.getD 0
+  else handler.memory a
+
+private theorem installed : LinkedWrite.installedText layout image lib text 0x800 output := by
+  unfold LinkedWrite.installedText TranslatedBlock.Maps
+  decide +kernel
+
+-- A kernel load covering even the last syscall byte invalidates the binding.
+example : ¬ LinkedWrite.installedText layout ⟨0, [⟨0xff9, ByteArray.empty, 1, false, true⟩]⟩
+    lib text 0x800 output := by
+  intro h
+  have bad := ((h ⟨0xff8, [0x0f, 5]⟩ (.tail _ (.head _))).2 1 (by decide)).1
+  revert bad
+  decide +kernel
+
+-- Scratch must not overwrite the return instruction.
+example : ¬ FullWrite.Layout.Valid { layout with scratch := 0x800 } site 12 0xffa := by
+  rintro ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, safe⟩
+  exact safe 0 (by decide) 0 (by decide) (by decide +kernel)
+
 private def schedule : List UInt8 := [0, 2, 0] ++ List.replicate 12 2
 
 example : PolledOutput.observe ports 0 0
     (PolledOutput.trace ports 0 0 (List.replicate 11 2) data) ≠ data := by decide +kernel
 
-private def completeExit : LinkedBlock.State base :=
-  { handler with memory := full.ram, cpus := fun i =>
-    let c := handler.cpus i
-    { c with tlb := fun _ => none
-             arch := { c.arch with isa := { c.arch.isa with regs := c.arch.isa.regs.set .rax 12 } } } }
+private def start := LinkedWrite.launch entry 0 layout
+  (Image.load image (LinkedWrite.provider lib text 0x800 ram)) before.isa.mem
 
-example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec)
-    (same : z.memory = full.ram) (empty : z.bus 0 = []) :
+example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) (empty : z.bus 0 = []) :
+    let b := Solver.Binary.Stub.shuffle moves (start.cpus 0).arch
     let x : FullWrite.Context base ports :=
-      ⟨0, 0, space, priv, entry, initial, dst, dst, z, completeExit, cfg⟩
+      ⟨0, 0, layout, start, initial, z, (Arch.X86.syscall b).isa.regs.set .rax 12, cfg⟩
     ∃ u, FullWrite.Completed x stub moves 0 0 data schedule u := by
-  intro x
-  have allBytes : CopyOut.Alias dst.table dst.permit dst.cache dst.base dst full.done := by
-    refine ⟨by decide +kernel, fun j _ b hit => ⟨?_, rfl⟩⟩
-    simpa [UserCopy.Window.resolve, UserCopy.Window.va, dst, guard] using hit
-  have call : FullWrite.Call space (fun _ => none) entry.memory
-      (Solver.Binary.Stub.shuffle moves before) 0 0 data :=
-    ⟨rfl, rfl, by decide +kernel, by decide +kernel⟩
-  refine FullWrite.execute x (by decide +kernel) (by decide +kernel) decoded shortVerified call ?_
-  dsimp only [FullWrite.Ready, FullWrite.Context.arch, FullWrite.Context.copied, x]
-  refine ⟨rfl, rfl, rfl, boundFor space (.inr rfl), rfl, ?_, ⟨0x7fe, ?_, ?_⟩, rfl,
-    separate, ⟨⟨buffers.srcFit, buffers.dstFit, buffers.owned, buffers.distinct⟩, buffers.mapped⟩,
-    ?_, ?_, allBytes, same, empty, rfl, ?_, ?_, rfl, rfl, ?_, ?_, ⟨0x800, ?_, ?_⟩,
-    ⟨0x8fa, ?_⟩, separate, fun _ _ => rfl⟩
-  all_goals first
-    | intro r h; cases r <;> first | rfl | contradiction
-    | unfold TranslatedBlock.Maps; decide +kernel
-    | unfold UserCopy.Protected; decide +kernel
-    | decide +kernel
+  intro b x
+  have call : FullWrite.Call layout.space (TranslatedBlock.tlb start 0) start.memory b 0 0 data :=
+    ⟨rfl, rfl, by decide +kernel⟩
+  have resume := LinkedWrite.Fragment.resume_eq (f := output) (bias := 0x800) (a := x.arch) rfl
+  have parsed : output.moves 0x800 = moves := by
+    change (match Solver.Binary.summarize 0xff3 stub with
+      | some (.entry ms) => ms | _ => []) = moves
+    rw [decoded]
+  rw [parsed] at resume
+  refine FullWrite.execute x (site := site) (by decide +kernel) (by decide +kernel) decoded
+    (UserCopy.verified (m := start.memory) (by decide +kernel) (by decide +kernel) (by decide)) call
+    (by rw [resume]; decide +kernel) ?_ ?_ ?_
+  · change layout.Text start.memory
+    unfold FullWrite.Layout.Text
+    decide +kernel
+  · rw [resume]
+    dsimp only [x]
+    unfold FullWrite.Layout.Valid TranslatedBlock.Maps
+    decide +kernel
+  · dsimp only [FullWrite.Ready, FullWrite.Context.arch, FullWrite.Context.copied,
+      FullWrite.Context.space, x]
+    refine ⟨rfl, rfl, by decide +kernel, LinkedWrite.bindText installed ram, rfl, rfl, rfl,
+      empty, ?_, ?_⟩
+    · intro r h
+      cases r <;> first | rfl | contradiction
+    · decide +kernel
 
 end WritePathCheck

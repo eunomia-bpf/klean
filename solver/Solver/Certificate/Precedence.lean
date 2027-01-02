@@ -1,5 +1,5 @@
 import Solver.Certificate.Execution
-import Solver.EndToEnd.Order
+import Solver.Core.Order
 
 /-! Precedence on every prefix of a single coherent transaction. Delivery
 requires a completed transfer. Retirement may instead cancel the request. -/

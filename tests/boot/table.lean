@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedTable
+import Solver.Binary.LinkedTable
 
 /-! Two initialisation routines called through a table of self-relative pointers
 in a real ELF64 byte string. The second routine faults unless the first has run.

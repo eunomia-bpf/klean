@@ -21,7 +21,7 @@ PROPERTIES = {
     "access_order": ("AccessOrder", "no LLVM read by the issuing CPU after a RAM or MMIO write"),
 }
 # Reported inside the named property, with separate receipts: the machine differs.
-RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "access_order")}
+RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
 # Write exclusion over read-only inline assembly, conditional on instruction binding.
 TEMPLATES = "template_read_only"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
@@ -29,6 +29,8 @@ RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
                     "StepBound"),
+    "defined_stores": ("no poison shared stores by own steps; callee stores excluded",
+                       "DefinedStores"),
     "access_order": ("no own read after an own RAM or MMIO write; callee accesses excluded",
                      "AccessOrder"),
 }
@@ -158,16 +160,28 @@ def returning_step_plan(fn):
     return None
 
 
-def store_sources(fn):
+def store_sources(fn, *, calls=False):
     """Infer a register invariant backwards from every store, including loop bodies."""
     if not fn["blocks"] or fn["blocks"][0][0] != "entry":
         return None
+    # Only the exact tail recognized by DefinedStores.guarded can remove
+    # a read premise. Lean checks the same operands on the emitted block.
+    guarded = set()
+    for _, body in fn["blocks"]:
+        if len(body) >= 3:
+            load, cmp, term = body[-3:]
+            if (load["op"] == "load" and cmp["op"] == "icmp" and term["op"] == "cbr"
+                    and load["result"] in (cmp["lhs"], cmp["rhs"])
+                    and cmp["result"] == term["cond"]):
+                guarded.add(load["result"])
     definitions, work = {}, []
     counts = Counter()
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
         counts[op] += 1
-        if op in ("call", "callbr", "call_asm", "invoke", "extram"):
+        if op in ("callbr", "invoke", "extram") or (
+                op in ("call", "call_asm") and not intrinsic(ins) and "checked" not in ins
+                and not (calls and may_return(ins))):
             return None
         if ins.get("result"):
             definitions[ins["result"]] = ins
@@ -192,7 +206,9 @@ def store_sources(fn):
             if v not in fn["pnames"]:
                 return None
         elif ins["op"] == "load":
-            reads = True
+            reads |= v not in guarded
+        elif ins["op"] == "phi" and all(not arg.startswith("%") for arg, _ in ins["incoming"]):
+            work.extend(arg for arg, _ in ins["incoming"])
         elif any(ins.get("flags", {}).values()):
             return None
         elif ins["op"] in ("icmp", "and", "or", "xor", "add", "sub", "mul"):
@@ -201,6 +217,9 @@ def store_sources(fn):
             work.extend([ins["cond"], ins["t"], ins["f"]])
         elif ins["op"] in ("zext", "sext", "trunc"):
             work.append(ins["v"])
+        elif ins["op"] == "gep":
+            work.append(ins["base"])
+            work.extend(index for _, index in ins["steps"])
         elif ins["op"] != "freeze":
             return None
     return sorted(v[1:] for v in names), reads, counts
@@ -272,6 +291,12 @@ def returning_plans(fn):
         result["returning_read_only"] = {}
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+    # Only propose an empty ledger across returns. A callee may leave both
+    # memory and its own result arbitrary, even for a previously read address.
+    if (sources := store_sources(fn, calls=True)) and not sources[1]:
+        keys, _, counts = sources
+        result["returning_defined_stores"] = dict(registers=keys, loads=counts["load"],
+                                                  stores=counts["store"])
     if order := access_plan(fn, calls=True):
         marked, counts = order
         result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
@@ -335,6 +360,8 @@ def certificate(i, name, key, plan):
     if base == "step_bounds":
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         args = f' [{ranks}] {plan["limit"]}'
+    elif key == "returning_defined_stores":
+        proof = f' (keys := {json.dumps(plan["registers"])})'
     elif key == "defined_stores":
         loads = "true" if plan["residual"] else "false"
         args = f' {{ keys := {json.dumps(plan["registers"])}, loads := {loads} }}'
@@ -344,8 +371,8 @@ def certificate(i, name, key, plan):
             f"  {module}.{theorem}{proof} (by decide +kernel)\n")
 
 
-def check(batch, guard):
-    code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
+def check(batch, guard=None):
+    code = [f"import Solver.Flow.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
@@ -357,6 +384,8 @@ def check(batch, guard):
         for key, plan in proposed.items():
             code.append(certificate(count, name, key, plan))
             count += 1
+    if guard is None:
+        return cache.run_lean("".join(code), count, cache.MEMORY_MIB)
     fcntl.flock(guard, fcntl.LOCK_EX)
     try:
         cache.run_lean("".join(code), count, cache.MEMORY_MIB, (X86_LIB,) if templates else ())

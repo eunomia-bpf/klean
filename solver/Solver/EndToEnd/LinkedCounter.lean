@@ -646,7 +646,7 @@ theorem safe_word {act : Action} {a : Val} {c : Cpu} {n : Nat}
   | basic act =>
     cases act with
     | plain d op => exact unchanged (LinkedFlow.scalar_frame d op n c live legal ok).1
-    | branch _ _ | jump _ | ret | pop _ | leave =>
+    | branch _ _ | countZero _ _ | countLoop _ _ _ | jump _ | ret | pop _ | leave =>
       apply unchanged
       simp only [X86.step, live, Bool.false_eq_true, ite_false,
         Action.op, LinkedFlow.Action.op, Cpu.setRipChecked, Cpu.halt, ms]

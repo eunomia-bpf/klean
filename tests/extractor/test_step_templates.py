@@ -102,15 +102,68 @@ class StepTemplates(unittest.TestCase):
             fn, = K.iter_functions(source)
             hashes = {quote(fn["name"], safe="$") + "@unit.ll":
                       sha1(K.canon_fn(fn).encode()).hexdigest()[:16]}
+            units = {"unit.ll": {}}
             report = ssa.replay(work, None, pack, work / "lock",
                                 dict(function_hashes=hashes, functions_extracted=len(hashes)),
-                                {"unit.ll": {}})
+                                units)
+            self.reconcile(work, report, units)
+            self.published = report, units
             sample = work / "template-step-bounds.jsonl"
             rows = [json.loads(line) for line in sample.read_text().splitlines()]
             row = report["step_bounds"]["straight_templates"]
             self.assertEqual(row["receipts_sha256"],
                              sha256(sample.read_bytes()).hexdigest())
             return row, rows
+
+    def reconcile(self, work, report, units):
+        """Recompute each published row from the bytes of its own stream."""
+        paths = {key: (key,) for key in ssa.PROPERTIES}
+        paths.update({key: (base, "returning_calls") for key, base in ssa.RETURNING.items()})
+        paths.update({key: (base, "private_slots_returning" if returning else "private_slots")
+                      for key, (base, returning) in ssa.PRIVATE.items()})
+        paths.update({
+            "reduced_stores": ("defined_stores", "reduced_product"),
+            ssa.LOOPS: ("step_bounds", "loops"),
+            ssa.RETURNING_LOOPS: ("step_bounds", "returning_loops"),
+            ssa.GOTOS: ("step_bounds", "asm_goto"),
+            ssa.TEMPLATES: ("read_only", "read_templates"),
+            ssa.STEP_TEMPLATES: ("step_bounds", "straight_templates"),
+        })
+
+        def published(node, path=()):
+            if "receipts_sha256" in node:
+                yield path
+            for name, value in node.items():
+                if isinstance(value, dict):
+                    yield from published(value, (*path, name))
+
+        # The mapping exhausts both the report rows and the stream files.
+        self.assertEqual(sorted(published(report)), sorted(paths.values()))
+        files = {key: work / (key.replace("_", "-") + ".jsonl") for key in paths}
+        self.assertEqual(sorted(work.glob("*.jsonl")), sorted(files.values()))
+        for key, path in paths.items():
+            row = report
+            for name in path:
+                row = row[name]
+            raw = files[key].read_bytes()
+            rows = [json.loads(line) for line in raw.decode().splitlines()]
+            closed = sum(not r["residual"] for r in rows)
+            self.assertEqual(row["receipts_sha256"], sha256(raw).hexdigest(), key)
+            tiers = row["tiers"]
+            # The reduced-product row counts its closed receipts at every tier.
+            checked = closed if key == "reduced_stores" else len(rows)
+            self.assertEqual((tiers["LocallyCertified"], tiers["ConditionallyMachineVerified"],
+                              tiers["ClosedForProperty"]), (checked, checked, closed), key)
+            scope = units["unit.ll"].get(key, {})
+            self.assertEqual((scope.get("checked", 0), scope.get("closed", 0)),
+                             (len(rows), closed), key)
+
+    def test_replay_counts_a_closed_row(self):
+        # No call or assembly: the step bound carries no residual.
+        self.replay("")
+        report, units = self.published
+        self.assertEqual(report["step_bounds"]["tiers"]["ClosedForProperty"], 1)
+        self.assertEqual(units["unit.ll"]["step_bounds"]["closed"], 1)
 
     def test_replay_reports_empty_and_populated_template_streams(self):
         row, rows = self.replay("")

@@ -1,10 +1,13 @@
 """Straight-line assembly templates reach the step-bound check with a binding residual."""
 
+from hashlib import sha1, sha256
 from pathlib import Path
 from io import StringIO
+import json
 import sys
 import tempfile
 import unittest
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
 for part in ("usecases/linux/scripts", "solver/flow", "extractor/llvm"):
@@ -49,6 +52,42 @@ class StepTemplates(unittest.TestCase):
         fn = template("")
         self.assertNotIn(ssa.STEP_TEMPLATES, ssa.returning_plans(fn))
         self.assertNotIn("residual", self.check(fn, "returning_step_bounds"))
+
+    def replay(self, body):
+        """Run production replay over one unit and return its template stream."""
+        header = ('target datalayout = "e-p:64:64-i64:64"\n'
+                  'target triple = "x86_64-unknown-linux-gnu"\n')
+        source = header + "define i64 @run(i64 %a) {\nentry:\n" + body + \
+            "  ret i64 %a\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "ir").mkdir()
+            (work / "ir/unit.ll").write_text(source)
+            pack = work / "pack.toml"
+            pack.write_text("")
+            fn, = K.iter_functions(source)
+            hashes = {quote(fn["name"], safe="$") + "@unit.ll":
+                      sha1(K.canon_fn(fn).encode()).hexdigest()[:16]}
+            report = ssa.replay(work, None, pack, work / "lock",
+                                dict(function_hashes=hashes, functions_extracted=len(hashes)),
+                                {"unit.ll": {}})
+            sample = work / "template-step-bounds.jsonl"
+            rows = [json.loads(line) for line in sample.read_text().splitlines()]
+            row = report["step_bounds"]["straight_templates"]
+            self.assertEqual(row["receipts_sha256"],
+                             sha256(sample.read_bytes()).hexdigest())
+            return row, rows
+
+    def test_replay_reports_empty_and_populated_template_streams(self):
+        row, rows = self.replay("")
+        self.assertEqual(rows, [])
+        self.assertEqual(row["tiers"]["LocallyCertified"], 0)
+        row, rows = self.replay('  call void asm sideeffect "incq %gs:$0", "r"(i64 %a)\n')
+        self.assertEqual(row["tiers"], dict(Extracted=1, LocallyCertified=1,
+                                            ConditionallyMachineVerified=1,
+                                            ClosedForProperty=0))
+        self.assertEqual([(r["name"], r["residual"]) for r in rows],
+                         [("run", ["binaryBinding"])])
 
 
 if __name__ == "__main__":

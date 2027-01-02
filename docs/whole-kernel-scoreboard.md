@@ -2,25 +2,24 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `d970dd5b` (PR #1441, the current
-`origin/main` HEAD), superseding the `1b2e769d` (PR #1667)
+This scoreboard is consolidated at `c206abdf` (PR #1457, the current
+`origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
 earlier property-specific measurements. The commits after
-`8f9856be` are a scoreboard-guard fail-closed repair (`8847aa14`,
-PR #1658), negative soundness pins for scalar intrinsic tampering
-(`eba00c23`, PR #1640), unsupported alloca modifiers
-(`d81d1b28`, PR #1642), scalar intrinsic signedness and overloads
-(`9136890c`, PR #1644), checked-overflow admission (`a0028bde`,
-PR #1662), unsigned alloca counts at their declared width
-(`23e2c4a3`, PR #1555), BusyBox console certificate fixtures in PR CI
-(`7ae35b3e`, PR #1445), empty call argument slots (`cc492072`,
-PR #1677), omitted LLVM parameter names (`bfcf99ac`, PR #1671),
-the straight-template receipt stream (`d2a3578e`, PR #1647),
-memory intrinsics with mistyped operands (`1b2e769d`, PR #1667)
-and a single-pass body-only partition in `tv.report`
-(`d970dd5b`, PR #1441), and change no count cited here. The header
+`d970dd5b` are a scoreboard provenance refresh (`bb92a3cc`,
+PR #1701), fence character and length tracking in the scoreboard
+prose scanner (`a47ecc13`, PR #1682), negative soundness pins for
+loop bounds and lock order (`8dbff021`, PR #1712), recursive field
+descent and signed callback installations (`846cd34c`, PR #1685),
+branch, switch and select selectors read at their width
+(`ad761d63`, PR #1643), negative soundness pins for
+checked-overflow widths and operand kinds (`5e62de36`, PR #1693),
+scoreboard self-edge rejection across abbreviation spellings
+(`78ff03b7`, PR #1703) and instructions kept that share a line with
+their block label (`c206abdf`, PR #1457), and change no count cited
+here. The header
 revision cited before the earlier refresh, bc8d092b, does not
 resolve in this repository's history and is not cited further.
 
@@ -102,9 +101,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `d970dd5b`
-(PR #1441) as the provenance index, superseding the `1b2e769d`
-(PR #1667) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `c206abdf`
+(PR #1457) as the provenance index, superseding the `d970dd5b`
+(PR #1441) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -126,7 +125,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (no count changed since `5602f72f`) | `d970dd5b` (PR #1441) | Single-pass body-only partition in `tv.report`; no scoreboard count re-measured since `8f9856be` (PR #1650) |
+| Current `origin/main` HEAD (no count changed since `5602f72f`) | `c206abdf` (PR #1457) | Keep instructions that share a line with their block label; no scoreboard count re-measured since `d970dd5b` (PR #1441) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |

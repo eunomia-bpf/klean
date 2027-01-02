@@ -194,6 +194,155 @@ def Ready (x : Context p c) (b : Arch.X86.State) : Prop :=
   (∀ r, r ≠ X86.GPR.rax → x.regs.get r = (Arch.X86.syscall b).isa.regs.get r) ∧
   x.regs.get .rax = BitVec.ofNat 64 (x.copied b).done
 
+/-! ### The decoded register frame around the handler body -/
+
+open Solver.Binary
+open Solver.EndToEnd.UserSegment
+open _root_.X86 (GPR Operand Op Ea)
+
+/-- The syscall entry saves a register frame before calling the handler
+body, and the exit reloads it through a second stack. Every field is one
+fetched instruction. The GS-base exchanges are outside these lists. -/
+structure Handler where
+  store : Binary.Slice
+  load : Binary.Slice
+  pushes : List Binary.Slice
+  test : Binary.Slice
+  branch : Binary.Slice
+  pops : List Binary.Slice
+  frame : Binary.Slice
+  trampoline : Binary.Slice
+  pushStack : Binary.Slice
+  pushArg : Binary.Slice
+  popArg : Binary.Slice
+  popStack : Binary.Slice
+
+namespace Handler
+
+def source (q : Binary.Slice) : Operand :=
+  match opAt q with
+  | some (.push _ o) => o
+  | _ => .imm 0
+
+def target (q : Binary.Slice) : GPR :=
+  match opAt q with
+  | some (.pop _ (.reg r _)) => r
+  | _ => .rsp
+
+def operand (q : Binary.Slice) : Ea :=
+  match opAt q with
+  | some (.mov _ (.mem e) _) => e
+  | some (.mov _ _ (.mem e)) => e
+  | some (.push _ (.mem e)) => e
+  | _ => {}
+
+def after (q : Binary.Slice) : X86.Val := BitVec.ofNat 64 (q.pc + q.bytes.length)
+
+/-- An address which depends on no general-purpose register. -/
+def absolute (e : Ea) : Bool := e.base.isNone && e.index.isNone
+
+def words (h : Handler) : Nat := h.pushes.length
+
+/-- The frame slot which the exit reloads into RAX. -/
+def result (h : Handler) : Nat := h.words - 1 - (h.pops.map target).idxOf .rax
+
+/-- The first slot left on the kernel stack after the direct pops. -/
+def rest (h : Handler) : Nat := h.words - h.pops.length - 1
+
+def save (h : Handler) : List Binary.Slice := h.store :: h.load :: h.pushes
+
+def restore (h : Handler) : List Binary.Slice :=
+  h.test :: h.branch :: h.pops ++
+    [h.frame, h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]
+
+def registers : List GPR :=
+  [.rax, .rcx, .rdx, .rbx, .rsp, .rbp, .rsi, .rdi,
+    .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15]
+
+instance : LawfulBEq GPR where
+  rfl {a} := by cases a <;> rfl
+  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
+
+theorem mem_registers (r : GPR) : r ∈ registers := by cases r <;> decide
+
+/-- The saved slot that holds the user's stack pointer. -/
+def userStack (h : Handler) : Nat := h.rest - (operand h.pushStack).disp.toNat / 8
+
+/-- Finite checks over the fetched instructions. The exit must reload each
+register from the slot its entry push wrote. -/
+def Checked (h : Handler) : Prop :=
+  opAt h.store = some (.mov .q (.mem (operand h.store)) (.reg .rsp false)) ∧
+  opAt h.load = some (.mov .q (.reg .rsp false) (.mem (operand h.load))) ∧
+  (∀ q ∈ h.pushes, opAt q = some (.push .q (source q)) ∧ independent (source q) = true) ∧
+  (∀ q ∈ h.pushes, (source q).isMem = true → (operand q).seg = (operand h.store).seg ∧
+    (operand q).offset {} (after q) = (operand h.store).offset {} (after h.store)) ∧
+  absolute (operand h.store) = true ∧ absolute (operand h.load) = true ∧
+  absolute (operand h.trampoline) = true ∧
+  ((List.range h.words).map slot).Pairwise Save.Separate ∧
+  opAt h.test = some (.bin .test .b (.reg .rax false) (.reg .rax false)) ∧
+  (match opAt h.branch with
+    | some (.jcc .e _) => true
+    | _ => false) = true ∧
+  (∀ q ∈ h.pops, opAt q = some (.pop .q (.reg (target q)))) ∧
+  (h.pops.map target).Nodup ∧ GPR.rsp ∉ h.pops.map target ∧ GPR.rdi ∉ h.pops.map target ∧
+  GPR.rax ∈ h.pops.map target ∧ h.pops.length < h.words ∧
+  (∀ r ∈ registers, r = .rsp ∨ r = .rdi ∨ r ∈ h.pops.map target) ∧
+  (∀ j < h.pops.length, (h.pops.map target)[j]? ≠ some .rax →
+    (h.pushes.map source)[h.words - 1 - j]? = (h.pops.map target)[j]?.map (.reg · false)) ∧
+  opAt h.frame = some (.mov .q (.reg .rdi false) (.reg .rsp false)) ∧
+  opAt h.trampoline = some (.mov .q (.reg .rsp false) (.mem (operand h.trampoline))) ∧
+  opAt h.pushStack = some (.push .q (.mem (operand h.pushStack))) ∧
+  (operand h.pushStack).base = some .rdi ∧ (operand h.pushStack).index = none ∧
+  (operand h.pushStack).seg = none ∧ (operand h.pushStack).ripRel = false ∧
+  (operand h.pushStack).disp = BitVec.ofNat 64 (8 * (h.rest - h.userStack)) ∧
+  h.userStack < h.rest ∧
+  (h.pushes.map source)[h.userStack]? = some (.mem (operand (h.pushes[h.userStack]?.getD h.store))) ∧
+  (h.pushes.map source)[h.rest]? = some (.reg .rdi false) ∧
+  opAt h.pushArg = some (.push .q (.mem (operand h.pushArg))) ∧
+  (operand h.pushArg).base = some .rdi ∧ (operand h.pushArg).index = none ∧
+  (operand h.pushArg).seg = none ∧ (operand h.pushArg).ripRel = false ∧
+  (operand h.pushArg).disp = 0 ∧
+  opAt h.popArg = some (.pop .q (.reg .rdi false)) ∧
+  opAt h.popStack = some (.pop .q (.reg .rsp false)) ∧
+  Straight h.store.pc h.save ∧ Straight h.test.pc h.restore
+
+set_option synthInstance.maxSize 1024 in
+instance (h : Handler) : Decidable h.Checked := by
+  unfold Checked
+  infer_instance
+
+/-- The kernel stack top and the scratch word, read once at entry. -/
+def scratch (h : Handler) (a : _root_.X86.Cpu) := (operand h.store).addr a (after h.store)
+def top (h : Handler) (a : _root_.X86.Cpu) :=
+  a.mem.readSize .q ((operand h.load).addr a (after h.load))
+
+/-- The layout of the two kernel words and the frame. It is initial kernel
+state, fixed before either instruction sequence runs. -/
+def Stack (h : Handler) (a : _root_.X86.Cpu) : Prop :=
+  Save.Separate ((operand h.load).addr a (after h.load)) (h.scratch a) ∧
+  ∀ i < h.words, Save.Separate (h.scratch a) (h.top a + slot i)
+
+/-- What the handler body still owes. It returns to the test instruction
+with the same frame pointer and a nonzero success byte, leaves each saved
+slot alone, and writes the byte count into the result slot. The body itself
+is not executed here. -/
+structure Body (h : Handler) (a saved c : _root_.X86.Cpu) (count : X86.Val) : Prop where
+  live : c.stopped = false
+  pc : c.rip.toNat = h.test.pc
+  rsp : c.regs.get .rsp = h.top a - BitVec.ofNat 64 (8 * h.words)
+  success : X86.Value.trunc .b (c.regs.get .rax) ≠ 0
+  gs : c.gsBase = a.gsBase
+  kept : ∀ i < h.words, i ≠ h.result →
+    c.mem.readSize .q (h.top a + slot i) = saved.mem.readSize .q (h.top a + slot i)
+  value : c.mem.readSize .q (h.top a + slot h.result) = count
+  apart : Save.Separate
+    (c.mem.readSize .q ((operand h.trampoline).addr c (after h.trampoline)) - 8)
+    (h.top a + slot h.rest)
+
+end Handler
+
+open Handler
+
 /-- Retire the first handler instruction even when it falls through to
 privileged code outside the terminal-block fragment. -/
 theorem enter {stub : Binary.Chunks} {ms : List Binary.Stub.Move} (x : Context p c)
@@ -440,5 +589,511 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
     unfold buffer prefixBytes r Context.copied
     rw [unchanged sep bounds]
     exact call.source
+
+private theorem addr_absolute {e : Ea} (free : absolute e = true) {s t : _root_.X86.Cpu}
+    (gs : s.gsBase = t.gsBase) (fs : s.fsBase = t.fsBase) (nr : X86.Val) :
+    e.addr s nr = e.addr t nr := by
+  simp only [absolute, Bool.and_eq_true, Option.isNone_iff_eq_none] at free
+  simp only [_root_.X86.Ea.addr, _root_.X86.Ea.offset, free.1, free.2]
+  cases e.seg with
+  | none => rfl
+  | some g => cases g <;> simp only [_root_.X86.Cpu.segBase, gs, fs]
+
+private theorem read_reg (a : _root_.X86.Cpu) (nr : X86.Val) (r : GPR) :
+    a.readOperand .q nr (.reg r false) = a.regs.get r := by
+  change a.regs.get r &&& BitVec.allOnes 64 = _
+  exact BitVec.and_allOnes
+
+private theorem next_eq {a : _root_.X86.Cpu} {q : Binary.Slice} (pc : a.rip.toNat = q.pc) :
+    a.rip + BitVec.ofNat 64 q.bytes.length = after q := by
+  rw [after, BitVec.ofNat_add, ← pc, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+private theorem after_nat {q : Binary.Slice} (fits : q.pc + q.bytes.length < 2^64) :
+    (after q).toNat = q.pc + q.bytes.length := by
+  rw [after, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fits]
+
+/-- One fetched MOV from memory into a register. -/
+private theorem load_step {q : Binary.Slice} {d : GPR} {e : Ea} {qs : List Binary.Slice}
+    (dec : opAt q = some (.mov .q (.reg d false) (.mem e))) {a : _root_.X86.Cpu}
+    (pc : a.rip.toNat = q.pc) (live : a.stopped = false) :
+    run (q :: qs) a = run qs { a with
+      regs := a.regs.set d (a.mem.readSize .q (e.addr a (after q))), rip := after q } := by
+  rw [run_one dec pc live]
+  congr 1
+  simp only [_root_.X86.step, live, (opAt_decode dec).2, Bool.false_eq_true, ↓reduceIte,
+    next_eq pc]
+  rfl
+
+private theorem push_step {q : Binary.Slice} {e : Ea} {qs : List Binary.Slice}
+    (dec : opAt q = some (.push .q (.mem e))) {a : _root_.X86.Cpu}
+    (pc : a.rip.toNat = q.pc) (live : a.stopped = false) :
+    run (q :: qs) a = run qs { a with
+      regs := a.regs.set .rsp (a.regs.get .rsp - 8)
+      mem := a.mem.writeSize .q (a.regs.get .rsp - 8) (a.mem.readSize .q (e.addr a (after q)))
+      rip := after q } := by
+  rw [run_one dec pc live]
+  congr 1
+  simp only [_root_.X86.step, live, (opAt_decode dec).2, Bool.false_eq_true, ↓reduceIte,
+    next_eq pc]
+  rfl
+
+private theorem pop_step {q : Binary.Slice} {d : GPR} {qs : List Binary.Slice}
+    (dec : opAt q = some (.pop .q (.reg d false))) {a : _root_.X86.Cpu}
+    (pc : a.rip.toNat = q.pc) (live : a.stopped = false) :
+    run (q :: qs) a = run qs { a with
+      regs := (a.regs.set .rsp (a.regs.get .rsp + 8)).set d (a.mem.readSize .q (a.regs.get .rsp))
+      rip := after q } := by
+  rw [run_one dec pc live]
+  congr 1
+  simp only [_root_.X86.step, live, (opAt_decode dec).2, Bool.false_eq_true, ↓reduceIte,
+    next_eq pc]
+  rfl
+
+private theorem frame_addr (sp : X86.Val) {n j : Nat} (lt : j < n) :
+    sp - BitVec.ofNat 64 (8 * n) + BitVec.ofNat 64 (8 * j) = sp + slot (n - 1 - j) := by
+  have split : 8 * n = 8 * (n - 1 - j + 1) + 8 * j := by omega
+  rw [slot, ← BitVec.sub_eq_add_neg, split, BitVec.ofNat_add, ← BitVec.sub_sub,
+    BitVec.sub_add_cancel]
+
+private theorem below (x : X86.Val) : Save.Separate (x - 8) (x - 8 - 8) := by
+  unfold Save.Separate
+  generalize x - 8 = y
+  constructor <;> bv_omega
+
+private theorem keep_word (m : X86.Mem) (x y v : X86.Val) (apart : Save.Separate x y) :
+    (m.writeSize .q y v).readSize .q x = m.readSize .q x := by
+  have := Save.preserved m x y 0 v (by simpa using apart)
+  simpa using this
+
+/-- Replay the entry, then any body that meets its frame obligation, then
+the exit. Every register except RAX has its value from the trap. -/
+theorem Handler.restores (h : Handler) (ok : h.Checked) (a : _root_.X86.Cpu)
+    (live : a.stopped = false) (start : a.rip.toNat = h.store.pc) (stack : h.Stack a) :
+    ∃ saved, run h.save a = some saved ∧ ∀ c count, h.Body a saved c count →
+      ∃ z, run h.restore c = some z ∧
+        ∀ r, z.regs.get r = if r = .rax then count else a.regs.get r := by
+  obtain ⟨store, load, pushes, sources, scratchFree, loadFree, trampFree, apart, test, branch,
+    pops, nodup, noStack, noArg, hasResult, short, cover, paired, frame, trampoline, pushStack,
+    base1, index1, seg1, rel1, disp1, low, userSource, argSource, pushArg, base2, index2, seg2,
+    rel2, disp2, popArg, popStack, straightSave, straightRestore⟩ := ok
+  -- entry
+  obtain ⟨_, fit1, atLoad, fit2, straightPush⟩ := straightSave
+  rw [← atLoad] at fit2 straightPush
+  let a1 : _root_.X86.Cpu := { a with
+    mem := a.mem.writeSize .q (h.scratch a) (a.regs.get .rsp), rip := after h.store }
+  have first : run h.save a = run (h.load :: h.pushes) a1 := by
+    rw [Handler.save, run_one store start live]
+    congr 1
+    simp only [_root_.X86.step, live, (opAt_decode store).2, Bool.false_eq_true, ↓reduceIte,
+      next_eq start]
+    have value := read_reg a (after h.store) .rsp
+    change ({ a with
+      mem := a.mem.writeSize .q (h.scratch a) (a.readOperand .q (after h.store) (.reg .rsp false))
+      rip := after h.store } : _root_.X86.Cpu) = a1
+    rw [value]
+  have pc1 : a1.rip.toNat = h.load.pc := by
+    rw [show a1.rip = after h.store from rfl, after_nat fit1, atLoad]
+  let a2 : _root_.X86.Cpu := { a1 with regs := a1.regs.set .rsp (h.top a), rip := after h.load }
+  have topRead : a1.mem.readSize .q ((operand h.load).addr a1 (after h.load)) = h.top a := by
+    rw [addr_absolute loadFree (s := a1) (t := a) rfl rfl]
+    exact keep_word _ _ _ _ stack.1
+  have second : run (h.load :: h.pushes) a1 = run h.pushes a2 := by
+    rw [load_step load pc1 live, topRead]
+  have topReg : a2.regs.get .rsp = h.top a := by
+    change (a1.regs.set .rsp (h.top a)).get .rsp = _
+    exact X86.Regs.get_set_same ..
+  have others2 : ∀ r, r ≠ GPR.rsp → a2.regs.get r = a.regs.get r :=
+    fun r ne => X86.Regs.get_set_ne _ _ _ _ (Ne.symm ne)
+  have scratchAt : ∀ q ∈ h.pushes, ∀ e, source q = .mem e →
+      e.addr a2 (after q) = h.scratch a := by
+    intro q hq e eq
+    have same : operand q = e := by
+      have dec := (pushes q hq).1
+      rw [eq] at dec
+      simp only [operand, dec]
+    obtain ⟨seg, off⟩ := sources q hq (by rw [eq]; rfl)
+    rw [same] at seg off
+    have free := (pushes q hq).2
+    rw [eq] at free
+    have indep : ∀ (f : Ea), absolute f = true → ∀ (s : _root_.X86.Cpu) (nr : X86.Val),
+        f.offset s nr = f.offset {} nr := by
+      intro f ok s nr
+      simp only [absolute, Bool.and_eq_true, Option.isNone_iff_eq_none] at ok
+      simp only [_root_.X86.Ea.offset, ok.1, ok.2]
+    rw [Handler.scratch, _root_.X86.Ea.addr_eq_segBase_add, _root_.X86.Ea.addr_eq_segBase_add,
+      indep e free, indep _ scratchFree a, off, seg]
+    rfl
+  let xs := h.pushes.map fun q => (q, source q)
+  have slices : xs.map Prod.fst = h.pushes := by simp [xs, Function.comp_def]
+  have pc2 : a2.rip.toNat = h.load.pc + h.load.bytes.length := after_nat fit2
+  obtain ⟨saved, path, out⟩ := UserSegment.pushes (h.top a) h.words xs [] 0
+    (by simp [xs, Handler.words])
+    (by
+      intro x hx
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
+      exact pushes q hq)
+    (by rw [slices]; exact straightPush) a2 live pc2
+    (by rw [topReg]; exact (BitVec.sub_zero _).symm)
+    (by
+      intro x hx
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
+      cases eq : source q with
+      | reg r high => trivial
+      | imm v => trivial
+      | mem e =>
+        intro i lt
+        change Save.Separate (e.addr a2 (after q)) (h.top a + slot i)
+        rw [scratchAt q hq e eq]
+        exact stack.2 i lt)
+  rw [slices, List.append_nil] at path
+  refine ⟨saved, by rw [first, second, path]; rfl, ?_⟩
+  intro c count body
+  let values := xs.map (pushValue a2)
+  have size : values.length = h.words := by simp [values, xs, Handler.words]
+  have held : ∀ i (lt : i < values.length),
+      saved.mem.readSize .q (h.top a + slot i) = values[i] := by
+    intro i lt
+    rw [out.mem]
+    have offsets : (UserSegment.words 0 values).map Prod.fst = (List.range h.words).map slot := by
+      rw [UserSegment.words, List.map_map, List.range_eq_range', ← size,
+        ← List.zipIdx_map_snd 0 values, List.map_map]
+      rfl
+    refine Save.readWord (h.top a) a2.mem (UserSegment.words 0 values) (offsets ▸ apart) (slot i, values[i]) ?_
+    refine List.mem_map.mpr ⟨(values[i], i), List.mem_zipIdx_iff_getElem?.mpr ?_, rfl⟩
+    exact List.getElem?_eq_getElem lt
+  have valueAt : ∀ i (lt : i < h.words) (o : Operand), (h.pushes.map source)[i]? = some o →
+      ∃ q ∈ h.pushes, source q = o ∧
+        saved.mem.readSize .q (h.top a + slot i) = a2.readOperand .q (after q) o := by
+    intro i lt o eq
+    have lt' : i < h.pushes.length := lt
+    rw [List.getElem?_map, List.getElem?_eq_getElem lt', Option.map_some, Option.some.injEq] at eq
+    refine ⟨h.pushes[i], List.getElem_mem lt', eq, ?_⟩
+    rw [held i (size.symm ▸ lt)]
+    simp only [values, xs, List.map_map, List.getElem_map, Function.comp_apply, pushValue, eq]
+    rfl
+  -- exit
+  obtain ⟨_, fitTest, atBranch, fitBranch, straightExit⟩ := straightRestore
+  rw [← atBranch] at fitBranch straightExit
+  have step1 : ∃ t, run h.restore c = run (h.branch :: h.pops ++
+      [h.frame, h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]) t ∧
+      t.regs = c.regs ∧ t.mem = c.mem ∧ t.gsBase = c.gsBase ∧ t.fsBase = c.fsBase ∧
+      t.stopped = false ∧ t.rip = after h.test ∧ t.flags.zf = false := by
+    refine ⟨_, run_one test body.pc body.live, ?_⟩
+    simp only [_root_.X86.step, body.live, (opAt_decode test).2, Bool.false_eq_true, ↓reduceIte,
+      next_eq body.pc, _root_.X86.wellFormed2, _root_.X86.Operand.isMem, Bool.and_false,
+      Bool.not_false, Bool.not_true, _root_.X86.Cpu.readOperand, _root_.X86.Cpu.getReg]
+    refine ⟨rfl, rfl, rfl, rfl, body.live, rfl, ?_⟩
+    simp only [_root_.X86.Flags.logic, _root_.X86.Flags.fromResult, _root_.X86.Cpu.setFlags,
+      _root_.X86.Cpu.setRip]
+    have idem : ∀ v : X86.Val, X86.Value.trunc .b (X86.Value.trunc .b v) = X86.Value.trunc .b v :=
+      fun v => by simp only [X86.Value.trunc, BitVec.and_assoc, BitVec.and_self]
+    simp only [BitVec.and_self, idem]
+    exact beq_false_of_ne fun e => body.success ((idem (c.regs.get .rax)).symm.trans e)
+  obtain ⟨t, run1, regs1, mem1, gs1, fs1, live1, rip1, zf⟩ := step1
+  have pcBranch : t.rip.toNat = h.branch.pc := by rw [rip1, after_nat fitTest, atBranch]
+  obtain ⟨d, branchOp⟩ : ∃ d, opAt h.branch = some (.jcc .e d) := by
+    split at branch
+    · exact ⟨_, by assumption⟩
+    · contradiction
+  let u : _root_.X86.Cpu := { t with rip := after h.branch }
+  have run2 : run (h.branch :: h.pops ++
+      [h.frame, h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]) t =
+      run (h.pops ++
+        [h.frame, h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]) u := by
+    rw [List.cons_append, run_one branchOp pcBranch live1]
+    congr 1
+    simp only [_root_.X86.step, live1, (opAt_decode branchOp).2, Bool.false_eq_true, ↓reduceIte,
+      next_eq pcBranch, _root_.X86.Cc.eval, zf]
+    rfl
+  let ys := h.pops.map fun q => (q, target q)
+  have popSlices : ys.map Prod.fst = h.pops := by simp [ys, Function.comp_def]
+  have popRegs : ys.map Prod.snd = h.pops.map target := by simp [ys, Function.comp_def]
+  have pc3 : u.rip.toNat = h.branch.pc + h.branch.bytes.length := after_nat fitBranch
+  have split : ∀ (ps tail : List Binary.Slice) (pc : Nat), Straight pc (ps ++ tail) →
+      Straight pc ps ∧ Straight (stop pc ps) tail := by
+    intro ps tail
+    induction ps with
+    | nil => exact fun _ s => ⟨trivial, s⟩
+    | cons q ps ih =>
+      intro pc s
+      exact ⟨⟨s.1, s.2.1, (ih _ s.2.2).1⟩, (ih _ s.2.2).2⟩
+  obtain ⟨straightPops, straightTail⟩ := split _ _ _ straightExit
+  obtain ⟨m, run3, popped⟩ := UserSegment.pops ys
+    [h.frame, h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]
+    (by
+      intro y hy
+      obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hy
+      exact pops q hq)
+    (popRegs ▸ nodup) (popRegs ▸ noStack) (by rw [popSlices]; exact straightPops) u live1 pc3
+  rw [popSlices] at run3
+  rw [popSlices] at popped
+  rw [popRegs] at popped
+  let rs := h.pops.map target
+  have count_ : rs.length = h.pops.length := by simp [rs]
+  have umem : u.mem = c.mem := mem1
+  have ursp : u.regs.get .rsp = h.top a - BitVec.ofNat 64 (8 * h.words) := by
+    change t.regs.get .rsp = _
+    rw [regs1]
+    exact body.rsp
+  have restLt : h.rest < h.words := by unfold Handler.rest; omega
+  have mrsp : m.regs.get .rsp = h.top a + slot h.rest := by
+    rw [popped.rsp, ursp, count_, frame_addr _ short, Handler.rest]
+    congr 2
+    omega
+  have loaded : ∀ j (hj : j < rs.length),
+      m.regs.get rs[j] = c.mem.readSize .q (h.top a + slot (h.words - 1 - j)) := by
+    intro j hj
+    rw [popped.loaded j hj, umem, ursp, frame_addr _ (by omega)]
+  obtain ⟨atFrame, fitFrame, atTramp, fitTramp, atPush, fitPush, atArg, fitArg, atPop, fitPop,
+    atStack, fitStack, _⟩ := straightTail
+  have pcm : m.rip.toNat = h.frame.pc := popped.rip.trans atFrame.symm
+  rw [← atFrame] at fitFrame atTramp fitTramp atPush
+  rw [← atFrame] at fitPush atArg fitArg atPop
+  rw [← atFrame] at fitPop atStack fitStack
+  rw [← atTramp] at fitTramp atPush fitPush atArg
+  rw [← atTramp] at fitArg atPop fitPop atStack
+  rw [← atTramp] at fitStack
+  rw [← atPush] at fitPush atArg fitArg atPop
+  rw [← atPush] at fitPop atStack fitStack
+  rw [← atArg] at fitArg atPop fitPop atStack
+  rw [← atArg] at fitStack
+  rw [← atPop] at fitPop atStack fitStack
+  rw [← atStack] at fitStack
+  -- keep the kernel frame pointer, switch stacks
+  let f1 : _root_.X86.Cpu := { m with
+    regs := m.regs.set .rdi (m.regs.get .rsp), rip := after h.frame }
+  have run4 : run (h.frame :: [h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack]) m =
+      run [h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack] f1 := by
+    rw [run_one frame pcm popped.live]
+    congr 1
+    simp only [_root_.X86.step, popped.live, (opAt_decode frame).2, Bool.false_eq_true,
+      ↓reduceIte, next_eq pcm, _root_.X86.wellFormed2, _root_.X86.Operand.isMem, Bool.and_false,
+      Bool.not_false, Bool.not_true]
+    change ({ m with regs := m.regs.set .rdi (m.readOperand .q (after h.frame)
+      (.reg .rsp false)), rip := after h.frame } : _root_.X86.Cpu) = f1
+    rw [read_reg]
+  have pcf1 : f1.rip.toNat = h.trampoline.pc := (after_nat fitFrame).trans atTramp.symm
+  have mmem : m.mem = c.mem := popped.mem.trans umem
+  let T := c.mem.readSize .q ((operand h.trampoline).addr c (after h.trampoline))
+  have tramp : f1.mem.readSize .q ((operand h.trampoline).addr f1 (after h.trampoline)) = T := by
+    rw [show f1.mem = c.mem from mmem, addr_absolute trampFree (s := f1) (t := c)
+      (popped.gs.trans gs1) (popped.fs.trans fs1)]
+  let f2 : _root_.X86.Cpu := { f1 with
+    regs := f1.regs.set .rsp T, rip := after h.trampoline }
+  have run5 : run [h.trampoline, h.pushStack, h.pushArg, h.popArg, h.popStack] f1 =
+      run [h.pushStack, h.pushArg, h.popArg, h.popStack] f2 := by
+    rw [load_step trampoline pcf1 popped.live, tramp]
+  have pcf2 : f2.rip.toNat = h.pushStack.pc := (after_nat fitTramp).trans atPush.symm
+  have rdi2 : f2.regs.get .rdi = h.top a + slot h.rest := by
+    change ((m.regs.set .rdi (m.regs.get .rsp)).set .rsp T).get .rdi = _
+    rw [X86.Regs.get_set_ne _ _ _ _ (by decide), X86.Regs.get_set_same, mrsp]
+  have based : ∀ (e : Ea), e.base = some .rdi → e.index = none → e.seg = none →
+      e.ripRel = false → ∀ (s : _root_.X86.Cpu) (nr : X86.Val),
+      e.addr s nr = s.regs.get .rdi + e.disp := by
+    intro e eb ei es er s nr
+    rw [_root_.X86.Ea.addr_eq_segBase_add, es, _root_.X86.Cpu.segBase_none]
+    simp only [_root_.X86.Ea.offset, er, eb, ei, Bool.false_eq_true, ↓reduceIte]
+    exact (BitVec.zero_add _).trans (congrArg (· + e.disp) (BitVec.add_zero _))
+  have userLt : h.userStack < h.words := Nat.lt_trans low restLt
+  have userAddr : (h.top a + slot h.rest) + (operand h.pushStack).disp =
+      h.top a + slot h.userStack := by
+    have parts : 8 * (h.rest + 1) = 8 * (h.userStack + 1) + 8 * (h.rest - h.userStack) := by
+      omega
+    rw [disp1, slot, slot, BitVec.add_assoc, parts, BitVec.ofNat_add, BitVec.neg_add,
+      BitVec.sub_add_cancel]
+  let v := c.mem.readSize .q (h.top a + slot h.userStack)
+  let f3 : _root_.X86.Cpu := { f2 with
+    regs := f2.regs.set .rsp (T - 8), mem := c.mem.writeSize .q (T - 8) v, rip := after h.pushStack }
+  have run6 : run [h.pushStack, h.pushArg, h.popArg, h.popStack] f2 =
+      run [h.pushArg, h.popArg, h.popStack] f3 := by
+    rw [push_step pushStack pcf2 popped.live]
+    have sp : f2.regs.get .rsp = T := X86.Regs.get_set_same f1.regs .rsp T
+    rw [sp, based _ base1 index1 seg1 rel1, rdi2, userAddr, show f2.mem = c.mem from mmem]
+  have pcf3 : f3.rip.toNat = h.pushArg.pc := (after_nat fitPush).trans atArg.symm
+  have rdi3 : f3.regs.get .rdi = h.top a + slot h.rest :=
+    (X86.Regs.get_set_ne _ _ _ _ (by decide)).trans rdi2
+  let w := c.mem.readSize .q (h.top a + slot h.rest)
+  have clear : Save.Separate (h.top a + slot h.rest) (T - 8) :=
+    ⟨body.apart.2, body.apart.1⟩
+  let f4 : _root_.X86.Cpu := { f3 with
+    regs := f3.regs.set .rsp (T - 8 - 8), mem := f3.mem.writeSize .q (T - 8 - 8) w
+    rip := after h.pushArg }
+  have run7 : run [h.pushArg, h.popArg, h.popStack] f3 = run [h.popArg, h.popStack] f4 := by
+    rw [push_step pushArg pcf3 popped.live]
+    have sp : f3.regs.get .rsp = T - 8 := X86.Regs.get_set_same f2.regs .rsp (T - 8)
+    have read : f3.mem.readSize .q (h.top a + slot h.rest) = w := keep_word _ _ _ _ clear
+    have addr : f3.regs.get .rdi + (operand h.pushArg).disp = h.top a + slot h.rest := by
+      rw [rdi3, disp2]
+      exact BitVec.add_zero _
+    rw [sp, based _ base2 index2 seg2 rel2, addr, read]
+  have pcf4 : f4.rip.toNat = h.popArg.pc := (after_nat fitArg).trans atPop.symm
+  let f5 : _root_.X86.Cpu := { f4 with
+    regs := (f4.regs.set .rsp (T - 8)).set .rdi w, rip := after h.popArg }
+  have run8 : run [h.popArg, h.popStack] f4 = run [h.popStack] f5 := by
+    rw [pop_step popArg pcf4 popped.live]
+    have sp : f4.regs.get .rsp = T - 8 - 8 :=
+      X86.Regs.get_set_same f3.regs .rsp (T - 8 - 8)
+    have read : f4.mem.readSize .q (T - 8 - 8) = w := UserSegment.read_written ..
+    rw [sp, read, BitVec.sub_add_cancel]
+  have pcf5 : f5.rip.toNat = h.popStack.pc := (after_nat fitPop).trans atStack.symm
+  have sp5 : f5.regs.get .rsp = T - 8 := by
+    change ((f4.regs.set .rsp (T - 8)).set .rdi w).get .rsp = _
+    rw [X86.Regs.get_set_ne _ _ _ _ (by decide), X86.Regs.get_set_same]
+  have read5 : f5.mem.readSize .q (T - 8) = v := by
+    change ((c.mem.writeSize .q (T - 8) v).writeSize .q (T - 8 - 8) w).readSize .q (T - 8) = v
+    rw [keep_word _ _ _ _ (below T), UserSegment.read_written]
+  let z : _root_.X86.Cpu := { f5 with
+    regs := (f5.regs.set .rsp (T - 8 + 8)).set .rsp v, rip := after h.popStack }
+  have run9 : run [h.popStack] f5 = some z := by
+    rw [pop_step popStack pcf5 popped.live, sp5, read5]
+    rfl
+  refine ⟨z, ?_, ?_⟩
+  · rw [run1, run2, run3, run4, run5, run6, run7, run8, run9]
+  -- every register
+  have resultGe : h.rest < h.result := by
+    have := List.idxOf_lt_length_of_mem hasResult
+    rw [show (h.pops.map target).length = h.pops.length from count_] at this
+    unfold Handler.result Handler.rest
+    omega
+  have kernel : ∀ i < h.words, i ≠ h.result → ∀ o, (h.pushes.map source)[i]? = some o →
+      ∃ q ∈ h.pushes, source q = o ∧
+        c.mem.readSize .q (h.top a + slot i) = a2.readOperand .q (after q) o := by
+    intro i lt ne o eq
+    rw [body.kept i lt ne]
+    exact valueAt i lt o eq
+  have user : v = a.regs.get .rsp := by
+    obtain ⟨q, hq, eq, got⟩ := kernel h.userStack userLt (by omega) _ userSource
+    refine got.trans ?_
+    change a2.mem.readSize .q ((operand (h.pushes[h.userStack]?.getD h.store)).addr a2 (after q)) = _
+    rw [scratchAt q hq _ eq]
+    exact UserSegment.read_written ..
+  have arg : w = a.regs.get .rdi := by
+    obtain ⟨q, _, _, got⟩ := kernel h.rest restLt (by omega) _ argSource
+    rw [show w = _ from got, read_reg]
+    exact others2 _ (by decide)
+  intro r
+  by_cases isStack : r = .rsp
+  · subst r
+    rw [ite_eq_right (by decide), ← user]
+    exact X86.Regs.get_set_same (f5.regs.set .rsp (T - 8 + 8)) .rsp v
+  have zr : z.regs.get r = f5.regs.get r := by
+    change ((f5.regs.set .rsp (T - 8 + 8)).set .rsp v).get r = _
+    rw [X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack), X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack)]
+  by_cases isArg : r = .rdi
+  · subst r
+    rw [zr, ite_eq_right (by decide), ← arg]
+    exact X86.Regs.get_set_same (f4.regs.set .rsp (T - 8)) .rdi w
+  have member : r ∈ rs := by
+    rcases cover r (mem_registers r) with h' | h' | h'
+    · exact absurd h' isStack
+    · exact absurd h' isArg
+    · exact h'
+  have keep : z.regs.get r = m.regs.get r := by
+    rw [zr]
+    change ((f4.regs.set .rsp (T - 8)).set .rdi w).get r = _
+    rw [X86.Regs.get_set_ne _ _ _ _ (Ne.symm isArg), X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack)]
+    change ((((m.regs.set .rdi (m.regs.get .rsp)).set .rsp T).set .rsp (T - 8)).set .rsp
+      (T - 8 - 8)).get r = _
+    rw [X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack),
+      X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack),
+      X86.Regs.get_set_ne _ _ _ _ (Ne.symm isStack), X86.Regs.get_set_ne _ _ _ _ (Ne.symm isArg)]
+  have hj : rs.idxOf r < rs.length := List.idxOf_lt_length_of_mem member
+  have at_ : rs[rs.idxOf r] = r := List.getElem_idxOf hj
+  have value := loaded _ hj
+  rw [at_] at value
+  rw [keep, value]
+  by_cases isResult : r = .rax
+  · subst r
+    rw [ite_eq_left rfl]
+    exact body.value
+  rw [ite_eq_right isResult]
+  have jlt : rs.idxOf r < h.pops.length := count_ ▸ hj
+  have distinct : h.words - 1 - rs.idxOf r ≠ h.result := by
+    intro eq
+    have other := List.idxOf_lt_length_of_mem hasResult
+    rw [show (h.pops.map target).length = h.pops.length from count_] at other
+    unfold Handler.result at eq
+    have same : rs.idxOf r = rs.idxOf .rax := by
+      change _ = (h.pops.map target).idxOf .rax
+      omega
+    have back : rs[rs.idxOf .rax]'(List.idxOf_lt_length_of_mem hasResult) = .rax :=
+      List.getElem_idxOf _
+    simp only [← same, at_] at back
+    exact isResult back
+  have pair := paired _ jlt (by
+    rw [show (h.pops.map target)[rs.idxOf r]? = some r from
+      (List.getElem?_eq_getElem hj).trans (congrArg some at_)]
+    exact fun eq => isResult (Option.some.inj eq))
+  rw [show (h.pops.map target)[rs.idxOf r]? = some r from
+    (List.getElem?_eq_getElem hj).trans (congrArg some at_), Option.map_some] at pair
+  obtain ⟨q, _, _, got⟩ := kernel _ (by omega) distinct _ pair
+  rw [got, read_reg]
+  exact others2 _ isStack
+
+namespace Handler
+
+/-- The GS-base exchange, which changes no register in this frame. -/
+def swapgs : List UInt8 := [0x0f, 0x01, 0xf8]
+
+/-- Every handler byte outside the body: both sequences and the two gaps
+next to the landing instruction and SYSRET. -/
+def cuts (h : Handler) (l : Layout) : List Binary.Slice :=
+  ⟨l.entry + 4, swapgs⟩ ::
+    ⟨stop h.test.pc h.restore, swapgs ++ List.replicate 7 0x90⟩ :: (h.save ++ h.restore)
+
+def Placed (h : Handler) (l : Layout) : Prop :=
+  h.store.pc = l.entry + 7 ∧ stop h.test.pc h.restore + 10 = l.leave ∧
+  ∀ q ∈ h.cuts l, TranslatedBlock.Maps l.space.kernel (fun _ => none)
+    (BitVec.ofNat 64 q.pc).toNat (l.phys q.pc) q.bytes.length
+
+def Text (h : Handler) (l : Layout) (ram : PhysicalMemory) : Prop :=
+  ∀ q ∈ h.cuts l, Image.fetch ram (l.phys q.pc) q.bytes.length = q.bytes
+
+open Solver.Binary.Artifact in
+theorem loaded {h : Handler} {l : Layout} {f : File} {pi : Image.Image} {r : Solver.Binary.Artifact.Mapping}
+    (phys : Image.parse f.bytes true = some pi) (pv : r.ok f) (pm : r.segment f ∈ pi.segments)
+    (bytes : ∀ q ∈ h.cuts l, r.base ≤ l.phys q.pc ∧
+      l.phys q.pc + q.bytes.length ≤ r.base + r.len ∧
+      f.slice (r.off + (l.phys q.pc - r.base)) q.bytes.length = q.bytes) :
+    ∀ before, h.Text l (Image.load pi before) := by
+  intro before q hq
+  obtain ⟨low, high, slice⟩ := bytes q hq
+  exact (fetch_slice pv pm (Image.load_loaded (Image.parse_check phys) before) low high).trans slice
+
+/-- Kernel state just after the entry's GS exchange. Data memory and the
+GS base are arbitrary; registers are those left by the trap. -/
+def start (h : Handler) (b : Arch.X86.State) (data : X86.Mem) (gs : X86.Val) : _root_.X86.Cpu :=
+  { (Arch.X86.syscall b).isa with
+    rip := BitVec.ofNat 64 h.store.pc, mem := data, gsBase := gs, ms := none }
+
+end Handler
+
+/-- The register file at SYSRET is the output of the decoded exit, run on a
+state which meets the body's frame obligation for the copied byte count. -/
+def Handled (x : Context p c) (b : Arch.X86.State) (h : Handler) : Prop :=
+  ∃ data gs saved body z, h.Stack (h.start b data gs) ∧
+    UserSegment.run h.save (h.start b data gs) = some saved ∧
+    h.Body (h.start b data gs) saved body (BitVec.ofNat 64 (x.copied b).done) ∧
+    UserSegment.run h.restore body = some z ∧ x.regs = z.regs
+
+theorem Handled.ready {x : Context p c} {b : Arch.X86.State} {h : Handler}
+    (ok : h.Checked) (handled : Handled x b h) : Ready x b := by
+  obtain ⟨data, gs, saved, body, z, stack, entry, frame, leave, regs⟩ := handled
+  have small : h.store.pc < 2^64 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+      _, _, _, _, _, _, _, _, straight, _⟩ := ok
+    have := straight.2.1
+    omega
+  obtain ⟨saved', entry', after'⟩ := h.restores ok (h.start b data gs) rfl
+    (by
+      change (BitVec.ofNat 64 h.store.pc).toNat = _
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]) stack
+  cases entry.symm.trans entry'
+  obtain ⟨z', leave', restored⟩ := after' body _ frame
+  cases leave.symm.trans leave'
+  refine ⟨fun r ne => ?_, ?_⟩
+  · rw [regs, restored r, ite_eq_right ne]
+    rfl
+  · rw [regs, restored, ite_eq_left rfl]
 
 end Solver.EndToEnd.FullWrite

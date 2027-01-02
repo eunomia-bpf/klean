@@ -133,6 +133,8 @@ inductive Instr where
   | insertvalue (v : Val) (insert : Val) (idx : Nat)
   | freeze (ty : Ty) (v : Val)
   | extram (op : String) (bits : Bits) (lhs rhs : Val)
+  /-- `icmp samesign` on integers: poison when the operand signs differ. -/
+  | icmpSameSign (pred : IcmpPred) (bits : Bits) (lhs rhs : Val)
   deriving Repr, Inhabited, BEq
 
 /-- Block terminators. -/

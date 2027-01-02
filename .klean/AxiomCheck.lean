@@ -324,6 +324,7 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.LinkedWrite.StatusChecked.zero,
     ``Solver.EndToEnd.UserSegment.read_written,
     ``Solver.EndToEnd.UserSegment.follow_append,
     ``Solver.EndToEnd.UserSegment.follow_head,

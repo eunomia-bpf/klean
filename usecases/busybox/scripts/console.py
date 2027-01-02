@@ -138,6 +138,21 @@ def client_path(code, app):
     return route(code, push, plt, 0) + [(plt, list(code[plt][0]))]
 
 
+def status_path(app):
+    """Follow the taken branches from the write wrapper's return to the next
+    call. Lean replays the comparison and rejects a wrong branch or status."""
+    call, = [pc for pc, (_, fields) in app.items()
+             if fields[0] == "call" and fields[-1] == "<full_write>"]
+    pc, cuts = call + len(app[call][0]), []
+    while pc in app and len(cuts) < 32:
+        raw, fields = app[pc]
+        if fields[0] == "call":
+            return cuts
+        cuts.append((pc, list(raw)))
+        pc = int(fields[1], 16) if fields[0].startswith("j") else pc + len(raw)
+    raise ValueError("no status comparison after the write wrapper")
+
+
 def slices(cuts):
     return ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in cuts)
 
@@ -406,8 +421,10 @@ def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
     coords = ", ".join(str(site[k]) for k in fields)
     client = instructions(image)
-    setup = client_path(client, instructions(image, "echo_main"))
-    code_seg, = {imports.locate(loads, pc, len(raw))[0] for pc, raw in setup}
+    app = instructions(image, "echo_main")
+    setup = client_path(client, app)
+    status = status_path(app)
+    code_seg, = {imports.locate(loads, pc, len(raw))[0] for pc, raw in setup + status}
     j = site["segment"]
     k = layout["segment"]
     # Name each body segment with the file's own permission bits.
@@ -444,6 +461,7 @@ def dispatch : FullWrite.Dispatch.Code := {dispatch_literal(layout["dispatch"])}
 {body_defs}def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
 def setupCuts : List Solver.Binary.Slice := [{slices(setup)}]
+def statusCuts : List Solver.Binary.Slice := [{slices(status)}]
 def payloadRegs : Payload := ⟨.rbx, .r15⟩
 def returning : ReturnRoute := ⟨{ends}⟩
 def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
@@ -478,6 +496,9 @@ def witness : LinkedBlock.State platform where
 -- called service.
 theorem framed : handler.Checked := by decide +kernel
 theorem dispatched : dispatch.Checked handler invocation.number := by decide +kernel
+-- The caller compares the returned count with the requested one. Replayed
+-- from its bytes, equal counts take every proposed branch and yield zero.
+theorem compared : StatusChecked statusCuts := by decide +kernel
 
 -- One initial kernel state satisfies the quiet-state premises, so the
 -- handler premise below is not empty.
@@ -527,7 +548,7 @@ theorem console :
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
       Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device
-      mapping setupCuts wrapperCuts payloadRegs returning handler dispatch := by
+      mapping setupCuts wrapperCuts payloadRegs returning handler dispatch statusCuts := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -541,6 +562,7 @@ theorem console :
     dispatched ?_
     (FullWrite.Dispatch.Code.loaded physParsed (rs := [{body_maps}])
       {held} (by decide +kernel))
+    compared ?_ (by decide +kernel)
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -612,10 +634,13 @@ theorem console :
     decide +kernel
   · unfold FullWrite.Dispatch.Code.Placed TranslatedBlock.Maps
     decide +kernel
+  · unfold clientCuts TranslatedBlock.Maps
+    decide +kernel
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
                        output=output, finish=finish, setup_cuts=setup, wrapper_cuts=cuts,
+                       status_cuts=status,
                        return_edges=edges, handler=layout["handler"], dispatcher=layout["dispatch"],
                        copy_site=site, layout=layout, ports=ports), names
 
@@ -648,7 +673,7 @@ def replay(image, libc, kernel, ir, work):
                                forwarding="kernel checked", runtime_path="conditional"),
                   continuation=dict(resume="first instruction checked",
                                     transfer="destination and liveness checked",
-                                    middle="conditional", status="conditional"),
+                                    middle="conditional", status="kernel checked"),
                   handler=dict(saved=len(evidence["handler"]["pushes"]),
                                restored=len(evidence["handler"]["pops"]) + 2,
                                registers="kernel checked", body="kernel checked"),
@@ -669,9 +694,14 @@ def replay(image, libc, kernel, ir, work):
                       "alternative patching",
                       "The handler premise names existential kernel states and, given one "
                       "quiet state, is equivalent to assuming the register file at SYSRETQ",
+                      "The kernel terminal path queues bytes for an interrupt driven UART and "
+                      "may rewrite them; it is not replayed, and the observed bytes are those "
+                      "of the write buffer",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
-                      "Intervening caller path, status comparison and process termination"])
+                      "Return path into the status comparison, preserving the result and "
+                      "requested count; cleanup and exit path carrying the status; process "
+                      "termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

@@ -26,7 +26,12 @@ earlier in the same invocation restores the counter saved at that read. It is
 recognized only in the form `new = (x & flags) | (saved & ~flags)`, where
 `saved` is the 64-bit read itself or its low 32 bits sign-extended, and only if
 the block branches on its success flag. The restore happens on the success edge.
-For the 32-bit form, that the counter stays below 2^31 is a premise.
+For the 32-bit form, restoring the low 32 bits sign-extends them, so the
+restore is valid only while the saved counter stays below 2^31. No checked
+bound proves that here, so a narrow restore records the
+`narrow-restore-bound` assumption, marks the function open, and propagates to
+its callers: such a function never acquires an unconditional restore
+certificate.
 
 Under the same conditions on its result, a compare-and-exchange which writes
 `(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
@@ -122,7 +127,12 @@ def constant(text, value):
 
 
 def saved_read(new, defs, flags):
-    """The SSA value whose counter bits `new` writes, if any."""
+    """The SSA value whose counter bits `new` writes and whether it is narrow.
+
+    Narrow means the saved value passes through a 32-bit round trip
+    (`shl`/`ashr 32` or `trunc`/`sext` through `i32`), so its restore
+    depends on the saved counter staying below 2^31.
+    """
     def masked(name, mask):
         ins = defs.get(name, {})
         if ins.get("op") == "and" and ins["ty"] == "i64" and constant(ins["rhs"], mask):
@@ -139,12 +149,12 @@ def saved_read(new, defs, flags):
         low = defs.get(ins.get("lhs"), {})
         if (ins.get("op") == "ashr" and ins["rhs"] == "32" and low.get("op") == "shl"
                 and low["rhs"] == "32" and low["ty"] == "i64"):
-            return low["lhs"]
+            return low["lhs"], True
         if ins.get("op") == "sext" and ins["from"] == "i32":
             cut = defs.get(ins["v"], {})
             if cut.get("op") == "trunc" and cut["from"] == "i64" and cut["to"] == "i32":
-                return cut["v"]
-        return value
+                return cut["v"], True
+        return value, False
 
 
 def written_constant(new, defs, flags):
@@ -206,13 +216,16 @@ def write_of(ins, block, defs, bound, flags, masks=None):
     effective = flags | (masks or {}).get(selector[1], 0)
     value = written_constant(new[1], defs, effective)
     if value is not None:
-        return ("set", value), None, term["t"]
-    name = saved_read(new[1], defs, effective)
+        return ("set", value), None, term["t"], False
+    found = saved_read(new[1], defs, effective)
+    if found is None:
+        return None
+    name, narrow = found
     read = defs.get(name, {})
     if "site" not in read or extract.asm_selector(read["site"]) != (
             "asm_globals", selector[1], "read") or read["site"]["signature"].split()[-1:] != ["i64"]:
         return None
-    return ("restore", 0), name, term["t"]
+    return ("restore", 0), name, term["t"], narrow
 
 
 def exposes(line, names):
@@ -267,12 +280,17 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             for i in b:
                 if "site" in i and (found := write_of(i, b, defs, bound, flags, masks)):
                     writes.setdefault(k, set()).add((id(i), found))
-        saved = {name for _, (act, name, _) in
+        saved = {name for _, (act, name, _, _) in
                  ((k, w) for k, ids in writes.items() for _, w in ids) if name}
         if len(saved) > 1:
             # One frame holds one saved value.
             writes = {k: {(i, w) for i, w in ids if not w[1]} for k, ids in writes.items()}
             saved = set()
+        if any(w[3] for ids in writes.values() for _, w in ids):
+            # A narrow restore needs the saved counter below 2^31, which no
+            # checked bound proves: record it as an open premise.
+            row["assumptions"].add("narrow-restore-bound")
+            row["open"] = True
         blocks = []
         for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
@@ -341,7 +359,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                 blocks[src]["succ"].append(dst)
             add_branches(blocks, fn["blocks"], labels)
             for src, ids in writes.items():
-                for _, (action, _, target) in ids:
+                for _, (action, _, target, _) in ids:
                     dest, new = labels[target.lstrip("%")], len(blocks)
                     succ = blocks[src]["succ"]
                     succ[succ.index(dest)] = new

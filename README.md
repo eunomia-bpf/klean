@@ -396,10 +396,10 @@ headers):
 
 - **`Solver.ThirdParty.MoverLogic`** (MIT, `stephenfreund/MoverLogicLeanProof`):
   mechanized Mover Logic for concurrency reduction and Rely-Guarantee reasoning.
-- **`Solver.ThirdParty.EDSL`** (Apache-2.0, `Irvinwop/eDieSeL`): C23 atomic
+- **`EDSL`** (Apache-2.0, `Irvinwop/eDieSeL`, pinned Lake dependency): C23 atomic
   weak-memory model (happens-before, release sequences, order coherence, proved
   reflection checker), x86-TSO word model, linearizability, kernel-checked ELF64
-  loader, 64-bit word math, and GNU C23/C++26 source semantics & VCG.
+  loader, and 64-bit word math.
 
 ## Patches
 

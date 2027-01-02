@@ -94,7 +94,7 @@ example : evalBinary .add {} 32 .poison (.word 4) = some .poison := by decide
 /-- The counting loop returns `n` for `n < 2^32` and rejects running out of
 fuel: the loop bound is part of the verdict, not an assumption. -/
 private def count : Fn :=
-  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+  { name := "count", params := [("n", .i 32)], ret := .i 32, inline := false, blocks := [
       ⟨"entry", [], .br "head"⟩,
       ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
                 ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
@@ -608,3 +608,32 @@ example : evalBinary .shl { exact := true } 8 (.word 3) (.word 1) = some (.word 
   | some (.jump "b") => true | _ => false)
 #guard (match finish empty (.i 32) (.switch .undef "d" [⟨1, "one"⟩]) with
   | some (.jump "d") => true | _ => false)
+-- Append-only guardrail: the phi with an empty incoming list has no edge to
+-- select and is rejected, not defaulted to a predecessor.
+#guard (applyInstr { empty with pred := "entry" } (some "i") (.phi (.i 32) [])).isNone
+-- A store through a poison pointer is rejected (evalVal binds no word).
+#guard (applyInstr empty none (.store (.i 32) .poison (.int 32 1) 4)).isNone
+-- A store of a poison value through a valid pointer poisons, then a load reads poison.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => match applyInstr st none (.store (.i 32) (.reg "p") .poison 4) with
+      | some st' => match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some .poison | none => false
+      | none => false
+  | none => false)
+-- A `br` to a label with no block rejects the run.
+private def badBr : Fn :=
+  { name := "bad", params := [], ret := .i 32, blocks := [⟨"entry", [], .br "nowhere"⟩] }
+#guard (runEntry badBr 5 [] = none)
+-- A function with no blocks at all rejects the run: `runFn` looks up the
+-- literal label `entry`, so there is no block to execute.
+private def noEntry : Fn :=
+  { name := "bad", params := [], ret := .i 32, blocks := [] }
+#guard (runEntry noEntry 5 [] = none)
+-- Calling a function with too few arguments leaves `.arg 0` unbound.
+private def needArg : Fn :=
+  { name := "need", params := [("n", .i 32)], ret := .i 32,
+    blocks := [⟨"entry", [⟨some "x", .binop .add {} 32 (.arg 0) (.int 32 1)⟩],
+      .ret (some (.reg "x"))⟩] }
+#guard (runEntry needArg 5 [] = none)
+-- The same function with its argument returns the increment.
+#guard (runEntry needArg 5 [4] = some 5)

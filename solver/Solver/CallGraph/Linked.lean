@@ -24,6 +24,8 @@ def edges (g : Binary.Graph) (ms : Marks) (pc : Nat) (nr : Val) : Action → Boo
   | .plain d op => op.valid && decide (d ≠ .rsp) && edge g ms pc nr
   | .jump k => edge g ms pc (nr + k)
   | .branch _ k => edge g ms pc (nr + k) && edge g ms pc nr
+  | .countZero _ k => edge g ms pc (nr + k) && edge g ms pc nr
+  | .countLoop _ _ k => edge g ms pc (nr + k) && edge g ms pc nr
   | .call k => edge g ms pc (nr + k) 8 && edge g ms pc nr
   | .ret => true
   | _ => false
@@ -189,6 +191,28 @@ theorem summaries {g : Binary.Graph} {ms : Marks} {site : Nat} (root : Insn)
             split
             · exact next taken _ rfl rfl live rfl
             · exact next skip _ rfl rfl live rfl
+          | countZero _ k =>
+            obtain ⟨taken, skip⟩ := Bool.and_eq_true_iff.mp checked
+            have can := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp taken).1).1
+            simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+            simp only [Action.op, Cpu.setRipChecked, can, ↓reduceIte]
+            split <;> split
+            · exact next taken _ rfl rfl live rfl
+            · exact next skip _ rfl rfl live rfl
+            · exact next taken _ rfl rfl live rfl
+            · exact next skip _ rfl rfl live rfl
+          | countLoop kind addr32 disp =>
+            obtain ⟨taken, skip⟩ := Bool.and_eq_true_iff.mp checked
+            have can := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp taken).1).1
+            have h := Solver.Certificate.LinkedFlow.loop_frame (k := kind) (a32 := addr32) a
+              live legal can
+            rcases h with ⟨mem, alive, rsp, rip⟩
+            simp only [Action.op] at rsp ⊢
+            cases rip with
+            | inl hrip =>
+              exact next taken _ mem hrip alive (by simp only [sp]; exact rsp)
+            | inr hrip =>
+              exact next skip _ mem hrip alive (by simp only [sp]; exact rsp)
           | ret =>
             unfold saved at canon
             simp only [Action.op, X86.step, live, canon, ↓reduceIte]

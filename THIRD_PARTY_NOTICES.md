@@ -373,3 +373,29 @@ Upstream Iris-Lean `NOTICE`
 ```
 
 </details>
+
+## C. External verification reference
+
+### opencompl/lean-mlir
+
+- Repository: https://github.com/opencompl/lean-mlir
+- Revision: `b8c4a771319a044854a4bbb49b8821381ef86ff8`
+- License: [Apache-2.0](https://github.com/opencompl/lean-mlir/blob/b8c4a771319a044854a4bbb49b8821381ef86ff8/LICENSE)
+- Source header: “Released under Apache 2.0 license as described in the file LICENSE.”
+
+`tests/llvm/test_lean_mlir_alignment.py` reads the pinned
+`LeanMLIR/LeanMLIR/{Framework/Refinement,Util/Poison,Dialects/LLVM/Semantics}.lean`
+and `SSA/Projects/InstCombine/ForStd.lean` from Git objects in
+`LEAN_MLIR_REF` or directly from the pinned revision. It elaborates the selected
+declarations in memory, omitting unrelated imports, attributes and proofs.
+Lean 4.35 reducibility annotations on `Refinement.ofEq` and `LLVM.IntW`
+leave their bodies unchanged. The upstream package requires nightly Lean
+and Mathlib. No upstream code is redistributed or linked into the solver.
+
+`Solver.Llvm.UpstreamBridge` proves the correspondence for integer scalars.
+The projection identifies immediate failure and deferred poison only for
+comparison with `PoisonOr`. Leancc retains their distinction during execution.
+Signed division and remainder follow this revision's special case for i1.
+Sign extension masks the source word before interpreting its sign.
+Truncation correspondence covers destination widths up to the source width.
+Leancc retains its existing sign check for a malformed widening `trunc nsw`.

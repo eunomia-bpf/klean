@@ -2,24 +2,28 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `3e78ab08`. Two connected BusyBox
+This scoreboard is consolidated at `97871522`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The eleven commits after `e9e15772` are negative-soundness tests for
+The fifteen commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
 (`807b40e1`, merged by `c594de13`), validation of the #1015 audit
 table against its pinned snapshot (`c68ff8d8`, #1889), the
 `e9e15772` consolidation (`24e4d160`, #1885), a negative-soundness
-test for alloca countBits masking (`fd34f85e`, #1891), and
+test for alloca countBits masking (`fd34f85e`, #1891),
 `3e78ab08` (#1839), which verifies data writes from linked direct
 call continuations, adds the 48,056 / 1,300 row and moves the
-[#1015 audit table](#comparable-source-lines-for-1015). The other
-commits move no count cited here.
+[#1015 audit table](#comparable-source-lines-for-1015), the
+`3e78ab08` consolidation (`2bf18b4b`, #1904), the register
+function-address binding (`bb9f6bda`, #1857), which adds the
+845-site row, and `97871522` (#1895), which recognizes ranked
+self calls by LLVM symbol identity without moving a count cited
+here. The other commits move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -90,7 +94,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `3e78ab08`.
+This refresh consolidates `origin/main` at revision `97871522`.
 The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -105,7 +109,7 @@ snapshot. Check citations, ancestry and coverage with
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `3e78ab08` | #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `97871522` | #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -340,19 +344,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `3e78ab08` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head 3e78ab08`.
+at `97871522` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 97871522`.
 
-| Scope at `3e78ab08` | Files | Physical lines | Delta | Reduction |
+| Scope at `97871522` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,733 | +157 | −1.077113% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,550 | +2,393 | −29.336766% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,736 | +2,807 | −28.270722% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,682 | +2,525 | −30.955008% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,892 | +2,963 | −29.841877% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
-| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,819 | +454 | −13.491828% |
-| Solver Lean | 417 → 277 | 94,199 → 89,558 | −4,641 | 4.926804% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,843 | +478 | −14.205052% |
+| Solver Lean | 417 → 278 | 94,199 → 89,733 | −4,466 | 4.741027% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,558 | +18,907 | −26.761122% |
+| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 89,733 | +19,082 | −27.008818% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,122 lines. The totals

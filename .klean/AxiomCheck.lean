@@ -47,7 +47,7 @@ import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
-import Solver.EndToEnd.LinkedWritesBound
+import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
 import Solver.EndToEnd.Instruction

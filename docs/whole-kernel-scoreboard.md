@@ -153,7 +153,7 @@ counts graph paths without testing flag feasibility.
 ### Store range execution
 
 Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
-also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWrites.lean)
 theorem, **414** on the minimal image. The longest has 66 instructions. From a
 live entry and for each `k` up to the recorded count, the selected processor
 has exactly one execution of `k` steps. It preserves bytes outside the spans of

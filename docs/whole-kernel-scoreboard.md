@@ -47,6 +47,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation `b637a346` | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `7b51a9c4` | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Function address in a register and entry decode](#function-addresses-moved-into-registers), linked MOV sites | 10,595 | 845 | 845 | 845 |
+| [One indirect CALL step](#indirect-calls-at-linked-instruction-sites), `vmlinux` CALL sites | 2,193 | 2,064 | 2,064 | 2,064 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots `bbd20f2e` | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots `b8a63fed` | 4,193 | 1,099 | 1,099 | 1,099 |
 | [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `dd9a8de7` | 16,435 | 2,812 | 2,812 | 2,812 |
@@ -987,6 +988,50 @@ sites nor whole functions.
 The claim assumes that execution is at the site. It does not show that the
 site is reached, that the register is later used as a call target, or that
 the entry instruction executes. Relocation and runtime patching are outside it.
+
+### Indirect calls at linked instruction sites
+
+`linked.py --indirect-calls` takes every near CALL through a register or
+memory operand in the disassembly. A prefix that the disassembler prints on a
+row of its own stays part of its instruction, so a site starts at the first
+byte. Sites the checked decoder refuses, and sites with a noncanonical
+instruction byte, are counted as unchecked. For each checked one Lean binds the instruction
+bytes to a file-backed executable load segment of a little-endian x86-64
+ELF64 file, loaded at its link-time addresses, checks that each instruction
+byte has a canonical address, and proves the
+[single step](../solver/Solver/Binary/IndirectCall.lean): the destination
+is the operand value read before the push, the continuation is saved at
+`RSP - 8`, no other memory byte or general register changes, and a
+noncanonical destination halts instead. All four tiers refer to this one-step
+property of the sequential model, including the modeled halt.
+
+| Executable and operand | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Minimal `vmlinux`, register | 1,039 | 992 | 992 | 992 |
+| Minimal `vmlinux`, memory | 1,154 | 1,072 | 1,072 | 1,072 |
+| Static BusyBox, register | 194 | 194 | 194 | 194 |
+| Static BusyBox, memory | 152 | 152 | 152 | 152 |
+
+The measured files have these SHA-256 digests:
+
+```text
+vmlinux  b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b
+busybox  7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd
+```
+
+The 129 unchecked `vmlinux` sites (47 register, 82 memory) are in a segment that the file maps without
+execute permission. The counts are instruction sites, not functions. The
+claim assumes that execution is at the site with the file loaded. It does not
+show that the site is reached, that the destination is a function entry, or
+anything about the callee or its return. Operand and stack address
+canonicity, page permissions, faults and delivery of the fault for a
+noncanonical destination are not modeled, and relocation and runtime patching
+are outside the claim.
+
+```sh
+python3 solver/isa/linked.py "$BUILD/vmlinux" --indirect-calls --work-dir "$WORK/indirect"
+python3 solver/isa/linked.py "$BUSYBOX" --indirect-calls --work-dir "$WORK/indirect-busybox"
+```
 
 ### Instruction fetch from physical memory
 

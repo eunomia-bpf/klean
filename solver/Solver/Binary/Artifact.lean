@@ -160,6 +160,18 @@ theorem File.parsed {physical : Bool} {f : File} {entry off stride count : Nat} 
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨magic, cls⟩, order⟩, _⟩, _⟩, e⟩, o⟩, s⟩, n⟩, strideOk⟩ := ok
   simp [parse, File.le_eq, magic, cls, order, e, o, s, n, Nat.not_lt.mpr strideOk, hdr, valid]
 
+/-- A little-endian ELF64 x86-64 executable or shared object. -/
+def File.x86_64 (f : File) : Bool :=
+  f.field 0 4 == some 0x464c457f && f.field 4 1 == some 2 && f.field 5 1 == some 1 &&
+  (f.field 16 2 == some 2 || f.field 16 2 == some 3) && f.field 18 2 == some 62
+
+/-- `bs` are file bytes of an executable load segment, installed at the
+link-time address `pc`. -/
+def File.Executable (f : File) (img : Image) (pc : Nat) (bs : List UInt8) : Prop :=
+  ∃ text : Mapping, text.ok f ∧ text.segment f ∈ img.segments ∧
+    text.base ≤ pc ∧ pc + bs.length ≤ text.base + text.len ∧
+    f.slice (text.off + (pc - text.base)) bs.length = bs
+
 /-- Check an allocated ELF64 object or function. When a name is supplied,
 read it from the string table referenced by this specific symbol table. -/
 def File.symbol (f : File) (table slot pc size : Nat) (code : Bool)

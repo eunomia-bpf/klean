@@ -603,6 +603,149 @@ def replay_addresses(elf, work):
     return report
 
 
+PREFIXES = frozenset((
+    "lock", "rep", "repz", "repnz", "repne", "bnd", "notrack", "addr32", "data16",
+    "data32", "cs", "ds", "es", "fs", "gs", "ss", "xacquire", "xrelease",
+))
+
+
+def prefix_only(words):
+    return bool(words) and all(
+        word in PREFIXES or (word.startswith("rex") and set(word[3:]) <= set(".WRXB"))
+        for word in words)
+
+
+def instruction_rows(lines):
+    """Disassembly rows with the instruction's first address and all of its
+    bytes: a prefix printed on a row of its own belongs to the next row."""
+    pending = None  # (address, bytes) of the prefix rows not yet followed
+    for line in lines:
+        cols = line.split("\t")
+        if len(cols) < 3 or not cols[0].endswith(":"):
+            # A symbol or section header separates independently decoded runs.
+            if line.rstrip().endswith(":"):
+                pending = None
+            continue
+        pc, data, words = int(cols[0][:-1], 16), bytes.fromhex(cols[1]), cols[2].split()
+        if pending and pending[0] + len(pending[1]) == pc:
+            pc, data = pending[0], pending[1] + data
+        pending = None
+        if prefix_only(words):
+            pending = pc, data
+        else:
+            yield pc, data, words
+
+
+def indirect_sites(elf):
+    """Propose near CALLs through an operand. Lean decodes the bytes again."""
+    sites = {}
+    with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
+        for pc, data, words in instruction_rows(proc.stdout):
+            for mnemonic, operand in zip(words, words[1:]):
+                if mnemonic in ("call", "callq", "callw") and operand.startswith("*"):
+                    # Only a bare *%reg is a register; *%gs:0x10 names memory.
+                    register = operand.startswith("*%") and ":" not in operand
+                    sites[pc] = data, "register" if register else "memory"
+        if proc.wait():
+            raise ValueError("disassembly failed")
+    return sites
+
+
+def canonical_span(pc, size):
+    """Lean checks this per site; one refused site would reject its whole batch."""
+    return all((pc + j) >> 47 in (0, 0x1ffff) for j in range(size))
+
+
+def indirect_operands(work, windows):
+    """Ask the checked classifier which operand each proposed slice calls through."""
+    windows = sorted(windows)
+    if not windows:
+        return {}
+    query = work / "Operands.lean"
+    items = ",\n".join(str(list(w)) for w in windows)
+    query.write_text(
+        "import Solver.Binary.IndirectCall\nset_option maxRecDepth 100000\n"
+        f"def windows : Array (List UInt8) := #[\n{items}]\n"
+        "#eval IO.println (String.ofList (windows.toList.map fun w =>\n"
+        "  match Solver.Binary.IndirectCall.operand w with\n"
+        "  | some (.reg _ _) => 'r'\n"
+        "  | some (.mem _) => 'm'\n"
+        "  | _ => '0'))\n")
+    out = subprocess.check_output(["lake", "env", "lean", query], cwd=ROOT, text=True).strip()
+    if len(out) != len(windows) or set(out) - set("rm0"):
+        raise ValueError("invalid operand reply")
+    names = dict(r="register", m="memory")
+    return {w: names[c] for w, c in zip(windows, out) if c in names}
+
+
+def replay_indirect_calls(elf, work):
+    elf, work = elf.resolve(), work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    raw = elf.read_bytes()
+    # The disassembly and the proof read this copy of the digested bytes.
+    elf = work / "input.elf"
+    elf.write_bytes(raw)
+    loads, lines = pointers.load_map(raw, elf)
+    sites = indirect_sites(elf)
+    accepted = indirect_operands(work, {code for code, _ in sites.values()})
+    groups, missed = defaultdict(list), Counter()
+    for pc, (code, kind) in sorted(sites.items()):
+        source = pointers.locate(loads, pc, len(code))
+        if not source or raw[source[1]:source[1]+len(code)] != code:
+            missed["unbacked_site"] += 1
+        elif not source[2] & 1:
+            missed["site_not_executable"] += 1
+        elif not canonical_span(pc, len(code)):
+            missed["noncanonical_fetch"] += 1
+        elif code not in accepted:
+            missed["undecoded"] += 1
+        elif accepted[code] != kind:
+            raise ValueError(f"operand class disagrees at {pc:#x}")
+        else:
+            groups[source[0]].append(dict(pc=hex(pc), bytes=code.hex(), operand=kind, residual=[]))
+    proof = work / "IndirectCalls.lean"
+    receipts = []
+    with proof.open("w") as out:
+        print("import Solver.Binary.IndirectCall", "import Solver.Certificate.LoadMap",
+              "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.Binary.IndirectCall",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *lines, sep="\n", file=out)
+        batches = 0
+        for segment, rows in sorted(groups.items()):
+            for j in range(0, len(rows), 32):
+                part = rows[j:j+32]
+                name = f"call{batches}"
+                values = ",\n  ".join(
+                    f"⟨{int(r['pc'], 16)}, {list(bytes.fromhex(r['bytes']))}⟩" for r in part)
+                print(f"def rows{batches} : List Site := [\n  {values}]", file=out)
+                checked_theorem(out, name, f"∀ r ∈ rows{batches}, Receipt binary image r",
+                                f"batch parsed (by decide +kernel) ok{segment} mem{segment} "
+                                "(by decide +kernel)")
+                receipts.extend(dict(r, theorem=name) for r in part)
+                batches += 1
+    code = proof.read_bytes()
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    if proof.read_bytes() != code or elf.read_bytes() != raw:
+        raise ValueError("indirect call replay input changed")
+    proposed = Counter(kind for _, kind in sites.values())
+    checked = Counter(r["operand"] for r in receipts)
+    report = dict(
+        elf_sha256=sha256(raw).hexdigest(),
+        indirect_calls=receipt_report(
+            proof, work / "indirect-calls.jsonl", receipts, len(sites),
+            property="One CALL pushes its continuation and moves to the operand value read "
+                     "before the push, or halts on a noncanonical value",
+            unit="distinct indirect near CALL address in the disassembly",
+            unmodeled="operand and stack address canonicity, page permissions and faults",
+            operands={kind: closed_tiers(proposed[kind], checked[kind])
+                      for kind in ("register", "memory")},
+            missed=missed, batches=batches))
+    (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
 def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False,
            round_trips=False):
     elf, work = elf.resolve(), work.resolve()
@@ -1030,8 +1173,15 @@ if __name__ == "__main__":
                       help="replay direct CALL through a scalar leaf RET")
     mode.add_argument("--addresses", action="store_true",
                       help="only replay function addresses moved into registers")
+    mode.add_argument("--indirect-calls", action="store_true",
+                      help="only replay CALLs through a register or memory operand")
     args = parser.parse_args()
-    print(json.dumps(replay_addresses(args.elf, args.work_dir) if args.addresses else
-                     replay(args.elf, args.work_dir, ports_only=args.ports,
-                            saves_only=args.saves, continuations=args.continuation_writes,
-                            round_trips=args.round_trips)))
+    if args.indirect_calls:
+        report = replay_indirect_calls(args.elf, args.work_dir)
+    elif args.addresses:
+        report = replay_addresses(args.elf, args.work_dir)
+    else:
+        report = replay(args.elf, args.work_dir, ports_only=args.ports,
+                        saves_only=args.saves, continuations=args.continuation_writes,
+                        round_trips=args.round_trips)
+    print(json.dumps(report))

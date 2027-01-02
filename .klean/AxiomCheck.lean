@@ -1651,7 +1651,11 @@ run_meta do
   let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
     ``Klean.Llvm.Symbolic.Reader.Fields.verified,
     ``Solver.CallGraph.ObjectFrame.fieldPath,
-    ``Solver.CallGraph.ObjectFrame.fieldCall]
+    ``Klean.Llvm.Symbolic.Reader.Fields.written,
+    ``Klean.Llvm.Symbolic.Reader.Fields.entry,
+    ``Solver.CallGraph.ObjectFrame.fieldCallWith,
+    ``Solver.CallGraph.ObjectFrame.fieldCall,
+    ``Solver.CallGraph.ObjectFrame.closeWhole]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} private field statements)"
@@ -1787,6 +1791,18 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
     ``Solver.Certificate.Translation.Symbolic.offsetBV,
     ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.SSA.validFor,
+    ``Solver.Certificate.Translation.transfer_observed,
+    ``Solver.Certificate.Translation.Symbolic.lowProduct,
+    ``Solver.Certificate.Translation.Symbolic.guarded_sound,
+    ``Solver.Certificate.Translation.Symbolic.pointerWord,
+    ``Solver.Certificate.Translation.Symbolic.observed_return,
+    ``Solver.Certificate.Translation.Symbolic.Load.deterministic,
+    ``Solver.Certificate.Translation.Symbolic.Load.request_eq,
+    ``Solver.Certificate.Translation.Symbolic.Load.readReturn_sound,
+    ``Solver.Certificate.Translation.Symbolic.Load.sound,
+    ``Solver.Certificate.Translation.Symbolic.Spill.frame_prefix,
+    ``Solver.Certificate.Translation.Symbolic.Spill.sound,
     ``Solver.Certificate.Translation.Symbolic.sound,
     ``Solver.Certificate.Translation.transfer_return_contract,
     ``Solver.Certificate.Translation.transfer_readonly,

@@ -56,8 +56,11 @@ def main():
     call = "%pair = call { i8, i1 } @llvm.umul.with." + operands
     mutate(call, "%risky = add nsw i8 %x, 1\n  " + call.replace("%x", "%risky"))
     mutate("%overflow =", "%extra = add i8 %x, 1\n  %overflow =")
-    # An unmodeled extract lowers to extram and ends the projection run.
-    mutate("%overflow =", "%extra = extractvalue { i8, i8 } zeroinitializer, 0\n  %overflow =")
+    # Since #1186 a general extractvalue is an arbitrary value but keeps
+    # the pair source, so it no longer ends the projection run. A
+    # non-extractvalue instruction does: freeze clears the pair source
+    # and the following projection is unproven.
+    mutate("%overflow =", "%extra = freeze i8 %x\n  %overflow =")
     mutate("%overflow =", "br label %next\nnext:\n  %overflow =")
     mutate("%overflow =", "%second = call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %x, i8 %y)\n"
                          "  %overflow =")

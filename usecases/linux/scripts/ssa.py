@@ -27,6 +27,7 @@ RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_
 TEMPLATES = "template_read_only"
 # Cyclic functions, so no row overlaps the acyclic step-bound search.
 LOOPS = "loop_step_bounds"
+RETURNING_LOOPS = "returning_loop_step_bounds"
 # Functions with `asm goto`, on the machine that also takes its branches.
 GOTOS = "goto_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
@@ -109,6 +110,16 @@ def barrier(ins):
     return ins["op"] == "call_asm" and all(c in " \t\r\n" for c in ins["text"])
 
 
+def linked_barrier(site):
+    """A zero-instruction SSA call with a compiler marker and no data dependencies."""
+    return (site["triple"].startswith("x86_64-") and not site["callbr"] and not site["successors"]
+            and barrier(dict(op="call_asm", text=site["text"]))
+            and site["kind"] == "emptyMemoryClobber" and site["flags"] == ["sideeffect"]
+            and not site["operands"] and site["result"] is None and site["signature"] == "void"
+            and "memory" in site["clobbers"]
+            and site["constraints"] == ",".join("~{" + c + "}" for c in site["clobbers"]))
+
+
 def external_call(ins):
     """A call with no scalar evaluator: only the returning-call machine resumes it."""
     return barrier(ins) or ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
@@ -186,6 +197,10 @@ def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
+def has_assembly(fn):
+    return any(i["op"] == "call_asm" for _, ins in fn["blocks"] for i in ins)
+
+
 def resumable(ins):
     """Mirror StepBound.AsmGoto: an inline-assembly `callbr` without outputs."""
     return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
@@ -193,7 +208,8 @@ def resumable(ins):
 
 def step_plan(fn, *, calls=False, gotos=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
-    body = SCALAR | {"store"} | ({"call"} if calls else set())
+    # An assembly statement counts once, like a returning call.
+    body = SCALAR | {"store"} | ({"call", "call_asm"} if calls else set())
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
@@ -218,7 +234,7 @@ def step_plan(fn, *, calls=False, gotos=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if calls_out(fn):
+    if calls_out(fn) or has_assembly(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -230,11 +246,26 @@ def goto_step_plan(fn):
     return None
 
 
+def returning_loop_step_plan(fn):
+    """Loops in functions with calls or assembly statements, on the returning machine."""
+    if not (calls_out(fn) or has_assembly(fn)):
+        return None
+    plan = forward.solve(fn, calls=True).get("StepBound")
+    return plan if isinstance(plan, dict) else None
+
+
 def loop_step_plan(fn):
     """Budgets for call-free loops whose edge certificates Lean can check directly."""
     plan = forward.solve(fn).get("StepBound")
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     return plan if isinstance(plan, dict) else None
+
+
+def returning_loop_step_plan(fn):
+    """Loops in functions with calls or assembly statements, on the returning machine."""
+    if not (calls_out(fn) or has_assembly(fn)):
+        return None
+    return forward.solve(fn, calls=True).get("StepBound")
 
 
 def store_sources(fn, *, calls=False):
@@ -360,19 +391,26 @@ def plans(fn):
 
 
 def returning_plans(fn):
-    """Functions with an external call, so no row overlaps its call-free one."""
+    """Functions outside the call-free rows, so no row overlaps its call-free one.
+
+    Only the step bound admits assembly other than blank barriers and read
+    templates: it counts the statement and claims nothing about its effects.
+    """
     fn = call_fields(fn)
     result = {}
     if bound := goto_step_plan(fn):
         result[GOTOS] = dict(ranks=bound[0], limit=bound[1])
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1],
+                                               assembly=has_assembly(fn))
+    elif loop := returning_loop_step_plan(fn):
+        result[RETURNING_LOOPS] = dict(loop, assembly=has_assembly(fn))
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
-    if bound := returning_step_plan(fn):
-        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
     # Only propose an empty ledger across returns. A callee may leave both
     # memory and its own result arbitrary, even for a previously read address.
     if (sources := store_sources(fn, calls=True)) and not sources[1]:
@@ -408,10 +446,13 @@ def candidates(work, build, pack, inventory):
             # The identity above hashes the parsed body; field reads are for replay.
             extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # Only the reduced store proof excludes effects inside arbitrary
-            # assembly calls. Every other proposal still requires a barrier,
-            # except read templates of a proposal that checks them.
-            if not marker or (proposed.keys() - {"reduced_stores"} and any(
+            # The step bound and the reduced store proof make no claim about
+            # effects inside arbitrary assembly calls. Every other proposal
+            # still requires a barrier, except read templates of a proposal
+            # that checks them.
+            strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
+                                        RETURNING_LOOPS}
+            if not marker or (strict and any(
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
                     and not (GOTOS in proposed and resumable(i))
@@ -421,6 +462,7 @@ def candidates(work, build, pack, inventory):
                 continue
             if extract.UNSUPPORTED in definition:
                 proposed.pop(LOOPS, None)
+                proposed.pop(RETURNING_LOOPS, None)
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
                 proposed.pop("returning_access_order", None)
@@ -441,8 +483,8 @@ def certificate(i, name, key, plan):
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
                 f'[{ranks}] {plan["limit"]} :=\n'
                 "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
-    if key == LOOPS:
-        return forward.statement(i, name, "StepBound", plan)
+    if key in (LOOPS, RETURNING_LOOPS):
+        return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
     base = RETURNING.get(key, key)
@@ -470,7 +512,7 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(LOOPS in proposed for _, _, proposed in batch):
+    if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
@@ -498,8 +540,10 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS, GOTOS]}
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS,
+                       RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
+    assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
         inputs = candidates(work, build, pack, inventory["function_hashes"])
@@ -514,6 +558,9 @@ def replay(work, build, pack, lock, inventory, units):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
+                    if receipt.get("assembly"):
+                        assembly[key, "checked"] += 1
+                        assembly[key, "closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
     result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
@@ -538,6 +585,19 @@ def replay(work, build, pack, lock, inventory, units):
         machine="Klean.Llvm.Effect.Hardware.machine",
         tiers=tiers(inventory["functions_extracted"], totals[LOOPS]),
         receipts_sha256=sha256(paths[LOOPS].read_bytes()).hexdigest())
+    result["step_bounds"]["returning_loops"] = dict(
+        property="upper bound on own steps, functions with ranked loops that make calls or "
+                 "execute assembly; callee steps excluded",
+        theorem="Solver.Certificate.LoopBound.VerifiedReturning",
+        machine="Solver.EndToEnd.Dispatch.returning",
+        tiers=tiers(inventory["functions_extracted"], totals[RETURNING_LOOPS]),
+        receipts_sha256=sha256(paths[RETURNING_LOOPS].read_bytes()).hexdigest())
+    # Subsets of the two returning rows. Nothing inside a statement is claimed.
+    for row, key in (("returning_calls", "returning_step_bounds"),
+                     ("returning_loops", RETURNING_LOOPS)):
+        result["step_bounds"][row]["inline_assembly"] = tiers(
+            inventory["functions_extracted"],
+            {c: assembly[key, c] for c in ("checked", "closed")})
     result["step_bounds"]["asm_goto"] = dict(
         property="upper bound on own steps, functions with asm goto; each return and "
                  "branch counts once, callee and assembly instructions excluded",

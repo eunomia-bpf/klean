@@ -162,6 +162,7 @@ jobs:
           python3 tests/binary/test_linked_array.py
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
+          python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
@@ -182,6 +183,7 @@ jobs:
           python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_aggregates.py
+          python3 tests/extractor/test_negative_edges.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -199,7 +201,9 @@ jobs:
       - name: Call-graph resource certificates
         run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
       - name: Direct call chain closure
-        run: python3 tests/calls/closure_check.py
+        run: |
+          python3 tests/calls/closure_check.py
+          python3 tests/calls/reader_check.py
       - name: Nested counter summaries
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean

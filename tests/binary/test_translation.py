@@ -245,8 +245,8 @@ join:
         assert list(tv.validate(image, work, work)) == []
 
 
-def check_pairs(pairs, args, targets=()):
-    assembly, ir = [], []
+def check_pairs(pairs, args, targets=(), layout=None, eligible=None):
+    assembly, ir = [], [f'target datalayout = "{layout}"\n'] if layout else []
     for name in targets:
         assembly.append(f".globl {name}\n.type {name},@function\n{name}: ret\n.size {name},1\n")
         ir.append(f"declare i32 @{name}(i32)\n")
@@ -265,8 +265,19 @@ def check_pairs(pairs, args, targets=()):
         (work / "input.ll").write_text("".join(ir))
         population = {}
         rows = list(tv.validate(image, work, work, population))
-        assert population["eligible_candidates"] == 2 * len(pairs)
+        assert population["eligible_candidates"] == (2 * len(pairs) if eligible is None else eligible)
         return rows
+
+
+def test_index_width():
+    # A 32-bit index wraps in the low word, where -1(%rdi) borrows from the high one.
+    pairs = {"displaced": ("i32", "mov -1(%rdi),%eax; ret", "mov -2(%rdi),%eax; ret",
+                           """%p = getelementptr i8, ptr %x, i64 -1
+  %v = load i32, ptr %p
+  ret i32 %v""")}
+    wide = check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:64")
+    assert [(r["name"], r["kind"]) for r in wide] == [("displaced", "universal_memory")]
+    assert check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:32", eligible=0) == []
 
 
 def test_read_paths():

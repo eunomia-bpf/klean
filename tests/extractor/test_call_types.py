@@ -44,7 +44,7 @@ class CallTypeTest(unittest.TestCase):
         fn = list(K.iter_functions(IR))[-1]
         calls = [i for _, _, i in K.instructions(fn) if i["op"] == "call"]
         self.assertEqual([i.get("ret_ty") for i in calls],
-                         ["i1", None, None, None, None, "i8"])
+                         ["i1", None, None, "void", None, "i8"])
 
     def test_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,6 +62,37 @@ class CallTypeTest(unittest.TestCase):
 def oracle (_ : String) (ws : List Word) : Option Word :=
   if ws == [4294967295, 128, 18446744073709551615, 1] then some 4294967295 else none
 #guard (runFn fn_external 8 { mem := Mem.empty, callRet := oracle }) == some (.word 1)
+""")
+            subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", lean],
+                           cwd=ROOT, check=True)
+
+    def test_void_calls(self):
+        ir = """define i8 @fill() {
+entry:
+  %p = alloca [4 x i8]
+  call void @llvm.memset.p0.i32(ptr %p, i8 65, i32 4, i1 false)
+  %v = load i8, ptr %p
+  ret i8 %v
+}
+define void @out(ptr %p) {
+entry:
+  call void @sink(ptr %p)
+  ret void
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            lean = Path(tmp) / "Void.lean"
+            with lean.open("w") as out:
+                out.write("import Solver.Llvm.Semantics\nimport Solver.Llvm.Effect\nimport EnvSpec.Asm\n"
+                          "open Klean.Llvm\n")
+                for fn in K.iter_functions(ir):
+                    K.emit_lean_fn(out, fn)
+                out.write("""
+-- The emitted intrinsic writes the local object.
+#guard (runFn fn_fill 8 { mem := Mem.empty }) == some (.word 65)
+
+-- An unknown void callee is not a no-op, even with a word oracle.
+#guard (runFn fn_out 8 { mem := Mem.empty, callRet := fun _ _ => some 0 }) == none
 """)
             subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", lean],
                            cwd=ROOT, check=True)

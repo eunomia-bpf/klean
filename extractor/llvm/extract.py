@@ -562,7 +562,7 @@ def parse_call(body, result, op):
             if prefix == before:
                 break
         ret, _ = read_ty(prefix, 0)
-        if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
+        if ret == "void" or (re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64):
             call["ret_ty"] = ret
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
@@ -1998,8 +1998,9 @@ def lean_call(ins):
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
     args = lean_list(map(lean_arg, ins["args"], ins["arg_tys"]))
-    # Void, pointer and aggregate returns keep the one-word default.
-    ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
+    # Pointer and aggregate returns keep the one-word default.
+    ty = ins.get("ret_ty", "i64")
+    ret = "none" if ins["op"] == "callbr" or ty == "void" else "some " + lean_ty(ty)
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 

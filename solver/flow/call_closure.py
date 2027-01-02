@@ -463,8 +463,6 @@ def reader_uses(units, readers, use_layout):
                         continue
                 dst = "some " + json.dumps(ins["result"][1:]) if ins["result"] else "none"
                 call = extract.lean_call(dict(ins, ret_ty=sig[1][0]))
-                if sig[1][0] == "void":
-                    call = call.replace("ret := some Ty.void }", "ret := none }")
                 uses.setdefault(key, []).append((dict(caller=caller, block=label, index=index), dst, call))
     return uses
 

@@ -322,13 +322,12 @@ example : runEntry wrongReturn 10 [3] = some 99 := by decide
 
 -- A call with a poisoned argument to an llvm.* function binds poison; to a
 -- non-llvm function it is rejected.
-#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.donothing", [.poison], none, false⟩) with
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.donothing", [.poison], some (.i 32), false⟩) with
   | some st => st.get "v" == some .poison | none => false)
 #guard (applyInstr empty (some "v") (.call ⟨.fn "ext", [.poison], some (.i 32), false⟩)).isNone
--- A void external call leaves the register unchanged.
-#guard (match applyInstr { empty with regs := [("x", .word 5)] } (some "v")
-    (.call ⟨.fn "ext", [(.reg "x")], none, false⟩) with
-  | some st => st.get "x" == some (.word 5) && st.get "v" == none | none => false)
+-- A void external call may write memory, so the word evaluator rejects it.
+#guard (applyInstr { empty with regs := [("x", .word 5)] } (some "v")
+    (.call ⟨.fn "ext", [(.reg "x")], none, false⟩)).isNone
 -- A returning call with a poisoned argument but a void return still rejects.
 #guard (applyInstr empty none (.call ⟨.fn "ext", [.poison], some (.i 32), false⟩)).isNone
 

@@ -978,6 +978,19 @@ def lifetimeMarker (c : Call) : Option Val :=
     then c.args.getLast? else none
   | _ => none
 
+/-- Whether the word evaluator may step over a void call: intrinsics that leave
+memory alone, and an assumption whose condition holds. Returns `none` for an
+assumption that cannot be read. Void inline assembly is also stepped over; its
+effects need `Effect.next`. -/
+def voidStep (r : Rt) (c : Call) : Option Bool := do
+  if let .asm .. := c.callee then return true
+  let .fn n := c.callee | return false
+  if n == "llvm.assume" then
+    let [cond] := c.args | return false
+    return (← evalScalar r 64 cond) == .word 1
+  return "llvm.dbg.".toList.isPrefixOf n.toList || "llvm.va_end.".toList.isPrefixOf n.toList ||
+    n == "llvm.donothing" || n == "llvm.experimental.noalias.scope.decl"
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -1055,15 +1068,18 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       if let some n := memCall c then
         guard c.ret.isNone
         return { r with mem := ← applyMem r n c.args }
+      -- Only calls known to leave memory alone are stepped over when void.
+      -- Other external effects require Effect.next.
+      if c.ret.isNone then
+        guard (← voidStep r c)
+        return r
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
         | .fn n => if n.startsWith "llvm." then return bind .poison
         | _ => pure ()
         failure
-      -- The local return oracle supplies words only. Void calls leave
-      -- registers unchanged. External side effects require Effect.next.
-      if c.ret.isNone then return r
+      -- The local return oracle supplies words only.
       let ws ← args.mapM Scalar.concrete
       let out ← match c.callee with
         | .fn n => r.callRet n ws

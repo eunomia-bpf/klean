@@ -327,15 +327,19 @@ def linked_proofs(rows, elf, inputs):
     start, = struct.unpack_from("<Q", raw, 40)
     stride, count = struct.unpack_from("<HH", raw, 58)
     headers = [struct.unpack_from("<II4QIIQQ", raw, start + i * stride) for i in range(count)]
+    # Write widths by relocation type. This only selects the proof; Lean decides.
+    widths = {1: 8, 24: 8, 2: 4, 4: 4, 10: 4, 11: 4, 12: 2, 13: 2, 14: 1, 15: 1}
     ordered = set()
     for sec in sorted({r["rela"] for _, _, site in columns for r in site["relocations"]}):
-        _, _, _, _, off, size, _, data, _, _ = headers[sec]
-        offsets = [x for x, _, _ in struct.iter_unpack("<QQq", raw[off:off+size])]
-        if (any(x + 8 > y for x, y in zip(offsets, offsets[1:])) or
+        _, _, _, _, off, size, _, data, _, entsize = headers[sec]
+        records = [(x, widths.get(info % 2**32))
+                   for x, info, _ in struct.iter_unpack("<QQq", raw[off:off+size])]
+        if (entsize != 24 or any(w is None for _, w in records) or
+                any(x + w > y for (x, w), (y, _) in zip(records, records[1:])) or
                 any(i != sec and h[7] == data and h[1] in (4, 9, 0x40000014) for i, h in enumerate(headers))):
             continue
         ordered.add(sec)
-        n = len(offsets)
+        n = len(records)
         lines = [f"theorem sole{sec} : sole obj {sec} {off} {n} = true := by decide +kernel"]
 
         def span(lo, hi):

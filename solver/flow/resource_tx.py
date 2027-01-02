@@ -156,6 +156,13 @@ def update(site, selector, bound, flags):
     return [("acq" if value > 0 else "rel", abs(value))] if value else []
 
 
+def written(site, selector, bound, flags):
+    """Actions the instruction itself performs on a bound counter, or None."""
+    if selector[0] == "asm_globals" and selector[1] in bound and selector[2] in ("inc", "dec"):
+        return [("acq" if selector[2] == "inc" else "rel", 1)]
+    return update(site, selector, bound, flags)
+
+
 def flags_only(op, width, value, flags):
     counter = ((1 << width) - 1) & ~flags
     return value & counter == (counter if op == "and" else 0)
@@ -503,9 +510,17 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         row["reason"] = "rule is not a counter action"
                         break
                     found = [(a, 1) for a in found]
-                    if "site" in ins and not additive(ins["site"], selector, found):
-                        row["reason"] = "unmodeled counter update"
-                        break
+                    if "site" in ins:
+                        # A rule names the effect of an instruction; it cannot
+                        # override the write that the instruction performs.
+                        name = next((n for n in bound if any(
+                            names_global(o, n) for o in ins["site"]["operands"])), None)
+                        if (name and [a for a in found if a[0] != "need"]
+                                != written(ins["site"], selector, bound,
+                                           flags | masks.get(name, 0))
+                                or not additive(ins["site"], selector, found)):
+                            row["reason"] = "unmodeled counter update"
+                            break
                     acts += found
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
@@ -1098,7 +1113,7 @@ def render(rows, keys, roots, net={}):
     splits = ",\n".join(copied(i) for i in order if "split" in rows[i])
     # Adds project only while the count stays in the field, so the word-level
     # receipt states that headroom as a premise on each function's peak.
-    width, word = field_width(rows), []
+    width, word = field_width(rows[i] for i in keys), []
     if width:
         word = [f"theorem replayWord (f : Nat) : Word.Verified graph {width} f := "
                 f"Word.replay checked {width} f"]
@@ -1282,7 +1297,7 @@ def main():
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
         # `replayWord` needs B + peak at most this for an entry count B.
-        counter_limit=(1 << width) - 1 if (width := field_width(rows)) else None,
+        counter_limit=(1 << width) - 1 if (width := field_width(rows[i] for i in keys)) else None,
         split=sum("split" in r for r in certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),

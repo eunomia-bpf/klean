@@ -491,6 +491,29 @@ example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
         self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
         self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
 
+    def test_rule_cannot_override_the_write(self):
+        # The rule for `add` claims a unit acquisition, or an effect on
+        # another resource only; the instruction adds 5 either way.
+        units = {"f.ll": straight("unit", INC) + straight("five", site("addq", 5))
+                 + straight("one", site("addq", 1))}
+        for claimed, accepted in (("pinned", ["one", "unit"]), ("other", ["unit"])):
+            pack = (PACK.read_text()
+                    + f'\n[asm.preemptAdd]\nacquire = "{claimed}"\n')
+            code, report = self.run_tool("--propose-only", "--resource", "pinned",
+                                         units=units, pack=pack)
+            self.assertEqual(code, 0)
+            self.assertEqual(sorted(f["name"] for f in report["functions"]), accepted, claimed)
+
+    def test_rejected_function_does_not_narrow_the_counter_limit(self):
+        # `mixed` has an accepted 32-bit add but no summary.
+        units = {"f.ll": straight("unit", INC)
+                 + straight("mixed", site("incl").replace("i64", "i32"), site("addq", "%v"))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+        self.assertIn("Word.Verified graph 63", self.source)
+
     def test_immediates_are_signed_at_the_access_width(self):
         def xadd(value):
             ptr = "ptr elementtype(i64) @__preempt_count"

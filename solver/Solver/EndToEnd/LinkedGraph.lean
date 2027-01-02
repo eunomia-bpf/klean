@@ -7,7 +7,7 @@ open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 
 open Solver.Machine.Image in
 def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
-  xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧
+  Payload raw xs ∧
   ∀ (p : Platform) (s : State p) (i : CpuId),
     let start := entry s i pc xs
     let g := layout (BitVec.ofNat 64 pc) xs
@@ -23,9 +23,8 @@ open Solver.Machine.Image in
 theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by
-  have ne : xs ≠ [] := by intro h; simp [accept, h] at ok
   have bound := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
-  refine ⟨ne, bytes, ?_⟩
+  refine ⟨⟨nonempty_of_accept (Bool.and_eq_true_iff.mp ok).1, bytes⟩, ?_⟩
   intro p s i start g
   have good : Good g start i :=
     good_install s i _ ok (fetched (cpu s i).mem pc xs.flatten bound)

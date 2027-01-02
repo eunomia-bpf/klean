@@ -14,6 +14,17 @@ def Closed (pc : Nat) (xs : Block) : Prop :=
     ∃ t, Steps (machine p i true) start trace t ∧
       Steps (machine p i false) start trace t ∧ code t i = []
 
+/-- The byte payload both linked receipts carry: the block is nonempty and
+its flattened bytes are the raw bytes. -/
+def Payload (raw : List UInt8) (xs : Block) : Prop :=
+  xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec
+
+/-- Any acceptance test whose first conjunct is nonemptiness, as both the
+block and graph accept tests are. -/
+theorem nonempty_of_accept {xs : Block} {rest : Bool}
+    (ok : (!xs.isEmpty && rest) = true) : xs ≠ [] := by
+  intro h; simp [h] at ok
+
 theorem closed {pc : Nat} {xs : Block} (ok : accept pc xs = true) : Closed pc xs := by
   simp only [accept, Bool.and_eq_true, decide_eq_true_eq] at ok
   intro p s i
@@ -29,7 +40,7 @@ open Solver.Machine.Image in
 /-- The contract is unconditional on the concrete slice. Its loader corollary
 also applies to every larger file with this window, for any prior memory. -/
 def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
-  xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧ Closed pc xs ∧
+  Payload raw xs ∧ Closed pc xs ∧
   ∀ file img, parse file false = some img →
     window img (fun _ => true) pc raw.length = some raw →
     ∀ before, ∀ (p : Platform) (s : State p) (i : CpuId),
@@ -53,9 +64,9 @@ open Solver.Machine.Image in
 theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by
-  refine ⟨?_, bytes, closed ok, ?_⟩ <;> simp only [accept, Bool.and_eq_true,
-    Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq] at ok
-  · exact ok.1.1
-  · exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before
+  refine ⟨⟨nonempty_of_accept (Bool.and_eq_true_iff.mp ok).1, bytes⟩, closed ok, ?_⟩ <;>
+    simp only [accept, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+      decide_eq_true_eq] at ok
+  exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before
 
 end Solver.EndToEnd.LinkedBlock

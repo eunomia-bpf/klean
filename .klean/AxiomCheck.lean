@@ -1538,6 +1538,7 @@ run_meta do
     ``Solver.Binary.Import.receipt,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
+    ``Solver.Certificate.LinkedFlow.loop_frame,
     ``Solver.Certificate.LinkedFlow.advance,
     ``Solver.Certificate.LinkedFlow.progress,
     ``Solver.Certificate.LinkedFlow.sound,

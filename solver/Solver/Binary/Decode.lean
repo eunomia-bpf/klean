@@ -289,6 +289,14 @@ private def parse (xs : List Nat) : Option Op := do
   if o == 0x0f then
     let k :: tail := ys | none
     if 0x80 ≤ k && k ≤ 0x8f then return .jcc (condition k) (← field 4 tail)
+  -- The counter branches take a rel8 only; the `67` address-size prefix
+  -- selects ECX over RCX for both JECXZ and the LOOP counter.
+  let addr32 := o == 0x67
+  let e :: tail := if addr32 then ys else xs | none
+  if e == 0xe3 then return .jcxz addr32 (← field 1 tail)
+  if e == 0xe0 then return .loop .loop addr32 (← field 1 tail)
+  if e == 0xe1 then return .loop .loope addr32 (← field 1 tail)
+  if e == 0xe2 then return .loop .loopne addr32 (← field 1 tail)
   -- The legacy operand-size and repeat prefixes can occur in either order.
   let wordFirst := o == 0x66 && ys.head? == some 0xf3
   let rep := o == 0xf3 || wordFirst

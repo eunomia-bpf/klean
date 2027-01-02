@@ -574,37 +574,46 @@ def resolve(rows, aliases=None):
     definition of its final aliasee. A name with both public definitions and
     public aliases allows every candidate, as for functions today.
     """
+    # Key definitions, aliases and calls by symbol identity, not by printed
+    # spelling: @x, @"x" and byte-escaped forms name one symbol, and competing
+    # definitions spelled differently must not look unique. Rows keep their
+    # original spelling; a numbered slot stays unit-local via its identity.
     local, public = {}, defaultdict(list)
     for i, row in enumerate(rows):
-        key = row["unit"], row["name"]
+        key = row["unit"], extract.symbol_identity(row["name"])
         if key in local:
             raise ValueError(f"duplicate definition: {key}")
         local[key] = i
-        if not row["local"]:
-            public[row["name"]].append(i)
+        # A numbered slot belongs to its own unit; it never competes publicly.
+        if not row["local"] and not key[1][0]:
+            public[key[1]].append(i)
     aliases = aliases or {}
 
-    def resolve_alias(unit, name, seen=()):
+    def resolve_alias(unit, identity, seen=()):
         """Rows an alias in one unit may bind to, or None if not an alias."""
-        if (unit, name) in seen or (unit, name) not in aliases:
-            return [] if (unit, name) in seen else None
-        target = aliases[(unit, name)][0]
-        if (unit, target) in aliases:
-            return resolve_alias(unit, target, seen + ((unit, name),))
-        if (unit, target) in local and rows[local[(unit, target)]]["local"]:
-            return [local[(unit, target)]]
-        return sorted(set(public.get(target, [])))
+        key = (unit, identity)
+        if key in seen or key not in aliases:
+            return [] if key in seen else None
+        target = aliases[key][0]
+        target_id = extract.symbol_identity(target)
+        if (unit, target_id) in aliases:
+            return resolve_alias(unit, target_id, seen + (key,))
+        if (unit, target_id) in local and rows[local[(unit, target_id)]]["local"]:
+            return [local[(unit, target_id)]]
+        return sorted(set(public.get(target_id, [])))
 
     def resolve_call(unit, callee):
         """Rows a call may reach, or an empty list if it is assumed."""
-        if (unit, callee) in aliases and aliases[(unit, callee)][1]:
-            return resolve_alias(unit, callee) or []
-        if (unit, callee) in local and rows[local[(unit, callee)]]["local"]:
-            return [local[(unit, callee)]]
-        found = set(public.get(callee, []))
-        for (u, name), (_, is_local) in aliases.items():
-            if name == callee and not is_local:
-                found.update(resolve_alias(u, name) or [])
+        identity = extract.symbol_identity(callee)
+        key = (unit, identity)
+        if key in aliases and aliases[key][1]:
+            return resolve_alias(unit, identity) or []
+        if key in local and rows[local[key]]["local"]:
+            return [local[key]]
+        found = set(public.get(identity, []))
+        for (u, alias_id), (_, is_local) in aliases.items():
+            if alias_id == identity and not is_local:
+                found.update(resolve_alias(u, alias_id) or [])
         return sorted(found)
 
     instances = {}
@@ -653,15 +662,16 @@ def resolve(rows, aliases=None):
                     row["open"] = True
                     continue
                 j = found[0]
-                if len(found) == 1 and rows[j]["name"] == callee:
+                if len(found) == 1 and extract.symbol_identity(rows[j]["name"]) == extract.symbol_identity(callee):
                     j = specialize(j, literals)
                 if len(found) > 1:
                     # Which definition is linked is unknown. Allow each of them.
-                    if callee not in choices:
-                        choices[callee] = len(rows)
+                    identity = extract.symbol_identity(callee)
+                    if identity not in choices:
+                        choices[identity] = len(rows)
                         rows.append(choice(callee, found))
-                        graph[choices[callee]] = sorted(found)
-                    j = choices[callee]
+                        graph[choices[identity]] = sorted(found)
+                    j = choices[identity]
                 acts.append(("call", j))
                 edges.add(j)
             block["acts"] = acts
@@ -1074,7 +1084,7 @@ def analyze(paths, rules, resource, limit, flags=0):
     masks = flag_masks(rules)
     for unit, path in paths:
         rows += list(scan(unit, path, rules, resource, flags, masks))
-        aliases.update({(unit, name): value
+        aliases.update({(unit, extract.symbol_identity(name)): value
                         for name, value in aliases_of(path.read_text()).items()})
     graph = resolve(rows, aliases)
     blocked = {i for i, row in enumerate(rows) if row["reason"]}

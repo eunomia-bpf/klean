@@ -193,6 +193,12 @@ def global_name(symbol):
     return raw.decode(errors="surrogateescape")
 
 
+def symbol_identity(symbol):
+    """A hashable key for a printed name without its sigil: (numbered, name).
+    An unquoted number is a slot of its own module, unlike the name "0"."""
+    return symbol.isdigit(), global_name(symbol)
+
+
 def global_references(line):
     """Match every global operand of one line, with its complete name."""
     return (m for m in GLOBAL_REF.finditer(line) if m[1])

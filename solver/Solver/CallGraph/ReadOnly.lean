@@ -42,7 +42,7 @@ def matchesSite (js : List Nat) : Site → Bool
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>
-    (scalarCall a).isSome ||
+    localCall a ||
     let js := choices img i a
     r.sites.any (matchesSite js) && js.all fun j =>
       (img.lookup j).any fun b => match a.callee with
@@ -88,7 +88,7 @@ private theorem checked (ok : checkPart g img part = true) (found : part.lookup 
 write exclusion follows from the post-fixpoint, including on back edges. -/
 theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
     (quiet : .write ∉ r.effects) {a : Call} {name}
-    (external : (scalarCall a).isSome = false)
+    (external : localCall a = false)
     (site : accepts img i r ⟨name, .call a⟩ = true) :
     choices img i a ≠ [] ∧ ∀ j ∈ choices img i a,
       ∃ b target, img.lookup j = some b ∧ g.lookup j = some target ∧ .write ∉ target.effects := by
@@ -136,7 +136,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | invoke {s : State p d} {f name a rest j b args rt x} (after : Rt)
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : localCall a = false)
       (target : j ∈ choices img (s.cpus c).arch.2.current a)
       (found : img.lookup j = some b) (entry : enter b.fn args rt = some x) :
       Transfer img c s .tau (switch s c ⟨j, ((s.cpus c).arch.2.current, resume f rest after) ::
@@ -147,7 +147,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | external {s t : State p d} {l f name a rest}
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : localCall a = false)
       (missing : choices img (s.cpus c).arch.2.current a = []) :
       Transfer img c s l t
 

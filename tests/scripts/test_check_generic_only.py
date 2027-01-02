@@ -24,7 +24,7 @@ check_generic_only = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_generic_only)
 
 BAD_KW = re.compile(
-    r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
+    r'\b(sorry|admit|sorryAx|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
     r'unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
 
 
@@ -104,6 +104,18 @@ class LeanCodeLinesTest(unittest.TestCase):
     def test_forbidden_words_in_strings_and_comments_are_not_code(self):
         self.assertEqual(flagged(['def s := "sorry"', "def ok := 1"]), [])
         self.assertEqual(flagged(["partial def f := 1"]), [1])
+
+    def test_sorryAx_axiom_reference_is_forbidden(self):
+        # `sorryAx` is the axiom `sorry` elaborates to: naming it directly
+        # bypasses a `sorry`-only textual check while still depending on a
+        # non-standard axiom, so the guard must flag it as code.
+        self.assertEqual(flagged(["example : True := sorryAx"]), [1])
+        self.assertEqual(flagged(["theorem t : True := sorryAx True"]), [1])
+        self.assertEqual(flagged(['def s := "sorryAx"']), [])
+        self.assertEqual(flagged(["-- sorryAx in a comment"]), [])
+        self.assertEqual(flagged(["/- sorryAx in a comment -/"]), [])
+        self.assertEqual(flagged(["def mySorryAx := 1"]), [])
+        self.assertEqual(flagged(["def sorryAx2 := 1"]), [])
 
 
 class KeepStringsTest(unittest.TestCase):

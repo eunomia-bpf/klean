@@ -45,7 +45,10 @@ manifest = ROOT / "lake-manifest.json"
 if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"):
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
 
-bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
+# `sorryAx` is the axiom `sorry` elaborates to: writing it directly (e.g.
+# `example : True := sorryAx`) bypasses every `sorry` textual check while
+# still depending on a non-standard axiom, so it is banned by name here too.
+bad_kw = re.compile(r'\b(sorry|admit|sorryAx|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
 
 
 # A closed Lean 4 char literal: one non-quote/non-backslash character, a

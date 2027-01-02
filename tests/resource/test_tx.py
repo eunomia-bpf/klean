@@ -167,6 +167,16 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
+        # Root-cause blockers, largest blast radius first. `opaque` leaves
+        # `above` behind and `quoted` leaves `indirectly`; the other 12
+        # root failures have no defined caller reaching them. Inference
+        # failures (`grows`, `deeper`) are not blockers.
+        self.assertEqual(report["stats"]["unsummarized_blockers"], [
+            {"unit": "a.ll", "name": "opaque", "reason": "unmodeled counter update", "affected": 1},
+            {"unit": "d.ll", "name": "quoted", "reason": "unmodeled counter update", "affected": 1},
+            *[{"unit": "d.ll", "name": n, "reason": "unmodeled counter update", "affected": 0}
+              for n in ("escaped", "escapes", "fills", "immediate", "named", "offset",
+                        "rmw", "segment", "shifted", "spelled", "stores", "swaps")]])
         # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
         by_name = {f["name"]: f for f in report["functions"]}
         self.assertEqual(by_name["via_indirect"]["assumptions"], ["indirect"])

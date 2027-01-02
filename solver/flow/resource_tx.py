@@ -485,6 +485,44 @@ def analyze(paths, rules, resource, limit, flags=0):
     return rows, keys
 
 
+# Reasons set by `scan`, before any callee is consulted. A function with one
+# of these fails on its own; callers inherit "callee without summary".
+ROOT_CAUSES = {"unsupported control flow", "unmodeled counter update",
+               "rule is not a counter action"}
+
+
+def blockers(rows):
+    """Root-cause blockers, largest blast radius first.
+
+    Each entry names a defined function which fails on its own, with its
+    reason and the number of defined functions left without a summary
+    because they reach it through resolved calls. Choice rows for linked
+    names and functions that already have a summary are not blockers and
+    are not counted as affected.
+    """
+    def reaches(start, target, seen):
+        if start == target:
+            return True
+        if start in seen:
+            return False
+        seen.add(start)
+        return any(kind == "call" and reaches(j, target, seen)
+                   for block in rows[start]["blocks"] or []
+                   for kind, j in block["acts"])
+
+    found = []
+    for i, row in enumerate(rows):
+        if row["unit"] == "*" or "summary" in row or row.get("reason") not in ROOT_CAUSES:
+            continue
+        affected = sum(1 for j, other in enumerate(rows)
+                       if j != i and other["unit"] != "*" and "summary" not in other
+                       and reaches(j, i, set()))
+        found.append(dict(unit=row["unit"], name=row["name"], reason=row["reason"],
+                          affected=affected))
+    found.sort(key=lambda b: (-b["affected"], b["unit"], b["name"]))
+    return found
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -548,6 +586,7 @@ def main():
             ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
             default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
+        unsummarized_blockers=blockers(rows),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],

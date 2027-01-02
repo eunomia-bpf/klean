@@ -920,6 +920,12 @@ def direct_plan(fn, caller, definitions):
     leaf = definitions.get(names.pop())
     if not leaf or leaf is fn or cyclic(leaf):
         return None
+    # A used result must reach the caller unchanged. The extractor records a
+    # call's type only for integers that fit in one reply word.
+    if any(i.get("result") and (not i.get("ret_ty") or i["ret_ty"] != leaf["ret"])
+           for _, body in fn["blocks"] for i in body
+           if i["op"] == "call" and "checked" not in i and not intrinsic(i)):
+        return None
     ranked = solve(leaf).get("StepBound")
     if not isinstance(ranked, tuple):
         return None

@@ -640,7 +640,8 @@ def main (args : List String) : IO Unit := do
 
 
 def installed_fields(units, rows):
-    """Index complete phi stores and same-unit parameter loads.
+    """First identify parameter stores and local uses. A named field on
+    a local reader can also identify a derived receiver in other units.
 
     These are candidates, not resolved targets. Nothing here shows that the
     installer ran, that it wrote this receiver, or that the field was not
@@ -649,14 +650,17 @@ def installed_fields(units, rows):
     by_unit = defaultdict(dict)
     for i, row in enumerate(rows):
         by_unit[row["unit"]][row["name"]] = i
+    groups, readers = defaultdict(list), []
     for unit, text in units.items():
-        if not re.search(r"= phi ptr \[ @", text):
-            continue
         ids = by_unit[unit]
-        groups = defaultdict(list)
-        readers = []
+        stores = re.search(r"= phi ptr \[ @", text)
+        pending = {i for i in ids.values() if any(s.get("call_abi") for s in rows[i]["sites"])}
+        if not stores and not pending:
+            continue
         for fn in extract.iter_functions(text):
             i = ids[fn["name"]]
+            if not stores and i not in pending:
+                continue
             defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
             params = {v for v, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
 
@@ -680,25 +684,108 @@ def installed_fields(units, rows):
                 targets = [ids[n] for n in names]
                 abi = rows[targets[0]]["abi"]
                 if abi and all(rows[j]["local"] and rows[j]["abi"] == abi for j in targets):
-                    groups[off].append((abi, i, value[1:], targets))
+                    groups[unit, off].append((abi, i, value[1:], targets))
             for ordinal, site in enumerate(rows[i]["sites"]):
                 if not site["indirect"] or site["targets"] or not site.get("call_abi"):
                     continue
                 load = defs.get(site["operand"], {})
                 if load.get("op") != "load" or not (parts := extract.memory_operands(load["raw"])):
                     continue
-                off = offset(parts[2])
-                if (parts[0] == "ptr" and off is not None and site["args"]
-                        and site["args"][0] == defs[parts[2]]["base"]):
-                    readers.append((i, ordinal, off, site["call_abi"]))
-        for i, ordinal, off, abi in readers:
-            matches = [(w, reg, js) for sig, w, reg, js in groups[off] if sig == abi]
-            if len(matches) == 1:
-                writer, reg, targets = matches[0]
-                yield i, ordinal, writer, reg, off, targets
+                addr = defs.get(parts[2], {})
+                base = addr.get("base")
+                off = byte_field(addr, base)
+                if parts[0] != "ptr" or off is None or not site["args"] or site["args"][0] != base:
+                    continue
+                field = addr.get("field", {})
+                path = field.get("path")
+                key = (off, path[-1]) if path and field.get("offset_bits") == off * 8 else None
+                readers.append((unit, i, ordinal, off, site["call_abi"], base in params, key))
+    named = defaultdict(dict)
+    pending = []
+    for unit, i, ordinal, off, abi, parameter, key in readers:
+        matches = [(w, reg, js) for sig, w, reg, js in groups[unit, off] if sig == abi]
+        if parameter and len(matches) == 1:
+            writer, reg, targets = matches[0]
+            if key:
+                named[key][writer, reg] = abi, targets
+            yield i, ordinal, writer, reg, off, targets
+        elif key:
+            pending.append((i, ordinal, off, abi, key))
+    for i, ordinal, off, abi, key in pending:
+        matches = [(w, reg, js) for (w, reg), (sig, js) in named[key].items() if sig == abi]
+        if len(matches) == 1:
+            writer, reg, targets = matches[0]
+            yield i, ordinal, writer, reg, off, targets
 
 
-def relocation_slots(obj, image, rows, candidates=()):
+def receiver_fields(units, rows, closed):
+    """Candidate columns for dynamic receivers. Debug field names guide
+    search only. Dispatch must observe one of the enumerated objects at
+    this offset. No closed-world/type-uniqueness assumption is inferred.
+    """
+    local, public, readers = defaultdict(dict), defaultdict(list), defaultdict(list)
+    for i, row in enumerate(rows):
+        local[row["unit"]][row["name"]] = i
+        if not row["local"]:
+            public[row["name"]].append(i)
+    for unit, ids in local.items():
+        pending = {n for n, i in ids.items() if any(s.get("call_abi") and not s["targets"]
+                                                   for s in rows[i]["sites"])}
+        if not pending:
+            continue
+        for fn in extract.iter_functions(units[unit]):
+            if fn["name"] not in pending:
+                continue
+            i = ids[fn["name"]]
+            defs = {a["result"]: a for _, _, a in extract.instructions(fn) if a.get("result")}
+            for k, site in enumerate(rows[i]["sites"]):
+                if site["targets"] or not site.get("call_abi"):
+                    continue
+                load = defs.get(site["operand"], {})
+                if load.get("op") != "load" or not (p := extract.memory_operands(load["raw"])) or p[0] != "ptr":
+                    continue
+                addr = defs.get(p[2], {})
+                field = addr.get("field", {})
+                off = byte_field(addr, addr.get("base"))
+                if not off or not field.get("struct") or field.get("offset_bits") != 8 * off:
+                    continue
+                readers["%struct." + field["struct"], off].append((i, k))
+
+    # Keep each candidate column intact, even when several slots specify
+    # the same implementation. Never filter individual arms by property.
+    columns = defaultdict(list)
+    types = {t for t, _ in readers}
+    for unit, text in units.items():
+        layout = None
+        for m, _ in _globals(text):
+            ty = m[4].split(" ", 1)[0]
+            if ty not in types or "ptr @" not in m[4]:
+                continue
+            roots, slots, _ = initializers(m[0], {m[1][1:]})
+            if slots and layout is None:
+                layout = extract.DataLayout(text, {"%" + k: v for k, v in extract.parse_types(text)})
+            for key, slot in slots.items():
+                if len(key) != 2:
+                    continue
+                off = slot_offset(layout, roots, key)
+                if (ty, off) not in readers:
+                    continue
+                name, = slot.initial
+                j = local[unit].get(name)
+                if j is None and len(public[name]) == 1:
+                    j, = public[name]
+                columns[ty, off].append((m[1][1:], j))
+    for (ty, off), entries in columns.items():
+        js = [j for _, j in entries]
+        if not any(all(j in group for j in js) for group in closed):
+            continue
+        for i, k in readers[ty, off]:
+            site = rows[i]["sites"][k]
+            if all(rows[j]["abi"] == site["call_abi"] for j in js):
+                yield i, k, ty, [(table, off) for table, _ in entries], js
+
+
+def relocation_slots(obj, image, rows, candidates=(), columns=()):
     """Match complete columns against ELF64 x86-64 absolute RELA records.
 
     An ET_REL section symbol plus addend is common for local functions.
@@ -784,6 +871,16 @@ def relocation_slots(obj, image, rows, candidates=()):
                     site["relocations"] = records
 
 
+    for i, k, ty, slots, js in columns:
+        site = rows[i]["sites"][k]
+        if site["targets"]:
+            continue
+        records = [match(name, off, rows[j]["name"]) for (name, off), j in zip(slots, js, strict=True)]
+        if records and all(records):
+            site.update(receiver_type=ty, slots=slots, relocations=records, initial=js,
+                        targets=sorted(set(js)), abi=rows[js[0]]["abi_id"], updates=[], needs_ownership=False)
+            del site["fallback"]
+
     # Signed immediates embedded in a named installer. Local symbols
     # with the same spelling are distinguished by both relocation value
     # and final PC, with the same section displacement from the installer.
@@ -861,13 +958,14 @@ def identity_report(rows):
                               ownership=s["needs_ownership"],
                               read_only=s.get("read_only_discharged", False),
                               step_bound=s.get("step_bound_discharged", False),
+                              closed_footprint="footprint" in s,
                               caller_read_only="read_only" in row, caller_step_bound="step_bound" in row,
                               own_steps=all(callees[j]["own_steps"] is not None for j in ids),
                               own_read_only=all(callees[j]["own_read_only"] for j in ids),
                               write_frame=all(callees[j]["write_frame"] for j in ids),
                               resource_frame=all(callees[j]["resource_frame"] for j in ids)))
     metrics = ("ownership", "read_only", "step_bound", "caller_read_only", "caller_step_bound",
-               "own_steps", "own_read_only", "write_frame", "resource_frame")
+               "own_steps", "own_read_only", "write_frame", "resource_frame", "closed_footprint")
     totals = {}
     for kind in ("initializer", "installed", "symbolic", "all"):
         selected = [s for s in sites if kind == "all" or s["resolution"] == kind]

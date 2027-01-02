@@ -51,12 +51,40 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    if fields.head? == some "jump" || fields.head? == some "fork" then
+      let some ns := fields.tail.mapM String.toNat?
+        | throw (IO.userError "invalid jump span")
+      let slice (pc n : Nat) : Option Solver.Binary.Slice :=
+        (window img (fun _ => true) pc n).map (⟨pc, ·⟩)
+      let emit (src dst : Nat) (xs : List Solver.Binary.Slice) :=
+        IO.println (Lean.toJson
+          (src, fields.head!, dst, xs.map fun x => x.bytes.map UInt8.toNat)).compress
+      if let [src, dst, n, k] := ns then
+        if let (some a, some b) := (slice src n, slice dst k) then
+          if (Solver.EndToEnd.LinkedExit.Jump.mk a b).check then emit src dst [a, b]
+      else if let [src, dst, n, k, yes, m, no, l] := ns then
+        if let (some a, some b, some t, some f) :=
+            (slice src n, slice dst k, slice yes m, slice no l) then
+          if (Solver.EndToEnd.LinkedExit.Fork.mk ⟨a, b⟩ t f).check then emit src dst [a, b, t, f]
+      continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let resume := fields.head? == some "resume"
+    let args := if whole || source || landing || resume then fields.tail else fields
+    let some (pc :: widths) := args.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if resume then
+        let call :: body := xs.map (List.map UInt8.ofBitVec) | continue
+        let next := pc + call.length
+        let some d := Solver.EndToEnd.LinkedWrites.Continuation.displacement call | continue
+        let rip := BitVec.ofNat 64 next
+        unless X86.canonical rip && X86.canonical (rip + d) do continue
+        let some plan := Solver.EndToEnd.LinkedWrites.propose next body | continue
+        IO.println (Lean.toJson (pc, Solver.EndToEnd.LinkedWrites.widths plan,
+          xs.map (List.map BitVec.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         if source && Solver.EndToEnd.LinkedGraph.acceptExit pc xs then

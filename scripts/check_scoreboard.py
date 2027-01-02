@@ -35,9 +35,18 @@ anchor, validates the companion report's supersession notice
 against the ledger's current inline-assembly totals, requires the
 three consolidation declarations (opening, Provenance refresh, and
 the ``Current `origin/main` HEAD`` provenance row) to resolve to the
-same commit, and cross-checks the report's
+same commit, cross-checks the report's
 ``ConditionallyMachineVerified`` ``Current`` value against the
-ledger's canonical sequential-effects row. A non-canonical layout is
+ledger's canonical sequential-effects row, and validates the #1015
+source-line audit table against a fresh measurement from the
+baseline `ddef730c` to the agreed consolidation revision (not the
+moving HEAD): all eight scopes exactly once, with matching file
+counts, physical lines, signed deltas and reduction percentages, the
+vendored eDieSeL row keeping its `100% externalized` annotation, and
+the prose relocation subtotal (relocated-source count, source lines
+and head host lines) matching the relocation records measured from
+the same baseline to the same pin.
+A non-canonical layout is
 a fixture: the anchor, supersession, companion-report, and
 consolidation checks do not apply to it, and that exemption is
 stated in the diagnostic-free path
@@ -125,6 +134,35 @@ CONSOLIDATION_REFRESH_RE = re.compile(
     re.IGNORECASE)
 CONSOLIDATION_ROW_RE = re.compile(
     r"Current `origin/main` HEAD[^\n|]*\|\s*`([0-9a-f]{7,12})`")
+# The #1015 audit table: one row per measured scope. Row labels are
+# matched after normalising backticked path fragments, so a label
+# wrapped in a link or a backtick does not hide a scope. The eighth
+# scope (vendored eDieSeL) carries the annotation `100% externalized`
+# in place of a reduction percentage.
+AUDIT_HEADER_RE = re.compile(
+    r"^\|\s*Scope at `([0-9a-f]{7,12})`\s*\|\s*Files\s*\|\s*Physical lines"
+    r"\s*\|\s*Delta\s*\|\s*Reduction\s*\|$")
+AUDIT_DELTA_RE = re.compile(r"^(?:([+−-])|(\+))?(\d[\d,]*)$")
+# (label, key in check_consolidation_loc.compare, has_reduction)
+AUDIT_SCOPES = (
+    ("Direct EndToEnd/*.lean", "end_to_end", True),
+    ("Recursive Linked*.lean", "linked_lean", True),
+    ("Linked with ISA bridge and Python", "linked_with_python", True),
+    ("Original eight with hosts, Lean", "original_eight_lean_with_hosts", True),
+    ("Original eight with hosts and Python", "original_eight_with_hosts", True),
+    ("Solver Lean", "solver_lean", True),
+    ("Vendored eDieSeL", "edsl", False),
+    ("Solver Lean excluding eDieSeL", "solver_ex_edsl", True),
+)
+AUDIT_BASE_RE = "ddef730c"
+# Prose subtotal under the #1015 audit table: the audit follows N
+# relocated sources (S lines) into hosts now containing H lines.
+# Validated against the `relocations` records measured from the same
+# baseline to the agreed consolidation revision.
+RELOCATION_SUBTOTAL_RE = re.compile(
+    r"follows\s+(\d[\d,]*)\s+relocated\s+sources\s*\((\d[\d,]*)\s+lines\)"
+    r"\s+into\s+hosts\s+now\s+containing\s+(\d[\d,]*)\s+lines",
+    re.IGNORECASE)
 
 
 def _fence_run(line):
@@ -551,27 +589,30 @@ def _inline_asm_current(text):
 
 
 def _report_current_machine_tier(report):
-    """Current ``ConditionallyMachineVerified`` value from the companion report.
+    """Newest ``ConditionallyMachineVerified`` value from the companion report.
 
     Returns ``(value, lineno)`` when a table with a ``Current`` column
-    carries a ``ConditionallyMachineVerified`` row, ``None`` when the
-    report uses no such table (the cross-check does not apply), or a
-    line-specific diagnostic string when the table format is present
-    but the row is missing, ambiguous, or unparseable. Only the
-    ``Current`` column is read: historical columns legitimately hold
-    superseded totals.
+    (or, when the report publishes a fresher replay, a ``This replay``
+    column) carries a ``ConditionallyMachineVerified`` row, ``None``
+    when the report uses no such table (the cross-check does not
+    apply), or a line-specific diagnostic string when the table
+    format is present but the row is missing, ambiguous, or
+    unparseable. Only the newest column is read: historical columns
+    legitimately hold superseded totals. A ``This replay`` column
+    supersedes the ``Current`` column when both are present.
     """
     lines = list(prose_lines(report))
     for i, (lineno, line) in enumerate(lines):
         if not line.startswith("|"):
             continue
         header = _cells(line)
-        if "Current" not in header:
+        if "Current" not in header and "This replay" not in header:
             continue
         if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
             return (f"line {lineno}: table with a `Current` column has no "
                     "separator row")
-        current_idx = header.index("Current")
+        current_idx = header.index("This replay") \
+            if "This replay" in header else header.index("Current")
         matches = []
         j = i + 2
         while j < len(lines) and lines[j][1].startswith("|"):
@@ -710,6 +751,232 @@ def check_consolidation_revision(path, text=None):
     return errors
 
 
+def _audit_scope_label(cell):
+    """Normalise an audit row label for scope matching."""
+    label = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", cell)
+    label = label.replace("`", "")
+    return re.sub(r"\s+", " ", label).strip()
+
+
+def _audit_pair(cell, what, lineno):
+    """Parse an `a → b` cell; returns (a, b) or a diagnostic string."""
+    parts = cell.split("→")
+    if len(parts) != 2:
+        return f"line {lineno}: audit {what} cell {cell!r} is not `a → b`"
+    try:
+        return (parse_number(parts[0]), parse_number(parts[1]))
+    except ValueError as exc:
+        return f"line {lineno}: audit {what} cell {cell!r}: {exc}"
+
+
+def _parse_relocation_subtotal(text):
+    """Return ``(lineno, count, source_loc, host_loc)`` for the prose
+    relocation subtotal, or None when it is absent.
+
+    The subtotal sits immediately below the #1015 audit table and
+    may wrap across lines, so it is matched on the prose stream
+    joined with newlines (``\\s+`` spans the wrap). An absent
+    subtotal returns None; a present one is parsed from prose
+    outside fenced code only, so a quoted example cannot hide a
+    stale figure. The reported line is the prose line carrying
+    ``follows``.
+    """
+    lines = list(prose_lines(text))
+    match = RELOCATION_SUBTOTAL_RE.search("\n".join(line for _no, line in lines))
+    if not match:
+        return None
+    lineno = next(no for no, line in lines
+                  if re.search(r"follows\s+\d", line, re.IGNORECASE))
+    return lineno, *(int(g.replace(",", "")) for g in match.groups())
+
+
+def _parse_audit_table(text):
+    """Parse the #1015 audit table, or return None if it is absent.
+
+    Returns (pin, [(lineno, label, files, lines, delta, reduction)]) where
+    a row value is a parsed number or a diagnostic string. An absent
+    table returns None; a table whose header is present but whose rows
+    are missing or unparseable still returns its parsed rows so the
+    caller can report each problem. The eDieSeL row's reduction is the
+    raw cell text (its `100% externalized` annotation).
+    """
+    lines = list(prose_lines(text))
+    for i, (lineno, line) in enumerate(lines):
+        header = AUDIT_HEADER_RE.match(line)
+        if not header:
+            continue
+        if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
+            return (header.group(1), [(
+                lineno, "header", "missing separator row",
+                None, None, None)])
+        rows = []
+        j = i + 2
+        while j < len(lines) and lines[j][1].startswith("|"):
+            rno, rline = lines[j]
+            cells = _cells(rline)
+            if len(cells) != 5:
+                rows.append((rno, _audit_scope_label(cells[0]) if cells else "",
+                             f"line {rno}: audit row has {len(cells)} cells, "
+                             "expected 5", None, None, None))
+                j += 1
+                continue
+            files = _audit_pair(cells[1], "Files", rno)
+            lines_pair = _audit_pair(cells[2], "Physical lines", rno)
+            match = AUDIT_DELTA_RE.match(cells[3].strip())
+            if not match:
+                delta = f"line {rno}: audit Delta cell {cells[3]!r} is not a signed integer"
+            else:
+                value = int(match.group(3).replace(",", ""))
+                delta = -value if match.group(1) in ("−", "-") else value
+            if _audit_scope_label(cells[0]) == "Vendored eDieSeL":
+                reduction = cells[4].strip()
+            else:
+                try:
+                    reduction = float(cells[4].strip().rstrip("%")
+                                      .replace("−", "-"))
+                except ValueError:
+                    reduction = (f"line {rno}: audit Reduction cell "
+                                 f"{cells[4]!r} is not a percentage")
+            rows.append((rno, _audit_scope_label(cells[0]),
+                         files, lines_pair, delta, reduction))
+            j += 1
+        return header.group(1), rows
+    return None
+
+
+def check_consolidation_audit(path, text=None, pin=None, base=None):
+    """Validate the #1015 source-line table against the pinned snapshot.
+
+    The table is measured from committed blobs at the ledger's
+    declared consolidation revision (the three agreed declarations),
+    never from the moving checkout HEAD, so a correct snapshot keeps
+    passing after `main` advances. Every one of the eight scopes
+    must appear exactly once, with the measured file counts, physical
+    lines, signed delta and reduction percentage (the eDieSeL row
+    must keep its `100% externalized` annotation and its measured
+    100% reduction). A stale count, a signed delta or percentage that
+    no longer follows from the measured endpoints, or a missing or
+    duplicated scope fails, naming the row and field. The prose
+    relocation subtotal below the table must likewise match the
+    relocation records measured from the same baseline to the same
+    pin: relocated-source count, source physical lines and head host
+    physical lines. The check is independent of whether the 25%
+    deletion target is met.
+    """
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return [f"cannot read {path}: {exc}"]
+    declarations = find_consolidation_declarations(text)
+    if pin is None:
+        if len({sha for _form, sha, _lineno in declarations}) != 1:
+            return []  # disputed pin: check_consolidation_revision reports it
+        pin = declarations[0][1]
+    parsed = _parse_audit_table(text)
+    if parsed is None:
+        return [f"{path}: no #1015 audit table (header `| Scope at `<sha>` "
+                "| Files | Physical lines | Delta | Reduction |`): the "
+                "canonical ledger must publish the audit table"]
+    table_pin, rows = parsed
+    if table_pin != pin:
+        return [f"{path}: #1015 audit table is measured at `{table_pin}` "
+                f"but the consolidation revision is `{pin}`"]
+    by_label = {}
+    for row in rows:
+        by_label.setdefault(row[1], []).append(row)
+    errors = []
+    for label, key, has_reduction in AUDIT_SCOPES:
+        found = by_label.get(label, [])
+        if not found:
+            errors.append(f"{path}: #1015 audit table is missing the "
+                          f"{label!r} scope")
+        elif len(found) > 1:
+            lines = ", ".join(str(r[0]) for r in found)
+            errors.append(f"{path}: #1015 audit table has {len(found)} "
+                          f"{label!r} rows (lines {lines}): each scope "
+                          "must appear exactly once")
+    if errors:
+        return errors
+    for _rno, _label, files, lines_pair, delta, reduction in rows:
+        if isinstance(files, str) or isinstance(lines_pair, str) \
+                or isinstance(delta, str) or (isinstance(reduction, str)
+                                              and reduction.startswith("line ")):
+            errors.append(files if isinstance(files, str) else
+                          lines_pair if isinstance(lines_pair, str) else
+                          delta if isinstance(delta, str) else reduction)
+    if errors:
+        return errors
+    root = str(Path(path).resolve().parent.parent)
+    try:
+        import check_consolidation_loc as audit_mod
+    except ImportError:
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import check_consolidation_loc as audit_mod
+        except ImportError:
+            return [f"{path}: scripts/check_consolidation_loc.py is not "
+                    "importable; cannot validate the #1015 audit table"]
+    try:
+        measured = audit_mod.audit(base or AUDIT_BASE_RE, pin, root=root)
+    except subprocess.CalledProcessError as exc:
+        if _history_consultable(path):
+            return [f"{path}: cannot measure the #1015 audit table from "
+                    f"`{base or AUDIT_BASE_RE}` to `{pin}` "
+                    f"(git {exc.cmd!r} exited {exc.returncode})"]
+        return []  # unconsultable history: deferred to check_git
+    for label, key, has_reduction in AUDIT_SCOPES:
+        row = by_label[label][0]
+        want = measured[key]
+        for field, got, expected in (
+                ("Files", row[2], tuple(want["files"])),
+                ("Physical lines", row[3], tuple(want["loc"]))):
+            if got != expected:
+                errors.append(f"{path} line {row[0]}: #1015 audit row "
+                              f"{label!r} {field} {got} contradicts the "
+                              f"measurement at `{pin}`: {list(expected)}")
+        if row[4] != want["delta"]:
+            errors.append(f"{path} line {row[0]}: #1015 audit row "
+                          f"{label!r} Delta {row[4]} contradicts the "
+                          f"measurement at `{pin}`: {want['delta']} "
+                          f"(endpoints {want['loc'][0]} → {want['loc'][1]})")
+        if has_reduction:
+            if row[5] != want["reduction_pct"]:
+                errors.append(f"{path} line {row[0]}: #1015 audit row "
+                              f"{label!r} Reduction {row[5]}% contradicts "
+                              f"the measurement at `{pin}`: "
+                              f"{want['reduction_pct']}%")
+        elif row[5] != "100% externalized" or want["reduction_pct"] != 100.0:
+            errors.append(f"{path} line {row[0]}: #1015 audit row "
+                          f"{label!r} must keep the `100% externalized` "
+                          "annotation and the measured 100% reduction, "
+                          f"got {row[5]!r} / measured "
+                          f"{want['reduction_pct']}%")
+    subtotal = _parse_relocation_subtotal(text)
+    if subtotal is None:
+        errors.append(f"{path}: #1015 audit prose is missing the "
+                      "relocation subtotal (`follows N relocated sources "
+                      "(S lines) into hosts now containing H lines`): "
+                      "the canonical ledger must publish it")
+    else:
+        lineno, count, source_loc, host_loc = subtotal
+        moves = measured.get("relocated", {})
+        expected = (len(moves),
+                    sum(m["source_loc"] for m in moves.values()),
+                    sum(m["host_loc"][1] for m in moves.values()))
+        for what, got, want_value in (("relocated sources", count,
+                                       expected[0]),
+                                      ("source lines", source_loc,
+                                       expected[1]),
+                                      ("host lines", host_loc, expected[2])):
+            if got != want_value:
+                errors.append(f"{path} line {lineno}: #1015 relocation "
+                              f"subtotal {what} {got:,} contradicts the "
+                              f"measurement at `{pin}`: {want_value:,}")
+    return errors
+
+
 def check_subsystem_consistency(path):
     """Check SUBSYSTEM_REPORT.md against the ledger.
 
@@ -802,6 +1069,17 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 and (Path(path).parent.parent / "usecases" / "linux").is_dir():
             errors += check_loop_bound_anchor(text)
             errors += check_consolidation_revision(path, text)
+            # The #1015 audit table is measured against the agreed
+            # consolidation revision (not the moving HEAD), so an old
+            # snapshot keeps passing after `main` advances. It is
+            # validated only where the table is published (a `Scope
+            # at` header); a canonical fixture without one keeps
+            # testing the declaration checks alone.
+            declarations = find_consolidation_declarations(text)
+            if len({sha for _form, sha, _lineno in declarations}) == 1 \
+                    and _parse_audit_table(text) is not None:
+                errors += check_consolidation_audit(path, text,
+                                                    declarations[0][1])
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

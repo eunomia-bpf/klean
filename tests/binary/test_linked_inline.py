@@ -1,5 +1,6 @@
 """Require kernel refusal of false operand, target and memory claims."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -30,7 +31,13 @@ class LinkedInline(unittest.TestCase):
                     operands=[ptr, "i32 %v", ptr], clobbers=["memory", "cc", *cc])
         stack = dict(add, index=4, text="lock addl $$0,-4(%rsp)", operands=[],
                      constraints="~{memory},~{cc}" + tail, clobbers=swap["clobbers"])
-        sites = [call, add, sub, swap, stack]
+        bit = dict(add, index=5, kind="unknown", text=" btsq  $1,$0",
+                   constraints="*m,Ir,~{memory}" + tail,
+                   operands=["ptr elementtype(i64) %p", "i64 %bit"])
+        reset = dict(bit, index=6, kind="x86LockRmw", text="lock  btrq  $1,$0")
+        pause = dict(bit, index=7, text="pause", constraints="~{memory}" + tail, operands=[])
+        trap = dict(pause, index=8, text=" ud2 ", constraints=tail[1:], clobbers=cc)
+        sites = [call, add, sub, swap, stack, bit, reset, pause, trap]
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "extract.json").write_text(json.dumps({"function_hashes": {"entry@sample.c": "x"}}))
@@ -42,6 +49,11 @@ class LinkedInline(unittest.TestCase):
                     if site is call:
                         row["cfg"] = [dict(callee="dest", continuation=1, instructions=["op"])]
                         self.assertFalse(linked_sites.call_family(dict(call, text="call other"), row))
+                    elif site is pause or site is trap:
+                        edge = dict(trap="UD") if site is trap else dict(fallthrough=True)
+                        row["cfg"] = [dict(edge, instructions=["op"])]
+                        other = pause if site is trap else trap
+                        self.assertIsNone(linked_sites.fixed_family(other, row))
                     else:
                         row["machine_effect"] = "opMachine"
                     print(json.dumps(row), file=index)
@@ -59,19 +71,65 @@ entry:
   lock subl %r8d,(%rsi,%rdx,4)
   xchgl %eax,(%rax)
   lock addl $0,-4(%rsp)
+  btsq %rcx,(%rdx,%rdi,8)
+  lock btrq %rcx,0x150(%rax)
+  pause
+  ud2
   ret
 .size entry, .-entry
 """, text=True, check=True)
             summary, closed = linked_sites.replay(d, binary)
             self.assertEqual(closed, {json.dumps(x, sort_keys=True) for x in sites})
             self.assertEqual(summary["by_instruction"],
-                             dict(call=1, lock_add=1, lock_sub=1, xchg=1, lock_add_stack=1))
+                             dict(call=1, lock_add=1, lock_sub=1, xchg=1, lock_add_stack=1,
+                                  bts_reg=1, lock_btr_reg=1, pause=1, ud2=1))
+
+    @unittest.skipUnless(os.getenv("VMLINUX"), "needs the matching linked image")
+    def test_live_transcript(self):
+        image = Path(os.environ["VMLINUX"]).read_bytes()
+        _, loads, _ = linked_sites.translated.layout(image)
+        transcript = {
+            ("amd_pmu_cpu_prepare", "35", 3): ("0xffffffff8100ac8b", "480fab0cfa", "bts_reg"),
+            ("x86_pmu_stop", "13", 4): ("0xffffffff81007b75", "490fb38650d48781", "btr_reg"),
+            ("init_hybrid_pmu", "107", 1): ("0xffffffff81010555", "f04b0fab843e50010000", "lock_bts_reg"),
+            ("intel_pmu_cpu_dead", "16", 2): ("0xffffffff8100ffa1", "f0480fb38850010000", "lock_btr_reg"),
+            ("topa_insert_table", "27", 0): ("0xffffffff8101c616", "0f0b", "ud2"),
+            ("smp_text_poke_batch_finish", "142", 0): ("0xffffffff81022190", "f390", "pause"),
+        }
+        seen = set()
+        with (ROOT / "usecases/linux/inline-linked.jsonl").open() as stream:
+            for _, fn, block, index, addr, raw, op, *_ in map(json.loads, stream):
+                if (fn, block, index) in transcript:
+                    self.assertEqual(transcript.pop((fn, block, index)), (addr, raw, op))
+                if not raw:
+                    self.assertEqual(op, "barrier")
+                    continue
+                pc, size = int(addr, 16), len(raw) // 2
+                self.assertNotIn(pc, seen)
+                seen.add(pc)
+                j = linked_sites.translated.executable(loads, pc, size)
+                off, va = loads[j][:2]
+                self.assertEqual(image[off+pc-va:off+pc-va+size].hex(), raw)
+        self.assertFalse(transcript)
 
     def test_false_receipts(self):
         # Use the very same definitions as the positive checks. A failed import
         # or resource exhaustion must never count as a successful rejection.
         source = (ROOT / "tests/binary/linked_inline.lean").read_text()
         claims = [
+            "parseAction [0x48, 0x0f, 0xab, 8] = parseAction [0x48, 0x0f, 0xb3, 8]",
+            "parseAction [0xf0, 0x48, 0x0f, 0xb3, 8] = parseAction [0x48, 0x0f, 0xb3, 8]",
+            "(parseAction [0x48, 0x0f, 0xab, 0xc8]).isSome = true",
+            "(parseAction [0x48, 0x0f, 0xab, 8, 0x90]).isSome = true",
+            "setBit.readMem .b 0 = 9",
+            "resetBit.flags.cf = false",
+            "badBit.rip = 4100",
+            "parseAction [0x0f, 0x0b] = some .relax",
+            "(Action.fault.result 2 entry).stopped = false",
+            "observe (attempt false deny permit strings) = (0, 4096, 1, 9)",
+            "observe (attempt true deny permit strings) = (2, 4101, 2, 0)",
+            "observe (attempt true permit deny (fillByte strings)) = (2, 4101, 0, 7)",
+            "observe (attempt false deny deny entry) = (2, 4101, 0, 0)",
             "matchesLock [0x89, 3] swapSite = true",
             "lockedOp [0xf0, 0x83, 3, 2] = lockedOp [0xf0, 0x83, 3, 1]",
             "lockedOp [0xf0, 0x83, 0x2b, 1] = lockedOp [0xf0, 0x83, 3, 1]",

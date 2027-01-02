@@ -10,6 +10,102 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ContinuationDepthTest(unittest.TestCase):
+    def test_rank_and_return_kernel_decisions(self):
+        """Keep the exact accepted certificate for each hostile edit."""
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define i32 @count(i32 %n) {
+entry:
+  %zero = icmp eq i32 %n, 0
+  br i1 %zero, label %done, label %step
+step:
+  %less = sub i32 %n, 1
+  %child = call i32 @count(i32 %less)
+  %answer = add i32 %child, 1
+  ret i32 %answer
+done:
+  ret i32 0
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"count.ll": ir}, None)
+        ranked[0]["witness"] = dict(args=[3], data=[], fuel=32, result=3)
+        code = ("import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+                f"namespace Input0\n{bodies[0][0]}\nend Input0\n" + replay.scc.render_ranked(rows, ranked))
+        proof = code[code.index("theorem ranked0"):].split("run_cmd")[0]
+        rank_only = code[:code.index("theorem returns0")] + proof + "end Recursion\n"
+
+        def decide(source, accepted):
+            result = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                                     "--stdin"], input=source, text=True, capture_output=True, cwd=ROOT)
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0 if accepted else 1, log)
+            if not accepted:
+                self.assertIn("Tactic `decide` proved that the proposition", log)
+                self.assertIn("is false", log)
+                self.assertNotRegex(log.lower(), r"out of memory|killed|stack overflow|unknown identifier|timeout")
+
+        decide(code, True)
+        for old, new in [('args := [(Val.reg "less")]', 'args := [(Val.reg "n")]'),
+                         ('Term.cbr (Val.reg "zero") "done" "step"', 'Term.cbr (Val.reg "zero") "step" "step"'),
+                         (json.dumps(ranked[0]["order"]), json.dumps(list(reversed(ranked[0]["order"]))))]:
+            self.assertIn(old, rank_only)
+            decide(rank_only.replace(old, new), False)
+        # A base-case result, an exhausted stack replay and a forged value
+        # cannot establish successful *recursive* execution.
+        for old, new in [("fn_count [3]", "fn_count [0]"), ("successful 32", "successful 2"),
+                         ("⟩ 3 :=", "⟩ 4 :=")]:
+            self.assertIn(old, code)
+            decide(code.replace(old, new), False)
+
+    def test_recursive_cursor_and_tail_must_both_descend(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        source = """define i1 @visit(ptr %root) {
+entry:
+  %empty = icmp eq ptr %root, null
+  br i1 %empty, label %done, label %loop
+loop:
+  %node = phi ptr [ %root, %entry ], [ %right, %next ]
+  %tagp = getelementptr i8, ptr %node, i64 16
+  %tag = load i32, ptr %tagp
+  switch i32 %tag, label %done [
+    i32 1, label %branch
+  ]
+branch:
+  %p = getelementptr i8, ptr %node, i64 24
+  %left = load ptr, ptr %p
+  %hit = call i1 @visit(ptr %left)
+  br i1 %hit, label %done, label %next
+next:
+  %q = getelementptr i8, ptr %node, i64 32
+  %right = load ptr, ptr %q
+  %end = icmp eq ptr %right, null
+  br i1 %end, label %done, label %loop
+done:
+  ret i1 false
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"tree.ll": source}, None)
+        self.assertEqual(ranked[0]["tail_fields"], [32])
+        replay.scc.propose_returns(rows, bodies, ranked)
+        self.assertEqual(ranked[0]["witness"]["result"], 0)
+        code = ("import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+                f"namespace Input0\n{bodies[0][0]}\nend Input0\n" + replay.scc.render_ranked(rows, ranked))
+        for before, after in (("", ""), ('Val.reg "right"), "next"', 'Val.reg "node"), "next"'),
+                              ('args := [(Val.reg "left")]', 'args := [(Val.reg "node")]')):
+            self.assertIn(before, code)
+            proc = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                                   "--stdin"], input=code.replace(before, after), text=True,
+                                  capture_output=True, cwd=ROOT)
+            log = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, int(bool(before)), log)
+            if before:
+                self.assertIn("recursive proof failed", log)
+                self.assertIn("is false", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
     def test_structural_argument_must_be_a_field(self):
         sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
         import replay
@@ -213,6 +309,79 @@ done:
         self.assertNotIn("ranked", rows["wrap"])
         # Finite nesting alone cannot discharge a looping continuation.
         self.assertFalse(rows["spin"]["ranked"]["order"])
+
+    def test_self_calls_under_any_spelling(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @down(i32 %n) {
+entry:
+  %zero = icmp eq i32 %n, 0
+  br i1 %zero, label %done, label %body
+body:
+  %smaller = add i32 %n, -1
+  call void @down(i32 %smaller)
+  br label %quoted
+quoted:
+  call void @"down"(i32 %smaller)
+  br label %escaped
+escaped:
+  call void @"d\\6Fwn"(i32 %smaller)
+  br label %done
+done:
+  ret void
+}
+"""
+        tree = """define void @tree(ptr %p) {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %body
+body:
+  %child = load ptr, ptr %p
+  call void @tree(ptr %child)
+  br label %quoted
+quoted:
+  call void @"tr\\65e"(ptr %child)
+  br label %done
+done:
+  ret void
+}
+"""
+
+        def check(source):
+            return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                                  cwd=ROOT, input=source, text=True, capture_output=True)
+
+        for text, name, measure, child, parent in ((ir, "down", "unsigned", "smaller", "n"),
+                                                   (tree, "tree", "structural", "child", "p")):
+            rows, _, bodies, ranked = replay.propose({"input.ll": text}, None)
+            (i, plan), = ranked.items()
+            self.assertEqual(plan["measure"], measure)
+            code = ("import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+                    f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}\n"
+                    + replay.scc.render_ranked(rows, ranked))
+            accepted = check(code)
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            # Lean reads every spelled self call from the body: one that does
+            # not descend defeats the receipt for the bare call beside it.
+            operand = f'args := [(Val.reg "{child}")]'
+            head, middle, tail = code.rpartition(operand)
+            self.assertTrue(middle)
+            rejected = check(head + f'args := [(Val.reg "{parent}")]' + tail)
+            self.assertNotEqual(rejected.returncode, 0, name)
+            self.assertIn("recursive proof failed", rejected.stdout)
+
+            # The proposer applies the same inventory to the extracted body.
+            last = text.rindex(f"%{child})")
+            changed = text[:last] + f"%{parent})" + text[last + len(child) + 2:]
+            self.assertFalse(replay.propose({"input.ll": changed}, None)[3], name)
+
+    def test_symbol_identity_of_self_calls(self):
+        import scc_summary as scc
+        for spelling in ("walk", '"walk"', '"w\\61lk"'):
+            self.assertTrue(scc.self_call("walk", spelling), spelling)
+        for name, callee in (("walk", "work"), ("0", '"0"'), ('"0"', "0"), ("walk", None)):
+            self.assertFalse(scc.self_call(name, callee), (name, callee))
 
     def test_saved_continuations(self):
         with tempfile.TemporaryDirectory() as tmp:

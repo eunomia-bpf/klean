@@ -1,0 +1,123 @@
+
+private def Loaded (t : Rt) (x v : Word) :=
+  (t.pred = "entry" ∧ t.phiSource.get "0" = some (.word x) ∧
+    t.phiSource.get "4" = some (.word v)) ∨
+  (t.pred = "10" ∧ t.phiSource.get "11" = some (.word x) ∧
+    t.phiSource.get "12" = some (.word v))
+
+private def StartScan (r : Rt) (x : Word) (label : String) :=
+  (label = "entry" ∧ r.get "0" = some (.word x) ∧ r.get "1" = some (.word 0)) ∨
+  (label = "10" ∧ r.get "3" = some (.word 0) ∧
+    ∃ y a, r.get "8" = some (.word y) ∧ byte r.mem r.privateBlocks y = some a ∧ x = successor y)
+
+private theorem firstStep {r : Rt} {x v : Word} {label : String}
+    (input : StartScan r x label) (h : byte r.mem r.privateBlocks x = some v) :
+    ∃ t, Loop.visit fn_strchr label r = some (.goto (if v = 0 then "14" else "6") t) ∧
+      Loaded t x v ∧ t.mem = r.mem ∧ t.privateBlocks = r.privateBlocks ∧
+      t.get "3" = some (.word 0) ∧ maskU 8 v = v := by
+  rcases input with ⟨rfl, base, arg⟩ | ⟨rfl, needle, y, a, cur, prev, rfl⟩
+  · let b := r.set "3" (.word 0)
+    have truncate : applyInstr r (some "3") (.trunc 32 8 (.reg "1")) = some b := by
+      simp only [applyInstr, evalScalar, arg, Option.bind_eq_bind, Option.bind_some]
+      rfl
+    have ptr : b.get "0" = some (.word x) :=
+      (Loop.get_set_ne _ _ (by decide : "0" ≠ "3")).trans base
+    obtain ⟨priv, read, normal⟩ := loadAt (dst := "4") ptr (v := v) h
+    let c := b.set "4" (.word v)
+    let d := c.set "5" (.word (if v = 0 then 1 else 0))
+    have keep : c.get "3" = some (.word 0) := rfl
+    have cmp : applyInstr c (some "5") (.icmp .eq 8 (.reg "4") (.reg "3")) = some d := by
+      simp only [applyInstr, evalScalar, show c.get "4" = some (.word v) from rfl,
+        keep, Option.bind_eq_bind, Option.bind_some]
+      change some (c.set "5" (.word (if maskU 8 v == 0 then 1 else 0))) = _
+      simp [normal, d]
+    refine ⟨d.arrive "entry", ?_, Or.inl ⟨rfl, ?_, rfl⟩, rfl, rfl, rfl, normal⟩
+    · rw [Loop.visit_body (blk := fn_strchr.blocks[0]'(by decide)) rfl rfl
+        (consRun truncate rfl (consRun read priv (consRun cmp rfl (rest := []) rfl)))]
+      by_cases z : v = 0 <;> unfold d <;> simp only [z, ↓reduceIte] <;> rfl
+    · exact (Loop.get_set_ne _ _ (by decide : "0" ≠ "5")).trans
+        ((Loop.get_set_ne _ _ (by decide : "0" ≠ "4")).trans ptr)
+  · let b := r.set "11" (.word (successor y))
+    have inc : applyInstr r (some "11") (.gep (.i 8) (.reg "8") [⟨.i 64,.int 64 1⟩]) =
+        some b := incrementAt cur prev
+    have ptr : b.get "11" = some (.word (successor y)) := rfl
+    obtain ⟨priv, read, normal⟩ := loadAt (dst := "12") ptr (v := v) h
+    let c := b.set "12" (.word v)
+    let d := c.set "13" (.word (if v = 0 then 1 else 0))
+    have keep : c.get "3" = some (.word 0) :=
+      (Loop.get_set_ne _ _ (by decide : "3" ≠ "12")).trans
+        ((Loop.get_set_ne _ _ (by decide : "3" ≠ "11")).trans needle)
+    have cmp : applyInstr c (some "13") (.icmp .eq 8 (.reg "12") (.reg "3")) = some d := by
+      simp only [applyInstr, evalScalar, show c.get "12" = some (.word v) from rfl,
+        keep, Option.bind_eq_bind, Option.bind_some]
+      change some (c.set "13" (.word (if maskU 8 v == 0 then 1 else 0))) = _
+      simp [normal, d]
+    refine ⟨d.arrive "10", ?_, Or.inr ⟨rfl, rfl, rfl⟩, rfl, rfl,
+      (Loop.get_set_ne _ _ (by decide : "3" ≠ "13")).trans keep, normal⟩
+    rw [Loop.visit_body (blk := fn_strchr.blocks[2]'(by decide)) rfl rfl
+      (consRun inc rfl (consRun read priv (consRun cmp rfl (rest := []) rfl)))]
+    by_cases z : v = 0 <;> unfold d <;> simp only [z, ↓reduceIte] <;> rfl
+
+private theorem firstMore {r : Rt} {x v : Word} (input : Loaded r x v)
+    (needle : r.get "3" = some (.word 0)) (normal : maskU 8 v = v) (nz : v ≠ 0)
+    (h : byte r.mem r.privateBlocks x = some v) :
+    ∃ t, Loop.visit fn_strchr "6" r = some (.goto "10" t) ∧
+      StartScan t (successor x) "10" ∧ t.mem = r.mem ∧ t.privateBlocks = r.privateBlocks := by
+  let a := { r.set "7" (.word v) with phiRegs := some r.phiSource.regs }
+  let b := { a.set "8" (.word x) with phiRegs := some r.phiSource.regs }
+  let c := b.set "9" (.word 0)
+  have first : applyInstr r (some "7") (.phi (.i 8) [(.reg "12","10"),(.reg "4","entry")]) =
+      some a := by
+    rcases input with ⟨p, _, val⟩ | ⟨p, _, val⟩ <;>
+      simp [applyInstr, p, evalScalar, val, a, Rt.bindResult]
+  have second : applyInstr a (some "8") (.phi .ptr [(.reg "11","10"),(.reg "0","entry")]) =
+      some b := by
+    have same : a.phiSource = r.phiSource := rfl
+    have pred : a.pred = r.pred := rfl
+    rcases input with ⟨p, val, _⟩ | ⟨p, val, _⟩ <;>
+      simp [applyInstr, pred, p, evalScalar, same, val, b, Rt.bindResult]
+  have cmp : applyInstr b (some "9") (.icmp .eq 8 (.reg "7") (.int 8 0)) = some c := by
+    simp only [applyInstr, evalScalar, show b.get "7" = some (.word v) from rfl,
+      Option.bind_eq_bind, Option.bind_some]
+    change some (b.set "9" (.word (if maskU 8 v == 0 then 1 else 0))) = _
+    simp [normal, c, nz]
+  refine ⟨c.arrive "6", ?_, Or.inr ⟨rfl, ?_, x, v, rfl, h, rfl⟩, rfl, rfl⟩
+  · rw [Loop.visit_body (blk := fn_strchr.blocks[1]'(by decide)) rfl rfl
+      (consRun first rfl (consRun second rfl (consRun cmp rfl (rest := []) rfl)))]
+    rfl
+  · exact (Loop.get_set_ne _ _ (by decide : "3" ≠ "9")).trans
+      ((Loop.get_set_ne _ _ (by decide : "3" ≠ "8")).trans
+        ((Loop.get_set_ne _ _ (by decide : "3" ≠ "7")).trans needle))
+
+private theorem firstTail {r : Rt} {x n : Nat} {label : String}
+    (input : StartScan r x label) (layout : terminated r.mem r.privateBlocks x n = true) :
+    runLocal fn_strchr (n*2+2) r label = some (.word (endPtr x n)) := by
+  induction n generalizing r x label with
+  | zero =>
+    have z := beq_iff_eq.mp (show (byte r.mem r.privateBlocks x == some 0) = true from layout)
+    obtain ⟨t, step, got, _⟩ := firstStep input z
+    rw [ite_eq_left rfl] at step
+    unfold runLocal
+    rw [Loop.run_succ, step]
+    change runLocal fn_strchr 1 t "14" = _
+    rcases got with ⟨p, val, _⟩ | ⟨p, val, _⟩ <;>
+      simp [runLocal, runLocalFrame, fn_strchr, localTerm, guard, runInternal, internal,
+        applyInstr, p, val, finish, evalScalar, endPtr, Rt.bindResult] <;> rfl
+  | succ n ih =>
+    simp only [terminated, Bool.and_eq_true, Option.any_eq_true, bne_iff_ne] at layout
+    obtain ⟨⟨v, read, ne⟩, rest⟩ := layout
+    obtain ⟨t, step, got, mem, priv, needle, normal⟩ := firstStep input read
+    rw [ite_eq_right ne] at step
+    rw [← mem, ← priv] at read rest
+    obtain ⟨u, move, more, mem', priv'⟩ := firstMore got needle normal ne read
+    rw [← mem', ← priv'] at rest
+    unfold runLocal
+    rw [Nat.succ_mul, Loop.run_succ, step]
+    change (runLocalFrame fn_strchr (n*2+2+1) t "6").map _ = _
+    rw [Loop.run_succ, move]
+    exact ih more rest
+
+theorem cert_0 (r : Rt) (x n : Nat) (ok : terminated r.mem r.privateBlocks x n = true) :
+    runLocal fn_strchr (n*2+2) (entryState fn_strchr [x,0] r) "entry" =
+      some (.word (endPtr x n)) :=
+  firstTail (Or.inl ⟨rfl, rfl, rfl⟩) ok

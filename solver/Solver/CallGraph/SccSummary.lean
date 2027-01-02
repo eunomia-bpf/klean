@@ -1,6 +1,7 @@
-import Solver.Llvm.Syntax
+import Solver.Llvm.Effect
 import Solver.CallGraph.Match
 import Solver.CallGraph.IndirectTarget
+import Solver.CallGraph.SymbolName
 
 namespace Solver.CallGraph
 open Solver.Core
@@ -219,6 +220,11 @@ theorem verified (ok : check g = true) : Verified g := by
 /-! Recursive control projection of a well-formed SSA definition. Other
 functions are atomic imports. Unknown branches are nondeterministic. A block
 has at most one self call and a continuation, both charged in the bound. -/
+/-- A direct call to the function being ranked, under any of its spellings. -/
+def selfCall (f : Klean.Llvm.Fn) : Klean.Llvm.Callee → Bool
+  | .fn name => SymbolName.same name f.name
+  | _ => false
+
 namespace Ranked
 open Klean.Llvm
 
@@ -399,7 +405,7 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
       if let .call c := st.body then
         if !(c.callee matches .fn _) then
           guard (s.measure == .guardedGap && (c.callee matches .indirect _))
-        if c.callee == .fn f.name then
+        if selfCall f c.callee then
           guard call.isNone
           let arg ← c.args[s.arg]?
           if let some (_, dst, val, target) := reset then
@@ -613,6 +619,7 @@ structure Node where
   label : String
   fields : List Nat
   successors : List String
+  tailEdges : List (Nat × String)
 
 abbrev Heap := List (Nat × Nat × Nat)
 
@@ -633,18 +640,57 @@ private def field (f : Fn) (base : String) (arg : Val) : Option Nat := do
   guard (x == base && 0 ≤ k && k < 2^63)
   return k.toNat
 
-def project (f : Fn) (arg : Nat) : Option (List Node) := do
+/-- A pointer phi threads a node down a tail loop. The only incoming
+edges are entry (the original parameter) and latch (a child load).
+A phi of literal byte offsets selects a finite set of child fields. -/
+structure Tail where
+  header : String
+  latch : String
+  cursor : String
+
+private def tailFields (f : Fn) (base : String) (t : Tail) : Option (List Nat) := do
+  let lookup := fun r => do
+    let [st] := (f.blocks.flatMap Block.body).filter (·.result == some r) | none
+    return st.body
+  guard (t.header != "entry" && t.latch != "entry" && t.header != t.latch &&
+    !f.params.any (·.1 == t.cursor))
+  let header ← f.blocks.find? (·.label == t.header)
+  guard (header.body.any (·.result == some t.cursor))
+  let .phi .ptr pairs ← lookup t.cursor | none
+  guard (pairs.length == 2 && pairs.contains (.reg base, "entry"))
+  let some (.reg next, _) := pairs.find? (·.2 == t.latch) | none
+  let .load .ptr (.reg p) _ ← lookup next | none
+  let .gep (.i 8) (.reg x) [⟨.i 64, v⟩] ← lookup p | none
+  guard (x == t.cursor)
+  let offsets ← match v with
+    | .reg idx => do
+      let .phi (.i 64) arms ← lookup idx | none
+      guard (!arms.isEmpty)
+      pure (arms.map Prod.fst)
+    | _ => pure [v]
+  offsets.mapM fun a => do
+    let .int 64 n := a | none
+    guard (0 ≤ n && n < 2^63)
+    return n.toNat
+
+def project (f : Fn) (arg : Nat) (tail : Option Tail := none) : Option (List Node) := do
   let (base, .ptr) ← f.params[arg]? | none
   guard (f.blocks.any (·.label == "entry") &&
     !(f.blocks.flatMap Block.body).any (·.result == some base))
+  let (cursor, back) ← match tail with
+    | none => pure (base, [])
+    | some t => do
+      let ks ← tailFields f base t
+      pure (t.cursor, ks.map (fun k => (k, t.header)))
   f.blocks.mapM fun b => do
     let mut fields := []
     for st in b.body do
       match st.body with
       | .call a =>
-        if a.callee == .fn f.name then
-          fields := (← field f base (← a.args[arg]?)) :: fields
-      | .store .. | .extram .. => none
+        if selfCall f a.callee then
+          fields := (← field f cursor (← a.args[arg]?)) :: fields
+      -- The heap covers every observed edge, including after writes.
+      | .extram .. => none
       | _ => pure ()
     let ds ← match b.term with
       | .br d => pure [d]
@@ -652,7 +698,17 @@ def project (f : Fn) (arg : Nat) : Option (List Node) := do
       | .switch _ d cs => pure (d :: cs.map Case.target)
       | .ret _ | .unreachable => pure []
       | _ => none
-    return Node.mk b.label fields.reverse ds
+    if let some t := tail then
+      guard (!ds.contains "entry")
+      if b.label == "entry" then
+        guard (fields.isEmpty && ds.contains t.header &&
+          ds.all fun d => d == t.header || (f.blocks.find? (·.label == d)).any fun z =>
+            z.body.all (fun s => !(s.body matches .call ..)) && (z.term matches .ret _))
+      else if b.label == t.latch then
+        guard (ds.contains t.header)
+        return Node.mk b.label fields.reverse (ds.filter (· != t.header)) back
+      else guard (!ds.contains t.header)
+    return Node.mk b.label fields.reverse ds []
 
 def check (p : List Node) (order : List String) : Bool :=
   p.any (!·.fields.isEmpty) && p.all fun b =>
@@ -662,12 +718,15 @@ def check (p : List Node) (order : List String) : Bool :=
 abbrev Point := Nat × String
 
 def Nested (p : List Node) (heap : Heap) (child parent : Nat) : Prop :=
-  ∃ b ∈ p, ∃ k ∈ b.fields, (parent, k, child) ∈ heap
+  ∃ b ∈ p, ∃ k ∈ b.fields ++ b.tailEdges.map Prod.fst, (parent, k, child) ∈ heap
 
 inductive Edge (p : List Node) (heap : Heap) : Point → Point → Prop where
   | cfg {a b d} : b ∈ p → d ∈ b.successors → Edge p heap (a, b.label) (a, d)
   | call {a b k x} : b ∈ p → k ∈ b.fields → (a, k, x) ∈ heap →
       Edge p heap (a, b.label) (x, "entry")
+
+  | tail {a b k x d} : b ∈ p → (k, d) ∈ b.tailEdges → (a, k, x) ∈ heap →
+      Edge p heap (a, b.label) (x, d)
 
 -- At most two nested subtrees and one continuation. Allow arbitrary
 -- order and early cuts, overapproximating every such block execution.
@@ -697,14 +756,15 @@ theorem decrease (ok : ordered h keys = true) (cfg : check p order = true)
   | cfg mem dst =>
     have good := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp cfg).2 _ mem)).2
     exact Nat.add_lt_add_left (of_decide_eq_true (List.all_eq_true.mp good _ dst)) _
-  | @call a b k x _ _ hit =>
+  | @call a b k x _ _ hit | @tail a b k x _ _ _ hit =>
     have lt : keys.idxOf x < keys.idxOf a :=
       of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ hit)).2
     have le := Nat.mul_le_mul_right (order.length + 1) lt
     rw [Nat.succ_mul] at le
-    have : order.idxOf "entry" ≤ order.length := List.idxOf_le_length
+    have hlen : ∀ d, order.idxOf d ≤ order.length := fun _ => List.idxOf_le_length
     simp only [rank]
-    omega
+    apply Nat.lt_of_lt_of_le _ (Nat.le_add_right _ _)
+    exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left (Nat.lt_succ_of_le (hlen _)) _) le
 
 theorem bound (ok : ordered h keys = true) (cfg : check p order = true)
     {x m} (run : Prefix p h x m) : m < 3 ^ (rank keys order x + 1) := by
@@ -730,13 +790,13 @@ theorem bound (ok : ordered h keys = true) (cfg : check p order = true)
     rw [Nat.pow_succ]
     omega
 
-def Verified (f : Fn) (arg : Nat) (order : List String) : Prop :=
-  ∃ p, project f arg = some p ∧ check p order = true ∧
+def Verified (f : Fn) (arg : Nat) (order : List String) (tail : Option Tail := none) : Prop :=
+  ∃ p, project f arg tail = some p ∧ check p order = true ∧
     ∀ h keys, ordered h keys = true → WellFounded (Nested p h) ∧
       ∀ x m, Prefix p h x m → m < 3 ^ (rank keys order x + 1)
 
-theorem verified {f arg} (ok : ((project f arg).any fun p => check p order) = true) :
-    Verified f arg order := by
+theorem verified {f arg} {tail : Option Tail} (ok : ((project f arg tail).any fun p => check p order) = true) :
+    Verified f arg order tail := by
   obtain ⟨p, projected, cfg⟩ := (Option.any_eq_true _ _).mp ok
   exact ⟨p, projected, cfg, fun _ _ ord => ⟨wellFounded ord, fun _ _ => bound ord cfg⟩⟩
 
@@ -752,5 +812,86 @@ theorem depthVerified {f arg}
   exact ⟨p, projected, calls, fun _ _ => wellFounded⟩
 
 end Structural
+
+/-! Concrete successful executions, independent of the control bounds.
+A self call enters the original body with evaluated arguments. Returning
+restores the caller's register file, propagates memory and freeze choices,
+and binds the actual result. No external or assembly oracle is supplied. -/
+namespace RecursiveReturn
+open Klean.Llvm Klean.Llvm.Effect
+
+structure State where
+  current : Frame
+  stack : List (Option String × Frame) := []
+  popped : Bool := false
+
+def start (fn : Fn) (args : List Word) (mem : Mem) : Option State := do
+  guard (fn.params.length == args.length)
+  let .running f ← enter fn args {mem} | none
+  return {current := f}
+
+/-- Only a concrete outer return after a nested pop can finish the replay. -/
+def step (s : State) : Option (Word ⊕ State) := do
+  let f := s.current
+  let r := f.rt
+  match f.block.body with
+  | st :: rest =>
+    let saved := { f with block := { f.block with body := rest } }
+    if let .call c := st.body then
+      if selfCall f.fn c.callee then
+        guard (c.args.length == f.fn.params.length)
+        let args ← c.args.mapM (evalVal r 64)
+        let .running child ← enter f.fn args r | none
+        return .inr ⟨child, (st.result, saved) :: s.stack, s.popped⟩
+      guard (localCall c)
+    let next ← applyInstr r st.result st.body
+    return .inr { s with current := { saved with rt := next } }
+  | [] =>
+    match ← finish r f.fn.ret f.block.term with
+    | .jump dst =>
+      let b ← f.fn.blocks.find? (·.label == dst)
+      return .inr { s with current := ⟨f.fn, b, r.arrive f.block.label⟩ }
+    | .done v =>
+      let w ← v.concrete
+      match s.stack with
+      | [] => guard s.popped; return .inl w
+      | (name, caller) :: stack =>
+        let rt := { caller.rt with mem := r.mem, cursor := r.cursor }
+        return .inr ⟨{ caller with rt := rt.bindResult name (.word w) }, stack, true⟩
+
+inductive Returns : State → Word → Prop where
+  | done {s w} : step s = some (.inl w) → Returns s w
+  | more {s t w} : step s = some (.inr t) → Returns t w → Returns s w
+
+def run : Nat → State → Option Word
+  | 0, _ => none
+  | n+1, s => do
+    match ← step s with
+    | .inl w => return w
+    | .inr t => run n t
+
+theorem sound {n s w} (ok : run n s = some w) : Returns s w := by
+  induction n generalizing s with
+  | zero => contradiction
+  | succ n ih =>
+    rw [run] at ok
+    cases h : step s with
+    | none => simp [h] at ok
+    | some a =>
+      cases a with
+      | inl x =>
+        simp [h] at ok
+        exact .done (ok ▸ h)
+      | inr t => exact .more h (ih (by simpa [h] using ok))
+
+def Successful (fn : Fn) (args : List Word) (mem : Mem) (w : Word) : Prop :=
+  ∃ s, start fn args mem = some s ∧ Returns s w
+
+theorem successful {fn args mem w} (n : Nat)
+    (ok : (start fn args mem).bind (run n) = some w) : Successful fn args mem w := by
+  obtain ⟨s, hs, hit⟩ := Option.bind_eq_some_iff.mp ok
+  exact ⟨s, hs, sound hit⟩
+
+end RecursiveReturn
 
 end Solver.CallGraph

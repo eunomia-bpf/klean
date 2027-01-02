@@ -474,14 +474,27 @@ def asm_kind(site):
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
     elif arch == "aarch64":
-        if re.fullmatch(r"(?:\.arch_extension\s+lse\s+)?"
-                        r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
-                        r"[bh]?[ \t]+[^;\n]+", text):
-            return "armLse"
-        if m := re.fullmatch(r"(dmb|dsb|isb)(?:\s+\w+)?", text):
-            return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
-        if m := re.fullmatch(r"msr\s+daif(set|clr),\s*#2", text):
-            return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
+        # CR, LF and CRLF end an assembly statement; only a supported
+        # `.arch_extension lse` directive may precede one LSE instruction.
+        statements = re.split(r"\r\n|\r|\n", text)
+        body = None
+        if len(statements) == 1:
+            body = statements[0]
+        elif (len(statements) == 2
+              and re.fullmatch(r"\.arch_extension[ \t]+lse",
+                               statements[0].strip(" \t"))):
+            body = statements[1].strip(" \t")
+        if body is not None:
+            lse = re.fullmatch(
+                r"(?:\.arch_extension[ \t]+lse[ \t]+)?"
+                r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
+                r"[bh]?[ \t]+[^;]+", body)
+            if lse:
+                return "armLse"
+            if m := re.fullmatch(r"(dmb|dsb|isb)(?:[ \t]+\w+)?", body):
+                return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
+            if m := re.fullmatch(r"msr[ \t]+daif(set|clr),[ \t]*#2", body):
+                return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
     return "unknown"
 
 
@@ -933,6 +946,10 @@ def parse_one_insn(text, triple="", *, abi=None):
         s = s[len(kw):].strip()
         kw = "call"
     if kw == "br":
+        # A terminator carries no result. A result name would smuggle a
+        # branch into the instruction stream as if it were an assignment.
+        if result is not None:
+            return {"result": result, "op": "extram", "raw": s}
         # A conditional branch has exactly two labels. A surplus `, label`
         # must not be absorbed into the condition group, which would shift
         # the true/false targets and emit a different branch.
@@ -955,11 +972,21 @@ def parse_one_insn(text, triple="", *, abi=None):
         # return of `1`. Metadata has already been stripped, so any
         # top-level comma leaves a second operand behind. A pointer value
         # (e.g. a `getelementptr` with inner commas) is one operand.
-        if len(split_top(rest)) != 1:
+        # A bare `ret` or a typeless `ret void` variant has no typed
+        # operand to return, and a `ret void <junk>` invents a value
+        # for a void return; both fail closed. The same holds for a
+        # result name: `ret` is a terminator, never an assignment.
+        if result is not None or len(split_top(rest)) != 1:
             return {"result": result, "op": "extram", "raw": s}
-        ty, _ = read_ty(rest, 0)
+        ty, i = read_ty(rest, 0)
+        if not ty or not rest[i:].strip() or ty == "void":
+            return {"result": result, "op": "extram", "raw": s}
         return {"result": result, "op": "ret", "v": flow_operand(rest, abi), "ty": ty}
     if kw == "unreachable":
+        # `unreachable` takes no operands. Trailing junk must not be
+        # dropped into an honest `Term.unreachable`.
+        if s != "unreachable" or result is not None:
+            return {"result": result, "op": "extram", "raw": s}
         return {"result": result, "op": "unreachable"}
     if kw == "switch":
         return parse_switch(s) or {"result": result, "op": "extram", "raw": s}
@@ -1016,11 +1043,24 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
-        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        # getelementptr [inbounds] [nuw] [nusw] [inrange(lo, hi)] elemty,
+        # base, idx...  Flags may appear in any order and more than one
+        # may be present, and `inrange` carries its bounds in parens, so
+        # strip leading flag tokens repeatedly.  Only an `inrange` with
+        # integer bounds is a flag; any other spelling falls through to
+        # the element-type check below and degrades as an unrecognised
+        # type instead of being silently accepted.
         body = s[len("getelementptr"):].strip()
-        for f in ("inbounds", "nuw", "nusw", "inrange"):
-            if body.startswith(f + " "):
-                body = body[len(f) + 1:].strip()
+        while True:
+            m = re.match(r"(?:inbounds|nuw|nusw)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            m = re.match(r"inrange\(\s*-?\d+\s*,\s*-?\d+\s*\)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            break
         parts = split_top(body)
         # A gep needs an element type, a base and at least one index, and
         # every index needs a value; a step-less gep is not a pointer
@@ -1080,12 +1120,16 @@ def parse_one_insn(text, triple="", *, abi=None):
         # not be dropped and trailing tokens must not shift the target.
         if len(split_top(after)) != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
-        if not mto:
+        # The separator is the only `to` outside quotes and brackets; a
+        # quoted name or a constant expression may spell another inside.
+        words = split_top(after.replace("\t", " "), " ")
+        if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v = flow_operand(mto.group(1), abi, ty1)
-        ty2, k = read_ty(mto.group(2), 0)
-        if not ty2 or mto.group(2)[k:].strip():
+        at = words.index("to")
+        operand, target = " ".join(words[:at]).strip(), " ".join(words[at + 1:]).strip()
+        v = flow_operand(operand, abi, ty1)
+        ty2, k = read_ty(target, 0)
+        if not operand or not ty2 or target[k:].strip():
             return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
@@ -2619,17 +2663,15 @@ MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
 def alloca_extent_agrees(source, resolved, types, abi):
     """Whether the model gives an allocation element the module's stride.
 
-    A declared layout that cannot be read admits only byte-sized elements,
-    whose stride no layout changes. Without any declared layout there is no
-    source stride to compare, so named types nested in an array or record stay
-    unresolved.
+    A declared layout that cannot be read gives no stride evidence, not even for
+    byte-sized elements: every allocation is refused. Without any declared
+    layout there is no source stride to compare, so named types nested in an
+    array or record stay unresolved.
     """
     if lean_alloca_ty(resolved) is None:
         return True  # Already unresolved at emission.
     if not abi.available:
-        if abi.declared:
-            return bool(re.fullmatch(r"(?:\[\d+ x )*i[1-8]\]*", resolved))
-        return not has_nested_name(source, types)
+        return not abi.declared and not has_nested_name(source, types)
     actual = abi.layout(resolved)
     modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
     return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])
@@ -2665,7 +2707,8 @@ def lean_val(x, bits=64):
         return UNSIZED
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
-        return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
+        # LLVM decimal literals are base ten even with a leading zero.
+        return f"(Val.int {bits} ({int(mnum.group(1), 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"
@@ -2785,7 +2828,13 @@ def memory_operands(raw):
     address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
-    suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
+    # LLVM accepts the syncscope either before or after the ordering, so
+    # both spellings are the suffix; stripping only the leading one let
+    # `release syncscope("device")` leak into the address and be read as
+    # a plain store.
+    suffix = (r'(?:\s+(?:unordered|monotonic|acquire|release|seq_cst)'
+              r'(?:\s+syncscope\("[^"]*"\))?|\s+syncscope\("[^"]*"\)'
+              r'\s+(?:unordered|monotonic|acquire|release|seq_cst))$')
     if kind == "load":
         return parts[0], None, re.sub(suffix, "", address)
     if re.search(suffix, address):

@@ -218,6 +218,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeEdges.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeFence.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeOperands.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativePtrCompare.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePhiSource.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeVoid.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
@@ -269,6 +270,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/NegativeSplits.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeSuccessorHeight.lean
           python3 tests/extractor/test_negative_ptrtoint.py
+          python3 tests/extractor/test_negative_ptr_compare.py
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py

@@ -91,7 +91,11 @@ This refresh consolidates `origin/main` at revision `5602f72f`
 (PR #1554) as the provenance index. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
-Every abbreviated commit id cited in this file resolves in git history:
+Every abbreviated commit id cited in this file resolves in git history.
+An explicit provenance edge `` `prerequisite` → `producer` `` additionally
+asserts that the prerequisite is a strict ancestor of the producer; the
+checker enforces that ordering in full-history mode. Plain prose such as
+"building on" or "supersedes" asserts no ordering:
 
 ```sh
 python3 scripts/check_scoreboard.py --check-git --require-git-ok
@@ -152,8 +156,7 @@ not a direct `Fast.closed -> FlowOwnership.verified` hop:
 
 #### Universal SSA-to-binary translation validation
 
-`d116b91b` (PR #1499), building on `5230516` (PR #1504) and
-`c6ff1a34` (PR #1224), validates over 19,081 ELF symbols with 16,895
+`d116b91b` (PR #1499), building on `c6ff1a34` (PR #1224) (`c6ff1a34` → `d116b91b`), validates over 19,081 ELF symbols with 16,895
 matched LLVM functions, with the `Simulation.satisfied_observed`
 contract transferring under the stricter default. The strict default
 and the body comparison are kept side by side:

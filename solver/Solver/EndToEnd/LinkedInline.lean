@@ -57,7 +57,7 @@ def Binding.accepts (x : Binding) (k : EnvSpec.Asm.Key) : Bool :=
     s.text == "movq $1," ++ segment ++ "$0" && s.clobbers == cc &&
     s.constraints == "=*m,re" ++ rest &&
     match s.operands with
-    | [dest, value] => dest == arg && value.startsWith "i64 %" && value.length > 5
+    | [dest, value] => dest == arg && "i64 %".toList.isPrefixOf value.toList && value.length > 5
     | _ => false
   | .inc | .dec =>
     let op := match x.family with | .inc => "inc" | _ => "dec"
@@ -207,8 +207,8 @@ def Binding.accepts (x : Binding) (k : EnvSpec.Asm.Key) : Bool :=
   s.constraints == "=*m,iq,*m" ++ String.join (clobbers.map (",~{" ++ · ++ "}")) &&
   match s.operands with
   | [dst, v, input] =>
-    input == dst && (dst.startsWith "ptr elementtype(i8) %" ||
-      dst.startsWith "ptr nonnull elementtype(i8) %") && v == "i32 " ++ toString x.mask
+    input == dst && ("ptr elementtype(i8) %".toList.isPrefixOf dst.toList ||
+      "ptr nonnull elementtype(i8) %".toList.isPrefixOf dst.toList) && v == "i32 " ++ toString x.mask
   | _ => false
 
 def Binding.addr (x : Binding) (c : Cpu) :=
@@ -404,7 +404,7 @@ def parseLock (bs : List UInt8) : Option Allocation := do
 private def pointer (dst ty : String) : Bool :=
   let arg := "elementtype(" ++ ty ++ ") %"
   ["ptr ", "ptr nonnull "].any fun p =>
-    dst.startsWith (p ++ arg) && dst.length > p.length + arg.length
+    (p ++ arg).toList.isPrefixOf dst.toList && dst.length > p.length + arg.length
 
 /-- Inputs in allocated registers denote their values at instruction entry.
 No SSA value or order is inferred from a linked address. -/
@@ -453,15 +453,15 @@ def Allocation.accepts (a : Allocation) (s : EnvSpec.Asm.Site) : Bool :=
   | .xadd _, [dst, v, src] =>
     s.kind == .x86LockXadd && returns ty && form "=r,=*m,0,*m" &&
     s.text == (if a.width == .q then "lock xaddq ${0:q}, $1" else "lock xaddl $0, $1") &&
-    pointer dst ty && src == dst && v.startsWith (ty ++ " ")
+    pointer dst ty && src == dst && (ty ++ " ").toList.isPrefixOf v.toList
   | .cmpxchg _, [dst, v, t, u] =>
-    let arg := if a.width == .q && v.startsWith "ptr " then "ptr" else ty
+    let arg := if a.width == .q && "ptr ".toList.isPrefixOf v.toList then "ptr" else ty
     s.kind == .x86LockCmpxchg && pointer dst ty && (arg ++ " ").toList.isPrefixOf v.toList &&
     ((s.text == "lock cmpxchg" ++ suffix ++ " $3, $1" &&
       form "={@ccz},=*m,={ax},r,*m,2" && returns ("{ i8, " ++ arg ++ " }") &&
-      t == dst && u.startsWith (arg ++ " ")) ||
+      t == dst && (arg ++ " ").toList.isPrefixOf u.toList) ||
      (s.text == "lock cmpxchg" ++ suffix ++ " $2, $1" && form "={ax},=*m,r,0,*m" &&
-      returns arg && u == dst && t.startsWith (arg ++ " ")))
+      returns arg && u == dst && (arg ++ " ").toList.isPrefixOf t.toList))
   | .bit set i, [dst, v, src] =>
     a.width == .q && s.kind == .x86LockRmw && returns "i8" &&
     form "=*m,={@ccc},Ir,*m" && pointer dst ty && src == dst &&

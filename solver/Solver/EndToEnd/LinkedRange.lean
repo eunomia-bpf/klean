@@ -420,4 +420,249 @@ theorem exclusion {f : File} {img : Image} {src : Mapping} {e : Entry} {xs : Blo
     · rw [LinkedPointer.fetch_mirror, len, fetch_slice sv sm loaded lo hi, bytes]
   exact ⟨LinkedGraph.verified good, fun _ _ path => ((LinkedGraph.rule p i g cut).replay good path).1⟩
 
+/-! Direct jumps inside one symbol. Each receipt starts at the jump and
+retires the destination instruction too. Neither needs a partition of the
+other bytes in the symbol or a path from its entry. -/
+
+/-- The first and last byte of a window have canonical addresses. -/
+def spanOk (x : Slice) : Bool :=
+  canonical (BitVec.ofNat 64 x.pc) && canonical (BitVec.ofNat 64 (x.pc + x.bytes.length - 1))
+
+def windows (f : File) (r : Mapping) (e : Entry) (xs : List Slice) : Bool :=
+  xs.all fun x => spanOk x &&
+    decide (e.base ≤ x.pc ∧ x.pc + x.bytes.length ≤ e.base + e.size ∧
+      r.base ≤ x.pc ∧ x.pc + x.bytes.length ≤ r.base + r.len) &&
+    f.slice (r.off + (x.pc - r.base)) x.bytes.length == x.bytes
+
+def Within (r : Mapping) (e : Entry) (xs : List Slice) : Prop :=
+  ∀ x ∈ xs, spanOk x = true ∧ e.base ≤ x.pc ∧ x.pc + x.bytes.length ≤ e.base + e.size ∧
+    r.base ≤ x.pc ∧ x.pc + x.bytes.length ≤ r.base + r.len
+
+theorem windows_sound {f : File} {img : Image} {r : Mapping} {e : Entry} {xs : List Slice}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (seg : r.segment f ∈ img.segments)
+    (ok : windows f r e xs = true) :
+    Within r e xs ∧ ∀ prior, Bound xs (load img prior) := by
+  simp only [windows, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  refine ⟨fun x hx => ⟨(ok x hx).1.1, (ok x hx).1.2⟩, fun prior x hx => ?_⟩
+  obtain ⟨⟨_, _, _, lo, hi⟩, bytes⟩ := ok x hx
+  exact (fetch_slice valid seg (load_loaded (parse_check parsed) prior) lo hi).trans bytes
+
+structure Jump where
+  src : Slice
+  dst : Slice
+
+namespace Jump
+
+def code (j : Jump) := [j.src, j.dst]
+
+def relative (j : Jump) (d : Val) : Val :=
+  BitVec.ofNat 64 j.src.pc + BitVec.ofNat 64 j.src.bytes.length + d
+
+def check (j : Jump) : Bool :=
+  match decode j.src.bytes, decode j.dst.bytes with
+  | some (.user ⟨.jmp (.rel d), n⟩), some (.user _) =>
+    n == j.src.bytes.length && canonical (j.relative d) &&
+    (j.relative d).toNat == j.dst.pc && (lift j.code).isSome
+  | _, _ => false
+
+def inspect (f : File) (r : Mapping) (e : Entry) (j : Jump) : Bool :=
+  j.check && windows f r e j.code
+
+/-- Execute the destination with exactly the CPU and text left by the jump.
+The second instruction may itself branch, write data or stop the CPU. -/
+def Pair (j : Jump) (g : Graph) (u : Instr) (m : PhysicalMemory) : Prop :=
+  ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+    let a : State := (s.cpus i).arch
+    s.memory = m → a.isa.rip.toNat = j.src.pc → a.isa.stopped = false →
+    ∃ t v, (machine p (fromBytes j.code)).step s .tau t ∧
+      (machine p (fromGraph g)).step s .tau t ∧
+      (machine p (fromBytes j.code)).step t .tau v ∧
+      (machine p (fromGraph g)).step t .tau v ∧
+      let b : State := (t.cpus i).arch
+      b.isa.rip.toNat = j.dst.pc ∧ b.isa = a.isa.setRip b.isa.rip ∧
+      decode (fetch t.memory b.isa.rip.toNat j.dst.bytes.length) = some (.user u) ∧
+      (v.cpus i).arch = retire b (X86.step u b.isa)
+
+theorem execute {j : Jump} {g : Graph} {d : Val} {u : Instr} {m : PhysicalMemory}
+    (lifted : lift j.code = some g) (bound : Bound j.code m)
+    (branch : decode j.src.bytes = some (.user ⟨.jmp (.rel d), j.src.bytes.length⟩))
+    (canon : canonical (j.relative d) = true) (target : (j.relative d).toNat = j.dst.pc)
+    (dest : decode j.dst.bytes = some (.user u)) : Pair j g u m := by
+  intro p s i a mem rip live
+  let jump : Instr := ⟨.jmp (.rel d), j.src.bytes.length⟩
+  let t := replaceCpu s i { s.cpus i with arch := retire a (X86.step jump a.isa) }
+  have step : (machine p (fromBytes j.code)).step s .tau t := by
+    refine ⟨i, .user jump, ⟨j.src, by simp [code], rip.symm, ?_⟩, ⟨live, by simp⟩, rfl, rfl⟩
+    rw [mem, bound _ (by simp [code])]
+    exact branch
+  let b : State := (t.cpus i).arch
+  have addr : a.isa.rip + BitVec.ofNat 64 j.src.bytes.length + d = j.relative d := by
+    simp [relative, ← rip]
+  have result : b.isa = a.isa.setRip (j.relative d) := by
+    have lock : (Op.jmp (.rel d)).lockIllegal = false := rfl
+    simp only [b, t, replaceCpu, ↓reduceIte, retire, jump, X86.step, live, lock,
+      Bool.false_eq_true, addr, Cpu.setRipChecked, canon]
+    rfl
+  have pc : b.isa.rip.toNat = j.dst.pc := by rw [result, Cpu.setRip_rip, target]
+  have stable := (text_preserved step).trans mem
+  have hit : decode (fetch t.memory j.dst.pc j.dst.bytes.length) = some (.user u) := by
+    rw [stable, bound _ (by simp [code]), dest]
+  let v := replaceCpu t i { t.cpus i with arch := retire b (X86.step u b.isa) }
+  have next : (machine p (fromBytes j.code)).step t .tau v :=
+    ⟨i, .user u, ⟨j.dst, by simp [code], pc.symm, hit⟩,
+      ⟨by change b.isa.stopped = false; rw [result]; exact live, by simp⟩, rfl, rfl⟩
+  refine ⟨t, v, step, (step_iff lifted (mem.symm ▸ bound)).mp step, next,
+    (step_iff lifted (stable.symm ▸ bound)).mp next, pc, ?_, ?_, ?_⟩
+  · change b.isa = a.isa.setRip b.isa.rip
+    rw [result, Cpu.setRip_rip]
+  · exact pc.symm ▸ hit
+  · simp [v, replaceCpu, b]
+    rfl
+
+def Receipt (f : File) (img : Image) (e : Entry) (j : Jump) : Prop :=
+  parse f.bytes false = some img ∧ e.valid f = true ∧
+  (∃ r : Mapping, r.ok f ∧ r.segment f true ∈ img.segments ∧ Within r e j.code) ∧
+  ∃ g d u, lift j.code = some g ∧
+    decode j.src.bytes = some (.user ⟨.jmp (.rel d), j.src.bytes.length⟩) ∧
+    (j.relative d).toNat = j.dst.pc ∧ decode j.dst.bytes = some (.user u) ∧
+    ∀ prior, let m := load img prior
+      Bound j.code m ∧ Pair j g u m
+
+theorem replay {f : File} {img : Image} {r : Mapping} {e : Entry} {j : Jump}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (seg : r.segment f ∈ img.segments)
+    (sym : e.valid f = true) (pass : inspect f r e j = true) : Receipt f img e j := by
+  simp only [inspect, Bool.and_eq_true] at pass
+  obtain ⟨ck, spans⟩ := pass
+  obtain ⟨within, bound⟩ := windows_sound parsed valid seg spans
+  unfold check at ck
+  split at ck <;> try contradiction
+  next d n u branch dest =>
+    simp only [Bool.and_eq_true, beq_iff_eq, Option.isSome_iff_exists] at ck
+    obtain ⟨⟨⟨rfl, canon⟩, target⟩, g, lifted⟩ := ck
+    exact ⟨parsed, sym, ⟨r, valid, seg, within⟩, g, d, u, lifted, branch, target, dest,
+      fun prior => ⟨bound prior, execute lifted (bound prior) branch canon target dest⟩⟩
+
+theorem batch {f : File} {img : Image} {r : Mapping} {rows : List (Entry × List Jump)}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (seg : r.segment f ∈ img.segments)
+    (ok : rows.all (fun (e, js) => e.valid f && js.all (inspect f r e)) = true) :
+    ∀ row ∈ rows, ∀ j ∈ row.2, Receipt f img row.1 j := by
+  rintro ⟨e, js⟩ hr j hj
+  obtain ⟨sym, all⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ hr)
+  exact replay parsed valid seg sym (List.all_eq_true.mp all j hj)
+
+end Jump
+
+/-- A jump whose destination is a conditional branch, with the instruction
+at each of the two outgoing addresses. Neither of those is executed. -/
+structure Fork where
+  jump : Jump
+  taken : Slice
+  fall : Slice
+
+namespace Fork
+
+def next (k : Fork) : Val :=
+  BitVec.ofNat 64 k.jump.dst.pc + BitVec.ofNat 64 k.jump.dst.bytes.length
+
+def check (k : Fork) : Bool :=
+  k.jump.check && match decode k.jump.dst.bytes with
+  | some (.user ⟨.jcc _ d, n⟩) =>
+    n == k.jump.dst.bytes.length &&
+    canonical (k.next + d) && (k.next + d).toNat == k.taken.pc &&
+    canonical k.next && k.next.toNat == k.fall.pc &&
+    (decode k.taken.bytes).isSome && (decode k.fall.bytes).isSome
+  | _ => false
+
+def inspect (f : File) (r : Mapping) (e : Entry) (k : Fork) : Bool :=
+  k.check && windows f r e k.jump.code && windows f r e [k.taken, k.fall]
+
+/-- The flags at the jump select the successor of the branch. The live CPU
+reaches a complete instruction there, in unchanged text. -/
+def Split (k : Fork) (g : Graph) (cc : Cc) (m : PhysicalMemory) : Prop :=
+  ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+    let a : State := (s.cpus i).arch
+    s.memory = m → a.isa.rip.toNat = k.jump.src.pc → a.isa.stopped = false →
+    ∃ t v, (machine p (fromBytes k.jump.code)).step s .tau t ∧
+      (machine p (fromGraph g)).step s .tau t ∧
+      (machine p (fromBytes k.jump.code)).step t .tau v ∧
+      (machine p (fromGraph g)).step t .tau v ∧
+      let c : State := (v.cpus i).arch
+      let out := if cc.eval a.isa.flags then k.taken else k.fall
+      c.isa.stopped = false ∧ c.isa.rip.toNat = out.pc ∧
+      fetch v.memory c.isa.rip.toNat out.bytes.length = out.bytes ∧
+      (decode out.bytes).isSome
+
+theorem execute {k : Fork} {g : Graph} {cc : Cc} {d : Val} {m : PhysicalMemory}
+    (pair : Jump.Pair k.jump g ⟨.jcc cc d, k.jump.dst.bytes.length⟩ m)
+    (bound : Bound [k.taken, k.fall] m)
+    (canon : canonical (k.next + d) = true) (target : (k.next + d).toNat = k.taken.pc)
+    (through : k.next.toNat = k.fall.pc)
+    (first : (decode k.taken.bytes).isSome) (second : (decode k.fall.bytes).isSome) :
+    Split k g cc m := by
+  intro p s i a mem rip live
+  obtain ⟨t, v, one, oneG, two, twoG, pc, same, _, arch⟩ := pair p s i mem rip live
+  refine ⟨t, v, one, oneG, two, twoG, ?_⟩
+  dsimp only
+  generalize hb : ((t.cpus i).arch : State) = b at pc same arch
+  have alive : b.isa.stopped = false := by rw [same]; exact live
+  have flags : b.isa.flags = a.isa.flags := by rw [same]; rfl
+  have addr : b.isa.rip + BitVec.ofNat 64 k.jump.dst.bytes.length = k.next := by
+    simp [next, ← pc]
+  have text : v.memory = m := (text_preserved two).trans ((text_preserved one).trans mem)
+  have lock : (Op.jcc cc d).lockIllegal = false := rfl
+  have result : ((v.cpus i).arch : State).isa.stopped = false ∧
+      ((v.cpus i).arch : State).isa.rip = if cc.eval a.isa.flags then k.next + d else k.next := by
+    rw [arch]
+    simp only [retire, X86.step, alive, lock, Bool.false_eq_true, ite_false, flags, addr]
+    split
+    · simp only [Cpu.setRipChecked, canon, ite_true]
+      exact ⟨alive, trivial⟩
+    · exact ⟨alive, rfl⟩
+  refine ⟨result.1, ?_⟩
+  rw [result.2, text]
+  split
+  · exact ⟨target, target ▸ bound k.taken (by simp), first⟩
+  · exact ⟨through, through ▸ bound k.fall (by simp), second⟩
+
+def Receipt (f : File) (img : Image) (e : Entry) (k : Fork) : Prop :=
+  Jump.Receipt f img e k.jump ∧
+  (∃ r : Mapping, r.ok f ∧ r.segment f true ∈ img.segments ∧ Within r e [k.taken, k.fall]) ∧
+  ∃ g cc d, lift k.jump.code = some g ∧
+    decode k.jump.dst.bytes = some (.user ⟨.jcc cc d, k.jump.dst.bytes.length⟩) ∧
+    (k.next + d).toNat = k.taken.pc ∧ k.next.toNat = k.fall.pc ∧
+    ∀ prior, let m := load img prior
+      Bound [k.taken, k.fall] m ∧ Split k g cc m
+
+theorem replay {f : File} {img : Image} {r : Mapping} {e : Entry} {k : Fork}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (seg : r.segment f ∈ img.segments)
+    (sym : e.valid f = true) (pass : inspect f r e k = true) : Receipt f img e k := by
+  simp only [inspect, Bool.and_eq_true] at pass
+  obtain ⟨⟨ck, own⟩, out⟩ := pass
+  unfold check at ck
+  obtain ⟨jumpOk, ck⟩ := Bool.and_eq_true_iff.mp ck
+  have base : Jump.Receipt f img e k.jump :=
+    Jump.replay parsed valid seg sym (Bool.and_eq_true_iff.mpr ⟨jumpOk, own⟩)
+  obtain ⟨within, bound⟩ := windows_sound parsed valid seg out
+  split at ck <;> try contradiction
+  next cc d n dest =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at ck
+    obtain ⟨⟨⟨⟨⟨⟨rfl, canon⟩, target⟩, _⟩, through⟩, first⟩, second⟩ := ck
+    have ⟨_, _, _, g, j, u, lifted, _, _, dec, both⟩ := base
+    obtain rfl : u = ⟨.jcc cc d, k.jump.dst.bytes.length⟩ := by
+      rw [dest] at dec
+      exact (Insn.user.inj (Option.some.inj dec)).symm
+    exact ⟨base, ⟨r, valid, seg, within⟩, g, cc, d, lifted, dest, target, through,
+      fun prior => ⟨bound prior, execute (both prior).2 (bound prior) canon target through
+        first second⟩⟩
+
+theorem batch {f : File} {img : Image} {r : Mapping} {rows : List (Entry × List Fork)}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (seg : r.segment f ∈ img.segments)
+    (ok : rows.all (fun (e, ks) => e.valid f && ks.all (inspect f r e)) = true) :
+    ∀ row ∈ rows, ∀ k ∈ row.2, Receipt f img row.1 k := by
+  rintro ⟨e, ks⟩ hr k hk
+  obtain ⟨sym, all⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ hr)
+  exact replay parsed valid seg sym (List.all_eq_true.mp all k hk)
+
+end Fork
+
 end Solver.EndToEnd.LinkedExit

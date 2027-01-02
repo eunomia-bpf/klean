@@ -1,9 +1,12 @@
 # Comparable source lines for #1015
 
-The eight migrated checkers and their implementation hosts grew from
+At the #1750 snapshot the eight migrated checkers and their implementation hosts grew from
 **3,365 to 3,451 lines** including their Python driver. The reduction is
 **−86 / 3,365 = −2.555721%**. The 25% net deletion target remains open.
-The file ceilings hold at 26 EndToEnd modules and 22 Linked modules.
+After #1767 (`53483070`), the ceilings are **18 direct EndToEnd modules**
+and **22 recursive Linked modules**. At `8ff5d597` the counts are 18 and
+22, with 14,538 and 10,355 lines respectively. The same eight-checker
+cohort including Python has 3,589 lines (+224, a reduction of −6.656761%).
 
 ## Reproduce
 
@@ -29,10 +32,39 @@ are outside the tree. Use `--base` and `--head` for a different pair of
 commits. A missing revision or non-ancestor comparison fails. The module
 ceilings are enforced separately from the reported 25% result.
 
-## Snapshot at this change
+## Why the historical count is 61 and the baseline is 59
 
-The base of this change is `d2a3578e`. The only change to the counted
-sources here is the removal of nine lines in `Certificate/CounterTransfer.lean`.
+The cutoff tree `ddef730c` contains 59 direct Lean files. Before the
+consolidation in `46dc1de7`, two additions raised that count to 61.
+`435eb4b8` added `UserSegment.lean` (60), then `7661c060` added
+`LoadFrame.lean` (61). Both are present in `29fc55d2`, the first
+parent of `46dc1de7`. Check the exact membership delta with
+
+```sh
+git diff --name-status --diff-filter=AD ddef730c 46dc1de7^ -- solver/Solver/EndToEnd
+```
+
+Use 61 to describe the pre-consolidation tree and 59 for the pinned
+18-hour LOC comparison. Neither addition is a baseline deletion.
+
+## Direct-call revision footnotes
+
+The [scoreboard](whole-kernel-scoreboard.md) table credits the commits
+that published the searches. Its detailed measurements name earlier
+source snapshots. The two labels on each row count the same roots once.
+
+| Property | Measurement snapshot | Implementation and evidence |
+| --- | --- | --- |
+| Write exclusion | `beeee83a`, 241 roots, 180 cross-unit | `16ac775f` (#1038) introduced `callees.py` and published the 241 result. The earlier tree predates that script. |
+| Step bound | `23835f86`, 201 roots, 157 cross-unit | `637ce749` (#1196) added the step-bound search and reported the measurement. [history.py](../tests/summary/production/history.py) pins that implementation for [reconstruction](../tests/summary/production/cross-tab.json) on the same IR, with maximum bound 156. |
+
+## Historical measurements on the #1750 branch
+
+The table records `b7bb7b95` on top of `d2a3578e`, removing nine
+lines from `Certificate/CounterTransfer.lean`. The squash merge
+`324db143` included intervening main changes. At that revision EndToEnd
+has 15,526 lines, Linked has 10,076, and Solver has 88,194. The fixed
+cohort including Python still has 3,451 lines.
 The scopes overlap. Each row compares the same selection on both trees.
 
 | Scope | Files before → after | Lines before → after | Change | Reduction |
@@ -58,7 +90,7 @@ replay are outside this cohort.
 
 ## Moves, externalization and shared execution
 
-| Former EndToEnd source | Baseline lines | Destination | Host lines at HEAD |
+| Former EndToEnd source | Baseline lines | Destination | Host lines at `b7bb7b95` |
 | --- | ---: | --- | ---: |
 | Instruction | 101 | Isa/Instruction | 101 |
 | LinkedBlock | 424 | Certificate/LinkedBlock | 436 |
@@ -85,6 +117,6 @@ with shared decoded CFG rules for replay, interference and ranks. Measuring
 that commit against its own parent on the fixed cohort gives 2,709 → 2,636
 Lean lines and 3,365 → 3,278 lines with Python, a net removal of 73 and
 87 respectively. This includes the new shared implementation. That local
-saving is already included in the sprint delta. In this change the unused
+saving is already included in the sprint delta. In #1750 the unused
 `CounterTransfer.routed` wrapper is gone. The live proof applies
 `Route.sound` and `CounterTransfer.transfer` directly.

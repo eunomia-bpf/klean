@@ -22,6 +22,11 @@ def check_range_bounds(work):
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
+        # The destination is a Jcc with one backward and one forward successor.
+        "fork": "1: inc %eax; 2: jne 1b; ret; jmp 2b",
+        "near_store": "jmp 1f; .space 160,0x90; 1: movl %eax,(%rdi); ret",
+        # The fall-through address is the symbol end.
+        "short_fork": "jmp 1f; 2: ret; 1: je 2b",
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -73,14 +78,15 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    check_jumps(work, out, summary)
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=14, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
-    # The full inventory (11) is distinct from the internal-JMP proposals (6):
+    # The full inventory (14) is distinct from the internal-JMP proposals (9):
     # jump-free symbols such as `far_target` and the proposed-only `self_loop`
     # contribute no verified bound, and the proposal count survives replay
     # consuming `whole`. The unit must describe the inventory, not the subset.
-    assert report["internal_jump_proposals"] == 6
+    assert report["internal_jump_proposals"] == 9
     assert report["unit"] == "distinct nonempty STT_FUNC range"
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
@@ -93,6 +99,58 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
+def check_jumps(work, out, summary):
+    def rows(name):
+        return list(map(json.loads, (out / name).read_text().splitlines()))
+
+    edges, forks = rows("InternalJumps.jsonl"), rows("JumpBranches.jsonl")
+    for name, total, count, missed in (
+            ("internal_jumps", 11, 10, {"no_complete_instruction": 1}),
+            ("jump_branches", 2, 1, {"no_complete_successor": 1})):
+        assert summary[name]["tiers"] == dict(
+            Extracted=total, LocallyCertified=count, ConditionallyMachineVerified=count,
+            ClosedForProperty=count), summary[name]
+        assert summary[name]["missed"] == missed, summary[name]
+    assert any(e["symbols"] == ["near_store"] and e["first"] == "8907" for e in edges)
+    fork, = forks
+    assert fork["symbols"] == ["fork"] and int(fork["taken"], 16) < int(fork["target"], 16)
+    assert fork["taken_first"] == "ffc0" and fork["fall_first"] == "c3"
+    assert summary["jump_branches"]["missed"]["no_complete_successor"] == 1
+
+    def rejected(stem, old, new):
+        proof = (out / f"{stem}.lean").read_text()
+        assert old in proof, old
+        bad = work / f"Wrong{stem}.lean"
+        bad.write_text(proof.replace(old, new, 1))
+        result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert result.returncode and "is false" in result.stdout, result.stdout
+
+    def window(at, raw):
+        return f"⟨{int(at, 16)}, {list(bytes.fromhex(raw))}⟩"
+
+    # Windows may not start or end outside the canonical address space.
+    checks = work / "Spans.lean"
+    checks.write_text("""import Solver.EndToEnd.LinkedRange
+open Solver.EndToEnd.LinkedExit
+example : spanOk ⟨0x7fffffffffff, [0x90]⟩ = true := by decide +kernel
+example : spanOk ⟨0x7fffffffffff, [0x90, 0x90]⟩ = false := by decide +kernel
+example : spanOk ⟨0xffff7fffffffffff, [0x90, 0x90]⟩ = false := by decide +kernel
+example : spanOk ⟨0xffff800000000000, [0x90]⟩ = true := by decide +kernel
+""")
+    subprocess.run(["lake", "env", "lean", checks], cwd=ROOT, check=True)
+    # Retarget one jump to another valid instruction boundary of its symbol.
+    first, second = [e for e in edges if "backward" in e["symbols"]]
+    rejected("InternalJumps", window(first["target"], first["first"]),
+             window(second["target"], second["first"]))
+    # Exchange the two successors of the conditional branch.
+    taken = window(fork["taken"], fork["taken_first"])
+    fall = window(fork["fall"], fork["fall_first"])
+    rejected("JumpBranches", f"{taken}, {fall}", f"{fall}, {taken}")
+    # Change a byte of a successor window.
+    rejected("JumpBranches", fall, window(fork["fall"], "90"))
 
 
 def check_halt_windows(work):

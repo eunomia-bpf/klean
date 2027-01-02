@@ -854,7 +854,12 @@ def lower(site):
         return "dialect"
     arch = site["triple"].partition("-")[0]
     raw = asm_text(site)
-    text = raw.strip().rstrip(";").strip()
+    # Trim only ASCII whitespace. Python's Unicode strip() also discards
+    # bytes such as \xa0, which would erase a non-assembler byte from the
+    # template and let a malformed site discharge as the stripped text.
+    text = raw.strip(" \t\r\n").rstrip(";").strip(" \t\r\n")
+    if text != text.strip():
+        return "whitespace"
     # Case matters for operand modifiers. Do not fold a distinct modifier
     # into the supported grammar while normalizing mnemonics.
     if re.search(r"\$\{\d+:[A-Z]\}", text):
@@ -1276,7 +1281,12 @@ def project(site, reason):
     if (site["triple"].partition("-")[0] != "x86_64"
             or set(site["flags"]) - {"sideeffect", "alignstack"}):
         return None
-    text = asm_text(site).strip()
+    text = asm_text(site).strip(" \t\r\n")
+    if text != text.strip():
+        # A non-ASCII whitespace byte survived the ASCII trim. The reason
+        # was computed from a stripped spelling, so the projection must
+        # stay residual rather than re-derive a path from the trimmed text.
+        return None
     if not (site["callbr"] or site.get("successors")) and re.search(
             r"(?:^|[;:\n])\s*(?:rdtscp?|rdpmc)\b", re.sub(r"#[^\n]*", "", text)):
         return counter_paths(site, text)

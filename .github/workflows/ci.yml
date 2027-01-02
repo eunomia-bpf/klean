@@ -222,6 +222,7 @@ jobs:
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py
+          python3 tests/extractor/test_negative_gep_flags.py
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
           python3 tests/extractor/test_negative_alloca_countbits.py
@@ -234,12 +235,14 @@ jobs:
           python3 tests/extractor/test_negative_unmodelled_terms.py
           python3 tests/extractor/test_negative_phi_edge.py
           python3 tests/extractor/test_negative_exception_shapes.py
+          python3 tests/extractor/test_negative_callbr_shape.py
           python3 tests/extractor/test_negative_switch_widths.py
           python3 tests/extractor/test_negative_dangling.py
           python3 tests/extractor/test_negative_loop_bound.py
           python3 tests/extractor/test_negative_shifts_divisions.py
           python3 tests/extractor/test_negative_width1.py
           python3 tests/extractor/test_negative_terminator_shape.py
+          python3 tests/extractor/test_negative_glob_addr.py
           python3 tests/extractor/test_negative_operand_arity.py
           python3 tests/extractor/test_has_extram.py
           python3 tests/extractor/test_negative_arity.py

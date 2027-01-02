@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "tests/resource/preempt.toml"
 sys.path.insert(0, str(ROOT / "solver" / "flow"))
-from resource_tx import active_effect, blockers, infer_net
+from resource_tx import INSTANCES, active_effect, blockers, infer_net
 from summary import load_pack
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n@__preempt_count = external global i64\n'
 
@@ -548,6 +548,68 @@ out:
         self.assertEqual({r["name"]: (r["req"], r["deltas"]) for r in report["functions"]},
                          {"a": (512, [-512]), "b": (513, [-513])})
         self.assertEqual(report["stats"]["unsummarized_blockers"][0]["affected"], 1)
+
+    @staticmethod
+    def adjuster(flags="", base=1, formal="i32 %arg"):
+        """`adjust(c, arg)` adds `base - arg` to the counter."""
+        return straight("adjust", f"  %d = sub {flags}i32 {base}, %arg\n  %wide = sext i32 %d to i64\n",
+                        site("addq", "%wide")).replace("i64 %v", formal)
+
+    @staticmethod
+    def passing(name, argument, callee="adjust", formal="i32 %n"):
+        return straight(name, f"  call void @{callee}(i1 true, i32 {argument})\n").replace(
+            "i64 %v", formal)
+
+    def test_poisonous_counter_argument(self):
+        """A subtraction which its flags make poison gives no summary."""
+        for flags, base, argument, summary in (
+                ("", 1, 2, (1, [-1])), ("nuw ", 1, 2, None), ("nuw ", 2, 1, (0, [1])),
+                ("nsw ", 2147483647, -1, None), ("", 2147483647, -1, (2147483648, [-2147483648])),
+                ("nsw ", -2147483648, 1, None), ("nuw nsw ", 5, 3, (0, [2]))):
+            with self.subTest(flags=flags, base=base, argument=argument):
+                body = (self.adjuster(flags, base) + self.passing("caller", argument)
+                        + straight("lock", INC))
+                code, report = self.run_tool("--propose-only", units={"args.ll": body})
+                self.assertEqual(code, 0)
+                found = {r["name"]: (r["req"], r["deltas"]) for r in report["functions"]}
+                self.assertEqual(found.pop("lock"), (0, [1]))
+                self.assertEqual(found, {"caller": summary} if summary else {})
+
+    def test_forwarded_counter_argument(self):
+        body = (self.adjuster() + self.passing("inner", "%n") + self.passing("outer", "%n", "inner")
+                + self.passing("direct", 512, formal="i32 %unused")
+                + self.passing("wrapped", 512, "outer", "i32 %unused")
+                + straight("variable", "  %arg = trunc i64 %v to i32\n",
+                           "  call void @outer(i1 true, i32 %arg)\n"))
+        code, report = self.run_tool(units={"args.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"]: (r["req"], r["peak"], r["deltas"]) for r in report["functions"]},
+                         {"direct": (511, 0, [-511]),
+                          "wrapped": (511, 0, [-511])})
+
+    def test_ranged_counter_argument(self):
+        """A `range` attribute can make a literal argument poison."""
+        ranged = "i32 range(i32 0, 8) %arg"
+        at_call = self.passing("caller", 512).replace("i32 512", "i32 range(i32 0, 8) 512")
+        for body in (self.adjuster(formal=ranged) + self.passing("caller", 512),
+                     self.adjuster() + at_call,
+                     self.adjuster() + self.passing("inner", "%n", formal="i32 range(i32 0, 8) %n")
+                     + self.passing("caller", 512, "inner")):
+            code, report = self.run_tool("--propose-only",
+                                         units={"args.ll": body + straight("lock", INC)})
+            self.assertEqual(code, 0)
+            self.assertNotIn("caller", {r["name"] for r in report["functions"]})
+
+    def test_counter_instance_budget(self):
+        body = self.adjuster() + "".join(self.passing(f"c{k}", k) for k in range(2, INSTANCES + 3))
+        # A repeated argument reuses its copy after the budget is spent.
+        body += self.passing("again", 2)
+        code, report = self.run_tool("--propose-only", units={"args.ll": body})
+        self.assertEqual(code, 0)
+        self.assertEqual({r["name"] for r in report["functions"]},
+                         {f"c{k}" for k in range(2, INSTANCES + 2)} | {"again"})
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 1,
+                                                           "callee without summary": 1})
 
     def test_zero_weight_literal_instance_is_inactive(self):
         def row(name, acts):

@@ -149,3 +149,22 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
 - **Pre-Compiled Verified Primitives & Compositional Reduction**: Reusable semantics, logics, ISA instruction families, concurrency/data-structure building blocks, and lower-layer library contracts MUST be proved once and pre-compiled into `.olean` libraries and content-addressed summaries, so upper-layer targets reduce automatically to compositions of already-verified primitives and modules.
 - **Four-Layer Verified Trust Stack**: `Hardware Execution Environment (Layer 0)` → `Complete Bootable Linux Kernel (Layer 1)` → `Verified Standard libc such as musl (Layer 2)` → `Arbitrarily Many End-to-End Verified User-Space C/C++/JIT Tools & Self-Bootstrapping Systems (Layer 3)`.
 - **Headline Demonstrations & Focus**: Primary project demonstrations focus strictly on (1) **Complete Bootable Unmodified Linux + End-to-End Verified Execution** (with `libc` and hardware execution environment) and (2) **Self-Bootstrapping & Mathematically-Gated Autonomy** (self-verification plus certificate-gated autonomous evolution).
+
+---
+
+## ADR-014: SSA-First Unbounded Verification & Thin Binary TV TCB Compression
+
+**Status:** Mandatory (2027-01-02)
+
+- **SSA-First Core Verification**: Core algorithmic verification — `MustReach`, `FrameContract`, `HeapInvariant` / `ListRep` / `TreeRep`, `ModuleCert`, `FieldContract`, `CounterSchedule`, and `PatchEquiv` — runs primarily on architecture-independent LLVM SSA IR, where data-structure, control-flow, and contract reasoning is generic across targets and ISAs.
+- **Thin Binary TV Bridge**: The linked-binary layer serves strictly as a thin, generic trusted-computing-base (TCB)-compression bridge — `Translation`, `CutpointTV.Universal.transfer`, and residual inline-assembly discharge — connecting SSA-level proofs to linked artifacts. It does not duplicate program analysis in machine code: binary checkers consume SSA-derived cutpoints and transfer obligations across the SSA-to-binary boundary instead of re-deriving algorithmic properties per instruction stream.
+- **Unbounded-Proof-Only Standard**: Only unbounded `∀` proofs checked by the Lean 4 kernel count as verification completion. Heuristic search, SMT/CHC proposers, and bounded or fixed-input concrete replays are untrusted speedups or concrete execution witnesses only: they may suggest candidates or produce witnesses, but they never replace unbounded kernel proofs and never count as unbounded completion.
+
+---
+
+## ADR-015: Upstream-First Integration & Zero-Regex Policy
+
+**Status:** Mandatory (2027-01-02) (enforced by CI via `scripts/check_generic_only.py`)
+
+- **Upstream-First Integration**: Never reinvent parsers, decoders, SMT solvers, or standard IR semantics when MIT, BSD, ISC, or Apache-2.0 upstream libraries exist. Reuse the upstream stack: the `llvm-19-dev` C++ IR API (and `opencompl/lean-mlir` for MLIR), `pyelftools` for ELF, `capstone` for assembly decoding, `z3-solver` only as an untrusted proposer whose outputs are re-proved in Lean, `x86lean` and `LNSym` for ISA semantics, and `Iris-Lean` / `eDieSeL` for separation-logic and weak-memory foundations (see ADR-012 for licensing and provenance rules).
+- **Zero-Regex Policy**: Regular expressions (`import re`) are prohibited for parsing LLVM IR, C, ELF, assembly, DWARF, or Lean source in `extractor/` and `solver/`. The anti-regex ratchet `check_no_new_regex()` in `scripts/check_generic_only.py` hard-fails on any new `re` import under those trees and on any legacy file whose `re.*` call-site count exceeds its recorded baseline, driving every legacy file down to 0 with upstream parsers and structured JSON/AST inputs.

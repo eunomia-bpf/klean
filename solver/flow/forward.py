@@ -4,7 +4,6 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import os
-import re
 import subprocess
 
 import cache
@@ -85,10 +84,15 @@ class State:
         return State(frozenset(words), written), ordered
 
 
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
 def lifetime_marker(ins):
     """Mirror Klean.Llvm.lifetimeMarker on a direct call."""
+    callee = ins.get("callee") or ""
     return ins["op"] == "call" and not ins.get("indirect") and "checked" not in ins and \
-        re.match(r"llvm\.lifetime\.(start|end)", ins.get("callee") or "") is not None
+        callee.startswith(("llvm.lifetime.start", "llvm.lifetime.end"))
 
 
 def intrinsic(ins):
@@ -104,9 +108,14 @@ def intrinsic(ins):
     # The emitter writes an assumption as a step which changes nothing.
     if ins.get("callee") == "llvm.assume":
         return True
-    match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|uadd\.sat|usub\.sat|sadd\.sat|ssub\.sat|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
-                         ins.get("callee") or "")
-    return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
+    parsed = reduced_product.total_intrinsic(ins.get("callee") or "") or \
+        reduced_product.zero_count(ins.get("callee") or "")
+    if parsed is None:
+        name = ins.get("callee") or ""
+        if name.startswith("llvm.abs.i"):
+            rest = name[len("llvm.abs.i"):]
+            parsed = ("abs", int(rest)) if _digits(rest) and not rest.startswith("0") else None
+    return parsed is not None and (parsed[0] != "bswap" or parsed[1] % 16 == 0)
 
 
 def store_definitions(fn):
@@ -114,7 +123,7 @@ def store_definitions(fn):
     ops = BINARY | CAST | {"select", "freeze", "gep"}
     return [ins for _, _, ins in extract.instructions(fn) if ins.get("result") and
             (ins["op"] in ops or (intrinsic(ins) and
-                                  reduced_product.TOTAL_INTRINSIC.fullmatch(ins["callee"])))]
+                                  reduced_product.total_intrinsic(ins["callee"])))]
 
 
 def store_sources(initial, definitions):
@@ -166,8 +175,15 @@ def solve(fn, *, loop_visits=0, calls=False, product=None, step_only=False):
                     ops["external"] += 1
             ops[op] += 1
             if op == "store":
-                match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-%@\w.$]+), ptr ", ins["raw"])
-                stores.append(match[1] if match else None)
+                fields = ins["raw"].split(" ")
+                pos = 1
+                if fields[0:1] == ["store"] and pos < len(fields) and fields[pos] == "volatile":
+                    pos += 1
+                if pos + 2 < len(fields) and fields[pos + 2] == "ptr":
+                    token = fields[pos + 1]
+                    stores.append(token[:-1] if token.endswith(",") else None)
+                else:
+                    stores.append(None)
         term = body[-1]
         ops[term["op"]] += 1
         graph[b] = edges(term)
@@ -493,9 +509,14 @@ def demanded_words(body):
             elif op == "select":
                 live.add(i["cond"])
         if op in ("load", "store"):
-            addr = re.search(r", ptr (%[-\w.$]+)(?:,|$)", i["raw"])
-            if addr:
-                live.add(addr[1])
+            fields = i["raw"].split(" ")
+            for pos, field in enumerate(fields):
+                if field == "ptr" and pos and fields[pos - 1].endswith(",") and pos + 1 < len(fields):
+                    value = fields[pos + 1]
+                    if value.startswith("%") and len(value) > 1 and all(
+                            c.isalnum() or c in "_.$-" for c in value[1:]):
+                        live.add(value)
+                    break
     return forced | live
 
 
@@ -905,7 +926,7 @@ def sentinel_plan(fn):
             or exit_label not in blocks or blocks[exit_label][-1]["op"] != "ret"
             or phi["ty"] != "ptr" or phi["incoming"] != [
                 (base, fn.get("entry_slot") or "%entry"), (inc, "%" + head)]
-            or not re.fullmatch(r"load i8, ptr " + re.escape(cur) + r"(, align 1)?", load["raw"])
+            or load["raw"] not in (f"load i8, ptr {cur}", f"load i8, ptr {cur}, align 1")
             or test["pred"] != "eq" or test["ty"] != "i8" or test.get("samesign")
             or (test["lhs"], test["rhs"]) != (val, "0") or term["cond"] != flag
             or step["elem"] != "i8" or step["base"] != cur or step["steps"] != [("i64", "1")]):

@@ -1,8 +1,47 @@
 """Lower fixed-width accesses to byte ranges on distinct declared live objects."""
 
-import re
-
 import extract
+
+
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _symbol(text, pos):
+    """Parse one LLVM symbol at pos: a quoted name or a bare name."""
+    if pos >= len(text):
+        return None
+    if text[pos] == '"':
+        out, i = [], pos + 1
+        while i < len(text):
+            if text[i] == "\\" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+            elif text[i] == '"':
+                return "".join(out), i + 1
+            else:
+                out.append(text[i])
+                i += 1
+        return None
+    i = pos
+    while i < len(text) and (text[i].isalnum() or text[i] in "_.$-"):
+        i += 1
+    return (text[pos:i], i) if i > pos else None
+
+
+def _align_suffix(text):
+    """Consume an optional trailing `, align N`; return True if valid."""
+    if not text:
+        return True
+    if not text.startswith(", align "):
+        return False
+    return _digits(text[len(", align "):])
+
+
+def _int_type(text):
+    if len(text) > 1 and text[0] == "i" and text[1] != "0" and _digits(text[1:]):
+        return int(text[1:])
+    return None
 
 
 def accesses(fn, objects):
@@ -28,34 +67,47 @@ def accesses(fn, objects):
             if index:
                 raise ValueError("conditional buffer access")
             if op == "alloca":
-                match = re.fullmatch(r"alloca i([1-9]\d*)(?:, align \d+)?", ins["raw"])
-                if not match:
+                head, _, tail = ins["raw"].partition(", ")
+                width = _int_type(head[len("alloca "):]) if head.startswith("alloca ") else None
+                if width is None or (tail and not (tail.startswith("align ") and _digits(tail[6:]))):
                     raise ValueError("expected a fixed scalar allocation")
                 slot = ins["result"]
                 aliases[slot] = (slot, 0)
-                limits[slot] = [(int(match[1]) + 7) // 8, 0, 0]
+                limits[slot] = [(width + 7) // 8, 0, 0]
                 continue
             if op == "gep":
                 if (ins["elem"] != "i8" or len(ins["steps"]) != 1 or
-                        not re.fullmatch(r"\d+", ins["steps"][0][1])):
+                        not _digits(ins["steps"][0][1])):
                     raise ValueError("expected a constant nonnegative byte offset")
                 base = ins["base"]
                 name, offset = aliases.get(base, (base, 0))
                 aliases[ins["result"]] = (name, offset + int(ins["steps"][0][1]))
                 continue
             raw = ins["raw"]
-            pointer = re.fullmatch(rf"load ptr, ptr (@{extract.SYMBOL})(?:, align \d+)?", raw)
-            if pointer:
-                aliases[ins["result"]] = ("*" + pointer[1], 0)
+            pointer = None
+            if raw.startswith("load ptr, ptr "):
+                rest = raw[len("load ptr, ptr "):]
+                parsed = _symbol(rest, 0)
+                if parsed and _align_suffix(rest[parsed[1]:]):
+                    pointer = rest[:parsed[1]]
+            if pointer is not None:
+                aliases[ins["result"]] = ("*" + pointer, 0)
                 continue
-            match = re.fullmatch(rf"(load|store) i([1-9]\d*)( [^,]+)?, ptr "
-                                 rf"([%@]{extract.SYMBOL})(?:, align \d+)?", raw)
-            if not match or bool(match[3]) != (op == "store"):
+            head, sep, tail = raw.partition(", ptr ")
+            fields = head.split(" ", 2)
+            width = _int_type(fields[1]) if len(fields) >= 2 and fields[0] in ("load", "store") else None
+            value = fields[2] if len(fields) == 3 else None
+            name = None
+            if sep and width is not None and tail[:1] in ("%", "@"):
+                parsed = _symbol(tail, 1)
+                if parsed and _align_suffix(tail[parsed[1]:]):
+                    name = tail[:parsed[1]]
+            if name is None or bool(value) != (op == "store"):
                 raise ValueError(f"unsupported buffer access {raw}")
-            name, offset = aliases.get(match[4], (match[4], 0))
+            name, offset = aliases.get(name, (name, 0))
             if name not in limits:
                 raise ValueError(f"no buffer contract for {name}")
-            width = (int(match[2]) + 7) // 8
+            width = (width + 7) // 8
             uses.setdefault(name, []).append((op == "store", offset, width))
     if not uses or set(uses) != set(limits):
         raise ValueError("missing accesses for declared objects")

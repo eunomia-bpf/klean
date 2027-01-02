@@ -8,7 +8,6 @@ Calls through pointers and assembly remain outside the direct call graph.
 from collections import Counter
 import hashlib
 import json
-import re
 
 from pathlib import Path as _P
 _ROOT = _P(__file__).resolve().parents[2]
@@ -21,12 +20,151 @@ import solve as flow
 
 # Clang prints one record per line. Keep quoted operands (including assembly
 # and metadata strings) intact even when their contents look like references.
-IR_TOKEN = re.compile(
-    rf'(?P<quoted>{extract.QUOTED})|(?P<local>%{extract.SYMBOL})'
-    r'|(?P<loop>, !llvm\.loop )?(?P<ref>[!#]\d+\b)'
-    r'|;.*|,? !(?:dbg|DIAssignID|srcloc) !\d+\b'
-    r'|^[ \t]*(?:#dbg_\w+|(?:tail )?call void @llvm\.dbg\.\w+)\(.*\n', re.M)
-TYPE_DEF = re.compile(rf'^(%{extract.SYMBOL})[ \t]*=[ \t]*type[ \t]+(.+)$', re.M)
+# The scanner below mirrors the former token pattern, in the same order:
+# quoted strings, `%` names, `!`/`#` references (with an optional
+# `, !llvm.loop ` prefix), comments, metadata attachments, and whole
+# debug-call lines. Dropped tokens yield ("drop", text).
+def _scan_quoted(text, pos):
+    """Return (text, end) for a quoted string at pos, or None."""
+    if pos >= len(text) or text[pos] != '"':
+        return None
+    i = pos + 1
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 2
+        elif text[i] == '"':
+            return text[pos:i + 1], i + 1
+        else:
+            i += 1
+    return None
+
+
+def _scan_bare(text, pos):
+    """Return (text, end) for a bare LLVM name at pos, or None."""
+    i = pos
+    while i < len(text) and (text[i].isalnum() or text[i] in "_.$-"):
+        i += 1
+    return (text[pos:i], i) if i > pos else None
+
+
+def _scan_symbol(text, pos):
+    """Parse one SYMBOL (quoted or bare) at pos."""
+    return _scan_quoted(text, pos) or _scan_bare(text, pos)
+
+
+def _scan_ref(text, pos):
+    """Parse `[!#]<digits>` with a word boundary after the digits."""
+    if pos >= len(text) or text[pos] not in "!#":
+        return None
+    i = pos + 1
+    while i < len(text) and "0" <= text[i] <= "9":
+        i += 1
+    if i == pos + 1 or (i < len(text) and (text[i].isalnum() or text[i] == "_")):
+        return None
+    return text[pos:i], i
+
+
+def _debug_line(text, pos):
+    """End of a whole debug-call line at a line start, or None."""
+    i = pos
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    if text.startswith("#dbg_", i):
+        i += 5
+    elif text.startswith("tail call void @llvm.dbg.", i):
+        i += len("tail call void @llvm.dbg.")
+    elif text.startswith("call void @llvm.dbg.", i):
+        i += len("call void @llvm.dbg.")
+    else:
+        return None
+    while i < len(text) and (text[i].isalnum() or text[i] == "_"):
+        i += 1
+    if i >= len(text) or text[i] != "(":
+        return None
+    end = text.find("\n", i)
+    return len(text) if end < 0 else end + 1
+
+
+def _attachment(text, pos):
+    """End of a `,? !(dbg|DIAssignID|srcloc) !<digits>` attachment, or None."""
+    i = pos + 1 if text[pos:pos + 1] == "," else pos
+    if text[i:i + 1] != " ":
+        return None
+    i += 1
+    for word in ("!dbg", "!DIAssignID", "!srcloc"):
+        if text.startswith(word, i) and text[i + len(word):i + len(word) + 1] == " ":
+            ref = _scan_ref(text, i + len(word) + 1)
+            return ref[1] if ref else None
+    return None
+
+
+def ir_tokens(text):
+    """Yield (kind, value, loop) tokens; loop carries a `, !llvm.loop ` prefix."""
+    pos, at_line_start = 0, True
+    while pos < len(text):
+        if at_line_start:
+            end = _debug_line(text, pos)
+            if end is not None:
+                yield "drop", text[pos:end], None
+                pos = end
+                continue
+        ch = text[pos]
+        if ch == "\n":
+            yield "text", ch, None
+            pos += 1
+            at_line_start = True
+            continue
+        at_line_start = False
+        if ch == '"':
+            scanned = _scan_quoted(text, pos)
+            if scanned:
+                yield "quoted", scanned[0], None
+                pos = scanned[1]
+            else:
+                yield "text", ch, None
+                pos += 1
+            continue
+        if ch == "%":
+            scanned = _scan_symbol(text, pos + 1)
+            if scanned:
+                yield "local", "%" + scanned[0], None
+                pos = scanned[1]
+            else:
+                yield "text", ch, None
+                pos += 1
+            continue
+        if ch == ";" :
+            end = text.find("\n", pos)
+            end = len(text) if end < 0 else end
+            yield "drop", text[pos:end], None
+            pos = end
+            continue
+        if ch in "!#":
+            scanned = _scan_ref(text, pos)
+            if scanned:
+                yield "ref", scanned[0], None
+                pos = scanned[1]
+            else:
+                yield "text", ch, None
+                pos += 1
+            continue
+        if ch == "," and text.startswith(", !llvm.loop ", pos):
+            scanned = _scan_ref(text, pos + len(", !llvm.loop "))
+            if scanned:
+                yield "ref", scanned[0], ", !llvm.loop "
+                pos = scanned[1]
+            else:
+                yield "text", ch, None
+                pos += 1
+            continue
+        if ch in " ,":
+            end = _attachment(text, pos)
+            if end is not None:
+                yield "drop", text[pos:end], None
+                pos = end
+                continue
+        yield "text", ch, None
+        pos += 1
 
 
 def loop_record(ref, records):
@@ -54,29 +192,30 @@ def local_ir(definition, records):
     pending = []
     loops = {}
 
-    def rewrite(match):
-        if match["quoted"]:
-            return match[0]
-        if name := match["local"]:
-            if name in records and name not in slots:
-                slots[name] = name
-                pending.append(name)
-            return name
-        ref = match["ref"]
-        if not ref:
+    def rewrite(kind, value, loop):
+        if kind == "quoted":
+            return value
+        if kind == "local":
+            if value in records and value not in slots:
+                slots[value] = value
+                pending.append(value)
+            return value
+        if kind == "ref":
+            if loop:
+                result = loop_record(value, records)
+                if result is None:
+                    return ""
+                if result:
+                    loops[value] = result
+            if value not in slots:
+                slots[value] = value[0] + str(len(slots))
+                pending.append(value)
+            return (loop or "") + slots[value]
+        if kind == "drop":
             return ""
-        if match["loop"]:
-            value = loop_record(ref, records)
-            if value is None:
-                return ""
-            if value:
-                loops[ref] = value
-        if ref not in slots:
-            slots[ref] = ref[0] + str(len(slots))
-            pending.append(ref)
-        return (match["loop"] or "") + slots[ref]
+        return value
 
-    lines = IR_TOKEN.sub(rewrite, definition).splitlines()
+    lines = "".join(rewrite(*token) for token in ir_tokens(definition)).splitlines()
     body = "\n".join(line.rstrip() for line in lines if line.strip())
     table = []
     # Each substitution can enqueue more records, including forward references.
@@ -85,9 +224,9 @@ def local_ir(definition, records):
         if value is None:
             table.append([ref])  # Keep unresolved IDs distinct.
         elif ref.startswith("%"):
-            table.append([ref, IR_TOKEN.sub(rewrite, value).rstrip()])
+            table.append([ref, "".join(rewrite(*t) for t in ir_tokens(value)).rstrip()])
         else:
-            table.append(IR_TOKEN.sub(rewrite, value))
+            table.append("".join(rewrite(*t) for t in ir_tokens(value)))
     return body, table
 
 
@@ -96,7 +235,75 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
-IDENTITY = re.compile(r"\{(arg:([0-9]+)|ret)\}")
+def _identity_at(name, pos):
+    """Parse `{arg:<digits>}` or `{ret}` at pos; return (kind, digits, end)."""
+    if name.startswith("{ret}", pos):
+        return "ret", None, pos + 5
+    if name.startswith("{arg:", pos):
+        i = pos + 5
+        while i < len(name) and "0" <= name[i] <= "9":
+            i += 1
+        if i > pos + 5 and i < len(name) and name[i] == "}":
+            return "arg", name[pos + 5:i], i + 1
+    return None
+
+
+def identity_parts(name):
+    """Yield (kind, digits, start, end) for each placeholder in name."""
+    pos = 0
+    while pos < len(name):
+        found = _identity_at(name, pos)
+        if found:
+            kind, digits, end = found
+            yield kind, digits, pos, end
+            pos = end
+        else:
+            pos += 1
+
+
+def _only_placeholders(name):
+    """True when every brace belongs to a `{arg:N}` or `{ret}` placeholder."""
+    pos = 0
+    for _, _, start, end in identity_parts(name):
+        if "{" in name[pos:start] or "}" in name[pos:start]:
+            return False
+        pos = end
+    return "{" not in name[pos:] and "}" not in name[pos:]
+
+
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _int_type(text):
+    return bool(text) and text[0] == "i" and len(text) > 1 and text[1] != "0" and _digits(text[1:])
+
+
+def type_definitions(text):
+    """`%name = type <body>` records, keyed by the `%name`."""
+    found = {}
+    for line in text.splitlines():
+        if not line.startswith("%"):
+            continue
+        parsed = _scan_symbol(line, 1)
+        if not parsed or not line[parsed[1]:].lstrip(" \t").startswith("= "):
+            continue
+        rest = line[parsed[1]:].lstrip(" \t")
+        body = rest[2:].lstrip(" \t")
+        if body.startswith("type ") and body[5:].strip():
+            found["%" + parsed[0]] = body[5:].strip()
+    return found
+
+
+def _header_kind(header):
+    """The linkage word of a `define` header, or None."""
+    fields = header.split()
+    if not fields or fields[0] != "define":
+        return None
+    return fields[1] if len(fields) > 1 and fields[1] in (
+        "internal", "private", "public", "weak", "weak_odr", "linkonce",
+        "linkonce_odr", "available_externally", "common", "extern_weak",
+        "appending") else None
 
 
 def expand_resource(name, ins):
@@ -105,17 +312,19 @@ def expand_resource(name, ins):
     `{arg:N}` is the printed zero-based operand and `{ret}` is the call's
     result name. Literal strings without placeholders are unchanged.
     """
-    def token(match):
-        key, index = match.group(1), match.group(2)
-        if key == "ret":
+    out, pos = [], 0
+    for kind, digits, start, end in identity_parts(name):
+        out.append(name[pos:start])
+        if kind == "ret":
             value = ins.get("result")
         else:
             args = ins.get("args", [])
-            value = args[int(index)] if int(index) < len(args) else None
+            value = args[int(digits)] if int(digits) < len(args) else None
         if not value:
-            raise ValueError(f"unresolved resource identity {match.group(0)}")
-        return value
-    return IDENTITY.sub(token, name)
+            raise ValueError(f"unresolved resource identity {name[start:end]}")
+        out.append(value)
+        pos = end
+    return "".join(out) + name[pos:]
 
 
 def load_pack(path):
@@ -125,9 +334,10 @@ def load_pack(path):
                 not isinstance(k, str) or not k or not k.isascii() or not k.isprintable()
                 for k in values):
             raise ValueError("expected an array of nonempty printable ASCII resource names")
-        if not templates and any(IDENTITY.search(k) for k in values):
+        if not templates and any(True for k in values for _ in identity_parts(k)):
             raise ValueError("resource identity placeholders require a calls rule")
-        if templates and any(set(IDENTITY.sub("", k)) & {"{", "}"} for k in values):
+        if templates and any("{" in k or "}" in k for k in values
+                             if not _only_placeholders(k)):
             raise ValueError("malformed resource identity placeholder")
         return values
 
@@ -216,13 +426,17 @@ def success_arm(block, index, on, target, widths):
     else:
         return None
     if on in ("zero", "nonzero"):
-        if not re.fullmatch(r"i[1-9]\d*", ty) or pred not in ("eq", "ne"):
+        if not _int_type(ty) or pred not in ("eq", "ne"):
             return None
         if constant != "0" and not (ty == "i1" and constant == "false"):
             return None
         return "t" if (on == "zero") == (pred == "eq") else "f"
-    ptr = re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty)
-    if not ptr:
+    space = None
+    if ty == "ptr":
+        space = 0
+    elif ty.startswith("ptr addrspace(") and ty.endswith(")") and _digits(ty[14:-1]):
+        space = int(ty[14:-1])
+    if space is None:
         return None
     if on == "nonnull" and constant == "null" and pred in ("eq", "ne"):
         return "t" if pred == "ne" else "f"
@@ -231,19 +445,23 @@ def success_arm(block, index, on, target, widths):
 
     # Compare the entire unsigned interval, including endpoints. A different
     # threshold or integer width cannot justify the declared success edge.
-    space = int(ptr[1] or 0)
     width = widths.get(space, widths.get(0))
     if not width:
         return None
-    literal = re.fullmatch(rf"inttoptr \(i{width} (-?\d+) to {re.escape(ty)}\)", constant)
-    if not literal:
+    prefix = f"inttoptr (i{width} "
+    if not constant.startswith(prefix):
+        return None
+    rest = constant[len(prefix):]
+    value, _, tail = rest.partition(" to ")
+    if tail not in (ty, ty + ")") or not (value.startswith("-") and _digits(value[1:])
+                                         or _digits(value)):
         return None
     modulus = 1 << width
     lo, hi = target["err_ptr_range"]
     if not -(modulus // 2) <= lo <= hi < modulus or lo < 0 <= hi:
         return None
     lo, hi = lo % modulus, hi % modulus
-    n = int(literal[1]) % modulus
+    n = int(value) % modulus
     intervals = {"ult": (0, n - 1), "ule": (0, n), "ugt": (n + 1, modulus - 1),
                  "uge": (n, modulus - 1), "eq": (n, n)}
     inverse = {"ult": "uge", "ule": "ugt", "ugt": "ule", "uge": "ult", "ne": "eq"}
@@ -411,14 +629,22 @@ def summarize(text, rules=None, selectors=None):
     if selectors is None:
         selectors = set()
     conventions = rules.get(("target", "conventions"), {}) if rules else {}
-    target = re.findall(r'^target (?:triple|datalayout) = .+$', text, re.M)
-    records = dict(re.findall(r'^(?:attributes )?([!#]\d+) = (.+)$', text, re.M))
-    records.update(TYPE_DEF.findall(text))
+    target = [line for line in text.splitlines()
+              if line.startswith(("target triple = ", "target datalayout = "))]
+    records = {}
+    for line in text.splitlines():
+        head, sep, rest = line.partition(" = ")
+        if sep:
+            if head.startswith("attributes #") and _digits(head[12:]) and rest.startswith("{ ") and rest.endswith(" }"):
+                records[head[11:]] = rest[2:-2]
+            elif head.startswith(("!", "#")) and _digits(head[1:]):
+                records[head] = rest
+    records.update(type_definitions(text))
     for fn in extract.iter_functions(text):
         name = fn["name"]
         if not name:
             raise ValueError("unrecognized definition: " + fn["header"])
-        local = bool(re.match(r"define\s+(?:internal|private)\s", fn["header"]))
+        local = _header_kind(fn["header"]) in ("internal", "private")
         calls = Counter()
         for _, block in fn["blocks"]:
             for ins in block:

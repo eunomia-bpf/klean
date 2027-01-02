@@ -157,6 +157,9 @@ def solve(fn, *, loop_visits=0, calls=False):
             if op == "call":
                 if "checked" in ins:
                     ops["checked"] += 1
+                elif lifetime_marker(ins):
+                    # A marker runs no code and binds no callee, like a scalar.
+                    ops["marker"] += 1
                 elif not intrinsic(ins) and not calls:
                     if ins.get("indirect"):
                         return {}

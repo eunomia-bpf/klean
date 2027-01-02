@@ -151,6 +151,10 @@ def screen(row, resolve):
     sites = []
     for ins, (operand, signature, _) in zip(calls, row["calls"]):
         # The semantics evaluates these itself. There is no callee to bind.
+        if forward.lifetime_marker(ins):
+            if not values(*ins["args"]):
+                return "unsupported-instruction", None
+            continue
         if forward.intrinsic(ins):
             if not values(*ins["args"]):
                 return "unsupported-instruction", None
@@ -172,7 +176,10 @@ def screen(row, resolve):
 
 
 def emit(fn, sites):
-    """Render SSA, giving each call the checked return type of its callee."""
+    """Render SSA, giving each call the checked return type of its callee.
+
+    A lifetime marker binds no callee and has no result, so its return type
+    must be `none`; the default one-word return would reject it in `step`."""
     from io import StringIO
     out = StringIO()
     extract.emit_lean_fn(out, fn)
@@ -183,6 +190,12 @@ def emit(fn, sites):
         ret = "none" if ret == "void" else "some " + extract.lean_ty(ret)
         new = old.replace("ret := some (Ty.i 64) }", f"ret := {ret} }}")
         definition = definition.replace(old, new)
+    for _, body in fn["blocks"]:
+        for ins in body:
+            if forward.lifetime_marker(ins):
+                old = extract.emit_insn(ins, fn.get("entry_slot"))
+                definition = definition.replace(
+                    old, old.replace("ret := some (Ty.i 64) }", "ret := none }"))
     return definition
 
 

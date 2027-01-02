@@ -54,7 +54,7 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.Flow.StepBound
+import Solver.EndToEnd.StepBound
 import Solver.Flow.DefinedStores
 import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
@@ -157,6 +157,7 @@ import EDSL.ELF.Loader
 import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
+import Solver.CallGraph.Relocation
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
@@ -483,6 +484,11 @@ run_meta do
     ``Solver.Isa.ReadTemplate.EncodesList_witness,
     ``Solver.EndToEnd.ReadOnly.ExecutesList.preserves,
     ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
+    ``Solver.EndToEnd.PrivateSlot.no_return_at_slot,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verified,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verifiedReturning,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verified,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verifiedReturning,
     ``Solver.EndToEnd.LinkedInline.effect,
     ``Solver.EndToEnd.LinkedInline.replayAll,
     ``Solver.EndToEnd.LinkedMask.effect,
@@ -1597,6 +1603,7 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Relocation.Column.bound,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,
@@ -1655,6 +1662,7 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,
     ``Solver.CallGraph.ReadOnly.templated_binds,
@@ -1718,6 +1726,12 @@ run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
+    ``Solver.Resource.andMask_preserves,
+    ``Solver.Resource.orMask_preserves,
+    ``Solver.Resource.counterProjection_or,
+    ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.andMask_preserves_testBit,
+    ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
@@ -1744,6 +1758,12 @@ run_meta do
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
     ``Solver.Resource.Shared.verified,
+    ``Solver.Resource.Word.Step.mirror,
+    ``Solver.Resource.Word.tracks,
+    ``Solver.Resource.Word.sound,
+    ``Solver.Resource.Word.shared_tracks,
+    ``Solver.Resource.Word.sound_shared,
+    ``Solver.Resource.Word.verified,
     ``Solver.Resource.Shared.stateInterp_update,
     ``Solver.Resource.Shared.view_valid_iff,
     ``Solver.Resource.Shared.adequate,

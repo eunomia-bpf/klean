@@ -1,3 +1,4 @@
+import Solver.Resource.Flags
 import Solver.Resource.Transformer
 import Solver.Resource.Compose
 import Solver.Resource.FlowLift

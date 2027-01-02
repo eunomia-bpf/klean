@@ -1717,6 +1717,10 @@ run_meta do
 run_meta do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Resource.Flags.count_and_keep,
+    ``Solver.Resource.Flags.count_or_keep,
+    ``Solver.Resource.Flags.count_and_clear63,
+    ``Solver.Resource.Flags.count_or_set63,
     ``Solver.Resource.Tx.seq_assoc,
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,

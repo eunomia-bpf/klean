@@ -125,4 +125,49 @@ assert status == {"ordinary": "closed", "surplus": "control-flow",
                   "uses_ptr": "closed"}, status
 assert data["coverage"]["ClosedForProperty"] == 5, data["coverage"]
 
+# A raw `.ll` entry rejects a return whose operand disagrees with the declared
+# return type, in both directions, without losing valid controls.
+returns = """target triple = "x86_64-unknown-linux-gnu"
+define void @void_ok() {
+entry:
+  ret void
+}
+define i32 @int_ok() {
+entry:
+  ret i32 3
+}
+define i32 @void_in_int() {
+entry:
+  ret void
+}
+define void @value_in_void() {
+entry:
+  ret i32 3
+}
+define i32 @mixed_return(i1 %c) {
+entry:
+  br i1 %c, label %some, label %none
+some:
+  ret i32 1
+none:
+  ret void
+}
+define i32 @calls_bad() {
+entry:
+  %x = call i32 @void_in_int()
+  ret i32 %x
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src, report = Path(tmp) / "returns.ll", Path(tmp) / "calls.json"
+    src.write_text(returns)
+    subprocess.run([ROOT / ".lake/build/bin/klean-solve", "flow", "calls",
+                    "--ir", src, "--json", report], cwd=ROOT, check=True)
+    raw = json.loads(report.read_text())
+raw_status = {row["name"]: row["status"] for row in raw["functions"]}
+assert raw_status == {"void_ok": "closed", "int_ok": "closed",
+                      "void_in_int": "return-shape", "value_in_void": "return-shape",
+                      "mixed_return": "return-shape", "calls_bad": "not-closed"}, raw_status
+assert raw["coverage"]["ClosedForProperty"] == 2, raw["coverage"]
+
 print("call closure ok")

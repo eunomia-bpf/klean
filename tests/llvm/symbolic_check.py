@@ -207,7 +207,8 @@ for invalid in [call.replace("i32(", "i16("), call.replace("@llvm", "@other"),
     assert "Instr.checked" not in K.emit_insn(K.parse_one_insn(invalid))
 fields = [K.parse_one_insn(f"%v = extractvalue {{ i32, i1 }} %r, {idx}") for idx in (0, 1, 2)]
 assert K.canon_insn(fields[0]) != K.canon_insn(fields[1])
-assert "Instr.extram" in K.emit_insn(fields[2])
+# Not a pair field: `Rt.project` has no value for it, so the step is arbitrary.
+assert "Instr.extractvalue (Val.reg \"r\") 2" in K.emit_insn(fields[2])
 
 # Overflow is a defined bit even when the wrapped field is used on that
 # edge. Freeze a poisoned projection with an arbitrary dynamic choice.

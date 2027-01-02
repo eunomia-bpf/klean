@@ -683,6 +683,11 @@ def installed_fields(units, rows):
             for ordinal, site in enumerate(rows[i]["sites"]):
                 if not site["indirect"] or site["targets"] or not site.get("call_abi"):
                     continue
+                # Lean re-reads ordinary calls at this shared ordinal; invoke
+                # and callbr sites occupy their row slot but are not promoted.
+                ins = fn["blocks"][site["block"]][1][site["index"]]
+                if ins["op"] != "call":
+                    continue
                 load = defs.get(site["operand"], {})
                 if load.get("op") != "load" or not (parts := extract.memory_operands(load["raw"])):
                     continue

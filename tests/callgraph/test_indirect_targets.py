@@ -614,6 +614,114 @@ install:
             rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
             self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
 
+    def test_installation_ordinals_include_invoke_and_callbr_sites(self):
+        # The call-graph row lists an invoke or non-assembly callbr among its
+        # sites, so the installed-field receipt must index the same list. A
+        # later ordinary indirect call is ordinal 1 and still replays; a
+        # receipt naming the earlier terminator site must be rejected.
+        header = self._header
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        base = header + """
+define internal void @left(ptr %p) {
+entry:
+  ret void
+}
+define internal void @right(ptr %p) {
+entry:
+  ret void
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define void @reader(ptr %p) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  %TERM%
+after:
+  call void %fn(ptr %p)
+  ret void
+err:
+  ret void
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+            import replay
+            for term in ("invoke void %fn(ptr %p) to label %after unwind label %err",
+                         "callbr void %fn(ptr %p) to label %after [label %err]"):
+                with self.subTest(term=term.split()[0]):
+                    ir = base.replace("%TERM%", term)
+                    result, stats = self._run_scc({"a.ll": ir}, "--snapshot",
+                                                  "--slot-elf", obj, image, replay=True)
+                    caller = next(r for r in result["rows"] if r["name"] == "reader")
+                    self.assertEqual([s["targets"] for s in caller["sites"]], [[], [0, 1]])
+                    site, = result["identities"]["indirect"]["sites"]
+                    self.assertEqual(site["ordinal"], 1)
+                    self.assertEqual(result["rows"][site["row"]]["sites"][1]["installation"]["field"], 8)
+                    data = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+                    imports, body = set(), []
+                    for name, code in replay.scc.snapshot_modules(*data, (obj, image)):
+                        if name in ("GraphProof", "Images", "InstallProof") or name.startswith(
+                                ("Inputs", "UseProof")):
+                            for line in code.splitlines():
+                                if line.startswith("import Solver."):
+                                    imports.add(line)
+                                elif not line.startswith("import "):
+                                    body.append(line)
+                    proof = "\n".join([*sorted(imports), *body])
+                    use = 'Use.Bound graph installed obj linked family0 ⟨3, 1⟩'
+                    self.assertIn(use, proof)
+
+                    def check(code):
+                        result = subprocess.run(
+                            ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                             "--stdin"], cwd=ROOT, input=code, text=True, capture_output=True)
+                        log = result.stdout + result.stderr
+                        self.assertNotRegex(log.lower(),
+                                           "out of memory|killed|stack overflow|unknown identifier")
+                        return result.returncode, log
+
+                    code, log = check(proof)
+                    self.assertEqual(code, 0, log)
+                    code, log = check(proof.replace(use, use.replace("⟨3, 1⟩", "⟨3, 0⟩")))
+                    self.assertEqual(code, 1, log)
+                    self.assertIn("Use.check", log)
+                    self.assertIn("decide", log)
+
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"

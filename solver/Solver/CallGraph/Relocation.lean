@@ -425,16 +425,37 @@ theorem Installation.bound {g img obj linked a}
   obtain ⟨⟨r, hr, b, hb, eq, store⟩, all⟩ := ok
   exact ⟨⟨r, b, hr, hb, eq, store⟩, all⟩
 
--- Re-read the indirect instruction at the graph ordinal, counting direct
--- imports but excluding local instructions and inline assembly.
-def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
-  let calls := (f.blocks.flatMap Block.body).filterMap fun s =>
+-- One imported call slot in extraction order: an ordinary call carries its
+-- call record, while an `invoke` or non-assembly `callbr` occupies a slot
+-- (the row's `sites` include them) without being a plain call. The ordinal
+-- assignment must match extraction's site list so a receipt cannot name a
+-- later call while the graph row names an earlier terminator site.
+private def siteCall (c : Call) : Option (Option Call) :=
+  match c.callee with
+  | .asm .. => none
+  | _ => if Effect.localCall c then none else some (some c)
+
+private def blockSites (b : Block) : List (Option Call) :=
+  (b.body.filterMap fun s =>
     match s.body with
-    | .call c => match c.callee with
-      | .asm .. => none
-      | _ => if Effect.localCall c then none else some c
-    | _ => none
-  let c ← calls[index]?
+    | .call c => siteCall c
+    | .extram "invoke" .. => some none
+    | _ => none)
+  ++ (match b.term with
+      | .callbr c _ _ =>
+        match c.callee with
+        | .asm .. => []
+        | _ => [none]
+      | _ => [])
+
+-- Re-read the indirect instruction at the graph ordinal, counting every
+-- imported call site in extraction order: ordinary calls, `invoke` and
+-- non-assembly `callbr`. Local instructions and inline assembly are skipped.
+-- Only an ordinary indirect call can satisfy the field-read receipt.
+def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
+  let sites := f.blocks.flatMap blockSites
+  let entry ← sites[index]?
+  let c ← entry
   let .indirect (.reg reg) := c.callee | none
   let .load .ptr addr _ ← definition f reg | none
   let base ← parameterField f addr field

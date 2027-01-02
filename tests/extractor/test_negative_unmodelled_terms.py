@@ -47,7 +47,7 @@ class NegativeUnmodelledTerms(unittest.TestCase):
                 fn = parse(body)
                 self.assertEqual(first_op(fn), "invoke")
                 out = emit(fn)
-                self.assertIn('Instr.extram "other" 0 Val.undef Val.undef', out)
+                self.assertIn('Instr.extram "invoke" 0 Val.undef Val.undef', out)
                 self.assertIn("Term.unreachable", out)
                 self.assertNotIn("Instr.call", out)
                 self.assertNotIn("Term.br", out)

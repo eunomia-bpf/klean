@@ -3078,6 +3078,11 @@ def emit_insn(ins, entry_slot=None):
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":
         body = "Instr.call " + lean_asm_call(ins)
+    elif op == "invoke":
+        # Keep the site position of an invoke for call-site ordinals. The
+        # unwind edge is still unsupported, so the instruction keeps its
+        # `extram` body and the block ends in `Term.unreachable`.
+        body = 'Instr.extram "invoke" 0 Val.undef Val.undef'
     else:
         body = "Instr.extram \"other\" 0 Val.undef Val.undef"
     return f"{{ result := {res}, body := {body} }}"

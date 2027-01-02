@@ -642,7 +642,11 @@ def main (args : List String) : IO Unit := do
 def installed_fields(units, rows):
     """First identify parameter stores and local uses. A named field on
     a local reader can also identify a derived receiver in other units.
-    The use still needs the same reaching installation and receiver."""
+
+    These are candidates, not resolved targets. Nothing here shows that the
+    installer ran, that it wrote this receiver, or that the field was not
+    overwritten, so the consuming site stays ownership-bound.
+    """
     by_unit = defaultdict(dict)
     for i, row in enumerate(rows):
         by_unit[row["unit"]][row["name"]] = i
@@ -916,8 +920,8 @@ def relocation_slots(obj, image, rows, candidates=(), columns=()):
             site = rows[i]["sites"][ordinal]
             site.update(installation=dict(writer=writer, phi=reg, field=off, records=records),
                         abi=rows[targets[0]]["abi_id"], initial=targets, targets=sorted(set(targets)),
-                        updates=[], needs_ownership=False)
-            del site["fallback"]
+                        updates=[], needs_ownership=True)
+            # Keep the unknown-call effects: another value may reach the load.
 
 
 def identity_report(rows):
@@ -951,6 +955,7 @@ def identity_report(rows):
             families[resolution, family, tuple(ids)].append(key)
             sites.append(dict(id=key, caller=row["name"], row=i, ordinal=ordinal, targets=ids,
                               resolution=resolution, family=family,
+                              ownership=s["needs_ownership"],
                               read_only=s.get("read_only_discharged", False),
                               step_bound=s.get("step_bound_discharged", False),
                               closed_footprint="footprint" in s,
@@ -959,7 +964,7 @@ def identity_report(rows):
                               own_read_only=all(callees[j]["own_read_only"] for j in ids),
                               write_frame=all(callees[j]["write_frame"] for j in ids),
                               resource_frame=all(callees[j]["resource_frame"] for j in ids)))
-    metrics = ("read_only", "step_bound", "caller_read_only", "caller_step_bound",
+    metrics = ("ownership", "read_only", "step_bound", "caller_read_only", "caller_step_bound",
                "own_steps", "own_read_only", "write_frame", "resource_frame", "closed_footprint")
     totals = {}
     for kind in ("initializer", "installed", "symbolic", "all"):

@@ -272,7 +272,7 @@ def replay_allocated(elf, work, ranges, insns, raw):
                 f"{pointers.body(row)}, {str(row['landing']).lower()}, [{regs}], "
                 f"{row['reserved']}, {row['widths'][-1]}⟩")
 
-    lines = ["import Solver.EndToEnd.LinkedAllocation", "import Solver.AxiomGate",
+    lines = ["import Solver.EndToEnd.LinkedWrites", "import Solver.AxiomGate",
              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedAllocation",
              "noncomputable section", "set_option maxHeartbeats 0", "set_option maxRecDepth 8192",
              *header]
@@ -510,7 +510,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
     proof = work / "ConditionalTargets.lean"
     rows, graphs = [], []
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
+        print("import Solver.EndToEnd.LinkedRange", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 32768", *header, sep="\n", file=out)

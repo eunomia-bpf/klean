@@ -127,6 +127,14 @@ def has_result_range(fn):
                 r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0]).group(1))
 
 
+def nonnull_result(fn):
+    """True when a pointer result promises nonnull, which replay does not establish."""
+    head = fn["header"]
+    at = head.find("@" + fn["name"])
+    return (at >= 0 and fn["ret"] == "ptr"
+            and "nonnull" in re.findall(r"\w+", head[:at]))
+
+
 def plain_reads(fn):
     """Straight-line scalar reads, excluding volatile, atomic and constant expressions."""
     if len(fn["blocks"]) != 1:
@@ -242,7 +250,9 @@ def body_candidates(elf, ir, loads, population=None):
             ins.get("attachments") for _, block in fn["blocks"] for ins in block if ins["op"] == "load")
         signature = poisonable_signature(fn)
         interval = result_range(fn) if not annotated else None
-        yield dict(name=name, body_only=signature or annotated or has_result_range(fn), result_range=interval,
+        promise = nonnull_result(fn)
+        yield dict(name=name, nonnull_result=promise,
+                   body_only=signature or annotated or has_result_range(fn) or promise, result_range=interval,
                    unit=unit, pc=pc, size=size, segment=segment, table=table,
                    literal=literal, void=void, compare="icmp" in ops, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,

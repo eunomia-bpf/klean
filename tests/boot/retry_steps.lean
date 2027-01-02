@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedRoundtrip
+import Solver.EndToEnd.PolledRoundtrip
 
 namespace RetryStepsTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

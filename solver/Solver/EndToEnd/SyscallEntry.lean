@@ -13,16 +13,16 @@ open Solver.Machine.Arch.X86 (State syscall sysret)
 open LinkedBlock (code cpu)
 open TranslatedBlock (tlb readText Maps read_mapped)
 
-variable {p : Platform} {i : CpuId} {space : Space}
+variable {p : Platform} {i : CpuId} {space : Privilege.Space}
 
 /-- The same proposed cuts as the linked summary, now fetched through
 effective user translations, with exact decoding of the resulting bytes. -/
-def select (space : Space) (cache : Tlb) (cuts : List Slice) : Select := fun m pc op =>
+def select (space : Privilege.Space) (cache : Tlb) (cuts : List Slice) : Select := fun m pc op =>
   ∃ x ∈ cuts, x.pc = pc ∧ ∃ raw last,
     readText space.user m (space.restrict cache) pc x.bytes.length =
       some (List.map UInt8.toBitVec raw, last) ∧ decode raw = some op
 
-def BoundText (space : Space) (cache : Tlb) (m : PhysicalMemory) (cuts : List Slice) : Prop :=
+def BoundText (space : Privilege.Space) (cache : Tlb) (m : PhysicalMemory) (cuts : List Slice) : Prop :=
   ∀ x ∈ cuts, ∃ pa, Maps space.user (space.restrict cache) x.pc pa x.bytes.length ∧
     Image.fetch m pa x.bytes.length = x.bytes
 
@@ -40,7 +40,7 @@ theorem linked {file : ByteArray} {img : Image.Image} {cuts : List Slice}
   obtain ⟨pa, maps, bytes⟩ := windows x hx
   exact ⟨pa, maps, (loaded.sealed _).fetch_eq bytes⟩
 
-def stubMachine (p : Platform) (space : Space) (cache : Tlb) (cuts : List Slice) :
+def stubMachine (p : Platform) (space : Privilege.Space) (cache : Tlb) (cuts : List Slice) :
     MachineSemantics (LinkedBlock.platform p) :=
   Binary.machine (LinkedBlock.platform p) (select space cache cuts)
 
@@ -131,7 +131,7 @@ open Solver.Isa.Syscall (Direction)
 
 /-- Bind the exit to fetched SYSRETQ bytes and the architectural rule.
 As at entry, the fetch need not allocate a new cache entry. -/
-def returnMachine (p : Platform) (space : Space) (cfg : Arch.X86.Config) (i : CpuId) :
+def returnMachine (p : Platform) (space : Privilege.Space) (cfg : Arch.X86.Config) (i : CpuId) :
     MachineSemantics (LinkedBlock.platform p) where
   step s l t :=
     let c := cpu s i

@@ -31,7 +31,7 @@ def img : Image.Image := ⟨4096, [⟨32, ⟨text.toArray⟩, 8, false, true⟩]
 def supervisor : PhysicalMemory := fun pa =>
   if pa < 64 then 0 else ([0xeb, 0, 0x48, 0x0f, 7] : List UInt8)[pa.toNat - 64]?.getD 0
 
-def space : Space where
+def space : Privilege.Space where
   permitted v := decide (4096 ≤ v.addr ∧ v.addr < 4104)
   kernel v := if 4096 ≤ v.addr ∧ v.addr < 4104 then some (v.addr - 4064)
     else if 8192 ≤ v.addr ∧ v.addr < 8197 then some (v.addr - 8128) else none

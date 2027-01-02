@@ -202,6 +202,49 @@ example : ¬ Symbolic.Load.Check fieldWord 4096 readCode none readGraph := by
   revert bad
   decide +kernel
 
+-- A zero GEP tags %p; %r must share its representation to compare equal.
+private def aliased : Fn :=
+  ⟨"aliased", [("p", .ptr), ("r", .ptr)], .i 32,
+    [⟨"entry", [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 0⟩]⟩,
+      ⟨some "v", .load (.i 32) (.reg "q") 4⟩,
+      ⟨some "c", .icmp .eq .ptr (.reg "q") (.reg "r")⟩,
+      ⟨some "z", .zext 1 32 (.reg "c")⟩], .ret (some (.reg "z"))⟩], false⟩
+-- mov (%rdi),%ecx; xor %eax,%eax; cmp %rsi,%rdi; sete %al; ret
+private def aliasedCode : Chunks := [[0x8b,0x0f], [0x31,0xc0], [0x48,0x39,0xf7], [0x0f,0x94,0xc0], [0xc3]]
+private def aliasedGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .d (.reg .rcx) (.mem {base := some .rdi}), 2⟩),
+   (4098, .user ⟨.bin .xor .d (.reg .rax) (.reg .rax), 2⟩),
+   (4100, .user ⟨.bin .cmp .q (.reg .rdi) (.reg .rsi), 3⟩),
+   (4103, .user ⟨.setcc .e (.reg .rax), 3⟩), (4106, .user ⟨.ret, 1⟩)]
+private def unequalCode : Chunks := [[0x8b,0x0f], [0x31,0xc0], [0xc3]]
+private def unequalGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .d (.reg .rcx) (.mem {base := some .rdi}), 2⟩),
+   (4098, .user ⟨.bin .xor .d (.reg .rax) (.reg .rax), 2⟩), (4100, .user ⟨.ret, 1⟩)]
+
+example {file} (link : Installed file aliased 4096 aliasedCode) :
+    Symbolic.Load.Universal file aliased 4096 aliasedCode none :=
+  Symbolic.Load.sound (g := aliasedGraph) link (by rfl) (by decide +kernel) (by tv_symbolic)
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 unequalCode) = some unequalGraph := by
+  decide +kernel
+
+-- Equal argument addresses make an always-false result wrong.
+example : ¬ Symbolic.Load.Check aliased 4096 unequalCode none unequalGraph := by
+  intro ok
+  let a := { cpu 32 with regs := { rdi := 32, rsi := 32, rsp := 0x1008 } }
+  have bad := (ok a).2.2.2.2.2.2.2.2.2.2.2.2
+  revert bad
+  decide +kernel
+
+-- A null test cannot share the tagged representation, so it has no entry state.
+private def nullTest : Fn :=
+  { aliased with blocks := [⟨"entry",
+      [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 0⟩]⟩,
+       ⟨some "c", .icmp .eq .ptr (.reg "q") .null⟩,
+       ⟨some "z", .zext 1 32 (.reg "c")⟩], .ret (some (.reg "z"))⟩] }
+example : Symbolic.Load.comparable nullTest = false := by decide +kernel
+example (g) : ¬ Symbolic.Load.Check nullTest 4096 unequalCode none g := fun ok => ok (cpu 0)
+
 private def negative : Fn :=
   ⟨"negative", [("x", .i 32)], .i 1,
     [⟨"entry", [⟨some "c", .icmp .slt 32 (.reg "x") (.int 32 3)⟩],
@@ -239,5 +282,122 @@ example {w n v guardAt s u} (proof : Transferred w n v guardAt s u)
 example {w n v guardAt s u} (proof : Transferred w n v guardAt s u)
     {tr t} (path : Steps machine s tr t) : same s t ∧ tr.length ≤ n :=
   ⟨transfer_readonly proof ⟨_, path⟩, (transfer_step_bound proof).1 _ _ path⟩
+
+open Symbolic.Modular
+
+private def setter : Fn :=
+  ⟨"setter", [("p", .ptr), ("x", .i 64)], .void,
+    [⟨"entry", [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 8⟩]⟩,
+      ⟨none, .store (.i 64) (.reg "q") (.reg "x") 8⟩], .ret none⟩], false⟩
+
+private def storeCode : Chunks := [[72,137,119,8],[195]]
+private def storeGraph (sz : X86.Size := .q) (off : X86.Val := 8) (reg : X86.GPR := .rsi) :
+    Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov sz (.mem {base := some .rdi, disp := off}) (.reg reg), 4⟩),
+   (4100, .user ⟨.ret, 1⟩)]
+
+example {file} (link : Installed file setter 4096 storeCode) :
+    Universal file setter 4096 storeCode none :=
+  sound (g := storeGraph) link rfl (by decide +kernel) (by tv_symbolic)
+
+example : ¬ Check setter 4096 storeCode none (storeGraph .q 16) := by
+  intro h
+  have bad : (40 : Nat) = 48 := (h (cpu 32) (cpu 0)).2.2.2.2.2.2.2.1.1
+  contradiction
+
+example : ¬ Check setter 4096 storeCode none (storeGraph .d) := by
+  intro h
+  have bad : (8 : Nat) = 4 := (h (cpu 32) (cpu 0)).2.2.2.2.2.2.2.1.2.1
+  contradiction
+
+example : ¬ Check setter 4096 storeCode none (storeGraph .q 8 .rdi) := by
+  intro h
+  have bad : (19 : Nat) = 32 := (h (cpu 32) (cpu 0)).2.2.2.2.2.2.2.1.2.2
+  contradiction
+
+private def callee : Target := ⟨"helper", 4104, 1, 1, 2, [32], true, false, false⟩
+private def wrapper (ret : Val := .reg "r") : Fn :=
+  ⟨"wrapper", [("x", .i 32)], .i 32, [⟨"entry",
+    [⟨some "r", .call { callee := .fn "helper", args := [.reg "x"], ret := some (.i 32) }⟩],
+    .ret (some ret)⟩], false⟩
+
+private def callCode : Chunks := [[232,3,0,0,0],[195]]
+private def callGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.call (.rel 3), 5⟩), (4101, .user ⟨.ret, 1⟩)]
+
+example {file} (link : Installed file wrapper 4096 callCode)
+    (binding : Symbolic.Modular.linked file (some callee) = true) :
+    Universal file wrapper 4096 callCode (some callee) :=
+  sound (g := callGraph) link binding (by decide +kernel) (by tv_symbolic)
+
+example : ¬ Check wrapper 4096 callCode (some { callee with pc := 4105 }) callGraph := by
+  intro h
+  have bad : (4104 : Nat) = 4105 := (h (cpu 0) (cpu 0)).2.2.2.2.1
+  contradiction
+
+example : ¬ Check (wrapper (.int 32 1)) 4096 callCode (some callee) callGraph := by
+  intro h
+  have bad : (0 : Nat) = 1 := (h (cpu 0) (cpu 0)).2.2.2.2.2.2.2.2.2
+  contradiction
+
+private def savedCode : Chunks := [[83],[232,2,0,0,0],[91],[195]]
+private def savedGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.push .q (.reg .rbx), 1⟩), (4097, .user ⟨.call (.rel 2), 5⟩),
+   (4102, .user ⟨.pop .q (.reg .rbx), 1⟩), (4103, .user ⟨.ret, 1⟩)]
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 savedCode) = some savedGraph := by
+  decide +kernel
+example : Check wrapper 4096 savedCode (some { callee with spill := true }) savedGraph := by
+  tv_symbolic
+example : ¬ Check wrapper 4096 savedCode (some callee) savedGraph := by
+  intro h
+  have bad : false = true := (h (cpu 0) (cpu 0)).2.2.2.2.2.2.1
+  contradiction
+
+private def forwardLoad : Fn :=
+  ⟨"forwardLoad", [("p", .ptr)], .i 32, [⟨"entry",
+    [⟨some "v", .load (.i 32) (.reg "p") 0⟩,
+     ⟨some "r", .call {callee := .fn "helper", args := [.reg "v"], ret := some (.i 32)}⟩],
+    .ret (some (.reg "r"))⟩], false⟩
+
+private def forwardCode : Chunks := [[139,127,4],[235,3]]
+private def forwardGraph (off : X86.Val) : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .d (.reg .rdi) (.mem {base := some .rdi, disp := off}), 3⟩),
+   (4099, .user ⟨.jmp (.rel 3), 2⟩)]
+private def forwardTarget := some { callee with direct := false }
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 forwardCode) = some (forwardGraph 4) := by
+  decide +kernel
+example : Check forwardLoad 4096 [[139,127,0],[235,3]] forwardTarget (forwardGraph 0) := by
+  tv_symbolic
+
+example : ¬ Check forwardLoad 4096 forwardCode forwardTarget (forwardGraph 4) := by
+  intro h
+  let a := { cpu 32 with mem := X86.Mem.empty.writeN 32 42 4 }
+  have bad := (h a (cpu 0)).2.2.2.2.2.2.2.2.2.2.1.2.1
+  revert bad
+  decide +kernel
+
+private def optionalCall : Fn :=
+  ⟨"optionalCall", [("x", .i 32)], .void,
+    [⟨"entry", [⟨some "b", .icmp .eq 32 (.reg "x") (.int 32 0)⟩], .cbr (.reg "b") "end" "go"⟩,
+     ⟨"go", [⟨none, .call {callee := .fn "helper", args := [.reg "x"], ret := some (.i 32)}⟩],
+       .br "end"⟩, ⟨"end", [], .ret none⟩], false⟩
+
+private def guardCode : Chunks := [[133,255],[116,2],[235,2],[195]]
+private def guardGraph (cc : X86.Cc) : Solver.Binary.Graph :=
+  [(4096, .user ⟨.bin .test .d (.reg .rdi) (.reg .rdi), 2⟩),
+   (4098, .user ⟨.jcc cc 2, 2⟩), (4100, .user ⟨.jmp (.rel 2), 2⟩),
+   (4102, .user ⟨.ret, 1⟩)]
+private def tailTarget := some { callee with direct := false, optional := true }
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 guardCode) = some (guardGraph .e) := by
+  decide +kernel
+example : Check optionalCall 4096 guardCode tailTarget (guardGraph .e) := by tv_symbolic
+
+example : ¬ Check optionalCall 4096 guardCode tailTarget (guardGraph .ne) := by
+  intro h
+  have taken := (h (cpu 1) (cpu 0)).2.2.1 (by decide +kernel)
+  exact taken.2.2.2.2 (by decide +kernel) |>.2
 
 end Tests.Translation

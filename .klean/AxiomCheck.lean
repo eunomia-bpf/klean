@@ -1592,6 +1592,7 @@ run_meta do
     ``Klean.Llvm.Reduced.Span.exactShift_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
     ``Klean.Llvm.Reduced.covers_sound,
+    ``Klean.Llvm.Reduced.answer_cases,
     ``Klean.Llvm.Reduced.executions,
     ``Klean.Llvm.Reduced.composeWith,
     ``Klean.Llvm.Reduced.prefixes,

@@ -180,21 +180,22 @@ def program (routes : List (Route g)) (fn : Fn) (cuts : Reduced.Cert) : Reduced.
 
 /-- Repeated calls can independently select any target and return the
 actual value from any successful execution of its emitted body. -/
-def replies (routes : List (Route g)) : Reduced.Imports := fun name v =>
+def replies (routes : List (Route g)) : Reduced.Imports := fun name ret v =>
   ∃ route ∈ routes, name = portFor route.register ∧
-    ∃ j ∈ route.group.slots.targets, ∃ a, route.group.lookup j = some a ∧
+    ∃ j ∈ route.group.slots.targets, ∃ a, route.group.lookup j = some a ∧ ret = a.root.fn.ret ∧
       ∃ m, Reduced.Prefix a.rows a.root.fn m (.halted v)
 
 /-- Count a separately verified call as one transition at the interface.
 The callee's runtime and termination remain outside the selector claim. -/
 theorem accepts {routes : List (Route g)} {route : Route g} (mem : route ∈ routes)
-    {rows fn n f resolve k j a m v}
+    {rows fn n f resolve k j a m v res}
     (run : Reduced.Execution rows (replies routes) fn n (.running f))
     (step : next resolve f = .vis (.call (portFor route.register)) k)
     (target : j ∈ route.group.slots.targets) (found : route.group.lookup j = some a)
-    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
-    Reduced.Execution rows (replies routes) fn (n + 1) (k (Reduced.response v)) :=
-  .imported run step ⟨route, mem, rfl, j, target, a, found, m, child⟩
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v))
+    (fit : Reduced.answer a.root.fn.ret f v = some res) :
+    Reduced.Execution rows (replies routes) fn (n + 1) (k res) :=
+  .imported run step ⟨route, mem, rfl, j, target, a, found, rfl, m, child⟩ fit
 
 def Route.check (rows : Reduced.Table) (route : Route g) : Bool :=
   (Reduced.target rows (portFor route.register)).any fun row =>
@@ -203,7 +204,7 @@ def Route.check (rows : Reduced.Table) (route : Route g) : Bool :=
 
 theorem implements {routes : List (Route g)} {rows : Reduced.Table}
     (ok : routes.all (Route.check rows) = true) : Reduced.Implements rows (replies routes) := by
-  rintro _ v ⟨route, mem, rfl, j, target, a, found, m, child⟩
+  rintro _ _ v ⟨route, mem, rfl, j, target, a, found, -, m, child⟩
   obtain ⟨row, lookup, check⟩ := (Option.any_eq_true _ _).mp (List.all_eq_true.mp ok route mem)
   obtain ⟨bound, post, all⟩ := (Option.any_eq_true _ _).mp check
   have cover := List.all_eq_true.mp all j target

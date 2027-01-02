@@ -202,6 +202,49 @@ example : ¬ Symbolic.Load.Check fieldWord 4096 readCode none readGraph := by
   revert bad
   decide +kernel
 
+-- A zero GEP tags %p; %r must share its representation to compare equal.
+private def aliased : Fn :=
+  ⟨"aliased", [("p", .ptr), ("r", .ptr)], .i 32,
+    [⟨"entry", [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 0⟩]⟩,
+      ⟨some "v", .load (.i 32) (.reg "q") 4⟩,
+      ⟨some "c", .icmp .eq .ptr (.reg "q") (.reg "r")⟩,
+      ⟨some "z", .zext 1 32 (.reg "c")⟩], .ret (some (.reg "z"))⟩], false⟩
+-- mov (%rdi),%ecx; xor %eax,%eax; cmp %rsi,%rdi; sete %al; ret
+private def aliasedCode : Chunks := [[0x8b,0x0f], [0x31,0xc0], [0x48,0x39,0xf7], [0x0f,0x94,0xc0], [0xc3]]
+private def aliasedGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .d (.reg .rcx) (.mem {base := some .rdi}), 2⟩),
+   (4098, .user ⟨.bin .xor .d (.reg .rax) (.reg .rax), 2⟩),
+   (4100, .user ⟨.bin .cmp .q (.reg .rdi) (.reg .rsi), 3⟩),
+   (4103, .user ⟨.setcc .e (.reg .rax), 3⟩), (4106, .user ⟨.ret, 1⟩)]
+private def unequalCode : Chunks := [[0x8b,0x0f], [0x31,0xc0], [0xc3]]
+private def unequalGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.mov .d (.reg .rcx) (.mem {base := some .rdi}), 2⟩),
+   (4098, .user ⟨.bin .xor .d (.reg .rax) (.reg .rax), 2⟩), (4100, .user ⟨.ret, 1⟩)]
+
+example {file} (link : Installed file aliased 4096 aliasedCode) :
+    Symbolic.Load.Universal file aliased 4096 aliasedCode none :=
+  Symbolic.Load.sound (g := aliasedGraph) link (by rfl) (by decide +kernel) (by tv_symbolic)
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 unequalCode) = some unequalGraph := by
+  decide +kernel
+
+-- Equal argument addresses make an always-false result wrong.
+example : ¬ Symbolic.Load.Check aliased 4096 unequalCode none unequalGraph := by
+  intro ok
+  let a := { cpu 32 with regs := { rdi := 32, rsi := 32, rsp := 0x1008 } }
+  have bad := (ok a).2.2.2.2.2.2.2.2.2.2.2.2
+  revert bad
+  decide +kernel
+
+-- A null test cannot share the tagged representation, so it has no entry state.
+private def nullTest : Fn :=
+  { aliased with blocks := [⟨"entry",
+      [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 0⟩]⟩,
+       ⟨some "c", .icmp .eq .ptr (.reg "q") .null⟩,
+       ⟨some "z", .zext 1 32 (.reg "c")⟩], .ret (some (.reg "z"))⟩] }
+example : Symbolic.Load.comparable nullTest = false := by decide +kernel
+example (g) : ¬ Symbolic.Load.Check nullTest 4096 unequalCode none g := fun ok => ok (cpu 0)
+
 private def negative : Fn :=
   ⟨"negative", [("x", .i 32)], .i 1,
     [⟨"entry", [⟨some "c", .icmp .slt 32 (.reg "x") (.int 32 3)⟩],

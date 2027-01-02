@@ -2,8 +2,8 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `1b2e769d` (PR #1667, the current
-`origin/main` HEAD), superseding the `8f9856be` (PR #1650)
+This scoreboard is consolidated at `d970dd5b` (PR #1441, the current
+`origin/main` HEAD), superseding the `1b2e769d` (PR #1667)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
@@ -17,11 +17,12 @@ PR #1662), unsigned alloca counts at their declared width
 (`23e2c4a3`, PR #1555), BusyBox console certificate fixtures in PR CI
 (`7ae35b3e`, PR #1445), empty call argument slots (`cc492072`,
 PR #1677), omitted LLVM parameter names (`bfcf99ac`, PR #1671),
-the straight-template receipt stream (`d2a3578e`, PR #1647) and
-memory intrinsics with mistyped operands (`1b2e769d`, PR #1667),
-and change no count cited here. The header revision cited before
-the earlier refresh, bc8d092b, does not resolve in this
-repository's history and is not cited further.
+the straight-template receipt stream (`d2a3578e`, PR #1647),
+memory intrinsics with mistyped operands (`1b2e769d`, PR #1667)
+and a single-pass body-only partition in `tv.report`
+(`d970dd5b`, PR #1441), and change no count cited here. The header
+revision cited before the earlier refresh, bc8d092b, does not
+resolve in this repository's history and is not cited further.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -101,9 +102,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `1b2e769d`
-(PR #1667) as the provenance index, superseding the `8f9856be`
-(PR #1650) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `d970dd5b`
+(PR #1441) as the provenance index, superseding the `1b2e769d`
+(PR #1667) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -125,7 +126,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (no count changed since `5602f72f`) | `1b2e769d` (PR #1667) | Refuse memory intrinsics with mistyped operands; no scoreboard count re-measured since `8f9856be` (PR #1650) |
+| Current `origin/main` HEAD (no count changed since `5602f72f`) | `d970dd5b` (PR #1441) | Single-pass body-only partition in `tv.report`; no scoreboard count re-measured since `8f9856be` (PR #1650) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |

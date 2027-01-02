@@ -217,6 +217,8 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeConversions.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeEdges.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeFence.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeVectorLanes.lean
+          python3 tests/extractor/test_negative_vector_lanes.py
           lake env lean -DwarningAsError=true tests/llvm/NegativeOperands.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePhiSource.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeVoid.lean

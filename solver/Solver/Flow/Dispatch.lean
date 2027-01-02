@@ -783,7 +783,7 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
     (caller : AllAssumptionsHold
       (requiresContract (Hardware.machine p d b) init name (contract p d fn c) :: rest) → goal)
     (h : AllAssumptionsHold (residual p d b c init reads slice ++ rest)) : goal :=
-  dischargeWith caller (proof p d b c init start) h
+  Solver.EndToEnd.dischargeWith caller (proof p d b c init start) h
 
 /-! ### Calls that return
 
@@ -903,7 +903,7 @@ theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {go
     (caller : AllAssumptionsHold
       (requiresContract (returning p d b c) init name (contract p d fn c) :: rest) → goal)
     (h : AllAssumptionsHold (returnResidual p d b c init reads slice ++ rest)) : goal :=
-  dischargeWith caller (proof p d b c init start) h
+  Solver.EndToEnd.dischargeWith caller (proof p d b c init start) h
 
 /-! ### Callees with defined results
 
@@ -947,7 +947,7 @@ theorem VerifiedDefinedCalls.discharge {name : String} {rest : List Assumption} 
     (caller : AllAssumptionsHold
       (requiresContract M init name (contract p d fn c) :: rest) → goal)
     (h : AllAssumptionsHold (callResidual M init c reads slice ++ rest)) : goal :=
-  dischargeWith caller (proof p d b c M init sub start) h
+  Solver.EndToEnd.dischargeWith caller (proof p d b c M init sub start) h
 
 /-- The returning machine restricted to callees whose results are words. -/
 def answering (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :

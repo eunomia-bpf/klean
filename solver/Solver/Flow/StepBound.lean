@@ -275,8 +275,8 @@ theorem Verified.discharge {f : Fn} {limit : Nat} {args : List Word} {rt : Rt}
     (entry : enter f args rt = some (s.cpus c).control)
     (caller : AllAssumptionsHold (requiresContract (Hardware.machine p d b) s name
       (contract p d b c r limit) :: rest) → goal) :
-    AllAssumptionsHold rest → goal := by
-  exact Solver.EndToEnd.discharge caller (proof.satisfied entry)
+    AllAssumptionsHold rest → goal :=
+  Solver.EndToEnd.discharge caller (proof.satisfied entry)
 
 def countedReturning (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
   instrument true p d b c

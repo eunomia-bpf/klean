@@ -13,6 +13,6 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
     (caller : AllAssumptionsHold (requiresContract M init name
       (contract M init dispatch table) :: rest) → goal) :
     AllAssumptionsHold (residual M dispatch table ++ rest) → goal :=
-  dischargeWith caller (proof M init dispatch)
+  Solver.EndToEnd.dischargeWith caller (proof M init dispatch)
 
 end Solver.EndToEnd.Instruction

@@ -280,6 +280,6 @@ theorem Verified.discharge {t : Table} (proof : Verified t) {i : Nat} {r : Row}
     (caller : AllAssumptionsHold
       (requiresContract M init name (contract read t i r) :: rest) → goal)
     (h : AllAssumptionsHold (residual M init read t i r ++ rest)) : goal :=
-  dischargeWith caller (proof M init read i r found) h
+  Solver.EndToEnd.dischargeWith caller (proof M init read i r found) h
 
 end Solver.EndToEnd.CallResource

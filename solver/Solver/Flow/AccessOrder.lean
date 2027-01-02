@@ -243,7 +243,7 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
       (⟨name, .softwareContract, ContractSatisfied (Hardware.machine p d b) s
         (contract p d b c fn)⟩ :: rest) → goal) :
     AllAssumptionsHold rest → goal :=
-  contract_discharge_sound caller (proof p d b c s start)
+  Solver.EndToEnd.discharge caller (proof p d b c s start)
 
 def returningContract := order true
 
@@ -259,6 +259,6 @@ theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {go
       (⟨name, .softwareContract, ContractSatisfied (Dispatch.returning p d b c) s
         (returningContract p d b c fn)⟩ :: rest) → goal) :
     AllAssumptionsHold rest → goal :=
-  contract_discharge_sound caller (proof p d b c s start)
+  Solver.EndToEnd.discharge caller (proof p d b c s start)
 
 end Solver.EndToEnd.AccessOrder

@@ -592,6 +592,6 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
         (contract p d b c fn)⟩ :: rest) → goal)
     (holds : AllAssumptionsHold (residual p d b c s ns)) :
     AllAssumptionsHold rest → goal :=
-  contract_discharge_sound caller (proof p d b c s start holds)
+  Solver.EndToEnd.discharge caller (proof p d b c s start holds)
 
 end Solver.EndToEnd.DefinedStores

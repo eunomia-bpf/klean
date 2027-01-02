@@ -35,12 +35,15 @@ def entry_facts(fn):
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
                           "phi", "freeze", "call", "call_asm"}
     pairs = {i["result"] for block in blocks.values() for i in block if "checked" in i}
+    pairs |= {i["result"] for block in blocks.values() for i in block
+             if i["op"] == "insertvalue" and "idx" in i and i["v"] in pairs}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
         if (not body or body[-1]["op"] not in terms or
                 any((i["op"] not in supported and not (
-                    i["op"] == "extractvalue" and "idx" in i and i["v"] in pairs))
+                    i["op"] in ("extractvalue", "insertvalue")
+                    and "idx" in i and i["v"] in pairs))
                     or ("byte_offset" in i and i["byte_offset"] is None and "indexed" not in i)
                     # Only casts over integral 64-bit pointers are emitted as integer casts.
                     or (i["op"] in casts and "pointer_bits" not in i)

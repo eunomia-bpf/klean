@@ -1,4 +1,4 @@
-"""Replay conditional private readers alongside the scalar closure."""
+"""Replay private outputs, conditional readers and scalar closure separately."""
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -50,6 +50,71 @@ entry:
   %y = add nuw i32 %x, 1
   ret i32 %y
 }
+
+define i32 @update(ptr %dst, ptr %src, i1 %choice) {
+entry:
+  %q = getelementptr i8, ptr %dst, i64 2
+  %a = load i16, ptr %src
+  br i1 %choice, label %left, label %right
+left:
+  %r = getelementptr i8, ptr %q, i64 2
+  store i16 7, ptr %r
+  br label %join
+right:
+  %t = getelementptr i8, ptr %dst, i64 4
+  store i16 3, ptr %t
+  br label %join
+join:
+  %extra = phi i16 [ %a, %left ], [ 0, %right ]
+  %u = getelementptr i8, ptr %dst, i64 4
+  %b = load i16, ptr %u
+  %inc = add nuw i16 %b, 1
+  %sum = add i16 %inc, %extra
+  %answer = call i32 @widen(i16 %sum)
+  ret i32 %answer
+}
+
+define void @clear(ptr %p) {
+entry:
+  store i16 0, ptr %p
+  ret void
+}
+
+define i32 @use_update(ptr %p, ptr %q) {
+entry:
+  call void @clear(ptr %q)
+  %v = call i32 @update(ptr %p, ptr %q, i1 true)
+  ret i32 %v
+}
+
+define i32 @alias_update(ptr %p) {
+entry:
+  %v = call i32 @update(ptr %p, ptr %p, i1 false)
+  ret i32 %v
+}
+
+define i32 @null_update(ptr %p) {
+entry:
+  %v = call i32 @update(ptr null, ptr %p, i1 true)
+  ret i32 %v
+}
+
+define i16 @overlap(ptr %p) {
+entry:
+  store i32 1, ptr %p
+  %q = getelementptr i8, ptr %p, i64 1
+  %x = load i16, ptr %q
+  ret i16 %x
+}
+
+define i8 @stale(ptr %p) {
+entry:
+  store i8 1, ptr %p
+  store i8 -1, ptr %p
+  %x = load i8, ptr %p
+  %y = add nuw i8 %x, 1
+  ret i8 %y
+}
 """
 
 with TemporaryDirectory() as tmp:
@@ -57,13 +122,59 @@ with TemporaryDirectory() as tmp:
     path.write_text(IR)
     report = call_closure.solve([(path.name, path)])
     assert report["coverage"]["ClosedForProperty"] == 1
-    assert report["private_readers"]["conditional"] == 1
+    assert report["private_readers"]["conditional"] == 4
+    assert report["private_readers"]["conditional_sites"] == 4
+    assert report["private_readers"]["with_writes"] == 3
+    outputs = {r["name"]: r["private_output"] for r in report["functions"] if "private_output" in r}
+    assert report["mutable_memory_whole_certs"] == report["private_outputs"]["ClosedForProperty"] == 3
+    assert set(outputs) == {"modify", "clear", "update"}, outputs
+    assert outputs["update"] == dict(forwarded_loads=1, framed_sites=1)
+    assert report["private_outputs"]["with_forwarded_loads"] == 1
+    assert report["private_outputs"]["framed_sites"] == 3
     proofs = {row["name"]: row["private_reader"] for row in report["functions"]
               if "private_reader" in row}
-    assert proofs == {"read_pair": dict(base="%p", fields=[(0, 16), (2, 16)], calls=1,
-                                        sites=[dict(caller="use_pair", block="entry", index=0)])}, proofs
+    assert set(proofs) == {"read_pair", "modify", "update", "clear"}, proofs
+    assert proofs["read_pair"] == dict(base="%p", fields=[(0, 16), (2, 16)], calls=1,
+                                       sites=[dict(caller="use_pair", block="entry", index=0)])
+    assert proofs["modify"]["sites"] == [dict(caller="escape", block="entry", index=1)]
+    assert proofs["clear"]["sites"] == [dict(caller="use_update", block="entry", index=0)]
+    assert proofs["update"] == dict(roots=["%dst", "%src"], inputs=[("%src", 0, 16)],
+                                    writes=[("%dst", 4, 16)], offsets=[("%dst", 2), ("%dst", 4)],
+                                    calls=1, sites=[dict(caller="use_update", block="entry", index=1)])
+    for bad in ("store volatile i16 7", "store i16 poison", "store atomic i16 7"):
+        fn = dict(call_closure.definitions(IR.replace("store i16 7", bad)))["update"]["fn"]
+        assert call_closure.field_plan(fn) is None, bad
+    one_arm = IR.replace("  store i16 3, ptr %t", "")
+    fn = dict(call_closure.definitions(one_arm))["update"]["fn"]
+    assert ("%dst", 4, 16) in call_closure.field_plan(fn)["inputs"]
     for old, new in (("load i16", "load volatile i16"), ("i64 2", "i64 -1"),
                      ("ptr %q", "ptr %p"), ("load i16", "load ptr")):
         fn = dict(call_closure.definitions(IR.replace(old, new)))["read_pair"]["fn"]
         assert call_closure.reader_plan(fn) is None, new
+        if new != "ptr %p":
+            assert call_closure.field_plan(fn) is None, new
+
+    # A conditional write is a valid field path. An overlapping write is
+    # neither a field path nor evidence of a fresh defined output.
+    path.write_text("""
+define void @conditional(ptr %p, i1 %cond) {
+entry:
+  br i1 %cond, label %left, label %end
+left:
+  store i16 0, ptr %p
+  br label %end
+end:
+  ret void
+}
+define void @clobber(ptr %p) {
+entry:
+  store i16 0, ptr %p
+  %q = getelementptr i8, ptr %p, i64 1
+  store i16 7, ptr %q
+  ret void
+}
+""")
+    rejected = call_closure.solve([(path.name, path)])
+    assert rejected["mutable_memory_whole_certs"] == 0
+    assert [r["name"] for r in rejected["functions"] if "private_reader" in r] == ["conditional"]
 print("private reader closure ok")

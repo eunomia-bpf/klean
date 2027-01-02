@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedArrayRetry
+import Solver.Certificate.LinkedArrayReloc
 
 /-! Retries before the last distinct write, with a fourth slot still pending. -/
 open Solver.Certificate.LinkedArray Solver.Binary.Import X86

@@ -96,17 +96,24 @@ def io_table(fn, spec):
     return "[" + ", ".join(points) + "]", route[::-1]
 
 
-def call_pattern(pattern, section):
-    """Render the exact direct callee and every operand for Lean replay."""
+def call_pattern(pattern, section, functions):
+    """Render the exact direct callee and every operand for Lean replay.
+
+    Literal operands take the widths declared at a call in `functions`, as the
+    emitted bodies do. A callee that none of them calls keeps the word default.
+    """
     if (not isinstance(pattern, list) or not pattern or
             not all(isinstance(x, str) and x for x in pattern) or
             not re.fullmatch(extract.SYMBOL, pattern[0])):
         raise ValueError(f"invalid {section} pattern")
+    types = next((ins["arg_tys"] for fn in functions for _, body in fn["blocks"] for ins in body
+                  if ins["op"] == "call" and ins.get("callee") == pattern[0]
+                  and len(ins["arg_tys"]) == len(pattern) - 1), None)
     args = []
-    for arg in pattern[1:]:
+    for index, arg in enumerate(pattern[1:]):
         if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
             raise ValueError(f"unsupported {section} operand {arg}")
-        args.append(extract.lean_val(arg))
+        args.append(extract.lean_arg(arg, types[index]) if types else extract.lean_val(arg))
     return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
 
 
@@ -119,17 +126,17 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
         required.add("writes" if isinstance(spec, dict) and "writes" in spec else "write")
     if not isinstance(spec, dict) or set(spec) != required or spec["pair"] not in pairs:
         raise ValueError(f"{section} requires {', '.join(sorted(required))} with a selected pair")
+    pos = pairs.index(spec["pair"])
     seen = set()
 
     def encode(key, pattern):
-        rendered = call_pattern(pattern, section)
+        rendered = call_pattern(pattern, section, functions[pos])
         if tuple(pattern) in seen:
             raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
         return rendered
 
     rules = [f"{k} := {encode(k, spec[k])}" for k in keys]
-    pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     if publication:
         writes = spec["writes"] if "writes" in spec else [spec["write"]]
@@ -450,7 +457,7 @@ def handoff_certificate(spec, pairs, before, index):
     readback = spec.get("readback")
     pattern = "none"
     if "readback" in spec:
-        pattern = "some " + call_pattern(readback, "handoff readback")
+        pattern = "some " + call_pattern(readback, "handoff readback", [before[left] for left, _ in pairs])
         if readback[0] in fences:
             raise ValueError("handoff readback cannot also be a fence")
 

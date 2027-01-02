@@ -15,11 +15,20 @@ two definitions in one program rejects the caller. That binding is a premise
 which the kernel does not check, so a function relying on it is reported as
 ConditionallyMachineVerified and not as ClosedForProperty.
 
-Private integer readers have a separate conditional result. The caller
+Private integer accesses have a separate conditional result. The caller
 must supply a private block with the listed fields initialized by stores
-and protected from overlapping writes. Offsets are bytes and widths are bits.
+and protected from overlapping writes. Mutable layouts require distinct
+private roots and initial contents only for reads preceding a definite store.
+Offsets are bytes and widths are bits.
 Only scalar callees in the same unit can discharge imports here. These
 readers remain outside the unconditional LinkedReturn counts.
+
+The separate private output property requires a defined store on every
+return path. Lean checks a concrete private entry with unreadable outputs,
+then proves that an output becomes readable without poison and disjoint
+bytes are preserved. It also proves the field postcondition for arbitrary
+valid inputs. A strengthened call site uses the updated callee memory
+only in the return continuation, not in the scalar call relation.
 
 This filter only rejects input which the SSA emitter would not render
 faithfully. It grants nothing.
@@ -192,7 +201,7 @@ def exports(units, aliases):
 
 def screen_all(units, aliases, external):
     """Screen every definition and resolve the callees of those which pass."""
-    sites, rejected, readers = {}, {}, {}
+    sites, rejected, readers, fields = {}, {}, {}, {}
     for unit_name, unit in units.items():
         def resolve(name):
             if name in unit:
@@ -207,9 +216,11 @@ def screen_all(units, aliases, external):
                 if reason == "unsupported-instruction" and found is not None:
                     if plan := reader_plan(row["fn"]):
                         readers[unit_name, name] = plan, found
+                    if plan := field_plan(row["fn"]):
+                        fields[unit_name, name] = plan, found
             else:
                 sites[unit_name, name] = found
-    return sites, rejected, readers
+    return sites, rejected, readers, fields
 
 
 def program(unit_name, unit, sites, order):
@@ -294,6 +305,15 @@ def replay(units, kept):
     run_lean(code, len(units), MEMORY_MIB)
 
 
+def byte_delta(ins):
+    steps = ins["steps"]
+    if (ins.get("addrspace") or ins["elem"] != "i8" or len(steps) != 1
+            or steps[0][0] != "i64" or not steps[0][1].isdigit()
+            or int(steps[0][1]) >= 2**63 or not ins["result"]):
+        return None
+    return int(steps[0][1])
+
+
 def reader_plan(fn):
     """One private object, addressed directly or by constant byte GEPs.
     Leave pointer loads, ordered accesses and escaping addresses open."""
@@ -307,12 +327,10 @@ def reader_plan(fn):
             if pending and op != "load":
                 return None
             if op == "gep":
-                steps = ins["steps"]
-                if (ins.get("addrspace") or ins["elem"] != "i8" or len(steps) != 1
-                        or steps[0][0] != "i64" or not steps[0][1].isdigit()
-                        or int(steps[0][1]) >= 2**63 or not ins["result"]):
+                delta = byte_delta(ins)
+                if delta is None:
                     return None
-                pending = ins["result"], ins["base"], int(steps[0][1])
+                pending = ins["result"], ins["base"], delta
             elif op == "load":
                 raw = ins["raw"]
                 ty, _, ptr = extract.memory_operands(raw) or (None, None, None)
@@ -341,7 +359,86 @@ def reader_plan(fn):
         return dict(base=base, fields=sorted(fields))
 
 
-def reader_uses(units, readers):
+def field_plan(fn):
+    """Resolve constant byte displacements in topological order. An input is
+    unnecessary only if every incoming path has already written that cell."""
+    blocks = dict(fn["blocks"])
+    parents = {label: [] for label in blocks}
+    for label, block in blocks.items():
+        term = block[-1]
+        for key in ("target", "t", "f", "default"):
+            if key in term:
+                parents[term[key].lstrip("%")].append(label)
+        for _, target in term.get("cases", []):
+            parents[target.lstrip("%")].append(label)
+
+    addresses = {n: (n, 0) for n, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
+    inputs, writes, offsets = set(), set(), set()
+    completed = {}
+    forwarded = 0
+    for (label,) in graph.tarjan(parents):
+        preds = parents[label]
+        known = set.intersection(*(completed[p] for p in preds)) if preds else set()
+        for ins in blocks[label][:-1]:
+            op = ins["op"]
+            if op == "gep":
+                delta = byte_delta(ins)
+                if delta is None:
+                    return None
+                ptr = ins["base"]
+            elif op in ("load", "store"):
+                raw = ins["raw"]
+                ty, val, ptr = extract.memory_operands(raw) or (None, None, None)
+                if not integer(ty) or not raw.startswith(op + " i"):
+                    return None
+                if op == "store" and (ins["result"] or not values(val)):
+                    return None
+            elif (op == "call" and "site" not in ins) or supported(ins):
+                continue
+            else:
+                return None
+            if re.fullmatch(rf"@{extract.SYMBOL}", ptr or ""):
+                root, offset = ptr, 0
+            elif ptr in addresses:
+                root, offset = addresses[ptr]
+            else:
+                return None
+            if op == "gep":
+                location = root, offset + delta
+                addresses[ins["result"]] = location
+                offsets.add(location)
+            else:
+                cell = root, offset, int(ty[1:])
+                if op == "store":
+                    writes.add(cell)
+                    known.add(cell)
+                elif cell in known:
+                    forwarded += 1
+                else:
+                    inputs.add(cell)
+        completed[label] = known
+    if inputs or writes:
+        roots = sorted({item[0] for item in inputs | writes | offsets})
+        return dict(roots=roots, inputs=sorted(inputs), writes=sorted(writes), offsets=sorted(offsets),
+                    forwarded=forwarded)
+
+
+def layout(plan):
+    def key(root):
+        return f'({json.dumps(root[1:])}, {str(root.startswith("@")).lower()})'
+
+    def location(root, off):
+        return f"⟨{key(root)}, {off}⟩"
+
+    def cells(items):
+        return extract.lean_list(f"⟨{location(root, off)}, {bits}⟩" for root, off, bits in items)
+
+    roots = extract.lean_list(map(key, plan["roots"]))
+    offsets = extract.lean_list(location(*loc) for loc in plan["offsets"])
+    return f"⟨{roots}, {cells(plan['inputs'])}, {cells(plan['writes'])}, {offsets}⟩"
+
+
+def reader_uses(units, readers, use_layout):
     """Find ABI-matched direct sites even in callers with unrelated open paths."""
     uses = {}
     for unit in {u for u, _ in readers}:
@@ -354,18 +451,28 @@ def reader_uses(units, readers):
                 key = unit, ins.get("callee")
                 if (key not in readers or ins["op"] != "call" or ins["indirect"]
                         or ins["operand"] != operand or not values(*ins["args"])
-                        or sig != units[unit][key[1]]["abi"] or not integer(sig[1][0])):
+                        or sig != units[unit][key[1]]["abi"]
+                        or (not use_layout and not integer(sig[1][0]))):
                     continue
+                if use_layout:
+                    # Distinct private roots cannot be supplied by one actual.
+                    params = units[unit][key[1]]["fn"]["pnames"]
+                    args = dict(zip(params, ins["args"]))
+                    roots = [args.get(root, root) for root in readers[key][0]["roots"]]
+                    if "null" in roots or len(set(roots)) != len(roots):
+                        continue
                 dst = "some " + json.dumps(ins["result"][1:]) if ins["result"] else "none"
                 call = extract.lean_call(dict(ins, ret_ty=sig[1][0]))
+                if sig[1][0] == "void":
+                    call = call.replace("ret := some Ty.void }", "ret := none }")
                 uses.setdefault(key, []).append((dict(caller=caller, block=label, index=index), dst, call))
     return uses
 
 
-def reader_programs(units, readers, sites, order, render):
+def reader_programs(units, readers, sites, order, render, use_layout=False):
     """Include only the transitive scalar definitions used by each reader.
     Keep the extra property local even when external linking is enabled."""
-    uses = reader_uses(units, readers)
+    uses = reader_uses(units, readers, use_layout)
     for (unit, name), (plan, calls) in readers.items():
         deps = set()
         todo = [key for _, _, key in calls]
@@ -383,38 +490,63 @@ def reader_programs(units, readers, sites, order, render):
             yield (unit, name), dict(**plan, calls=len(calls)), body, inputs, uses.get((unit, name), [])
 
 
-def replay_readers(programs):
-    """Check the conditional frame and execution theorems for each kept proposal."""
+def replay_readers(programs, use_layout=False):
+    """Report only after kernel replay of all function and site theorems."""
     header = ("import Solver.CallGraph.ObjectFrame\n" + HEADER +
               "open Solver.CallGraph.ObjectFrame Klean.Llvm.Symbolic.Reader\n")
+    ns = "Klean.Llvm.Symbolic.Reader" + (".Fields" if use_layout else "")
+    path, proof = ("FieldPath", "fieldPath") if use_layout else ("ReaderPath", "reader")
+    site, invoke = ("FieldCall", "fieldCall") if use_layout else ("Invokes", "invoke")
     for batch in shards(programs, 16):
         code = header
         goals = []
         for i, ((_, name), plan, body, deps, _) in enumerate(batch):
-            base = json.dumps(plan["base"][1:])
-            glob = str(plan["base"].startswith("@")).lower()
+            if use_layout:
+                spec = f"{ns}.Layout := {layout(plan)}"
+            else:
+                base = json.dumps(plan["base"][1:])
+                glob = str(plan["base"].startswith("@")).lower()
+                spec = f"Plan := ⟨{base}, {glob}, {plan['fields']}⟩"
             code += module(i, deps)
             code += (f"namespace Unit{i}\n{body}\nend Unit{i}\n"
-                     f"def plan{i} : Plan := ⟨{base}, {glob}, {plan['fields']}⟩\n")
+                     f"def plan{i} : {spec}\n")
             goals.append(f"unit{i} plan{i} Unit{i}.fn_{extract.lean_symbol(name)}")
-        keep = evaluate(code + "".join(f"#eval Klean.Llvm.Symbolic.Reader.check {g}\n" for g in goals))
+        checks = []
+        for goal, (_, plan, *_) in zip(goals, batch, strict=True):
+            whole = f"checkWhole {goal}" if plan.get("writes") else "false"
+            checks.append(f"#eval [{ns}.check {goal}, {whole}]\n")
+        keep = evaluate(code + "".join(checks))
         accepted = []
         count = 0
-        for i, (goal, row, yes) in enumerate(zip(goals, batch, keep, strict=True)):
+        for i, (goal, row, (yes, closed)) in enumerate(zip(goals, batch, keep, strict=True)):
             if not yes:
                 continue
             key, plan, _, _, uses = row
-            code += (f"theorem checked_{i} : Klean.Llvm.Symbolic.Reader.check {goal} = true := "
+            code += (f"theorem checked_{i} : {ns}.check {goal} = true := "
                      "by decide +kernel\n"
-                     f"theorem cert_{count} : Klean.Llvm.Symbolic.Reader.Returns {goal} ∧ "
-                     f"ReaderPath {goal} :=\n"
-                     f"  ⟨Klean.Llvm.Symbolic.Reader.verified checked_{i}, reader checked_{i}⟩\n")
+                     f"theorem cert_{count} : {ns}.Returns {goal} ∧ "
+                     f"{path} {goal} :=\n"
+                     f"  ⟨{ns}.verified checked_{i}, {proof} checked_{i}⟩\n")
             count += 1
-            for _, dst, call in uses:
-                code += (f"theorem cert_{count} : Invokes {goal} ({dst}) {call} :=\n"
-                         f"  invoke checked_{i} rfl rfl rfl (by decide +kernel)\n")
+            output = None
+            if closed:
+                output = dict(forwarded_loads=plan["forwarded"], framed_sites=len(uses))
+                cert = f"cert_{count}"
+                code += (f"theorem {cert} : ClosedForProperty {goal} := "
+                         "closeWhole (by decide +kernel)\n")
                 count += 1
-            accepted.append((key, dict(**plan, sites=[info for info, _, _ in uses])))
+            for _, dst, call in uses:
+                code += (f"theorem cert_{count} : {site} {goal} ({dst}) {call} :=\n"
+                         f"  {invoke} checked_{i} rfl rfl rfl (by decide +kernel)\n")
+                count += 1
+                if closed:
+                    code += (f"theorem cert_{count} : FieldCallWith ({ns}.Written plan{i}) "
+                             f"{goal} ({dst}) {call} :=\n"
+                             f"  fieldCallWith {cert}.1 rfl rfl rfl (by decide +kernel)\n")
+                    count += 1
+            record = dict(plan, sites=[info for info, _, _ in uses])
+            record.pop("forwarded", None)
+            accepted.append((key, record, output))
         if accepted:
             run_lean(code, count, MEMORY_MIB)
             yield from accepted
@@ -428,7 +560,8 @@ def solve(files, link=False):
         text = path.read_text()
         units[unit_name] = dict(definitions(text))
         aliases[unit_name] = set(ALIAS.findall(text))
-    sites, rejected, readers = screen_all(units, aliases, exports(units, aliases) if link else {})
+    sites, rejected, readers, fields = screen_all(
+        units, aliases, exports(units, aliases) if link else {})
     edges = {key: sorted({t for _, _, t in found if t in sites}) for key, found in sites.items()}
     order = {key: i for i, key in enumerate(k for component in graph.tarjan(edges) for k in component)}
     rendered = {}
@@ -444,8 +577,25 @@ def solve(files, link=False):
         rejected.update((key, "link-name-collision") for key in colliding)
         if keys:
             pending.append((unit_name, [(key, render(key), sites[key]) for key in keys]))
-    framed = dict(replay_readers(reader_programs(units, readers, sites, order, render)))
+    proposals = reader_programs(units, readers, sites, order, render)
+    framed = {key: plan for key, plan, _ in replay_readers(proposals)}
+    # Preserve the stronger, memory-identical result wherever it succeeds.
+    remaining = {key: row for key, row in fields.items() if key not in framed}
+    extra = reader_programs(units, remaining, sites, order, render, use_layout=True)
+    outputs = {}
+    for key, plan, output in replay_readers(extra, use_layout=True):
+        framed[key] = plan
+        if output is not None:
+            outputs[key] = output
+    report["mutable_memory_whole_certs"] = len(outputs)
+    report["private_outputs"] = dict(
+        property="Initializes", ClosedForProperty=len(outputs),
+        theorem="Solver.CallGraph.ObjectFrame.closeWhole",
+        with_forwarded_loads=sum(bool(o["forwarded_loads"]) for o in outputs.values()),
+        framed_sites=sum(o["framed_sites"] for o in outputs.values()))
     report["private_readers"] = dict(conditional=len(framed),
+                                     with_writes=sum(bool(p.get("writes")) for p in framed.values()),
+                                     field_theorem="Solver.CallGraph.ObjectFrame.fieldPath",
                                      conditional_sites=sum(len(p["sites"]) for p in framed.values()),
                                      with_calls=sum(bool(p["calls"]) for p in framed.values()),
                                      theorem="Solver.CallGraph.ObjectFrame.reader")
@@ -454,6 +604,8 @@ def solve(files, link=False):
         row = dict(unit=unit_name, name=name, status=reason)
         if (unit_name, name) in framed:
             row["private_reader"] = framed[unit_name, name]
+        if (unit_name, name) in outputs:
+            row["private_output"] = outputs[unit_name, name]
         report["functions"].append(row)
     closed = conditional = calling = sites_closed = 0
     for batch in shards(pending, 16):

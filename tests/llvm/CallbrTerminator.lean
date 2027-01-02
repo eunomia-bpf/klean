@@ -7,7 +7,7 @@ open Klean.Llvm
 
 def probe : Fn :=
   { name := "probe", params := [], ret := .i 32, blocks := [
-      ⟨"entry", [], .callbr ⟨.asm "jmp ${0:l}" true, [], none, false⟩ "next" "other"⟩,
+      ⟨"entry", [], .callbr ⟨.asm "jmp ${0:l}" true, [], none, false⟩ "next" ["other"]⟩,
       ⟨"next", [], .ret (some (.int 32 0))⟩,
       ⟨"other", [], .ret (some (.int 32 1))⟩] }
 

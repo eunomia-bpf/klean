@@ -1,5 +1,4 @@
-import Solver.Certificate.LinkedArrayDecode
-import Solver.Certificate.LinkedArrayMemory
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
 import Solver.AxiomGate
@@ -13,10 +12,9 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayRetry
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -50,7 +48,6 @@ import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
-import Solver.EndToEnd.Instruction
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
@@ -140,6 +137,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -198,6 +196,9 @@ run_meta do
     ``Solver.Certificate.RipLea.verified,
     ``Solver.Certificate.RipLea.Verified.step,
     ``Solver.Certificate.RipLea.relocated,
+    ``Solver.EndToEnd.StepBound.verifiedBranching,
+    ``Solver.EndToEnd.StepBound.VerifiedBranching.bound,
+    ``Solver.EndToEnd.StepBound.branchingErasure,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,
@@ -297,11 +298,24 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.UserSegment.read_written,
+    ``Solver.EndToEnd.UserSegment.follow_append,
+    ``Solver.EndToEnd.UserSegment.follow_head,
+    ``Solver.EndToEnd.UserSegment.project_jmp,
+    ``Solver.EndToEnd.LinkedWrite.bindClient,
+    ``Solver.EndToEnd.LinkedWrite.supply,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
+    ``Solver.EndToEnd.UserSegment.opAt_decode,
+    ``Solver.EndToEnd.UserSegment.run_one,
+    ``Solver.EndToEnd.UserSegment.pushes,
+    ``Solver.EndToEnd.UserSegment.pops,
+    ``Solver.EndToEnd.FullWrite.Handler.restores,
+    ``Solver.EndToEnd.FullWrite.Handler.loaded,
+    ``Solver.EndToEnd.FullWrite.Handled.ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -322,6 +336,9 @@ run_meta do
     ``Solver.Machine.PageWalk.unmap_shootdown,
     ``Solver.Machine.PageWalk.space_user,
     ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
+    ``Solver.EndToEnd.TranslatedBlock.next_replay,
     ``Solver.Core.Chain.tail,
     ``Solver.Core.Movers.reduced_reachable,
     ``Solver.Core.Movers.reduction,
@@ -457,6 +474,10 @@ run_meta do
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
+    ``Klean.Llvm.Mem.cell_splice,
+    ``Klean.Llvm.Mem.cell_fill,
+    ``Klean.Llvm.Mem.cell_copy,
+    ``Klean.Llvm.applyMem_wf,
     ``Klean.Llvm.Effect.Hardware.frame_path,
     ``Klean.Llvm.Address.gepOf_eq,
     ``Klean.Llvm.Address.result,
@@ -496,6 +517,7 @@ run_meta do
     ``Klean.Llvm.Mem.alloc_wf,
     ``Klean.Llvm.Mem.forget_wf,
     ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.Scalar.ofChoice_surjective,
     ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
@@ -1383,6 +1405,8 @@ run_meta do
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.compareInt_signed_of_sameSign,
+    ``Klean.Llvm.Poison.sameSign_below_icmp,
     ``Klean.Llvm.Poison.apply_below,
     ``Klean.Llvm.Poison.run_below,
     ``Klean.Llvm.Poison.result_independent,
@@ -1423,6 +1447,7 @@ run_meta do
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
+    ``Klean.Llvm.Reduced.switchTargets_sound,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.verifiedStores,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
@@ -1582,6 +1607,10 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ReadOnly.binding_steps,
+    ``Solver.CallGraph.ReadOnly.templated_binds,
+    ``Solver.CallGraph.ReadOnly.combineAsm,
+    ``Solver.CallGraph.ReadOnly.verifiedTemplates,
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
@@ -1624,6 +1653,19 @@ run_cmd do
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Klean.Llvm.Symbolic.Reader.Fields.written,
+    ``Klean.Llvm.Symbolic.Reader.Fields.entry,
+    ``Solver.CallGraph.ObjectFrame.fieldCallWith,
+    ``Solver.CallGraph.ObjectFrame.fieldCall,
+    ``Solver.CallGraph.ObjectFrame.closeWhole]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
+
+run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
@@ -1631,6 +1673,9 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Correlated.GSteps.trans,
+    ``Solver.Resource.Correlated.sound_correlated,
+    ``Solver.Resource.Correlated.verified_correlated,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,
@@ -1639,6 +1684,8 @@ run_meta do
     ``Solver.Resource.Nested.admits_handler,
     ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,
@@ -1749,6 +1796,18 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
     ``Solver.Certificate.Translation.Symbolic.offsetBV,
     ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.SSA.validFor,
+    ``Solver.Certificate.Translation.transfer_observed,
+    ``Solver.Certificate.Translation.Symbolic.lowProduct,
+    ``Solver.Certificate.Translation.Symbolic.guarded_sound,
+    ``Solver.Certificate.Translation.Symbolic.pointerWord,
+    ``Solver.Certificate.Translation.Symbolic.observed_return,
+    ``Solver.Certificate.Translation.Symbolic.Load.deterministic,
+    ``Solver.Certificate.Translation.Symbolic.Load.request_eq,
+    ``Solver.Certificate.Translation.Symbolic.Load.readReturn_sound,
+    ``Solver.Certificate.Translation.Symbolic.Load.sound,
+    ``Solver.Certificate.Translation.Symbolic.Spill.frame_prefix,
+    ``Solver.Certificate.Translation.Symbolic.Spill.sound,
     ``Solver.Certificate.Translation.Symbolic.sound,
     ``Solver.Certificate.Translation.transfer_return_contract,
     ``Solver.Certificate.Translation.transfer_readonly,

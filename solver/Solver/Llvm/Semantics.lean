@@ -699,14 +699,15 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       if y == 0 || (fl.exact && x % y != 0) then none else some (x / y)
   | .urem =>
       if y == 0 then none else some (x % y)
+  -- LeanMLIR defines the i1 case separately: -1 / -1 = -1, remainder 0.
   | .sdiv =>
       if sy = 0 then none
-      else if sx = smin ∧ sy = -1 then none
+      else if m ≠ 1 ∧ (sx = smin ∧ sy = -1) then none
       else if fl.exact && sx.tmod sy != 0 then none
       else some (mask m (Int.tdiv sx sy))
   | .srem =>
       if sy = 0 then none
-      else if sx = smin ∧ sy = -1 then none
+      else if m ≠ 1 ∧ (sx = smin ∧ sy = -1) then none
       else some (mask m (sx - Int.tdiv sx sy * sy))
 
 /-- Keep deferred failures inside the scalar even for symbolic operands.
@@ -720,8 +721,8 @@ def signedDivision : BinOp → Bool
   | _ => false
 
 /-- A poisoned divisor is immediate UB, and so is a signed division of a
-poisoned dividend by minus one, since the dividend may stand for the minimum
-signed value. An inexact division with a valid divisor produces poison, as do
+poisoned dividend by minus one above i1, since it may represent the signed
+minimum. An inexact division with a valid divisor produces poison, as do
 invalid shifts and wrap flag violations. -/
 def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
   match op with
@@ -733,9 +734,19 @@ def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scala
       | none => if (evalBinop op {} m x y).isSome then some .poison else none
     | _, .poison => none
     | .poison, .word y =>
-      if maskU m y == 0 || (signedDivision op && signedOf m (maskU m y) == -1) then none
+      if maskU m y == 0 || (signedDivision op && m != 1 && signedOf m (maskU m y) == -1) then none
       else some .poison
   | _ => some (deferred op fl m a b)
+
+/-- LeanMLIR's PoisonOr has one bottom element. Forget the timing of UB
+only at the comparison boundary. Execution still refuses an invalid divisor. -/
+theorem evalBinary_project (op : BinOp) (fl : Flags) (w x y : Nat) :
+    (evalBinary op fl w (.word x) (.word y)).bind Scalar.concrete =
+      evalBinop op fl w x y := by
+  cases op <;> simp only [evalBinary, deferred]
+  all_goals
+    generalize evalBinop _ fl w x y = result
+    cases result <;> first | rfl | simp [Scalar.concrete]
 
 namespace OverflowOp
 
@@ -1103,7 +1114,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | some (.word a), some (.word b) => return bind (.word (if maskU 1 cv != 0 then a else b))
         | a, b => return bind (← if maskU 1 cv != 0 then a else b)
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
-  | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
+  | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw ∘ maskU fw))
   | .ptrtoint tw v => return bind (← evalPtrtoint tw (← evalScalar r 64 v))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>

@@ -757,17 +757,22 @@ class ConsolidationAudit(unittest.TestCase):
                   for label, files, loc, delta, red in rows]
         return "\n".join(lines) + "\n"
 
-    def write(self, pin, rows=None, declaration_pin=None, subtotal="measured"):
+    def write(self, pin, rows=None, declaration_pin=None, subtotal="measured",
+              declaration_shas=None):
+        # declaration_shas: (opening, refresh, HEAD row) literal
+        # spellings, each a prefix of the same commit; defaults to
+        # one 8-hex spelling for all three forms.
         decl = (declaration_pin or pin)[:8]
+        opening, refresh, head_row = declaration_shas or (decl, decl, decl)
         if subtotal == "measured":
             subtotal = self.measured_subtotal(pin)
         text = ("# T\n\n"
-            f"This scoreboard is consolidated at `{decl}`.\n\n"
+            f"This scoreboard is consolidated at `{opening}`.\n\n"
             + table("| Row | 10 | 5 | 5 | 1 |\n")
-            + f"\nThis refresh consolidates `origin/main` at revision `{decl}`.\n\n"
+            + f"\nThis refresh consolidates `origin/main` at revision `{refresh}`.\n\n"
             + "| Consolidated area | Commit | Headline result |\n"
             + "| --- | --- | --- |\n"
-            + f"| Current `origin/main` HEAD | `{decl}` (PR #1) | S |\n\n"
+            + f"| Current `origin/main` HEAD | `{head_row}` (PR #1) | S |\n\n"
             + self.table(pin, rows))
         if subtotal is not None:
             text += (f"The audit follows {subtotal[0]} relocated sources "
@@ -918,6 +923,67 @@ class ConsolidationAudit(unittest.TestCase):
                                               base=self.base[:8])
         self.assertTrue(any("measured at" in e and "consolidation revision" in e
                             for e in errors), errors)
+
+    def test_declaration_prefix_lengths_do_not_skip_audit(self):
+        # #2173: one declaration spelled with a longer unique prefix
+        # of the same commit. The audit must still run and accept the
+        # measured table, and a tampered Files count must fail with
+        # the row diagnostic instead of passing unmeasured.
+        shas = (self.pin[:8], self.pin[:10], self.pin[:12])
+        self.write(self.pin, rows=self.measured_rows(),
+                   declaration_shas=shas)
+        self.assertEqual(cs.check_consolidation_audit(
+            self.path, base=self.base[:8]), [])
+        bad = [r if r[0] != "Solver Lean" else
+               (r[0], "417 → 999", r[2], r[3], r[4])
+               for r in self.measured_rows()]
+        self.write(self.pin, rows=bad, declaration_shas=shas)
+        errors = cs.check_consolidation_audit(self.path, base=self.base[:8])
+        self.assertTrue(any("Solver Lean" in e and "Files" in e
+                            for e in errors), errors)
+
+    def test_declaration_resolving_elsewhere_still_fails(self):
+        # #2173: a declaration that resolves to a different commit
+        # must fail, not dispatch the audit under the wrong pin.
+        shas = (self.pin[:8], self.base[:10], self.pin[:12])
+        self.write(self.pin, rows=self.measured_rows(),
+                   declaration_shas=shas)
+        self.assertTrue(any("contradictory consolidation revisions" in e
+                            for e in cs.check_consolidation_revision(
+                                self.path)), cs.check_consolidation_revision(self.path))
+        self.assertEqual(cs.check_consolidation_audit(
+            self.path, base=self.base[:8]), [])
+
+    def test_second_audit_table_in_separate_section_fails(self):
+        # #2174: a duplicate copy under a separate heading must fail
+        # naming both header lines, whether the second copy is
+        # appended after the real table or inserted before it.
+        for position in ("after", "before"):
+            with self.subTest(position=position):
+                self.write(self.pin, rows=self.measured_rows())
+                text = self.path.read_text(encoding="utf-8")
+                duplicate = ("\n## Duplicate audit\n\n"
+                             + self.table(self.pin, rows=self.measured_rows()))
+                if position == "after":
+                    text += duplicate
+                else:
+                    text = text.replace("| Scope at", duplicate + "\n| Scope at", 1)
+                self.path.write_text(text, encoding="utf-8")
+                errors = cs.check_consolidation_audit(
+                    self.path, base=self.base[:8])
+                self.assertTrue(any("exactly one" in e and "lines" in e
+                                    for e in errors), errors)
+
+    def test_fenced_second_table_does_not_count(self):
+        # #2174 positive control: a header quoted inside a fenced
+        # example is not a visible second table.
+        self.write(self.pin, rows=self.measured_rows())
+        self.path.write_text(
+            self.path.read_text(encoding="utf-8")
+            + "\n```\n" + self.table(self.pin, rows=self.measured_rows())
+            + "```\n", encoding="utf-8")
+        self.assertEqual(cs.check_consolidation_audit(
+            self.path, base=self.base[:8]), [])
 
     def test_relocation_subtotal_passes_and_survives_main_advancing(self):
         # The fixture moves one 10-line source into a 12-line host;

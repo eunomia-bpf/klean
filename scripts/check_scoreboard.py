@@ -790,6 +790,43 @@ def _parse_relocation_subtotal(text):
     return lineno, *(int(g.replace(",", "")) for g in match.groups())
 
 
+def _audit_headers(lines):
+    """``(lineno, pin)`` for every visible ``| Scope at ...`` header.
+
+    Fenced examples are not prose, so a header quoted inside a code
+    fence is not a table. The tracked ledger must publish exactly one.
+    """
+    return [(lineno, header.group(1)) for lineno, line in lines
+            if (header := AUDIT_HEADER_RE.match(line))]
+
+
+def _agreed_consolidation(path, text):
+    """The agreed consolidation revision as a full commit id, or None.
+
+    Requires exactly one declaration of each of the three forms, all
+    resolving to the same commit. Abbreviations may differ in length
+    (``56add80b`` and ``56add80be2`` name one commit); agreement is by
+    resolved commit identity, never by literal spelling. Returns None
+    when the declarations are missing, duplicated, contradictory, or
+    unresolvable -- the diagnostic is left to
+    :func:`check_consolidation_revision`, and an unconsultable history
+    defers to :func:`check_git` there.
+    """
+    declarations = find_consolidation_declarations(text)
+    by_form = {}
+    for form, sha, _lineno in declarations:
+        by_form.setdefault(form, []).append(sha)
+    if set(by_form) != {"opening", "provenance refresh",
+                        "Current `origin/main` HEAD row"}:
+        return None
+    if any(len(shas) != 1 for shas in by_form.values()):
+        return None
+    resolved = {_resolve_commit(path, shas[0]) for shas in by_form.values()}
+    if len(resolved) != 1 or None in resolved:
+        return None
+    return resolved.pop()
+
+
 def _parse_audit_table(text):
     """Parse the #1015 audit table, or return None if it is absent.
 
@@ -868,18 +905,28 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
             text = Path(path).read_text(encoding="utf-8")
         except OSError as exc:
             return [f"cannot read {path}: {exc}"]
-    declarations = find_consolidation_declarations(text)
+    headers = _audit_headers(list(prose_lines(text)))
+    if len(headers) > 1:
+        lines_list = ", ".join(str(lineno) for lineno, _pin in headers)
+        return [f"{path}: {len(headers)} visible #1015 audit tables "
+                f"(headers at lines {lines_list}): the canonical ledger "
+                "must publish exactly one"]
     if pin is None:
-        if len({sha for _form, sha, _lineno in declarations}) != 1:
+        agreed = _agreed_consolidation(path, text)
+        if agreed is None:
             return []  # disputed pin: check_consolidation_revision reports it
-        pin = declarations[0][1]
+        pin = agreed
     parsed = _parse_audit_table(text)
     if parsed is None:
         return [f"{path}: no #1015 audit table (header `| Scope at `<sha>` "
                 "| Files | Physical lines | Delta | Reduction |`): the "
                 "canonical ledger must publish the audit table"]
     table_pin, rows = parsed
-    if table_pin != pin:
+    # Compare resolved commit identities, not literal spellings: an
+    # 8-hex table header and a 10-hex declaration name one revision.
+    resolved_pin = _resolve_commit(path, pin)
+    if resolved_pin is not None \
+            and _resolve_commit(path, table_pin) != resolved_pin:
         return [f"{path}: #1015 audit table is measured at `{table_pin}` "
                 f"but the consolidation revision is `{pin}`"]
     recognized = {label for label, _key, _has_reduction in AUDIT_SCOPES}
@@ -1084,11 +1131,9 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
             # validated only where the table is published (a `Scope
             # at` header); a canonical fixture without one keeps
             # testing the declaration checks alone.
-            declarations = find_consolidation_declarations(text)
-            if len({sha for _form, sha, _lineno in declarations}) == 1 \
+            if _agreed_consolidation(path, text) is not None \
                     and _parse_audit_table(text) is not None:
-                errors += check_consolidation_audit(path, text,
-                                                    declarations[0][1])
+                errors += check_consolidation_audit(path, text)
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

@@ -48,4 +48,21 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
   exact ⟨verified good, fun _ _ path => ((rule p i g).replay good path).1,
     fun _ _ parsed w => entry_loaded bound bytes s i parsed w⟩
 
+/-- Every execution from the entry retires at most `xs.length` instructions,
+preserves memory, and can step while the range has not exited. -/
+def Bounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId) (tr : Trace) (t : State p),
+    let g := layout (BitVec.ofNat 64 pc) xs
+    Steps (machine p i g true) (entry s i pc xs) tr t →
+    tr.length ≤ xs.length ∧ t.memory = (entry s i pc xs).memory ∧
+    (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
+
+theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs)
+    (up : forwardTable (layout (BitVec.ofNat 64 pc) xs) = true) : Bounded pc xs := by
+  intro p s i tr t g path
+  have ok : Good g (entry s i pc xs) i := (receipt.payload p s i).1.initPre
+  obtain ⟨count, rest⟩ := ok.bounded up tr t path
+  exact ⟨Nat.le_trans count (Nat.le_of_eq (layout_length ..)), rest⟩
+
 end Solver.EndToEnd.LinkedGraph

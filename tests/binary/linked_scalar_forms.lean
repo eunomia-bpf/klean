@@ -16,3 +16,13 @@ example : check [[0xc1, 0x00, 0x03], [0xc3]] = false := by decide +kernel
 
 -- one-operand mul is not admitted
 example : check [[0xf7, 0xe2], [0xc3]] = false := by decide +kernel
+
+-- 16-bit two- and three-operand forms, register and memory sources.
+example : check [[0x66, 0x0f, 0xaf, 0xc7], [0xc3]] = true := by decide +kernel
+example : check [[0x66, 0x69, 0xc7, 1, 0], [0xc3]] = true := by decide +kernel
+example : check [[0x66, 0x6b, 0xc7, 1], [0xc3]] = true := by decide +kernel
+example : check [[0x66, 0x0f, 0xaf, 0x07], [0xc3]] = true := by decide +kernel
+
+-- The operand-size prefix stays rejected for other 16-bit forms.
+example : check [[0x66, 0x89, 0xc0], [0xc3]] = false := by decide +kernel
+example : check [[0x66, 0xc1, 0xc0, 8], [0xc3]] = false := by decide +kernel

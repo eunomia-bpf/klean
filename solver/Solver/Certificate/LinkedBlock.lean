@@ -28,6 +28,7 @@ inductive Action where
   | swap (wide : Bool) (dst : GPR)
   | widen (k : CextKind)
   | multiply (wide : Bool) (dst : GPR) (src : Operand) (imm : Option Val)
+  | multiply16 (dst : GPR) (src : Operand) (imm : Option Val)
   | rotate (k : RotKind) (z : Size) (dst : GPR) (amt : BitVec 8)
   | nop (src : Option Operand)
   | exit
@@ -50,6 +51,7 @@ def Action.op : Action → Op
   | .swap w d => .bswap (X64.width w) d
   | .widen k => .cext k
   | .multiply w d x imm => .imulr (X64.width w) d x imm
+  | .multiply16 d x imm => .imulr .w d x imm
   | .rotate k z d n => .rot k z (.reg d) (.imm8 n)
   | .nop x => .nop x
   | .exit => X64.operation .exit
@@ -84,16 +86,42 @@ def classify : Op → Option Action
   | .cext k => some (.widen k)
   | .imulr .d d x imm => some (.multiply false d x imm)
   | .imulr .q d x imm => some (.multiply true d x imm)
+  | .imulr .w d x imm => some (.multiply16 d x imm)
   | .rot k z (.reg d false) (.imm8 n) => some (.rotate k z d n)
   | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
   | _ => none
 
+/-- The operand-size prefix is admitted only for a 16-bit IMUL, whose frame
+follows from the shared scalar proof. -/
+def isImul16 : Op → Bool
+  | .imulr .w _ _ _ => true
+  | _ => false
+
+def imul16Only {α : Type} (view : Op → Option α) (op : α → Op) (bs : Bytes) : Option α :=
+  (Solver.Binary.decodeAs view op (bs.map UInt8.ofBitVec)).filter (fun a => isImul16 (op a))
+
+theorem imul16Only_exact {α : Type} {view : Op → Option α} {op : α → Op}
+    {bs : Bytes} {a : α} (ok : imul16Only view op bs = some a) :
+    Solver.Binary.decode (bs.map UInt8.ofBitVec) = some (.user ⟨op a, bs.length⟩) ∧
+      (op a).lockIllegal = false := by
+  unfold imul16Only at ok
+  cases h : Solver.Binary.decodeAs view op (bs.map UInt8.ofBitVec) with
+  | none => simp [h] at ok
+  | some b =>
+    rw [h] at ok
+    simp only [Option.filter] at ok
+    split at ok <;> try contradiction
+    injection ok with hba
+    subst hba
+    simpa using Solver.Binary.decodeAs_exact h
+
 /-- Both graph and block use the same prefix policy and exact-slice check. -/
 def decodeWith {α : Type} (view : Op → Option α) (op : α → Op) (bs : Bytes) : Option α :=
   match bs with
-  | [] | 0x64 :: _ | 0x65 :: _ | 0x66 :: _ => none
+  | [] | 0x64 :: _ | 0x65 :: _ => none
+  | 0x66 :: _ => imul16Only view op bs
   | _ => Solver.Binary.decodeAs view op (bs.map UInt8.ofBitVec)
 
 theorem decodeWith_exact {α : Type} {view : Op → Option α} {op : α → Op}
@@ -102,7 +130,8 @@ theorem decodeWith_exact {α : Type} {view : Op → Option α} {op : α → Op}
       (op a).lockIllegal = false := by
   unfold decodeWith at ok
   split at ok <;> try contradiction
-  simpa only [List.length_map] using Solver.Binary.decodeAs_exact ok
+  · exact imul16Only_exact ok
+  · simpa using Solver.Binary.decodeAs_exact ok
 
 def decode := decodeWith classify Action.op
 
@@ -155,6 +184,7 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   case unary k z d => exact scalar d (.unary k z false) rfl rfl
   case shift k z d amt => exact scalar d (.shift k z amt) rfl rfl
   case multiply w d x imm => exact scalar d (.multiply (X64.width w) x imm) rfl (by cases w <;> rfl)
+  case multiply16 d x imm => exact scalar d (.multiply .w x imm) rfl rfl
   case rotate k z d amt => exact scalar d (.rotate k z amt) rfl rfl
   case nop src => exact scalar .rax (.nop src) rfl rfl
   all_goals simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]

@@ -197,10 +197,11 @@ TAKEN = dict(je=lambda a, b: a == b, jne=lambda a, b: a != b,
              jg=lambda a, b: a > b, jle=lambda a, b: a <= b)
 
 
-def dispatcher(code_at, frame, number, service, exits):
+def dispatcher(code_at, frame, number, service):
     """Propose the fast path through the handler body and the facts it needs
-    about kernel state. It is cut at the jump to `service` and at the call to
-    one of `exits`. Lean replays every slice and rejects a wrong proposal."""
+    about kernel state. It is cut only at the jump to `service`; calls made
+    after it returns are followed. Lean replays every slice and rejects a wrong
+    proposal."""
     pushes = [code_at(pc)[1][1] for pc, _ in frame["pushes"]]
     last, raw = frame["pushes"][-1]
     pc, setup = last + len(raw), []
@@ -242,6 +243,11 @@ def dispatcher(code_at, frame, number, service, exits):
         for offset, base in re.findall(r"(?<![:0-9a-fx])(0x[0-9a-f]+)?\((%r[a-z0-9]+)\)", args):
             if base in pointers_:
                 add((f".via {pointers_[base]} {int(offset or '0', 16)}", 0))
+        absolute = re.fullmatch(r"\$(0x[0-9a-f]+),(0x[0-9a-f]{16})", args)
+        if op == "testb" and absolute:
+            where = int(absolute[2], 16)
+            add((f".abs {where}", None))
+            zero.append((f".part (.cell (.abs {where})) 0 .b", int(absolute[1], 16)))
         if op == "mov" and regs["frame"] is None and args.startswith("%rdi,"):
             regs["frame"] = args.split(",")[1]
         frame_load = re.fullmatch(rf"(0x[0-9a-f]+)\({regs['frame']}\),(%[a-z0-9]+)", args)
@@ -293,27 +299,26 @@ def dispatcher(code_at, frame, number, service, exits):
                     compare = int(tested[1], 16)
                 elif op == "test" and args == "%esi,%esi":
                     compare = 0
-                elif op in ("cmp", "cmpw", "test", "xor", "and", "sbb", "add", "sub"):
+                elif op in ("cmp", "cmpw", "test", "testb", "xor", "and", "sbb", "add", "sub"):
                     compare = None
                 pc = next_pc
         raise ValueError("dispatcher path too long")
 
     entry = int(code_at(setup[-1][0])[1][1], 16)
     route_, target, _ = walk(entry, lambda op, dst: op == "jmp" and dst == service)
-    middle, prepare, after = walk(stack.pop(), lambda op, dst: op == "call" and dst in exits)
-    leave, _, _ = walk(after, lambda op, dst: op == "ret" and len(stack) == 1)
+    leave, _, _ = walk(stack.pop(), lambda op, dst: op == "ret" and len(stack) == 1)
     trampoline = code_at(frame["tail"][1][0])[1]
     add((f".gs {gs_address(trampoline)}", None))
     return dict(data=data, zero=zero, below=below, words=8 + len(pushes), setup=setup,
-                route=route_, middle=middle, leave=leave, service=target, prepare=prepare)
+                route=route_, leave=leave, service=target)
 
 
 def dispatch_literal(body):
     data = ", ".join(f"({a}, {'none' if v is None else f'some {v}'})" for a, v in body["data"])
     pairs = lambda rows: ", ".join(f"({t}, {v})" for t, v in rows)
     parts = [f"⟨[{data}], [{pairs(body['zero'])}], [{pairs(body['below'])}], {body['words']}⟩",
-             *(f"[{slices(body[k])}]" for k in ("setup", "route", "middle", "leave")),
-             str(body["service"]), str(body["prepare"])]
+             *(f"[{slices(body[k])}]" for k in ("setup", "route", "leave")),
+             str(body["service"])]
     return "⟨" + ",\n  ".join(parts) + "⟩"
 
 
@@ -339,6 +344,13 @@ def symbol_addresses(image):
     return table
 
 
+def segment_of(loads, pc, size):
+    """Propose the loadable segment holding these file bytes. Lean checks it."""
+    index, = [i for i, (_, va, _, length, _, _) in enumerate(loads)
+              if va <= pc and pc + size <= va + length]
+    return index
+
+
 def copy_site(kernel, work, count, number):
     elf = linked_array.Elf(kernel)
     header, loads, _ = translated.layout(elf.data)
@@ -356,8 +368,10 @@ def copy_site(kernel, work, count, number):
     layout["handler"] = handler_frame(listing)
     table = symbol_addresses(kernel)
     service, = table["ksys_write"]
-    layout["dispatch"] = dispatcher(lazy_code(kernel), layout["handler"], number, service,
-                                    table["arch_exit_to_user_mode_prepare"])
+    layout["dispatch"] = dispatcher(lazy_code(kernel), layout["handler"], number, service)
+    used = sorted({segment_of(loads, pc, len(raw)) for part in ("setup", "route", "leave")
+                   for pc, raw in layout["dispatch"][part]})
+    layout["body_segments"] = [loads[i] for i in used]
     return dict(site, symbol=symbol), layout
 
 
@@ -396,6 +410,19 @@ def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     code_seg, = {imports.locate(loads, pc, len(raw))[0] for pc, raw in setup}
     j = site["segment"]
     k = layout["segment"]
+    # Name each body segment with the file's own permission bits.
+    segments, held = [], "List.forall_mem_nil _"
+    for i, (off, _, pa, size, mem, flags) in enumerate(layout["body_segments"]):
+        write, run_ = (str(bool(flags & bit)).lower() for bit in (2, 1))
+        segments.append(f"def body{i} : Solver.Binary.Artifact.Mapping := "
+                        f"⟨{off}, {size}, {pa}, {mem}, {write}⟩\n"
+                        f"theorem body{i}Valid : body{i}.ok binary := by decide +kernel\n"
+                        f"theorem body{i}Mem : body{i}.segment binary {run_} ∈ phys := by\n"
+                        f"  simp [phys, body{i}, Solver.Binary.Artifact.Mapping.segment]\n")
+    body_maps = ", ".join(f"body{i}" for i in range(len(segments)))
+    body_defs = "".join(segments)
+    for i in range(len(segments) - 1, -1, -1):
+        held = f"(List.forall_mem_cons.mpr ⟨⟨body{i}Valid, _, body{i}Mem⟩, {held}⟩)"
     params = ", ".join(str(layout[key]) for key in ("va", "pa", "limit", "scratch", "entry", "leave"))
     # The only proposed installation here is the output relocation.
     proof = "import ElfData\nimport Solver.EndToEnd.LinkedWrite\n" + imports.certificate(
@@ -414,7 +441,7 @@ theorem copied : UserCopy.Receipt binary copySite :=
 def mapping : FullWrite.Layout := ⟨{params}⟩
 def handler : FullWrite.Handler := {handler_literal(layout["handler"])}
 def dispatch : FullWrite.Dispatch.Code := {dispatch_literal(layout["dispatch"])}
-def bias : Nat := {bias}
+{body_defs}def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
 def setupCuts : List Solver.Binary.Slice := [{slices(setup)}]
 def payloadRegs : Payload := ⟨.rbx, .r15⟩
@@ -512,7 +539,8 @@ theorem console :
     (by decide +kernel) ?_ Client.ok{code_seg} Client.mem{code_seg} ?_ ?_ ?_ framed ?_
     (FullWrite.Handler.loaded physParsed phys{k}Valid phys{k}Mem (by decide +kernel))
     dispatched ?_
-    (FullWrite.Dispatch.Code.loaded physParsed phys{k}Valid phys{k}Mem (by decide +kernel))
+    (FullWrite.Dispatch.Code.loaded physParsed (rs := [{body_maps}])
+      {held} (by decide +kernel))
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -625,17 +653,20 @@ def replay(image, libc, kernel, ir, work):
                                restored=len(evidence["handler"]["pops"]) + 2,
                                registers="kernel checked", body="kernel checked"),
                   dispatcher=dict(instructions=sum(len(evidence["dispatcher"][k]) for k in
-                                                   ("setup", "route", "middle", "leave")),
+                                                   ("setup", "route", "leave")),
                                   result_slot="kernel checked", services="conditional",
+                                  exit_work="kernel checked on linked bytes",
                                   quiet_state="conditional"),
                   residual=[
                       "Runtime dispatch and installation, application, client and library control "
                       "paths, initial payload and runtime branch choices",
                       "Launch configuration and direct map; application writes before the "
                       "output fragment which fill the payload",
-                      "Calling-convention contracts for the write service and the user-mode "
-                      "exit preparation; quiet task words, clear trap flag and a canonical "
-                      "user return address; STI, CLI and GS exchanges",
+                      "Calling-convention contract for the write service; quiet task words, "
+                      "clear exit-work feature bit and trap flag and a canonical user return "
+                      "address; STI, CLI and GS exchanges",
+                      "Kernel instructions are replayed as linked, before boot-time "
+                      "alternative patching",
                       "The handler premise names existential kernel states and, given one "
                       "quiet state, is equivalent to assuming the register file at SYSRETQ",
                       "Synchronous port contract, proposed readiness "

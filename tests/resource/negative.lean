@@ -7,9 +7,9 @@ tampered summary, height, delta, callee or pivot must be rejected by
 open Solver.Resource
 
 private def line (sum : Summary) (acts : List Act) (heights : List Int) : Fn :=
-  ⟨sum, [⟨acts, [], true, heights⟩]⟩
+  ⟨sum, [⟨acts, [], true, heights, [], []⟩]⟩
 
-private def goodLock : Fn := line ⟨0, 1, [0]⟩ [.acq 1, .rel 1] [0]
+private def goodLock : Fn := line ⟨0, 1, [0], []⟩ [.acq 1, .rel 1] [0]
 private def goodTree : Tree := .fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)
 
 /-- The untampered tree is accepted, so each rejection below is due to the
@@ -17,36 +17,36 @@ tampering alone. -/
 example : check goodTree = true := by decide
 
 /-- Claiming no requirement while releasing what was never acquired. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [-1]⟩ [.rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [-1], []⟩ [.rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- Claiming balance while leaking the acquisition. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0]⟩ [.acq 1] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- Claiming a peak below the acquisition. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0]⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- A `need` at height zero without a requirement. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0]⟩ [.need] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.need] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- A `need` at height zero with a requirement of one but a missing delta. -/
-example : check (.fork 1 (.leaf 0 (line ⟨1, 0, []⟩ [.need] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨1, 0, [], []⟩ [.need] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- A return height that no path reaches is rejected. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [1]⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [1], []⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- An entry height other than zero is rejected. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0]⟩ [.acq 1, .rel 1] [1])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1, .rel 1] [1])) (.leaf 1 goodLock)) = false := by decide
 /-- An unknown callee is rejected. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0]⟩ [.call 7] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.call 7] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- Hiding a callee requirement behind the caller. -/
-example : check (.fork 1 (.leaf 0 (line ⟨1, 0, [-1]⟩ [.rel 1] [0]))
-  (.leaf 1 (line ⟨0, 0, [0]⟩ [.call 0] [0]))) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨1, 0, [-1], []⟩ [.rel 1] [0]))
+  (.leaf 1 (line ⟨0, 0, [0], []⟩ [.call 0] [0]))) = false := by decide
 /-- A pivot that swaps the subtrees breaks lookup of the callee key. -/
-private def dropFn : Fn := line ⟨1, 0, [-1]⟩ [.rel 1] [0]
-private def caller : Fn := line ⟨1, 1, [-1]⟩ [.call 1] [0]
+private def dropFn : Fn := line ⟨1, 0, [-1], []⟩ [.rel 1] [0]
+private def caller : Fn := line ⟨1, 1, [-1], []⟩ [.call 1] [0]
 example : check (.fork 1 (.leaf 0 caller) (.leaf 1 dropFn)) = true := by decide
 example : check (.fork 0 (.leaf 1 dropFn) (.leaf 0 caller)) = false := by decide
 /-- Releasing more than was acquired is rejected. -/
-example : check (.fork 1 (.leaf 0 (line ⟨1, 0, [-2]⟩ [.rel 2] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨1, 0, [-2], []⟩ [.rel 2] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- An acquisition with a delta that does not match the action is rejected. -/
-example : check (.fork 1 (.leaf 0 (line ⟨0, 2, [1]⟩ [.acq 2] [0])) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 2, [1], []⟩ [.acq 2] [0])) (.leaf 1 goodLock)) = false := by decide
 /-- A handler-shaped summary that is not balanced. -/
-example : Nested.balanced (line ⟨0, 1, [1]⟩ [.acq 1] [0]).sum = false := by decide
-example : Nested.balanced (line ⟨1, 0, [-1]⟩ [.rel 1] [0]).sum = false := by decide
+example : Nested.balanced (line ⟨0, 1, [1], []⟩ [.acq 1] [0]).sum = false := by decide
+example : Nested.balanced (line ⟨1, 0, [-1], []⟩ [.rel 1] [0]).sum = false := by decide
 
 /-- The raw trace checker rejects a release before any acquisition at zero. -/
 example : run 0 [false, true] = none := by decide

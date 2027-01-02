@@ -79,11 +79,12 @@ class OperandBundles(unittest.TestCase):
         self.assertEqual("extram", call_of(spaced)["op"])
         self.assertNotEqual(K.canon_fn(spaced), K.canon_fn(parse()))
 
-    def test_spaced_assume_bundle_stays_a_step(self):
+    def test_spaced_assume_bundle_is_unsupported(self):
+        # The call is recognised, but its bundled fact is not modeled.
         fn = parse(' [ "align" (ptr %p, i64 4) ]', call="call void @llvm.assume(i1 true)")
         self.assertEqual("call", call_of(fn)["op"])
         self.assertEqual([["align", ["ptr %p", "i64 4"]]], call_of(fn)["bundles"])
-        self.assertNotIn("Instr.extram", definition(fn))
+        self.assertIn('Instr.extram "unsupported assumption"', definition(fn))
 
     def test_malformed_bundle_fails_closed(self):
         # A bundle list that does not parse completely must not be

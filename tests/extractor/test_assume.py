@@ -16,6 +16,8 @@ import ssa
 import extract as K
 
 BUNDLE = ' [ "nonnull"(ptr null) ]'
+# LLVM also accepts a space between the tag and its operands.
+SPACED_BUNDLE = ' [ "nonnull" (ptr null) ]'
 
 
 def parse(callee, condition="%c", bundle=""):
@@ -59,7 +61,8 @@ class Assume(unittest.TestCase):
         cases = [("true", "", [0], "some 7"), ("%c", "", [3], "some 7"),
                  ("%c", "", [9], "none"), ("false", "", [0], "none"),
                  ("poison", "", [0], "none"), ("undef", "", [0], "none"),
-                 ("%bad", "", [0], "none"), ("true", BUNDLE, [0], "none")]
+                 ("%bad", "", [0], "none"), ("true", BUNDLE, [0], "none"),
+                 ("true", SPACED_BUNDLE, [0], "none")]
         source = ["import Solver.Llvm.Semantics", "open Klean.Llvm"]
         for i, (condition, bundle, args, want) in enumerate(cases):
             source.append(f"namespace Case{i}\n{returning(condition, bundle)}\n"
@@ -80,7 +83,8 @@ class Assume(unittest.TestCase):
 
     def test_dispatch_declines_unsupported(self):
         for condition, bundle, admitted in (("%c", "", True), ("true", "", True),
-                                            ("true", BUNDLE, False), ("1", "", False),
+                                            ("true", BUNDLE, False),
+                                            ("true", SPACED_BUNDLE, False), ("1", "", False),
                                             ("0", "", False)):
             with self.subTest(condition=condition, bundle=bundle):
                 fn, = K.parse_ll("define void @run(i64 %x) {\nentry:\n"
@@ -94,6 +98,12 @@ class Assume(unittest.TestCase):
                 if item is not None:
                     dispatch.flow_cache.run_lean(dispatch.certificates([item]), 1,
                                                  dispatch.flow_cache.MEMORY_MIB)
+
+    def test_dispatch_ignores_register_spelling(self):
+        fn, = K.parse_ll("define void @run(i1 %Instr.extram) {\nentry:\n"
+                         "  br i1 %Instr.extram, label %a, label %b\n"
+                         "a:\n  ret void\nb:\n  ret void\n}\n")
+        self.assertIsNotNone(dispatch.candidate("unit.c", fn, False))
 
     def test_other_intrinsics_stay_calls(self):
         self.assertIn('Callee.fn "llvm.other"', definition(parse("llvm.other")))

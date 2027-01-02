@@ -57,6 +57,12 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = "callgraph-3"
 
 
+def self_call(name, callee):
+    """Whether a direct callee spells the function `name`. LLVM spells one
+    object several ways. Ranked.project applies the same rule in Lean."""
+    return callee is not None and extract.symbol_identity(callee) == extract.symbol_identity(name)
+
+
 def ssa_body(fn, layout, edges):
     """Use the scalar emitter for all properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
@@ -102,7 +108,7 @@ def ssa_body(fn, layout, edges):
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-    if not marker or extract.has_extram(definition) or extract.UNSUPPORTED in definition:
+    if not marker or extract.has_extram(definition) or extract.open_operand(definition):
         return None
     # The emitter narrows a register immediately before a narrow switch.
     cfg = []
@@ -217,7 +223,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                    callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
-        if body and not memory and any(s["operand"] == "@" + fn["name"] for s in imports):
+        if body and not memory and any(not s["indirect"] and s["operand"].startswith("@")
+                                           and self_call(fn["name"], s["operand"][1:]) for s in imports):
             row["recursion"] = (recursion_plan(fn, body[1]) or guarded_reset(fn, body[1])
                                 or structural_plan(fn, body[1]))
         if memory and body:
@@ -640,7 +647,7 @@ def guarded_reset(fn, cfg):
     """Check the additional two-stage and parameter reset shapes."""
     blocks = dict(fn["blocks"])
     defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
-    calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if self_call(fn["name"], ins.get("callee"))]
     if len(calls) != 1:
         return None
     target, call = calls[0]
@@ -707,7 +714,7 @@ def structural_plan(fn, cfg):
                 return None
             if ins.get("result"):
                 defs[ins["result"]] = ins
-            if ins.get("callee") == fn["name"]:
+            if self_call(fn["name"], ins.get("callee")):
                 calls.append(ins["args"])
                 count += 1
         if count > 2:
@@ -743,7 +750,7 @@ def recursion_plan(fn, cfg):
                 defs[ins["result"]] = ins
             if ins.get("indirect"):
                 return None
-            if ins.get("callee") == fn["name"]:
+            if self_call(fn["name"], ins.get("callee")):
                 if label in calls:
                     return None
                 calls[label] = ins["args"]
@@ -1142,7 +1149,7 @@ def result_plan(functions, rows):
 
         linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
         cuts = rp.infer(linked_fn, {ports[k]: v for k, v in bounds.items()})
-        if cuts is not None and extract.UNSUPPORTED not in rp.declaration(linked_fn):
+        if cuts is not None and not extract.open_operand(rp.declaration(linked_fn)):
             linked[i] = (imports, cuts, bounds)
     for i in selectors.keys() | returns.keys() | linked.keys():
         rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
@@ -1695,7 +1702,7 @@ def snapshot_inputs(units, elf):
                 extract.emit_lean_fn(out, fn)
                 definition = out.getvalue().split("\ndef asmSites_")[0]
                 cfg = []
-                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and extract.UNSUPPORTED not in definition:
+                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and not extract.open_operand(definition):
                     label, block = fn["blocks"][0]
                     if label == "entry" and block and block[-1]["op"] == "ret":
                         cfg = [(label, len(block), [])]

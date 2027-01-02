@@ -69,6 +69,20 @@ b:
 '''
 
 
+def llvm_as_args():
+    """Return the `llvm-as` argv for fixture validation.
+
+    Older assemblers need `-opaque-pointers` to accept `ptr` fixtures;
+    newer ones removed the flag because opaque pointers are the only
+    mode. Ask `--help` so the check runs on either, instead of hiding
+    an older assembler behind a broadened skip.
+    """
+    help_run = subprocess.run(["llvm-as", "--help"], capture_output=True, text=True)
+    if "-opaque-pointers" in help_run.stdout + help_run.stderr:
+        return ["llvm-as", "-opaque-pointers", "-o", "/dev/null"]
+    return ["llvm-as", "-o", "/dev/null"]
+
+
 class HasExtramTest(unittest.TestCase):
     def test_identifier_spelling_is_not_a_constructor(self):
         self.assertFalse(K.has_extram(emit(template("f", "Instr.extram"))))
@@ -83,7 +97,7 @@ class HasExtramTest(unittest.TestCase):
     def test_fixtures_are_valid_llvm(self):
         for text in (template("f", "Instr.extram"), template("g", "c"), ATOMICRMW, LONGER,
                      QUOTED_SPACES):
-            run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
+            run = subprocess.run(llvm_as_args(), input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
 

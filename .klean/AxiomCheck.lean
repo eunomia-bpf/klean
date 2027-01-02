@@ -18,7 +18,6 @@ import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
-import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -30,13 +29,11 @@ import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
-import Solver.EndToEnd.Refinement
+import Solver.Certificate.Path
 import Solver.Flow.CallFrame
 import Solver.Core.Simulation
-import Solver.EndToEnd.RelyGuarantee
+import Solver.Core.Order
 import Solver.EndToEnd.Boot
-import Solver.EndToEnd.CallResource
-import Solver.EndToEnd.Deadlock
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedRange
@@ -49,9 +46,8 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.EndToEnd.StepBound
+import Solver.Flow.StepBound
 import Solver.Flow.DefinedStores
-import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
 import Solver.EndToEnd.PrivateSlot
 import Solver.Flow.Balance
@@ -127,7 +123,6 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
-import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -331,7 +326,9 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.LinkedWrite.nonempty,
+    ``Solver.EndToEnd.LinkedWrite.Handoff.Bound,
     ``Solver.EndToEnd.LinkedWrite.closed,
+    ``Solver.EndToEnd.LinkedWrite.closedOutput,
     ``Solver.EndToEnd.UserSegment.opAt_decode,
     ``Solver.EndToEnd.UserSegment.run_one,
     ``Solver.EndToEnd.UserSegment.pushes,
@@ -342,6 +339,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     ``Solver.EndToEnd.FullWrite.leg_sound,
     ``Solver.EndToEnd.FullWrite.ServicePath.sound,
+    ``Solver.EndToEnd.FullWrite.Checkpoint.sound,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -351,6 +349,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedPointer.fairExit,
     ``Solver.EndToEnd.LinkedPointer.Receipt.slotExit,
     ``Solver.EndToEnd.LinkedPointer.batchExits,
+    ``Solver.EndToEnd.LinkedPointer.loads_exact,
+    ``Solver.EndToEnd.LinkedPointer.addressBatch,
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.Binary.LinkedCfg.retire_iff,
     ``Solver.Binary.LinkedCfg.Rule.simulation,
@@ -1213,6 +1213,7 @@ run_meta do
     ``Klean.Llvm.Symbolic.Store.masked_lt,
     ``Klean.Llvm.Symbolic.Store.publish,
     ``Klean.Llvm.evalVal_of_cval,
+    ``Klean.Llvm.evalScalar_globAddr,
     ``Klean.Llvm.ptrtoint_tagged,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
@@ -1321,6 +1322,7 @@ run_meta do
     ``Solver.CallGraph.Ranked.wellFounded,
     ``Solver.CallGraph.Ranked.bound,
     ``Solver.CallGraph.Ranked.verified,
+    ``Solver.CallGraph.SymbolName.same_refl,
     ``Solver.CallGraph.Structural.wellFounded,
     ``Solver.CallGraph.Structural.decrease,
     ``Solver.CallGraph.Structural.bound,
@@ -1395,11 +1397,18 @@ run_meta do
     ``Solver.Certificate.InductiveBound.Linear.distanceStep_sound,
     ``Solver.Certificate.InductiveBound.Linear.directEntry,
     ``Solver.Certificate.InductiveBound.Sentinel.verified,
+    ``Solver.Certificate.InductiveBound.joinSegments,
+    ``Solver.Certificate.InductiveBound.ascendingRow,
+    ``Solver.Certificate.InductiveBound.Sentinel.complete,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.verified,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.responding,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.returning,
     ``Solver.Certificate.LoopBound.Direct.Local.drop,
     ``Solver.Certificate.LoopBound.Direct.Steps.bound,
     ``Solver.Certificate.LoopBound.Direct.Prefix.bound,
     ``Solver.Certificate.LoopBound.Direct.resume_word,
     ``Solver.Certificate.LoopBound.Direct.verified,
+    ``Solver.Certificate.LoopBound.Direct.Pair.verified,
     ``Solver.Certificate.InductiveBound.Linear.copies_sound,
     ``Solver.Certificate.InductiveBound.Linear.needs_sound,
     ``Solver.Certificate.InductiveBound.Linear.demanded_sound,
@@ -1810,6 +1819,7 @@ run_meta do
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
     ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,
     ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,

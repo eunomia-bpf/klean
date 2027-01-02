@@ -303,27 +303,16 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
           cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · exact fun _ => stopped ..
 
-theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
-    {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
-    (h : Valid r a) (hg : Reduced.Implies r g)
-    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
-    (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
-      ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
-      fn.blocks.find? (·.label == l) = some b →
-        Within n (.running ⟨fn, b, t.arrive p⟩)) :
-    Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) :=
-  block_effects h hg go
-
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
     Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
-  exact block_run h hg localCalls (fun t _ => go t)
+  exact block_effects h hg (fun t _ => go t)
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
   ∀ b, fn.blocks.find? (·.label == v.label) = some b →

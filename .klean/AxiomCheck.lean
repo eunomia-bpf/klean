@@ -1229,7 +1229,6 @@ run_meta do
     ``Solver.Certificate.LoopBound.block_sound,
     ``Solver.Certificate.LoopBound.verified_of_within,
     ``Klean.Llvm.Reduced.frame,
-    ``Solver.Certificate.LoopBound.block_run,
     ``Solver.Certificate.InductiveBound.Linear.window_sound,
     ``Solver.Certificate.InductiveBound.Linear.projects_sound,
     ``Solver.Certificate.InductiveBound.Linear.pointerStep_sound,

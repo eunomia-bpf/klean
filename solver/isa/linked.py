@@ -36,6 +36,25 @@ def inventory(elf):
     return ranges
 
 
+PREFIXES = frozenset((
+    "lock", "rep", "repz", "repnz", "repne", "bnd", "notrack", "addr32", "data16",
+    "data32", "cs", "ds", "es", "fs", "gs", "ss", "xacquire", "xrelease",
+))
+
+
+def split_mnemonic(words):
+    """Strip recognized instruction prefixes from one decoded mnemonic."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in PREFIXES or (word.startswith("rex") and
+                                set(word[3:]) <= set(".WRXB")):
+            i += 1
+        else:
+            break
+    return words[i:]
+
+
 def disassemble(elf, *, entries_only=False):
     # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
     insns = {}
@@ -48,10 +67,10 @@ def disassemble(elf, *, entries_only=False):
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
-                words = cols[2].split()
+                words = split_mnemonic(cols[2].split())
                 if words and words[0].startswith(("call", "ret", "j", "loop")):
                     stops.add(addr)
-                    if len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
+                    if len(words) > 1 and words[0] in ("call", "callq", "callw") and not words[1].startswith("*"):
                         calls.add(addr)
                 if entries_only:
                     if words and words[0] in ("push", "sub", "endbr64"):

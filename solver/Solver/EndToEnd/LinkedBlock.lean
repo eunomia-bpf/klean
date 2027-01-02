@@ -63,4 +63,19 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
   · exact ok.1.1
   · exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before
 
+/-! ### Step bounds for straight-line blocks -/
+
+/-- Every execution from the entry stops after exactly the recorded instruction count. -/
+def Bounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId), BoundedFrom (entry s i pc xs) i xs.length
+
+theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded pc xs := by
+  intro p s i
+  have ok : Good (entry s i pc xs) i := (closed p s i).1.initPre
+  simpa only [entry, code_install] using ok.bounded
+
+theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Bounded pc xs :=
+  receipt.2.2.1.bounded
+
 end Solver.EndToEnd.LinkedBlock

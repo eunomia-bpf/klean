@@ -402,7 +402,7 @@ def handler(row):
     return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas)
 
 
-def render(rows, keys):
+def render(rows, keys, roots):
     order = list(keys)
     parts, proofs = [], []
 
@@ -428,6 +428,20 @@ def render(rows, keys):
                 f"({x} ++ {y})", f"(Nested.admitsAppend {hx} {hy})")
 
     graph, proof, handlers, admitted = split(0, len(order))
+    root_thms, audit = [], ["replay", "handlersStart", "nestedReplay"]
+    for name in sorted(roots):
+        k = roots[name]
+        root_thms += [
+            f"theorem root{k}Req : (graph.lookup {k}).map (fun F => F.sum.req) = some 0 := by decide +kernel",
+            f"""theorem root{k} {{F : Fn}} {{B : Block}} {{u : State}}
+    (found : graph.lookup {k} = some F) (first : F.blocks[0]? = some B)
+    (run : Steps graph (initial {k} B 0) u) : Safe F.sum 0 u := by
+  have req : F.sum.req = 0 := by
+    have h := root{k}Req
+    rw [found] at h
+    simpa using h
+  exact sound checked found first (by omega) run"""]
+        audit.append(f"root{k}")
     return "\n".join(["""import Solver.Resource.FlowLift
 import Solver.Resource.Nested
 import Solver.AxiomGate
@@ -437,7 +451,8 @@ set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
         "theorem replay (f : Nat) : Verified graph f := verified checked f",
         f"def handlers : List Nat := {handlers}",
-        f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}", """
+        f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}",
+        *root_thms, f"""
 theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
   Nested.admits_handler (List.all_eq_true.mp admitted g m)
 
@@ -449,9 +464,9 @@ theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block
   Nested.sound checked found first req run
 
 run_meta do
-  for name in [``replay, ``handlersStart, ``nestedReplay] do
+  for name in [{", ".join("``" + n for n in audit)}] do
     unless Klean.constantOk (← Lean.getEnv) name do
-      throwError "resource summary audit failed: {name}"
+      throwError "resource summary audit failed: {{name}}"
 """])
 
 
@@ -468,6 +483,44 @@ def analyze(paths, rules, resource, limit, flags=0):
         if "summary" in row:
             keys[i] = len(keys)
     return rows, keys
+
+
+# Reasons set by `scan`, before any callee is consulted. A function with one
+# of these fails on its own; callers inherit "callee without summary".
+ROOT_CAUSES = {"unsupported control flow", "unmodeled counter update",
+               "rule is not a counter action"}
+
+
+def blockers(rows):
+    """Root-cause blockers, largest blast radius first.
+
+    Each entry names a defined function which fails on its own, with its
+    reason and the number of defined functions left without a summary
+    because they reach it through resolved calls. Choice rows for linked
+    names and functions that already have a summary are not blockers and
+    are not counted as affected.
+    """
+    def reaches(start, target, seen):
+        if start == target:
+            return True
+        if start in seen:
+            return False
+        seen.add(start)
+        return any(kind == "call" and reaches(j, target, seen)
+                   for block in rows[start]["blocks"] or []
+                   for kind, j in block["acts"])
+
+    found = []
+    for i, row in enumerate(rows):
+        if row["unit"] == "*" or "summary" in row or row.get("reason") not in ROOT_CAUSES:
+            continue
+        affected = sum(1 for j, other in enumerate(rows)
+                       if j != i and other["unit"] != "*" and "summary" not in other
+                       and reaches(j, i, set()))
+        found.append(dict(unit=row["unit"], name=row["name"], reason=row["reason"],
+                          affected=affected))
+    found.sort(key=lambda b: (-b["affected"], b["unit"], b["name"]))
+    return found
 
 
 def main():
@@ -500,18 +553,22 @@ def main():
     rows, keys = analyze(paths, rules, resource, args.limit, args.flag_mask)
     if not keys:
         ap.error("no function has a summary")
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    source = args.out_dir / "ResourceReplay.lean"
-    source.write_text(render(rows, keys))
-    if not args.propose_only:
-        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
-                        str(source.resolve())], cwd=ROOT, check=True)
     certified = [rows[i] for i in keys if rows[i]["unit"] != "*"]
     defined = [r for r in rows if r["unit"] != "*"]
     active = [r for r in certified if r["active"]]
-    roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
-             for name in args.root}
-    rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
+    # A root is accepted only when one defined row carries it and its summary
+    # requires nothing, so the replay can apply `sound` from counter zero.
+    by_name = {name: [r for r in defined if r["name"] == name] for name in args.root}
+    rejected = sorted(name for name, rs in by_name.items()
+                      if len(rs) != 1 or "summary" not in rs[0] or rs[0]["summary"][0] != 0)
+    accepted = {name: keys[next(i for i, r in enumerate(rows) if r is by_name[name][0])]
+                for name in by_name if name not in rejected}
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    source = args.out_dir / "ResourceReplay.lean"
+    source.write_text(render(rows, keys, accepted))
+    if not args.propose_only:
+        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
+                        str(source.resolve())], cwd=ROOT, check=True)
     by_kind = Counter(kind for r in certified for kind in r["assumptions"])
     active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
@@ -529,6 +586,7 @@ def main():
             ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
             default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
+        unsummarized_blockers=blockers(rows),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],

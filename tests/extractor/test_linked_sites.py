@@ -101,6 +101,14 @@ class LinkedSites(unittest.TestCase):
         split = self.shift_or_mask("shrl", "16")
         split["text"] = split["text"].replace(", ", ",\n", 1)
         self.assertIsNone(linked.scalar_family(split))
+        # The section suffix is ASCII to the assembler, whatever counts as a letter here.
+        foreign = [self.shift_or_mask("shrl", "16"), self.shift_or_mask("and", "200")]
+        for site in foreign:
+            site["text"] = site["text"].replace('_x,"a"', '_\u00e9,"a"')
+        self.assertEqual([linked.scalar_family(s) for s in foreign], [None, None])
+        assembly = self.refine(foreign)
+        self.assertEqual(assembly["scalar_receipts"], [])
+        self.assertEqual(assembly["tiers"]["LocallyCertified"], 0)
         assembly = self.refine([self.shift_or_mask(op, token) for op, token in accepted])
         self.assertEqual(assembly["tiers"]["LocallyCertified"], len(accepted))
 

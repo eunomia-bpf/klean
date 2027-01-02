@@ -23,6 +23,13 @@ Offsets are bytes and widths are bits.
 Only scalar callees in the same unit can discharge imports here. These
 readers remain outside the unconditional LinkedReturn counts.
 
+The separate private output property requires a defined store on every
+return path. Lean checks a concrete private entry with unreadable outputs,
+then proves that an output becomes readable without poison and disjoint
+bytes are preserved. It also proves the field postcondition for arbitrary
+valid inputs. A strengthened call site uses the updated callee memory
+only in the return continuation, not in the scalar call relation.
+
 This filter only rejects input which the SSA emitter would not render
 faithfully. It grants nothing.
 """
@@ -368,6 +375,7 @@ def field_plan(fn):
     addresses = {n: (n, 0) for n, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
     inputs, writes, offsets = set(), set(), set()
     completed = {}
+    forwarded = 0
     for (label,) in graph.tarjan(parents):
         preds = parents[label]
         known = set.intersection(*(completed[p] for p in preds)) if preds else set()
@@ -404,12 +412,15 @@ def field_plan(fn):
                 if op == "store":
                     writes.add(cell)
                     known.add(cell)
-                elif cell not in known:
+                elif cell in known:
+                    forwarded += 1
+                else:
                     inputs.add(cell)
         completed[label] = known
     if inputs or writes:
         roots = sorted({item[0] for item in inputs | writes | offsets})
-        return dict(roots=roots, inputs=sorted(inputs), writes=sorted(writes), offsets=sorted(offsets))
+        return dict(roots=roots, inputs=sorted(inputs), writes=sorted(writes), offsets=sorted(offsets),
+                    forwarded=forwarded)
 
 
 def layout(plan):
@@ -480,7 +491,7 @@ def reader_programs(units, readers, sites, order, render, use_layout=False):
 
 
 def replay_readers(programs, use_layout=False):
-    """Check the conditional frame and execution theorems for each kept proposal."""
+    """Report only after kernel replay of all function and site theorems."""
     header = ("import Solver.CallGraph.ObjectFrame\n" + HEADER +
               "open Solver.CallGraph.ObjectFrame Klean.Llvm.Symbolic.Reader\n")
     ns = "Klean.Llvm.Symbolic.Reader" + (".Fields" if use_layout else "")
@@ -500,10 +511,14 @@ def replay_readers(programs, use_layout=False):
             code += (f"namespace Unit{i}\n{body}\nend Unit{i}\n"
                      f"def plan{i} : {spec}\n")
             goals.append(f"unit{i} plan{i} Unit{i}.fn_{extract.lean_symbol(name)}")
-        keep = evaluate(code + "".join(f"#eval {ns}.check {g}\n" for g in goals))
+        checks = []
+        for goal, (_, plan, *_) in zip(goals, batch, strict=True):
+            whole = f"checkWhole {goal}" if plan.get("writes") else "false"
+            checks.append(f"#eval [{ns}.check {goal}, {whole}]\n")
+        keep = evaluate(code + "".join(checks))
         accepted = []
         count = 0
-        for i, (goal, row, yes) in enumerate(zip(goals, batch, keep, strict=True)):
+        for i, (goal, row, (yes, closed)) in enumerate(zip(goals, batch, keep, strict=True)):
             if not yes:
                 continue
             key, plan, _, _, uses = row
@@ -513,11 +528,25 @@ def replay_readers(programs, use_layout=False):
                      f"{path} {goal} :=\n"
                      f"  ⟨{ns}.verified checked_{i}, {proof} checked_{i}⟩\n")
             count += 1
+            output = None
+            if closed:
+                output = dict(forwarded_loads=plan["forwarded"], framed_sites=len(uses))
+                cert = f"cert_{count}"
+                code += (f"theorem {cert} : ClosedForProperty {goal} := "
+                         "closeWhole (by decide +kernel)\n")
+                count += 1
             for _, dst, call in uses:
                 code += (f"theorem cert_{count} : {site} {goal} ({dst}) {call} :=\n"
                          f"  {invoke} checked_{i} rfl rfl rfl (by decide +kernel)\n")
                 count += 1
-            accepted.append((key, dict(**plan, sites=[info for info, _, _ in uses])))
+                if closed:
+                    code += (f"theorem cert_{count} : FieldCallWith ({ns}.Written plan{i}) "
+                             f"{goal} ({dst}) {call} :=\n"
+                             f"  fieldCallWith {cert}.1 rfl rfl rfl (by decide +kernel)\n")
+                    count += 1
+            record = dict(plan, sites=[info for info, _, _ in uses])
+            record.pop("forwarded", None)
+            accepted.append((key, record, output))
         if accepted:
             run_lean(code, count, MEMORY_MIB)
             yield from accepted
@@ -548,11 +577,22 @@ def solve(files, link=False):
         rejected.update((key, "link-name-collision") for key in colliding)
         if keys:
             pending.append((unit_name, [(key, render(key), sites[key]) for key in keys]))
-    framed = dict(replay_readers(reader_programs(units, readers, sites, order, render)))
+    proposals = reader_programs(units, readers, sites, order, render)
+    framed = {key: plan for key, plan, _ in replay_readers(proposals)}
     # Preserve the stronger, memory-identical result wherever it succeeds.
     remaining = {key: row for key, row in fields.items() if key not in framed}
     extra = reader_programs(units, remaining, sites, order, render, use_layout=True)
-    framed.update(replay_readers(extra, use_layout=True))
+    outputs = {}
+    for key, plan, output in replay_readers(extra, use_layout=True):
+        framed[key] = plan
+        if output is not None:
+            outputs[key] = output
+    report["mutable_memory_whole_certs"] = len(outputs)
+    report["private_outputs"] = dict(
+        property="Initializes", ClosedForProperty=len(outputs),
+        theorem="Solver.CallGraph.ObjectFrame.closeWhole",
+        with_forwarded_loads=sum(bool(o["forwarded_loads"]) for o in outputs.values()),
+        framed_sites=sum(o["framed_sites"] for o in outputs.values()))
     report["private_readers"] = dict(conditional=len(framed),
                                      with_writes=sum(bool(p.get("writes")) for p in framed.values()),
                                      field_theorem="Solver.CallGraph.ObjectFrame.fieldPath",
@@ -564,6 +604,8 @@ def solve(files, link=False):
         row = dict(unit=unit_name, name=name, status=reason)
         if (unit_name, name) in framed:
             row["private_reader"] = framed[unit_name, name]
+        if (unit_name, name) in outputs:
+            row["private_output"] = outputs[unit_name, name]
         report["functions"].append(row)
     closed = conditional = calling = sites_closed = 0
     for batch in shards(pending, 16):

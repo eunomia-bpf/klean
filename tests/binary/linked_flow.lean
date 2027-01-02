@@ -27,12 +27,36 @@ example : decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kerne
 -- Counter branches: rel8 only; `67` selects ECX over RCX.
 example : decode [0xe3, 0xfe] = some (.user ⟨.jcxz false (-2), 2⟩) := by decide +kernel
 example : decode [0x67, 0xe3, 0xfe] = some (.user ⟨.jcxz true (-2), 3⟩) := by decide +kernel
-example : decode [0xe0, 0xfe] = some (.user ⟨.loop .loop false (-2), 2⟩) := by decide +kernel
+example : decode [0xe0, 0xfe] = some (.user ⟨.loop .loopne false (-2), 2⟩) := by decide +kernel
 example : decode [0xe1, 0xfe] = some (.user ⟨.loop .loope false (-2), 2⟩) := by decide +kernel
-example : decode [0xe2, 0xfe] = some (.user ⟨.loop .loopne false (-2), 2⟩) := by decide +kernel
-example : decode [0x67, 0xe0, 0xfe] = some (.user ⟨.loop .loop true (-2), 3⟩) := by decide +kernel
+example : decode [0xe2, 0xfe] = some (.user ⟨.loop .loop false (-2), 2⟩) := by decide +kernel
+example : decode [0x67, 0xe0, 0xfe] = some (.user ⟨.loop .loopne true (-2), 3⟩) := by decide +kernel
 example : decode [0x67, 0xe1, 0xfe] = some (.user ⟨.loop .loope true (-2), 3⟩) := by decide +kernel
-example : decode [0x67, 0xe2, 0xfe] = some (.user ⟨.loop .loopne true (-2), 3⟩) := by decide +kernel
+example : decode [0x67, 0xe2, 0xfe] = some (.user ⟨.loop .loop true (-2), 3⟩) := by decide +kernel
+
+-- Decoded bytes to machine step, from RCX = 2: E0 (LOOPNE) branches only with
+-- ZF clear, E1 (LOOPE) only with ZF set, E2 (LOOP) either way.
+private def branch (bs : List UInt8) (zf : Bool) : Option (Val × Val) :=
+  match decode bs with
+  | some (.user i) =>
+    let b := step i { regs := { rcx := 2 }, flags := { zf }, mem := {}, rip := 0,
+                      oracle := Oracle.zero }
+    some (b.regs.rcx, b.rip)
+  | _ => none
+
+#guard branch [0xe0, 0x10] true = some (1, 2)
+#guard branch [0x67, 0xe0, 0x10] true = some (1, 3)
+#guard branch [0xe0, 0x10] false = some (1, 18)
+#guard branch [0x67, 0xe0, 0x10] false = some (1, 19)
+#guard branch [0xe1, 0x10] true = some (1, 18)
+#guard branch [0x67, 0xe1, 0x10] true = some (1, 19)
+#guard branch [0xe1, 0x10] false = some (1, 2)
+#guard branch [0x67, 0xe1, 0x10] false = some (1, 3)
+#guard branch [0xe2, 0x10] true = some (1, 18)
+#guard branch [0x67, 0xe2, 0x10] true = some (1, 19)
+#guard branch [0xe2, 0x10] false = some (1, 18)
+#guard branch [0x67, 0xe2, 0x10] false = some (1, 19)
+
 #guard (decode [0xe3]).isNone
 #guard (decode [0xe0]).isNone
 #guard (decode [0x67, 0xe3]).isNone

@@ -33,6 +33,21 @@ def flagged(lines):
             if BAD_KW.search(code)]
 
 
+class LayerTest(unittest.TestCase):
+    def test_lower_layers(self):
+        for layer in check_generic_only.LOWER:
+            for code in ("import Solver.EndToEnd", "public import Solver.EndToEnd.Dispatch",
+                         "import all\n Solver.EndToEnd.LinkedPointer"):
+                self.assertTrue(list(check_generic_only.check_layer(f"{layer}/New", code)))
+
+    def test_legacy_edge_cannot_expand(self):
+        check = check_generic_only.check_layer
+        edge = "import Solver.EndToEnd.ReadOnly"
+        self.assertFalse(list(check("CallGraph/ReadOnly", edge)))
+        self.assertTrue(list(check("CallGraph/ReadOnly", edge + "\n" + edge)))
+        self.assertTrue(list(check("CallGraph/ReadOnly", edge + ".Other")))
+
+
 class LeanCodeLinesTest(unittest.TestCase):
     def test_nested_block_comment_keeps_depth(self):
         self.assertEqual(

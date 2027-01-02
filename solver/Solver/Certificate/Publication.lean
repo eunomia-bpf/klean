@@ -1,5 +1,5 @@
 import Solver.Certificate.Execution
-import Solver.EndToEnd.Transport
+import Solver.Core.Order
 
 /-! Couple the transaction to the device-ordered memory fragment for the
 descriptor field. Other data are outside this footprint. Internal byte stores

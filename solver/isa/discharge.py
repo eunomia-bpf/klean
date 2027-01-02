@@ -1876,7 +1876,7 @@ theorem {name} : Numbered {syscall_layout(shape)} {slot} Direction.enter.bytes :
 def check_shard(entries, path, direct=(), barriers=(), syscalls=()):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
-    source = "import Solver.EndToEnd.Instruction\n" + PRELUDE
+    source = "import Solver.Isa.Instruction\n" + PRELUDE
     for shape, name in barriers:
         names.append(name)
         source += barrier_certificate(shape, name)
@@ -2105,7 +2105,7 @@ def discharge(sites, work, mc, mapping=None):
 def check_masks(words, work):
     """Prove residual inclusion for any fixed assignment of typed site slots."""
     values = ",\n  ".join(f"({a}, {b})" for a, b in words)
-    source = f"""import Solver.EndToEnd.Semantic
+    source = f"""import Solver.Core.Semantic
 import Solver.AxiomGate
 open Solver.Core Solver.EndToEnd
 set_option maxRecDepth 8192

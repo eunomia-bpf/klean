@@ -102,7 +102,8 @@ def main():
     ap.add_argument("--loop-visits", type=int,
                     help="visits for the residual path search (default 384, 0 keeps only static and inductive bounds)")
     ap.add_argument("--step-only", action="store_true",
-                    help="audit step bounds, private sentinel loops and in-unit callee execution with --cutpoints")
+                    help="audit step bounds, private sentinels and in-unit calls with --cutpoints. "
+                         "With zero visits, retry open cycles with explicit address arithmetic.")
     ap.add_argument("--cutpoints", type=Path, help="replay forward SSA certificates into JSON and JSONL")
     ap.add_argument("--snapshot-build", type=Path, help="identify existing IR by compilation database")
     ap.add_argument("--reduced-product", action="store_true",

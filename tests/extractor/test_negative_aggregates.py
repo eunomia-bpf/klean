@@ -135,9 +135,8 @@ class NegativeAllocaCount(unittest.TestCase):
         self.assertNotIn("Instr.alloca", emit("%p = alloca i32, i64 poison"))
 
     def test_count_keeps_its_own_width(self):
-        # A narrower count is still a count, emitted at 64-bit width like
-        # every other count; dropping it would hide the size.
-        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 4))",
+        # A narrower count keeps its width, which replay reads it at.
+        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 32 4)) 32",
                       emit("%p = alloca i32, i32 4"))
         self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 2))",
                       emit("%p = alloca i32, i64 2"))

@@ -97,6 +97,35 @@ class NegativeCheckedIntrinsic(unittest.TestCase):
         self.assertNotIn("Instr.checked",
                          emit("%r = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 %b, i32 %c)"))
 
+    def test_checked_empty_argument_slot_is_refused(self):
+        # A blank top-level slot is malformed IR, not a dropped operand: it
+        # must not collapse the list into the two-operand checked call.
+        control = "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, i8 %y)"
+        self.assertIn("Instr.checked .add false 8", emit(control))
+        for line in (
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x,, i8 %y)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, i8 %y,)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(, i8 %x, i8 %y)",
+            "%p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 %x, , i8 %y)",
+        ):
+            with self.subTest(line=line):
+                out = emit(line)
+                self.assertNotIn("Instr.checked", out)
+                self.assertIn('Instr.extram "other"', out)
+
+    def test_empty_slot_refused_for_plain_and_asm_calls(self):
+        # The same blank-slot refusal applies to ordinary and inline-asm
+        # calls; a genuinely empty `()` stays a zero-argument call.
+        self.assertNotIn('Instr.call { callee := Callee.fn "f"',
+                         emit("%p = call i32 @f(i32 %x,, i32 %y)"))
+        self.assertIn('Instr.extram "other"', emit("%p = call i32 @f(i32 %x,, i32 %y)"))
+        self.assertNotIn("Callee.asm", emit('%p = call i32 asm "nop", "=r,0"(i32 %x,, i32 %y)'))
+        self.assertIn('Instr.extram "other"', emit('%p = call i32 asm "nop", "=r,0"(i32 %x,, i32 %y)'))
+        self.assertIn('Instr.call { callee := Callee.fn "f", args := []',
+                      emit("%p = call void @f()"))
+        self.assertIn('Instr.call { callee := Callee.asm "nop" false, args := []',
+                      emit('call void asm "nop", ""()'))
+
     def test_checked_requires_defined_operands(self):
         # `poison` is not a definable operand, so the intrinsic stays a call
         # rather than a checked pair whose flag could be read as clean.

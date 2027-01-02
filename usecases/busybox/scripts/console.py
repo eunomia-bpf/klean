@@ -55,7 +55,7 @@ def fragment(libc, symbol, resume):
             if not cuts or resume < pc + len(raw):
                 break
             return dict(pc=cuts[0][0], chunks=[bs for _, bs in cuts] + [list(raw)],
-                        bias=resume - pc - len(raw))
+                        bias=resume - pc - len(raw), resume=resume)
         if op == "mov":
             cuts.append((pc, list(raw)))
         else:
@@ -126,17 +126,19 @@ def invocation : Invocation :=
 
 theorem console :
     invocation.payload = {list(payload)} ∧
+    (invocation.output.resume bias).toNat = {output['resume']} ∧
     copyFunction.matches binary true = true ∧
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
       Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device := by
-  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
   refine linked position (preserved Client.indexedLoad checked (by decide +kernel))
     (installed checked (by decide +kernel)) (by simp) match0 copied
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
-    ?_ ?_ (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel)
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -172,11 +174,12 @@ def replay(image, libc, kernel, ir, work):
                              ClosedForProperty=0),
                   residual=[
                       "Runtime dispatch and installation, application and library control paths, "
-                      "argument preparation and buffer preservation",
-                      "Translated text, stack data coherence, handler routing, copy mappings, "
+                      "descriptor, initial payload and register forwarding",
+                      "Translated text, virtual/physical data coherence, handler routing, "
+                      "copy bounds, destination mapping, sender alias, "
                       "saved frame and count at SYSRET",
                       "Synchronous port contract and proposed readiness schedule, physical delivery",
-                      "Caller comparison and continuation to exit, process termination"])
+                      "Caller comparison, live exit PC and translated exit text, process termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

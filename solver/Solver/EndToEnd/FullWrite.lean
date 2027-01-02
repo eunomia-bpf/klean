@@ -14,8 +14,34 @@ structure Call (space : Privilege.Space) (entries : Tlb) (ram : PhysicalMemory)
     (b : Arch.X86.State) (number fd : X86.Val) (payload : List UInt8) : Prop where
   syscall : b.isa.regs.get .rax = number
   descriptor : b.isa.regs.get .rdi = fd
-  size : count b = payload.length
   source : buffer space entries ram b = some payload
+
+theorem read_range {α β : Type} {f : α → Option β} {xs : List α} {ys : List β}
+    (read : xs.mapM f = some ys) :
+    xs.length = ys.length ∧ ∀ j ∈ xs, (f j).isSome := by
+  induction xs generalizing ys with
+  | nil => simp at read; simp [read]
+  | cons x xs ih =>
+    simp only [List.mapM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      pure, Option.some.injEq] at read
+    obtain ⟨_, head, _, tail, rfl⟩ := read
+    obtain ⟨len, hits⟩ := ih tail
+    refine ⟨by simp [len], fun j hj => ?_⟩
+    rcases List.mem_cons.mp hj with rfl | h
+    · simp [head]
+    · exact hits _ h
+
+/-- Invert the physical reads themselves. A matching payload rules out
+both a different RDX and any missing effective source translation. -/
+theorem Call.readable {space : Privilege.Space} {entries : Tlb} {ram : PhysicalMemory}
+    {b : Arch.X86.State} {number fd : X86.Val} {payload : List UInt8}
+    (call : Call space entries ram b number fd payload) :
+    count b = payload.length ∧ ∀ j < count b, ((userWindow space entries b).resolve j).isSome := by
+  have read := (source_eq space entries ram b (userWindow space entries b)).trans call.source
+  unfold CopyOut.source at read
+  obtain ⟨size, hits⟩ := read_range read
+  refine ⟨by simpa using size, fun j hj => ?_⟩
+  simpa only [request, Option.isSome_map] using hits j (List.mem_range.mpr hj)
 
 /-- The states supplied by the handler at the boundaries of the three
 machines. The state after SYSRET is produced by the proof. -/
@@ -58,13 +84,13 @@ def Ready (x : Context p c) (stub : Binary.Chunks) (b : Arch.X86.State)
     (Image.fetch x.s.memory entry (code x.s i).flatten.length).map UInt8.toBitVec =
       (code x.s i).flatten) ∧
   x.m.memory = x.s.memory ∧ Separate space entries x.priv ∧
-  Buffers space entries x.priv b x.dst ∧
+  CopyBounds x.priv b x.dst ∧ (∀ j < count b, (x.dst.resolve j).isSome) ∧
   UserCopy.Protected q (count b) site.text 2 ∧ UserCopy.Protected q (count b) site.record 12 ∧
   CopyOut.Alias x.sender.table x.sender.permit x.sender.cache x.sender.base x.dst r.done ∧
   x.z.memory = r.ram ∧ x.z.bus x.d = [] ∧ w.memory = r.ram ∧ Saved b (w.cpus i).arch ∧
   (cpu w i).regs.get .rax = BitVec.ofNat 64 r.done ∧
   (cpu w i).stopped = false ∧ (w.cpus i).arch.mode = .kernel ∧
-  ((w.cpus i).arch.read .efer)[0] = true ∧ _root_.X86.canonical (b.isa.rip + 2) = true ∧
+  ((w.cpus i).arch.read .efer)[0] = true ∧
   (∃ pa, Maps space.kernel (tlb w i) (cpu w i).rip.toNat pa Isa.Syscall.Direction.leave.bytes.length ∧
     (Image.fetch w.memory pa Isa.Syscall.Direction.leave.bytes.length).map UInt8.toBitVec =
       Isa.Syscall.Direction.leave.bytes) ∧
@@ -99,17 +125,19 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
     (decoded : Binary.summarize x.arch.isa.rip.toNat stub = some (.entry ms))
     (copy : UserCopy.Verified site x.m.memory)
     (call : Call x.space (tlb x.s x.i) x.s.memory (Binary.Stub.shuffle ms x.arch) number fd payload)
+    (canonical : _root_.X86.canonical ((Binary.Stub.shuffle ms x.arch).isa.rip + 2) = true)
     (ready : Ready x stub (Binary.Stub.shuffle ms x.arch) site) :
     ∃ u, Completed x stub ms number fd payload samples u := by
-  obtain ⟨user, live, sce, bound, target, block, ⟨entry, maps, bytes⟩, ram, sep, bufs, text, table,
-    alias, same, empty, exitRam, saved, result, running, kernel, enabled, canonical,
+  obtain ⟨user, live, sce, bound, target, block, ⟨entry, maps, bytes⟩, ram, sep, bounds, dst, text, table,
+    alias, same, empty, exitRam, saved, result, running, kernel, enabled,
     ⟨pa, mapped, fetched⟩, ⟨next, back⟩, separate, mapping⟩ := ready
   let b := Binary.Stub.shuffle ms x.arch
   have start : Entry x.space x.s x.i x.arch stub ms entry :=
     ⟨rfl, user, live, sce, decoded, bound, target, block, maps, bytes⟩
-  have ok := UserCopy.exact_copy _ x.m.memory _ (safe sep bufs.toCopyBounds)
-  obtain ⟨fault, length⟩ := ok.complete bufs.mapped
-  have size := length.trans call.size
+  have ok := UserCopy.exact_copy _ x.m.memory _ (safe sep bounds)
+  obtain ⟨len, srcMapped⟩ := call.readable
+  obtain ⟨fault, length⟩ := ok.complete fun j hj => ⟨srcMapped j hj, dst j hj⟩
+  have size := length.trans len
   have src := (source_eq x.space (tlb x.s x.i) x.m.memory b x.dst).trans
     (show buffer x.space (tlb x.s x.i) x.m.memory b = some payload by rw [ram]; exact call.source)
   let tr := trace c x.i x.d samples payload
@@ -124,7 +152,7 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
   obtain ⟨entered, _, _, ⟨path, physical, len⟩, _, _, _, _, f, u, dma, drained, finalRam, bank,
       ret, resumed, mode, pc, amount, _, _⟩ :=
     PolledRoundtrip.execute start x.m ram copy sep x.dst x.sender c x.d valid tr used x.z empty
-      x.cfg x.w pa next bufs.toCopyBounds text table alias accepted same exitRam saved
+      x.cfg x.w pa next bounds text table alias accepted same exitRam saved
       (result.trans (congrArg (BitVec.ofNat 64) (size.trans reported))) running kernel enabled
       canonical mapped fetched back separate (by rw [length]; exact mapping)
   rw [observed] at bank amount
@@ -133,7 +161,7 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
     resumed.trans (finalRam.trans exitRam), mode, pc, amount, ?_⟩
   rw [returned_buffer ret saved mapping, exitRam]
   unfold Context.copied buffer prefixBytes
-  rw [unchanged sep bufs.toCopyBounds, ram]
+  rw [unchanged sep bounds, ram]
   exact call.source
 
 end Solver.EndToEnd.FullWrite

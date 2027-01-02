@@ -226,10 +226,11 @@ def verify(chunk, memory):
     run_lean(code, len(chunk), memory)
 
 
-def run_lean(code, count, memory):
+def run_lean(code, count, memory, libs=()):
     audited = AUDIT_IMPORT + code + AUDIT.format(count)
     subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=audited, text=True,
-                   stdout=sys.stderr, env=dict(os.environ, LEAN_PATH=str(LIB)), cwd=ROOT, check=True)
+                   stdout=sys.stderr, env=dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, (LIB, *libs)))),
+                   cwd=ROOT, check=True)
 
 
 AUDIT_IMPORT = "import Klean.AxiomGate\n"

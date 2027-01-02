@@ -37,10 +37,13 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
     let b := blockOf p
     b != 0 && r.privateBlocks.contains b
 
+/-- A call that runs in place: a scalar intrinsic or a lifetime marker. -/
+def localCall (c : Call) : Bool := (scalarCall c).isSome || (lifetimeMarker c).isSome
+
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (scalarCall c).isSome
+  | .call c => localCall c
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
@@ -166,7 +169,7 @@ theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List St
     next resolve f = .tau (resume f rest t) := by
   cases h : scalarCall c with
   | none => simp [countCall, h] at known
-  | some _ => simp [next, internal, body, h, step]
+  | some _ => simp [next, internal, localCall, body, h, step]
 
 /-- A recognized overload consumes just the SSA operands. A deferred
 poison result binds normally, without an external call or a memory effect. -/
@@ -177,7 +180,7 @@ theorem next_scalar {f : Frame} {name : Option String} {c : Call} {rest : List S
     (inputs : c.args.mapM (evalScalar f.rt w) = some args)
     (result : op.eval w args = some v) :
     next resolve f = .tau (resume f rest (f.rt.bindResult name v)) := by
-  simp [next, internal, body, known, applyInstr, inputs, result]
+  simp [next, internal, localCall, body, known, applyInstr, inputs, result]
 
 /-- The checked operation is one local step, even when its flag is set.
 The branch on that flag and subsequent bus accesses remain separate steps. -/

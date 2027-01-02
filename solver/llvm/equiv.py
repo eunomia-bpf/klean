@@ -96,52 +96,25 @@ def io_table(fn, spec):
     return "[" + ", ".join(points) + "]", route[::-1]
 
 
-def call_pattern(pattern, section):
-    """Render the exact direct callee and every operand for Lean replay."""
+def call_pattern(pattern, section, functions):
+    """Render the exact direct callee and every operand for Lean replay.
+
+    Literal operands take the widths declared at a call in `functions`, as the
+    emitted bodies do. A callee that none of them calls keeps the word default.
+    """
     if (not isinstance(pattern, list) or not pattern or
             not all(isinstance(x, str) and x for x in pattern) or
             not re.fullmatch(extract.SYMBOL, pattern[0])):
         raise ValueError(f"invalid {section} pattern")
+    types = next((ins["arg_tys"] for fn in functions for _, body in fn["blocks"] for ins in body
+                  if ins["op"] == "call" and ins.get("callee") == pattern[0]
+                  and len(ins["arg_tys"]) == len(pattern) - 1), None)
     args = []
-    for arg in pattern[1:]:
+    for index, arg in enumerate(pattern[1:]):
         if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
             raise ValueError(f"unsupported {section} operand {arg}")
-        args.append(extract.lean_val(arg))
+        args.append(extract.lean_arg(arg, types[index]) if types else extract.lean_val(arg))
     return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
-
-
-def pattern_for(pattern, section, fns):
-    """Render a pattern at the width its call site declares.
-
-    Emitted bodies carry each call argument at its declared type width
-    (`extract.lean_arg`), and `Val.int` equality includes that width, so a
-    pattern rendered at the default width never matches an `i8`/`i32` call.
-    Look the pattern up in the given functions and reuse the site's widths;
-    a pattern with no call site, or with sites of different widths, is a
-    pack error rather than a proof that fails in Lean.
-    """
-    call_pattern(pattern, section)
-    sites = set()
-    for fn in fns:
-        for _, body in fn["blocks"]:
-            for ins in body:
-                if (ins.get("op") == "call" and not ins.get("indirect")
-                        and ins.get("callee") == pattern[0]
-                        and list(ins.get("args", [])) == pattern[1:]
-                        and len(ins.get("arg_tys", [])) == len(pattern) - 1):
-                    sites.add(tuple(ins["arg_tys"]))
-    if len(sites) == 1:
-        (arg_tys,) = sites
-        args = [extract.lean_arg(arg, ty) for arg, ty in zip(pattern[1:], arg_tys)]
-        return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
-    if len(sites) > 1:
-        raise ValueError(f"{section} pattern {pattern} matches "
-                         f"{len(sites)} distinct call-site widths")
-    # A pattern with no site in the searched functions is not a handoff
-    # proof obligation: `Handoff.effect` treats a missing readback as
-    # never draining, and `handoff_table` never sees it. Keep the
-    # 64-bit rendering for that case.
-    return call_pattern(pattern, section)
 
 
 def io_certificate(section, spec, pairs, functions, index, simulation):
@@ -157,7 +130,7 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
     seen = set()
 
     def encode(key, pattern):
-        rendered = pattern_for(pattern, section, [functions[pos][0]])
+        rendered = call_pattern(pattern, section, functions[pos])
         if tuple(pattern) in seen:
             raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
@@ -484,7 +457,7 @@ def handoff_certificate(spec, pairs, before, index):
     readback = spec.get("readback")
     pattern = "none"
     if "readback" in spec:
-        pattern = "some " + pattern_for(readback, "handoff readback", before.values())
+        pattern = "some " + call_pattern(readback, "handoff readback", [before[left] for left, _ in pairs])
         if readback[0] in fences:
             raise ValueError("handoff readback cannot also be a fence")
 

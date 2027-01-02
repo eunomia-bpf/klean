@@ -60,10 +60,17 @@ private theorem FrameAt.bindResult (fr : FrameAt p m ptr r) (fresh : p.fresh nam
       simpa [hg, Rt.bindResult, get_set, Ne.symm fresh] using eq
     · simpa [hg, Rt.bindResult, Rt.set] using eq
 
+private theorem FrameAt.havoc (fr : FrameAt p m ptr r) (fresh : p.fresh name = true) :
+    FrameAt p m ptr (r.havoc name) := by
+  have hb := fr.bindResult fresh (Scalar.ofChoice (r.choices r.cursor))
+  unfold Rt.havoc
+  exact ⟨hb.mem, hb.privateBlock, hb.baseValue⟩
+
 private def pureOp : Instr → Bool
   | .store .. | .alloca .. => false
   -- A lifetime marker forgets a block, which may be the one the frame holds.
-  | .call c => (lifetimeMarker c).isNone
+  -- A memory intrinsic may write it.
+  | .call c => (lifetimeMarker c).isNone && (memCall c).isNone
   | _ => true
 
 private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = true)
@@ -79,22 +86,44 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
     fun h _ eq => Option.some.inj eq ▸ h
   have none_ : ∀ u, none = some u → FrameAt p m ptr u := fun _ h => nomatch h
   suffices ∀ u, applyInstr r name i = some u → FrameAt p m ptr u from this t run
-  cases i <;> try contradiction
+  cases i
+  case insertvalue src insert idx =>
+    intro u hu
+    simp only [applyInstr, Option.bind_eq_bind] at hu
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp hu
+    cases found : r.insertPair src x idx name with
+    | some u =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      have hmem : u.mem = r.mem := Rt.insertPair_mem found
+      have hregs : u.regs = r.regs := Rt.insertPair_regs found
+      have hpriv : u.privateBlocks = r.privateBlocks := Rt.insertPair_privateBlocks found
+      have haddr : u.globalAddr = r.globalAddr := Rt.insertPair_globalAddr found
+      refine ⟨hmem ▸ fr.mem, ?_, ?_⟩
+      · rw [hpriv]; exact fr.privateBlock
+      · simp only [Rt.get, hregs, haddr]; exact fr.baseValue
+    | none =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      exact fr.havoc fresh
   all_goals
-    simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
-    try simp only [pureOp, Option.isNone_iff_eq_none] at ok
-    try simp only [ok]
-    repeat' first
-      | refine lift fun _ => ?_
-      | refine done_ ?_
-      | exact none_
-      | split
-    all_goals first
-      | exact fr.bindResult fresh _
-      | exact fr
-      | refine ⟨fr.mem, fr.privateBlock, fr.baseValue⟩
-      | refine ⟨(fr.bindResult fresh _).mem, (fr.bindResult fresh _).privateBlock,
-          (fr.bindResult fresh _).baseValue⟩
+    first
+      | contradiction
+      | (simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
+         try simp only [pureOp, Bool.and_eq_true, Option.isNone_iff_eq_none] at ok
+         try simp only [ok]
+         repeat' first
+           | refine lift fun _ => ?_
+           | refine done_ ?_
+           | exact none_
+           | split
+         all_goals first
+           | (simp_all; done)
+           | exact fr.bindResult fresh _
+           | exact fr
+           | refine ⟨fr.mem, fr.privateBlock, fr.baseValue⟩
+           | refine ⟨(fr.bindResult fresh _).mem, (fr.bindResult fresh _).privateBlock,
+               (fr.bindResult fresh _).baseValue⟩)
 
 private theorem FrameAt.receive (fr : FrameAt p m ptr r) (fresh : p.fresh name = true)
     {ret v} (run : Call.receive r name ret v = some t) : FrameAt p m ptr t := by
@@ -106,19 +135,20 @@ private theorem FrameAt.receive (fr : FrameAt p m ptr r) (fresh : p.fresh name =
 variable {env prog : String → Option Fn} {calls : Calls} {a out : Abs} {Q : Rt → Prop}
 
 private theorem scalar_step (provides : Provides env prog calls) (mono : calls.Mono)
-    {s : Stmt} {rest} (fr : FrameAt p m ptr r) (fresh : p.fresh s.result = true)
-    (pure_ : pureOp s.body = true) (ok : Closed.step env a s = some out) (h : Closed.Holds a r)
-    (k : ∀ u, Closed.Holds out u → FrameAt p m ptr u → Body prog calls u rest Q) :
+    {s : Stmt} {rest} (pure_ : pureOp s.body = true) (ok : Closed.step env a s = some out) (h : Closed.Holds a r)
+    (k : ∀ u, Closed.Holds out u →
+      (∀ {p : Plan} {m ptr}, FrameAt p m ptr r → p.fresh s.result = true → FrameAt p m ptr u) →
+      Body prog calls u rest Q) :
     Body prog calls r (s :: rest) Q := by
   have one := step_sound (rest := []) (Q := Closed.Holds out) provides ok h (fun _ hu => hu)
   simp only [Body] at one ⊢
   generalize site s.body = v at one ⊢
   rcases v with _ | ⟨n, call⟩
   · obtain ⟨priv, u, run, ht⟩ := one
-    exact ⟨priv, u, run, k u ht (fr.apply fresh pure_ run)⟩
+    exact ⟨priv, u, run, k u ht (fun fr fresh => fr.apply fresh pure_ run)⟩
   · obtain ⟨g, args, found, passed, width, ret⟩ := one
     refine ⟨g, args, found, passed, width, mono _ _ _ _ ?_ ret⟩
-    exact fun v ⟨u, got, ht⟩ => ⟨u, got, k u ht (fr.receive fresh got)⟩
+    exact fun v ⟨u, got, ht⟩ => ⟨u, got, k u ht (fun fr fresh => fr.receive fresh got)⟩
 
 private theorem read_step {v : Val} {d w align : Nat} {rest : List Stmt}
     (ready : Ready p m ptr) (fr : FrameAt p m ptr r) (h : Closed.Holds a r)
@@ -136,6 +166,19 @@ private theorem read_step {v : Val} {d w align : Nat} {rest : List Stmt}
     simp [applyInstr, addr, Address.blockOf_ptrOf _ small, Address.ofsOf_ptrOf _ small,
       fr.mem, read, clean, Ty.bits]
   exact ⟨private_, _, step, k _ (h.bind _ (within_full (maskU_lt w x))) (fr.bindResult fresh _)⟩
+
+private theorem bind_pointer {tmp : String} (h : Closed.Holds a r)
+    (unused : a.regs.lookup tmp = none) (x : Word) :
+    Closed.Holds a (r.bindResult (some tmp) (.word x)) := by
+  refine ⟨h.pred, ?_, ?_⟩
+  · intro n mask found
+    have ne : n ≠ tmp := by
+      intro same
+      rw [same, unused] at found
+      contradiction
+    simpa [Rt.bindResult, get_set, ne] using h.regs n mask found
+  · have old := h.phi
+    cases eq : a.phi <;> simpa [eq, Rt.bindResult, Rt.set, Typed, Rt.get] using old
 
 private theorem gep_step {tmp : String} {d w align : Nat} {rest : List Stmt}
     (ready : Ready p m ptr) (fr : FrameAt p m ptr r) (h : Closed.Holds a r)
@@ -161,15 +204,7 @@ private theorem gep_step {tmp : String} {d w align : Nat} {rest : List Stmt}
   have step := Address.apply_gep (res := some tmp) (xs := [.word (mask 64 d)]) fr.addr
     (by rfl) (by rfl) walked
   refine ⟨rfl, _, step, read_step ready (fr.bindResult free _) ?_ field fresh ?_ k⟩
-  · refine ⟨h.pred, ?_, ?_⟩
-    · intro n mask found
-      have ne : n ≠ tmp := by
-        intro same
-        rw [same, unused] at found
-        contradiction
-      simpa [Rt.bindResult, get_set, ne] using h.regs n mask found
-    · have old := h.phi
-      cases eq : a.phi <;> simpa [eq, Rt.bindResult, Rt.set, Typed, Rt.get] using old
+  · exact bind_pointer h unused _
   · simp [evalVal, evalScalar, Rt.bindResult, get_set, Scalar.concrete]
 
 def scan (env : String → Option Fn) (p : Plan) (a : Abs) : List Stmt → Option Abs
@@ -219,8 +254,8 @@ private theorem scan_sound (provides : Provides env prog calls) (mono : calls.Mo
     rw [scan.eq_4 _ _ _ _ _ ngep nload, ite_eq_left test] at ok
     obtain ⟨mid, first, tail⟩ := Option.bind_eq_some_iff.mp ok
     obtain ⟨fresh, pure_⟩ := Bool.and_eq_true_iff.mp test
-    exact scalar_step provides mono fr fresh pure_ first h
-      (fun _ typed keeps => ih mid tail typed keeps)
+    exact scalar_step provides mono pure_ first h
+      (fun _ typed keeps => ih mid tail typed (keeps fr fresh))
   | case7 a s rest ngep nload test =>
     rw [scan.eq_4 _ _ _ _ _ ngep nload, ite_eq_right test] at ok
     contradiction
@@ -250,4 +285,428 @@ theorem verified {deps p f} (ok : check deps p f = true) : Returns deps p f := b
     (walkWith_sound move (scan_sound provides (assumeWhen_mono _ _) ready) ok
       ⟨rfl, by simp [Typed], rfl⟩ fr)
 
+/-! ## Mutable private fields
+
+The path state records derived addresses separately from scalar masks.
+Only reads not dominated by a store need initialized input bytes. The
+write footprint bounds changes even on paths which skip a store. -/
+namespace Fields
+
+abbrev Key := String × Bool
+abbrev Bases := Key → Word
+
+structure Location where
+  root : Key
+  off : Nat
+  deriving DecidableEq
+
+structure Cell extends Location where
+  bits : Nat
+  deriving DecidableEq
+
+def Cell.bytes (c : Cell) := typeSize (.i c.bits)
+def Location.block (l : Location) (b : Bases) := blockOf (b l.root)
+def Location.pos (l : Location) (b : Bases) := ofsOf (b l.root) + l.off
+def Location.wordAt (l : Location) (b : Bases) := ptrOf (l.block b) (l.pos b)
+
+structure Layout where
+  roots : List Key
+  inputs : List Cell
+  writes : List Cell
+  offsets : List Location
+
+def Cell.apart (c : Cell) (b : Bases) (blk pos len : Nat) :=
+  Apart (c.block b) (c.pos b) c.bytes blk pos len
+
+def Cell.separate (c other : Cell) : Bool :=
+  decide (c = other ∨ c.root ≠ other.root ∨ c.off + c.bytes ≤ other.off ∨
+    other.off + other.bytes ≤ c.off)
+
+def Layout.valid (l : Layout) : Bool :=
+  (l.inputs ++ l.writes).all (fun c => decide (c.root ∈ l.roots)) &&
+    l.writes.all fun c => (l.inputs ++ l.writes).all (c.separate ·)
+
+/-- Any disjoint range retains both the bytes and their definedness. -/
+structure Preserved (l : Layout) (b : Bases) (m u : Mem) : Prop where
+  wf : u.Wf
+  size : ∀ blk, u.size blk = m.size blk
+  keep : ∀ blk pos len, (∀ c ∈ l.writes, c.apart b blk pos len) →
+    u.loadLE blk pos len = m.loadLE blk pos len ∧
+    u.hasPoison blk pos len = m.hasPoison blk pos len
+
+def Cell.Known (c : Cell) (b : Bases) (m : Mem) (bits : Nat) : Prop :=
+  ∃ x, m.loadLE (c.block b) (c.pos b) c.bytes = some x ∧
+    m.hasPoison (c.block b) (c.pos b) c.bytes = false ∧ Within (maskU c.bits x) bits
+
+structure Inputs (l : Layout) (b : Bases) (m : Mem) : Prop where
+  wf : m.Wf
+  distinct : ∀ i ∈ l.roots, ∀ j ∈ l.roots, i ≠ j → blockOf (b i) ≠ blockOf (b j)
+  extent : ∀ c ∈ l.writes, c.pos b + c.bytes ≤ m.size (c.block b)
+  offset : ∀ d ∈ l.offsets, d.pos b < 2 ^ 64 ∧ d.pos b < m.size (d.block b)
+  read : ∀ c ∈ l.inputs, ∃ x, m.loadLE (c.block b) (c.pos b) c.bytes = some x ∧
+    m.hasPoison (c.block b) (c.pos b) c.bytes = false
+
+structure Ref where
+  key : Key
+  loc : Location
+
+def Ref.plan (x : Ref) : Plan := ⟨x.key.1, x.key.2, []⟩
+
+structure State where
+  refs : List Ref
+  known : List (Cell × Nat)
+
+def start (l : Layout) : State :=
+  ⟨l.roots.map fun k => ⟨k, ⟨k, 0⟩⟩, l.inputs.map fun c => (c, full c.bits)⟩
+
+def State.fresh (s : State) (dst : Option String) := s.refs.all fun x => x.plan.fresh dst
+
+def State.resolve (s : State) (v : Val) :=
+  (s.refs.find? fun x => x.plan.matchesBase v).map Ref.loc
+
+def State.put (s : State) (c : Cell) (bits : Nat) : State :=
+  { s with known := (c, bits) :: s.known.filter fun e => decide (e.1 ≠ c) }
+
+def integerRegs (f : Fn) : Regs :=
+  f.params.filterMap fun (n, ty) => match ty with
+    | .i w => some (n, full w)
+    | _ => none
+
+/-- Integer arguments obey the usual width restriction. Pointer arguments
+instead bind the private blocks, with no bound on their allocation IDs. -/
+structure Bound (l : Layout) (b : Bases) (f : Fn) (r : Rt) : Prop where
+  typed : Typed (integerRegs f) r
+  roots : ∀ k ∈ l.roots, blockOf (b k) ≠ 0 ∧ FrameAt ⟨k.1, k.2, []⟩ r.mem (b k) r
+
+private structure Inv (l : Layout) (b : Bases) (m : Mem) (s : State) (r : Rt) : Prop where
+  frame : Preserved l b m r.mem
+  live : ∃ x, x ∈ s.refs
+  refs : ∀ x ∈ s.refs, x.loc.root ∈ l.roots ∧ x.loc.pos b < 2 ^ 64 ∧
+    x.loc.block b ≠ 0 ∧ FrameAt x.plan r.mem (x.loc.wordAt b) r
+  known : ∀ e ∈ s.known, e.1 ∈ l.inputs ++ l.writes ∧ e.1.Known b r.mem e.2
+
+variable {l : Layout} {b : Bases} {s : State} {d : Location} {v : Val}
+
+private theorem initial {f : Fn} (input : Inputs l b r.mem) (bound : Bound l b f r)
+    (live : l.roots.isEmpty = false) : Inv l b r.mem (start l) r := by
+  refine ⟨⟨input.wf, fun _ => rfl, fun _ _ _ _ => ⟨rfl, rfl⟩⟩, ?_, ?_, ?_⟩
+  · simp only [start, List.mem_map]
+    cases eq : l.roots with
+    | nil => simp [eq] at live
+    | cons k ks => exact ⟨_, k, by simp, rfl⟩
+  · intro x hx
+    obtain ⟨k, h, rfl⟩ := List.mem_map.mp hx
+    obtain ⟨nz, fr⟩ := bound.roots k h
+    refine ⟨h, ?_, nz, ?_⟩
+    · simpa [Location.pos] using Address.ofsOf_lt (b k)
+    · simpa [Location.wordAt, Location.block, Location.pos, Address.ptrOf_eta, Ref.plan] using fr
+  · intro e he
+    obtain ⟨c, h, rfl⟩ := List.mem_map.mp he
+    obtain ⟨x, read, clean⟩ := input.read c h
+    exact ⟨List.mem_append_left _ h, x, read, clean, within_full (maskU_lt _ _)⟩
+
+private theorem Inv.address (inv : Inv l b m s r) (hit : s.resolve v = some d) :
+    d.root ∈ l.roots ∧ d.pos b < 2 ^ 64 ∧ d.block b ≠ 0 ∧
+    d.block b ∈ r.privateBlocks ∧ evalScalar r 64 v = some (.word (d.wordAt b)) := by
+  obtain ⟨x, found, rfl⟩ := Option.map_eq_some_iff.mp hit
+  obtain ⟨root, small, nz, fr⟩ := inv.refs x (List.mem_of_find?_eq_some found)
+  have hitBase := List.find?_some found
+  have eq := root_eq (p := x.plan) (v := v) hitBase
+  exact ⟨root, small, nz, by simpa [Location.wordAt, Address.blockOf_ptrOf _ small] using
+    fr.privateBlock, eq.symm ▸ fr.addr⟩
+
+private theorem Inv.move (inv : Inv l b m s r)
+    (carry : ∀ x ∈ s.refs, FrameAt x.plan r.mem (x.loc.wordAt b) t) : Inv l b m s t := by
+  obtain ⟨x, h⟩ := inv.live
+  have eq := (carry x h).mem
+  refine ⟨eq.symm ▸ inv.frame, inv.live, fun y hy => ?_, ?_⟩
+  · obtain ⟨a, c, e, _⟩ := inv.refs y hy
+    exact ⟨a, c, e, by rw [eq]; exact carry y hy⟩
+  · rw [eq]
+    exact inv.known
+
+private theorem Inv.bind (inv : Inv l b m s r) (fresh : s.fresh name = true) (x : Scalar) :
+    Inv l b m s (r.bindResult name x) :=
+  inv.move fun y h => (inv.refs y h).2.2.2.bindResult (List.all_eq_true.mp fresh y h) x
+
+private theorem separated {c e : Cell} (valid : l.valid = true) (input : Inputs l b m)
+    (write : c ∈ l.writes) (field : e ∈ l.inputs ++ l.writes) (ne : e ≠ c) :
+    c.apart b (e.block b) (e.pos b) e.bytes := by
+  simp only [Layout.valid, Bool.and_eq_true, List.all_eq_true, Cell.separate,
+    decide_eq_true_eq] at valid
+  by_cases eq : c.root = e.root
+  · rcases valid.2 c write e field with same | diff | left | right
+    · exact (ne same.symm).elim
+    · exact (diff eq).elim
+    · right; left; unfold Location.pos; rw [eq]; omega
+    · right; right; unfold Location.pos; rw [eq]; omega
+  · exact Or.inl (input.distinct _ (valid.1 c (List.mem_append_right _ write))
+      _ (valid.1 e field) eq)
+
+/-- Forward the mask of the stored operand, including narrow integers
+whose last byte has padding. No old value is needed for this cell. -/
+private theorem Inv.store {c : Cell} {u : Mem} {x bits : Nat}
+    (inv : Inv l b m s r) (valid : l.valid = true) (input : Inputs l b m)
+    (write : c ∈ l.writes) (pos : 0 < c.bytes) (fits : c.bits ≤ 8 * c.bytes)
+    (within : Within x bits) (small : bits < 2 ^ c.bits)
+    (run : r.mem.storeLE (c.block b) (c.pos b) c.bytes x false = some u) :
+    Inv l b m (s.put c bits) { r with mem := u } := by
+  have wf := inv.frame.wf
+  obtain ⟨next, _, sizes, _⟩ := Mem.storeLE_spec wf run
+  refine ⟨⟨next, fun i => (sizes i).trans (inv.frame.size i), ?_⟩, inv.live, ?_, ?_⟩
+  · intro blk off len apart
+    dsimp only
+    rw [Mem.loadLE_storeLE_apart wf (apart c write) run,
+      Mem.hasPoison_storeLE_apart wf (apart c write) run]
+    exact inv.frame.keep _ _ _ apart
+  · intro y hy
+    obtain ⟨root, bound, nz, fr⟩ := inv.refs y hy
+    exact ⟨root, bound, nz, rfl, fr.privateBlock, fr.baseValue⟩
+  · intro e he
+    simp only [State.put, List.mem_cons, List.mem_filter, decide_eq_true_eq] at he
+    rcases he with rfl | ⟨old, ne⟩
+    · refine ⟨List.mem_append_right _ write, _, Mem.loadLE_storeLE_same wf run,
+        Mem.hasPoison_storeLE_same wf pos run, ?_⟩
+      have lt := within.lt small
+      have lt' := Nat.lt_of_lt_of_le lt (Nat.pow_le_pow_right (by decide : 0 < 2) fits)
+      change Within (maskU c.bits (x % 2 ^ (8 * c.bytes))) bits
+      rw [Nat.mod_eq_of_lt lt']
+      simpa [maskU, Nat.mod_eq_of_lt lt] using within
+    · obtain ⟨field, y, read, clean, mask⟩ := inv.known e old
+      have apart := separated valid input write field ne
+      exact ⟨field, y, (Mem.loadLE_storeLE_apart wf apart run).trans read,
+        (Mem.hasPoison_storeLE_apart wf apart run).trans clean, mask⟩
+
+private theorem holds_mem (h : Closed.Holds a r) (u : Mem) :
+    Closed.Holds a { r with mem := u } := by
+  refine ⟨h.pred, h.regs, ?_⟩
+  have old := h.phi
+  cases eq : a.phi <;> simpa [eq, Typed, Rt.get] using old
+
+def State.derive (s : State) (tmp : String) (d : Location) : State :=
+  { s with refs := ⟨(tmp, false), d⟩ :: s.refs }
+
+private theorem gep {tmp : String} {delta : Nat} {rest : List Stmt}
+    (input : Inputs l b m) (inv : Inv l b m s r) (h : Closed.Holds a r)
+    (hit : s.resolve v = some d) (fresh : s.fresh (some tmp) = true)
+    (unused : a.regs.lookup tmp = none)
+    (field : (⟨d.root, d.off + delta⟩ : Location) ∈ l.offsets)
+    (k : ∀ u, Closed.Holds a u → Inv l b m (s.derive tmp ⟨d.root, d.off + delta⟩) u →
+      Body prog calls u rest Q) :
+    Body prog calls r (⟨some tmp, .gep (.i 8) v [⟨.i 64, .int 64 delta⟩]⟩ :: rest) Q := by
+  let next : Location := ⟨d.root, d.off + delta⟩
+  obtain ⟨root, small, nz, priv, addr⟩ := inv.address hit
+  obtain ⟨bound, inside⟩ := input.offset next field
+  have blk : blockOf (d.wordAt b) = d.block b := Address.blockOf_ptrOf _ small
+  have found : ∃ data, r.mem.block? (blockOf (d.wordAt b)) = some data ∧
+      next.pos b < data.bytes.length := by
+    rw [blk]
+    rw [← inv.frame.size] at inside
+    change next.pos b < r.mem.size (d.block b) at inside
+    unfold Mem.size Mem.bytesOf at inside
+    split at inside
+    · simp at inside
+    · exact ⟨_, by assumption, inside⟩
+  obtain ⟨data, existsBlock, size⟩ := found
+  have path : Address.path (.i 8) r 0 (.i 8) [⟨.i 64, .int 64 delta⟩] = some (delta : Int) := by
+    simp [Address.path_element, idxVal, show allocSize (.i 8) = 1 by decide]
+  have offset : (ofsOf (d.wordAt b) : Int) + delta = next.pos b := by
+    rw [Location.wordAt, Address.ofsOf_ptrOf _ small]
+    simp [next, Location.pos, Int.add_assoc]
+  have walked := Address.defined path (blk ▸ nz : blockOf (d.wordAt b) ≠ 0)
+    existsBlock offset size bound
+  rw [blk] at walked
+  have step := Address.apply_gep (res := some tmp) (xs := [.word (mask 64 delta)]) addr
+    (by rfl) (by rfl) walked
+  refine ⟨rfl, _, step, k _ ?_ ?_⟩
+  · exact bind_pointer h unused _
+  · have old := inv.bind fresh (.word (next.wordAt b))
+    refine ⟨old.frame, ⟨_, List.mem_cons_self⟩, ?_, old.known⟩
+    intro y hy
+    rcases List.mem_cons.mp hy with rfl | prev
+    · refine ⟨root, bound, nz, rfl, ?_, ?_⟩
+      · change blockOf (next.wordAt b) ∈ r.privateBlocks
+        rw [Location.wordAt, Address.blockOf_ptrOf _ bound]
+        exact priv
+      · change (r.bindResult (some tmp) (.word (next.wordAt b))).get tmp = _
+        simp [Rt.bindResult, get_set, next, Location.wordAt, Location.block]
+    · exact old.refs y prev
+
+/-- A pointer comparison consumes the whole word, including its block.
+Only the one-bit result enters the scalar register file. -/
+def State.comparable (s : State) (a : Abs) (v : Val) : Bool :=
+  (s.resolve v).isSome || operand a.regs 64 v
+
+private theorem Inv.comparable (inv : Inv l b m s r) (h : Closed.Holds a r)
+    (ok : s.comparable a v = true) : ∃ x, evalScalar r 64 v = some (.word x) := by
+  rcases Bool.or_eq_true_iff.mp ok with ref | scalar
+  · obtain ⟨d, hit⟩ := Option.isSome_iff_exists.mp ref
+    exact ⟨_, (inv.address hit).2.2.2.2⟩
+  · obtain ⟨x, got, _⟩ := operand_sound h.regs scalar
+    exact ⟨x, got⟩
+
+def advance (env : String → Option Fn) (l : Layout) (s : State) (a : Abs) :
+    Stmt → Option (State × Abs)
+  | ⟨some tmp, .gep (.i 8) base [⟨.i 64, .int 64 delta⟩]⟩ => do
+    let d ← s.resolve base
+    let next : Location := ⟨d.root, d.off + delta.toNat⟩
+    guard (decide (0 ≤ delta) && s.fresh (some tmp) && (a.regs.lookup tmp).isNone &&
+      decide (next ∈ l.offsets))
+    return (s.derive tmp next, a)
+  | ⟨dst, .load (.i w) base _⟩ => do
+    let d ← s.resolve base
+    let bits ← s.known.lookup ⟨d, w⟩
+    guard (s.fresh dst)
+    return (s, Closed.bind a dst bits)
+  | ⟨none, .store (.i w) base value _⟩ => do
+    let d ← s.resolve base
+    let bits ← possible a.regs w value
+    let c : Cell := ⟨d, w⟩
+    guard (decide (c ∈ l.writes) && decide (0 < c.bytes) && decide (w ≤ 8 * c.bytes))
+    return (s.put c bits, a)
+  | ⟨dst, .icmp _ .ptr x y⟩ => do
+    guard (s.fresh dst && s.comparable a x && s.comparable a y)
+    return (s, Closed.bind a dst (full 1))
+  | st => do
+    guard (s.fresh st.result && pureOp st.body)
+    return (s, ← Closed.step env a st)
+
+private theorem lookup_mem {xs : List (Cell × Nat)} {c : Cell} {bits : Nat}
+    (h : xs.lookup c = some bits) : (c, bits) ∈ xs := by
+  induction xs with
+  | nil => contradiction
+  | cons e xs ih =>
+    rw [List.lookup_cons] at h
+    split at h
+    · cases e; simp_all
+    · exact List.mem_cons_of_mem _ (ih h)
+
+private theorem advance_sound (provides : Provides env prog calls) (mono : calls.Mono)
+    (valid : l.valid = true) (input : Inputs l b m) {st : Stmt} {s' : State} {rest}
+    (ok : advance env l s a st = some (s', out)) (h : Closed.Holds a r) (inv : Inv l b m s r)
+    (k : ∀ u, Closed.Holds out u → Inv l b m s' u → Body prog calls u rest Q) :
+    Body prog calls r (st :: rest) Q := by
+  unfold advance at ok
+  split at ok
+  all_goals simp only [Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq, Prod.mk.injEq, guard, Bool.and_eq_true,
+    decide_eq_true_eq, Option.isNone_iff_eq_none] at ok
+  · rename_i tmp base delta
+    obtain ⟨d, hit, _, test, rfl, rfl⟩ := ok
+    split at test <;> try contradiction
+    rename_i facts
+    obtain ⟨⟨⟨pos, fresh⟩, unused⟩, field⟩ := facts
+    rw [← Int.toNat_of_nonneg pos]
+    exact gep input inv h hit fresh unused field k
+  · rename_i dst w base align
+    obtain ⟨d, hit, bits, known, _, test, rfl, rfl⟩ := ok
+    split at test <;> try contradiction
+    rename_i fresh
+    obtain ⟨_, small, nz, priv, addr⟩ := inv.address hit
+    obtain ⟨_, x, read, clean, within⟩ := inv.known _ (lookup_mem known)
+    change r.mem.loadLE (d.block b) (d.pos b) (typeSize (.i w)) = some x at read
+    change r.mem.hasPoison (d.block b) (d.pos b) (typeSize (.i w)) = false at clean
+    have internal_ : internal r (.load (.i w) base align) = true := by
+      simp [internal, privatePtr, evalVal, addr, Scalar.concrete, Location.wordAt,
+        Address.blockOf_ptrOf _ small, nz, priv]
+    have run : applyInstr r dst (.load (.i w) base align) =
+        some (r.bindResult dst (.word (maskU w x))) := by
+      simp [applyInstr, evalVal, addr, Scalar.concrete, Location.wordAt,
+        Address.blockOf_ptrOf _ small, Address.ofsOf_ptrOf _ small, read, clean, Ty.bits]
+    exact ⟨internal_, _, run, k _ (h.bind _ within) (inv.bind fresh _)⟩
+  · rename_i w base value align
+    obtain ⟨d, hit, bits, src, _, test, rfl, rfl⟩ := ok
+    split at test <;> try contradiction
+    rename_i facts
+    obtain ⟨⟨write, pos⟩, fits⟩ := facts
+    obtain ⟨_, small, nz, priv, addr⟩ := inv.address hit
+    obtain ⟨x, val, within, lt⟩ := possible_sound h.regs src
+    have extent := input.extent _ write
+    rw [← inv.frame.size] at extent
+    obtain ⟨u, store⟩ := Mem.storeLE_some (v := x) (p := false) inv.frame.wf extent
+    change r.mem.storeLE (d.block b) (d.pos b) (typeSize (.i w)) x false = some u at store
+    have internal_ : internal r (.store (.i w) base value align) = true := by
+      simp [internal, privatePtr, evalVal, addr, Scalar.concrete, Location.wordAt,
+        Address.blockOf_ptrOf _ small, nz, priv]
+    have run : applyInstr r none (.store (.i w) base value align) =
+        some { r with mem := u } := by
+      simp [applyInstr, evalVal, addr, Scalar.concrete, Location.wordAt,
+        Address.blockOf_ptrOf _ small, Address.ofsOf_ptrOf _ small, Ty.bits, val, store]
+    exact ⟨internal_, _, run, k _ (holds_mem h u)
+      (inv.store valid input write pos fits within lt store)⟩
+  · rename_i dst pred x y
+    obtain ⟨_, test, rfl, rfl⟩ := ok
+    split at test <;> try contradiction
+    rename_i facts
+    obtain ⟨⟨fresh, left⟩, right⟩ := facts
+    obtain ⟨u, hx⟩ := inv.comparable h left
+    obtain ⟨v, hy⟩ := inv.comparable h right
+    let result : Word := if compareWords r.ptrOrder pred .ptr u v then 1 else 0
+    have bit : Within result (full 1) := by
+      apply within_full
+      unfold result
+      split <;> decide
+    have run : applyInstr r dst (.icmp pred .ptr x y) =
+        some (r.bindResult dst (.word result)) := by
+      simp [applyInstr, hx, hy, result]
+    exact ⟨rfl, _, run, k _ (h.bind _ bit) (inv.bind fresh _)⟩
+  · obtain ⟨_, test, _, step, rfl, rfl⟩ := ok
+    split at test <;> try contradiction
+    rename_i facts
+    exact scalar_step provides mono facts.2 step h fun u ht carry =>
+      k u ht (inv.move fun y hy =>
+        carry (inv.refs y hy).2.2.2 (List.all_eq_true.mp facts.1 y hy))
+
+def scan (env : String → Option Fn) (l : Layout) (s : State) (a : Abs) :
+    List Stmt → Option (State × Abs)
+  | [] => some (s, a)
+  | st :: rest => (advance env l s a st).bind fun next => scan env l next.1 next.2 rest
+
+private theorem scan_sound (provides : Provides env prog calls) (mono : calls.Mono)
+    (valid : l.valid = true) (input : Inputs l b m) {stmts} {s' : State}
+    (ok : scan env l s a stmts = some (s', out)) (h : Closed.Holds a r) (inv : Inv l b m s r)
+    (k : ∀ u, Closed.Holds out u → Inv l b m s' u → Q u) :
+    Body prog calls r stmts Q := by
+  induction stmts generalizing s a r with
+  | nil =>
+    simp only [scan, Option.some.injEq, Prod.mk.injEq] at ok
+    obtain ⟨rfl, rfl⟩ := ok
+    exact k _ h inv
+  | cons st rest ih =>
+    rw [scan] at ok
+    obtain ⟨⟨s₁, a₁⟩, first, tail⟩ := Option.bind_eq_some_iff.mp ok
+    exact advance_sound provides mono valid input first h inv fun _ ht fr => ih tail ht fr
+
+def check (deps : List Fn) (l : Layout) (f : Fn) : Bool :=
+  !l.roots.isEmpty && l.valid && walkState (scan (find (select deps)) l) f f.blocks.length
+    (start l) ⟨"", integerRegs f, none⟩ "entry"
+
+def Returns (deps : List Fn) (l : Layout) (f : Fn) : Prop :=
+  ∀ (prog : String → Option Fn), (∀ n g, find (select deps) n = some g → prog n = some g) →
+    ∀ (init : String → List Word → Rt) (args : List Word) (r : Rt) (b : Bases),
+    Inputs l b r.mem → Bound l b f (entryState f args r) →
+    ∃ depth, Wp prog (linked prog init depth) f f.blocks.length (entryState f args r) "entry"
+      (fun t v => Preserved l b r.mem t.mem ∧ (signature f).post args v)
+
+theorem verified {deps l f} (ok : check deps l f = true) : Returns deps l f := by
+  intro prog extends_ init args r b input bound
+  simp only [check, Bool.and_eq_true, Bool.not_eq_true'] at ok
+  obtain ⟨⟨live, valid⟩, walk⟩ := ok
+  let done := select deps
+  have provides : Provides (find done) prog (assume (contracts done)) := by
+    intro n g found
+    exact ⟨extends_ n g found, fun _ _ fits post =>
+      ⟨signature g, by simp [contracts, found], trivial, fits, post⟩⟩
+  have move : ∀ {st} u label, Inv l b r.mem st u → Inv l b r.mem st (u.arrive label) := by
+    intro st u label h
+    apply h.move
+    intro y hy
+    have fr := (h.refs y hy).2.2.2
+    exact ⟨rfl, fr.privateBlock, fr.baseValue⟩
+  exact composition ((select_ordered deps).dischargesIn init extends_)
+    (walkState_sound move (fun _ _ h => h.frame)
+      (scan_sound provides (assumeWhen_mono _ _) valid input) walk
+      ⟨rfl, bound.typed, rfl⟩ (initial (r := entryState f args r) input bound live))
+
+end Fields
 end Klean.Llvm.Symbolic.Reader

@@ -62,6 +62,8 @@ private theorem FrameAt.bindResult (fr : FrameAt p m ptr r) (fresh : p.fresh nam
 
 private def pureOp : Instr → Bool
   | .store .. | .alloca .. => false
+  -- A lifetime marker forgets a block, which may be the one the frame holds.
+  | .call c => (lifetimeMarker c).isNone
   | _ => true
 
 private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = true)
@@ -80,6 +82,8 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
   cases i <;> try contradiction
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
+    try simp only [pureOp, Option.isNone_iff_eq_none] at ok
+    try simp only [ok]
     repeat' first
       | refine lift fun _ => ?_
       | refine done_ ?_

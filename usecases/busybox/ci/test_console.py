@@ -29,6 +29,30 @@ class ConsoleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 console.fragment("provider", "entry", 0x210B)
 
+    def test_return_edges(self):
+        listing = ("  100:\tc3\tret\n"
+                   "  101:\t90\tnop\n"
+                   "  110:\te8 eb 00 00 00\tcall 200 <finish>\n"
+                   "  1fe:\t89 ff\tmov %edi,%edi\n")
+        with patch.object(console, "run") as run:
+            run.return_value.stdout = listing
+            code = console.instructions("provider")
+        caller = {0x110: code[0x110]}
+        callee = {0x1fe: code[0x1fe]}
+        self.assertEqual(console.return_edges(code, caller, callee, 0x2100, 0x200, 0x2000),
+                         [(0x2100, [195]), (0x2110, [232, 235, 0, 0, 0])])
+        # RET is not a fallthrough. A direct search cannot recover stack data.
+        with self.assertRaisesRegex(ValueError, "no direct route"):
+            console.route(code, 0x100, 0x101, 0x2000)
+        with self.assertRaisesRegex(ValueError, "missing resumed"):
+            console.return_edges(code, caller, callee, 0x2102, 0x200, 0x2000)
+        with self.assertRaisesRegex(ValueError, "missing transfer"):
+            console.return_edges(code, caller, callee, 0x2100, 0x101, 0x2000)
+        with self.assertRaisesRegex(ValueError, "missing transfer"):
+            console.return_edges(code, {}, {}, 0x2100, 0x200, 0x2000)
+        self.assertEqual(console.return_edges(code, {}, callee, 0x2100, 0x200, 0x2000)[1],
+                         (0x21fe, [137, 255]))
+
     def test_handler_layout(self):
         # The last segment has zero-filled space beyond its file bytes.
         loads = [(1, 0x8000, 0x1000, 9, 9, 5), (10, 0x9000, 0x2000, 1, 0x100, 6)]
@@ -63,6 +87,11 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(cuts[0][0], evidence["output"]["bias"] + evidence["relocation"]["pc"])
         self.assertEqual(report["wrapper"]["instructions"], len(cuts))
         self.assertEqual(report["wrapper"]["runtime_path"], "conditional")
+        resumed, transfer = evidence["return_edges"]
+        self.assertEqual(resumed[0], evidence["output"]["resume"])
+        self.assertTrue(resumed[1] and transfer[1])
+        self.assertEqual(report["continuation"]["middle"], "conditional")
+        self.assertEqual(report["continuation"]["status"], "conditional")
         layout = evidence["layout"]
         self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
         self.assertLessEqual(layout["va"], layout["entry"])

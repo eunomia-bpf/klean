@@ -81,7 +81,7 @@ variable {f : Fn} {r : StepBound.Ranks} {limit : Nat}
 def internalBody (fn : Fn) : Bool :=
   fn.blocks.all fun block => localTerm block.term && block.body.all fun st =>
     match st.body with
-    | .call c => (scalarCall c).isSome
+    | .call c => localCall c
     | .extram .. => false
     | _ => true
 

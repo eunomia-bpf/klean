@@ -529,4 +529,64 @@ example : ¬ LinkedWrite.installedCuts layout image codeFile codeText 0x800
   unfold LinkedWrite.installedCuts TranslatedBlock.Maps
   decide +kernel
 
+-- A client sequence: constant descriptor, then payload address and length.
+private def clientSetup (fd : UInt8) : List Solver.Binary.Slice :=
+  [⟨0x1000, [0xbf, fd, 0, 0, 0]⟩, ⟨0x1005, [0x48, 0x89, 0xde]⟩, ⟨0x1008, [0x4c, 0x89, 0xfa]⟩]
+private def payload : LinkedWrite.Payload := ⟨.rbx, .r15⟩
+private def request : LinkedWrite.Invocation := ⟨1, 1, 231, data, [], output, output⟩
+
+private theorem full (v : X86.Val) : X86.Value.trunc .q v = v := by
+  change v &&& BitVec.allOnes 64 = v
+  exact BitVec.and_allOnes
+
+example : LinkedWrite.Supplies (clientSetup 1) payload request := by
+  intro a
+  refine ⟨?_, ?_, ?_⟩
+  · change X86.Value.trunc .d (X86.Value.trunc .d 1) = 1
+    decide +kernel
+  · change X86.Value.trunc .q (a.regs.get .rbx) = a.regs.get .rbx
+    simp only [full]
+  · change X86.Value.trunc .q (a.regs.get .r15) = a.regs.get .r15
+    simp only [full]
+
+-- A changed descriptor immediate no longer supplies the requested call.
+example : ¬ LinkedWrite.Supplies (clientSetup 2) payload request := by
+  intro h
+  have bad := (h {}).1
+  revert bad
+  decide +kernel
+
+-- Passing the address where the length belongs is rejected as well.
+example : ¬ LinkedWrite.Supplies (clientSetup 1) ⟨.rbx, .rbx⟩ request := by
+  intro h
+  have bad := (h { regs := ({} : X86.Regs).set .r15 1 }).2.2
+  revert bad
+  decide +kernel
+
+private def clientFile : Solver.Binary.Artifact.File := ⟨5, .leaf 0x00000001bf⟩
+private def clientCode : Solver.Binary.Artifact.Mapping := ⟨0, 5, 0x1000, 5, false⟩
+
+example : LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000 []
+    [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- The proposed client bytes must be the file's bytes.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000 []
+    [⟨0x1000, [0xbf, 2, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- A relocation slot over the instruction removes the binding.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode text 0x2000
+    [⟨0, 0, 0x1000, 7, 0, 0, 0, 0, [], 0, 0⟩] [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
+-- So does a provider range overlaid on the client text.
+example : ¬ LinkedWrite.clientCuts layout image clientFile clientCode
+    ⟨0, 7, 0x1000, 7, false⟩ 0 [] [⟨0x1000, [0xbf, 1, 0, 0, 0]⟩] := by
+  unfold LinkedWrite.clientCuts TranslatedBlock.Maps
+  decide +kernel
+
 end WritePathCheck

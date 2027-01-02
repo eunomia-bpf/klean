@@ -910,7 +910,7 @@ def direct_plan(fn, caller, definitions):
     if not isinstance(ranked, tuple):
         return None
     code = reduced_product.declaration(leaf)
-    if any(s in code for s in ("Instr.extram", extract.UNSUPPORTED, extract.UNSIZED)):
+    if "Instr.extram" in code or extract.unresolved(code):
         return None
     blocks = dict(leaf["blocks"])
     graph = {l: edges(body[-1]) for l, body in blocks.items()}
@@ -924,7 +924,10 @@ def direct_plan(fn, caller, definitions):
 
 def candidates(work, build, counts, loop_visits=0, *, step_only=False):
     for unit, path in cache.inputs(work, build):
-        functions = list(extract.iter_functions(path.read_text()))
+        source = path.read_text()
+        # The return model does not cover a call that returns more than once.
+        returns_twice = re.search(r"\breturns_twice\b", source) is not None
+        functions = list(extract.iter_functions(source))
         definitions = {f["name"]: f for f in functions}
         for fn in functions:
             counts["total"] += 1
@@ -940,16 +943,20 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                     # The returning-call machine quantifies over replies even
                     # when the ordinary effect machine would fault at the call.
                     plan = solve(fn, calls=True).get("StepBound")
-                    if plan:
+                    if plan and not returns_twice:
                         plans["CallerBound"] = dict(plan, returning=True)
                 if is_loop and not plans and (scan := sentinel_plan(fn)):
                     plans["Sentinel"] = scan
+                if returns_twice:
+                    plans.pop("CallerBound", None)
                 if "CallerBound" in plans:
                     levels = local_cycles(fn)
                     if levels is not None:
                         plans["CallerBound"]["localCycles"] = levels
             else:
                 plans = search(fn, loop_visits=loop_visits)
+                if returns_twice:
+                    plans.pop("CallerBound", None)
             if not plans:
                 continue
             stream = StringIO()
@@ -957,8 +964,9 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
             definition, sep, _ = stream.getvalue().partition("\ndef asmSites_")
             if not sep or "Instr.extram" in definition or extract.UNSUPPORTED in definition:
                 continue
-            if extract.UNSIZED in definition:
-                plans.pop("CallerBound", None)
+            if extract.unresolved(definition):
+                for key in ("StepBound", "CallerBound", "Sentinel"):
+                    plans.pop(key, None)
                 if not plans:
                     continue
             if "Val.undef" in definition:

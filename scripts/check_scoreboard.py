@@ -45,7 +45,9 @@ counts, physical lines, signed deltas and reduction percentages, and
 the vendored eDieSeL row keeping its `100% externalized` annotation.
 A non-canonical layout is
 a fixture: the anchor, supersession, companion-report, and
-consolidation checks do not apply to it, and that exemption is
+consolidation checks (including #1015 audit-table validation,
+which is required only of the tracked production ledger) do not
+apply to it, and that exemption is
 stated in the diagnostic-free path
 rather than silently disabling the checks.
 
@@ -1011,13 +1013,17 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
             errors += check_consolidation_revision(path, text)
             # The #1015 audit table is measured against the agreed
             # consolidation revision (not the moving HEAD), so an old
-            # snapshot keeps passing after `main` advances. It is
-            # validated only where the table is published (a `Scope
-            # at` header); a canonical fixture without one keeps
-            # testing the declaration checks alone.
+            # snapshot keeps passing after `main` advances. The
+            # tracked production ledger must publish a recognizable
+            # table, so the audit runs unconditionally there (a
+            # missing or unrecognizable header is reported by
+            # check_consolidation_audit, not silently skipped). A
+            # canonical-layout fixture keeps testing the declaration
+            # checks alone, and a disputed pin is left to
+            # check_consolidation_revision.
             declarations = find_consolidation_declarations(text)
             if len({sha for _form, sha, _lineno in declarations}) == 1 \
-                    and _parse_audit_table(text) is not None:
+                    and Path(path).resolve() == DEFAULT_PATH:
                 errors += check_consolidation_audit(path, text,
                                                     declarations[0][1])
     git = {"checked": check_git_flag, "status": "skipped",

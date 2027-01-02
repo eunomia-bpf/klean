@@ -717,7 +717,18 @@ def scalar_family(site):
                          r'\.pushsection runtime_(shift|mask)_\w+,"a"\n\t'
                          r'\.long 1b - ([14]) - \.\n\.popsection', text)
         if m:
-            value = int(m[2], 16 if m[2].startswith("0x") else 10)
+            # Bound the decimal conversion by the admitted range first:
+            # an unbounded digit string must stay residual, never raise
+            # under Python's int() string-conversion limit. Hex immediates
+            # are power-of-2 based and have no such limit.
+            token = m[2]
+            if token.startswith("0x"):
+                value = int(token, 16)
+            else:
+                digits = token.lstrip("0") or "0"
+                if len(digits) > 10:  # every admitted mask is < 2**31
+                    return None
+                value = int(digits, 10)
             if m[1] == "shrl" and m.groups()[2:] == ("shift", "1") and 1 < value < 32:
                 return "shift", [(f"shrl ${value}, %eax", f".shr .rax {value}")]
             if m[1] == "and" and m.groups()[2:] == ("mask", "4") and 128 <= value < 2**31:

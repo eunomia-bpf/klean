@@ -583,8 +583,11 @@ def _scoped_report(receipts, population=None):
 
 def report(receipts, population=None):
     """Count PCs once per scope. Projection-only receipts never enter default totals."""
-    default = [row for row in receipts if not row.get("body_only")]
-    body = [row for row in receipts if row.get("body_only")]
+    # Single traversal: each input row lands in exactly one scope, so a
+    # one-shot iterator yields the same report as a re-iterable list.
+    default, body = [], []
+    for row in receipts:
+        (body if row.get("body_only") else default).append(row)
     totals = _scoped_report(default, population)
     body_totals = _scoped_report(body)
     return dict(totals,

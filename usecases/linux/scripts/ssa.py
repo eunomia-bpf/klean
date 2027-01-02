@@ -23,6 +23,12 @@ PROPERTIES = {
 }
 # Reported inside the named property, with separate receipts: the machine differs.
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
+# Slot accesses and markers run on frame memory, so these rows use another machine.
+# Only functions that no ordinary search proposes, so no row overlaps.
+PRIVATE = {"private_read_only": ("read_only", False),
+           "private_access_order": ("access_order", False),
+           "private_returning_read_only": ("read_only", True),
+           "private_returning_access_order": ("access_order", True)}
 # Write exclusion over read-only inline assembly, conditional on instruction binding.
 TEMPLATES = "template_read_only"
 # Step bounds across straight-line inline assembly, conditional on instruction binding.
@@ -477,6 +483,82 @@ def returning_plans(fn):
     return result
 
 
+MARKERS = ("llvm.lifetime.start.p0", "llvm.lifetime.end.p0")
+
+
+def slot_pointer(ins):
+    """The register a load, store or lifetime marker names as its address.
+
+    None for a store whose operands the emitter replaces by `undef`.
+    """
+    op, raw = ins["op"], ins.get("raw", "")
+    if op == "load":
+        found = re.match(r"load (?:volatile )?i\d+, ptr (%[\w.$-]+)", raw)
+    elif op == "store":
+        found = re.match(r"store (?:volatile )?i\d+ [^,]+, ptr (%[\w.$-]+)", raw)
+        operands = found and extract.memory_operands(raw)
+        if not operands or not re.fullmatch(extract.STORED, operands[1]):
+            return None
+    elif op == "call" and not ins.get("indirect") and ins.get("callee") in MARKERS:
+        args = ins.get("args") or []
+        return args[-1] if len(args) in (1, 2) else None
+    else:
+        return None
+    return found and found[1]
+
+
+def mentions(ins):
+    """Every register in any operand field. Calls carry operands outside `raw`."""
+    pending = [v
+               for k, v in ins.items() if k != "result"]
+    while pending:
+        v = pending.pop()
+        if isinstance(v, str):
+            yield from re.findall(r"%[\w.$-]+", v)
+        elif isinstance(v, dict):
+            pending.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            pending.extend(v)
+
+
+def without_slots(fn):
+    """Mirror PrivateSlot.erase, or None when there is nothing to erase.
+
+    Lean decides; this only selects proposals. A slot is kept only when no
+    instruction mentions it other than as the address of an erased one.
+    """
+    body = [ins for _, _, ins in extract.instructions(fn)]
+    definitions = Counter(i["result"] for i in body if i.get("result"))
+    slots = {i["result"] for i in body if i["op"] == "alloca" and definitions[i["result"]] == 1
+             and i["result"][1:] not in fn["pnames"] and i["result"] not in fn["pnames"]}
+    for ins in body:
+        if not slots:
+            return None
+        slots -= set(mentions(ins)) - {slot_pointer(ins)}
+    blocks = [(label, [i for i in ins if slot_pointer(i) not in slots]) for label, ins in fn["blocks"]]
+    return dict(fn, blocks=blocks) if blocks != fn["blocks"] else None
+
+
+def private_plans(fn, proposed, returns_twice):
+    """Propose the slot checks for properties the ordinary searches leave out."""
+    erased = without_slots(fn)
+    if erased is None:
+        return {}
+    result = {}
+    for key, (base, returning) in PRIVATE.items():
+        if base in proposed or "returning_" + base in proposed or (returning and returns_twice):
+            continue
+        if base == "read_only":
+            if TEMPLATES in proposed or calls_out(erased) != returning:
+                continue
+            if read_only_candidate(erased, calls=returning):
+                result[key] = {}
+        elif calls_out(erased) == returning and (order := access_plan(erased, calls=returning)):
+            marked, counts = order
+            result[key] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
+    return result
+
+
 def candidates(work, build, pack, inventory):
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
@@ -493,6 +575,7 @@ def candidates(work, build, pack, inventory):
             proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
             if not returns_twice and (plan := rp.store_plan(fn)):
                 proposed["reduced_stores"] = plan
+            proposed |= private_plans(fn, proposed, returns_twice)
             if not proposed:
                 continue
             out = StringIO()
@@ -520,6 +603,8 @@ def candidates(work, build, pack, inventory):
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
                 proposed.pop("returning_access_order", None)
+                proposed.pop("private_access_order", None)
+                proposed.pop("private_returning_access_order", None)
             if proposed:
                 row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
                            definition_sha256=sha256(definition.encode()).hexdigest())
@@ -532,6 +617,8 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
+    if key in PRIVATE:
+        return private_certificate(i, name, key, plan)
     if key == GOTOS:
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
@@ -565,6 +652,20 @@ def certificate(i, name, key, plan):
             f"  {module}.{theorem}{proof} (by decide +kernel)\n")
 
 
+def private_certificate(i, name, key, plan):
+    base, returning = PRIVATE[key]
+    suffix = "Returning" if returning else ""
+    machine = "Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine")
+    if base == "read_only":
+        accepts = "acceptsReturning" if returning else "accepts"
+        return (f"theorem cert_{i} : Solver.EndToEnd.PrivateSlot.WritesExcluded {machine}\n"
+                f"    (fun st => Solver.EndToEnd.ReadOnly.{accepts} st) {name} :=\n"
+                f"  Solver.EndToEnd.PrivateSlot.readOnly_verified{suffix} (by decide +kernel)\n")
+    return (f"theorem cert_{i} : Solver.EndToEnd.PrivateSlot.ReadsFirst {machine} {name} :=\n"
+            f"  Solver.EndToEnd.PrivateSlot.readsFirst_verified{suffix} "
+            f"(m := {json.dumps(plan['marked'])}) (by decide +kernel)\n")
+
+
 def check(batch, guard=None):
     code = [f"import Solver.Flow.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
@@ -575,6 +676,8 @@ def check(batch, guard=None):
         code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
+    if any(PRIVATE.keys() & proposed.keys() for _, _, proposed in batch):
+        code.insert(len(code) - 1, "import Solver.EndToEnd.PrivateSlot\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -601,7 +704,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS,
+             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, LOOPS,
                        RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
@@ -639,6 +742,16 @@ def replay(work, build, pack, lock, inventory, units):
         result[base]["returning_calls"] = dict(
             property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
             machine="Solver.EndToEnd.Dispatch.returning",
+            tiers=tiers(inventory["functions_extracted"], totals[key]),
+            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    for key, (base, returning) in PRIVATE.items():
+        module = PROPERTIES[base][0]
+        theorem = "readOnly" if base == "read_only" else "readsFirst"
+        claim = RETURNING_CLAIMS[base][0] if returning else PROPERTIES[base][1]
+        result[base]["private_slots_returning" if returning else "private_slots"] = dict(
+            property=claim + "; non-escaping stack slots are frame storage",
+            theorem=f"Solver.EndToEnd.PrivateSlot.{theorem}_verified" + ("Returning" if returning else ""),
+            machine="Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine"),
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
     result["step_bounds"]["loops"] = dict(

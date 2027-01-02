@@ -1,8 +1,8 @@
 import Solver.CallGraph.SccSummary
 import Solver.Llvm.Address
-import Solver.EndToEnd.SSA
-import Solver.EndToEnd.Dispatch
-import Solver.EndToEnd.DefinedStores
+import Solver.Flow.SSA
+import Solver.Flow.Dispatch
+import Solver.Flow.DefinedStores
 
 /-! Sparse forward replay for defined selectors and stores on the emitted SSA machine.
 A missing edge is bottom. A missing register can be absent or poison.

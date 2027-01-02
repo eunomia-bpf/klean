@@ -1674,10 +1674,75 @@ class DataLayout:
     def layout(self, ty):
         if not self.available:
             return None
-        if ty not in self.cache:
-            self.cache[ty] = None  # Unresolved or recursively embedded by value.
-            self.cache[ty] = self.compute(self.types.get(ty, ty))
+        if ty in self.cache:
+            return self.cache[ty]
+        # Iterative over the type graph so a deep chain of named records or
+        # arrays does not hit the interpreter's recursion limit. A pending
+        # type is marked `None`, so a cycle embedded by value stays
+        # unresolved as before.
+        stack = [(ty, "enter")]
+        while stack:
+            cur, stage, *rest = stack.pop()
+            if stage == "enter":
+                if cur in self.cache:
+                    continue
+                self.cache[cur] = None
+                body = self.types.get(cur, cur)
+                if m := re.fullmatch(r"\[(\d+) x (.+)\]", body):
+                    stack.append((cur, "array", int(m[1]), m[2]))
+                    stack.append((m[2], "enter"))
+                elif (body.startswith("<{") and body.endswith("}>")
+                      or body.startswith("{") and body.endswith("}")):
+                    packed = body.startswith("<{")
+                    inner = (body[2:-2] if packed else body[1:-1]).strip()
+                    slots = [item.strip() for item in split_top(inner)] if inner else []
+                    stack.append((cur, "record", packed, slots))
+                    for slot in reversed(slots):
+                        stack.append((slot, "enter"))
+                else:
+                    self.cache[cur] = self.scalar(body)
+            elif stage == "array":
+                count, elem = rest
+                child = self.cache.get(elem)
+                self.cache[cur] = (
+                    dict(size_bits=count * child["size_bits"], align_bits=child["align_bits"])
+                    if child else None)
+            else:
+                packed, slots = rest
+                end, align = 0, 8 if packed else self.aggregate
+                fields = []
+                for slot in slots:
+                    child = self.cache.get(slot)
+                    if not child:
+                        fields = None
+                        break
+                    if not packed:
+                        align = max(align, child["align_bits"])
+                        end = (end + child["align_bits"] - 1) // child["align_bits"] * child["align_bits"]
+                    fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
+                    end += child["size_bits"]
+                if fields is None:
+                    self.cache[cur] = None
+                else:
+                    self.cache[cur] = dict(
+                        size_bits=(end + align - 1) // align * align, align_bits=align,
+                        members=fields, packed=packed)
         return self.cache[ty]
+
+    def scalar(self, ty):
+        if m := re.fullmatch(r"i([1-9]\d*)", ty):
+            size = int(m[1])
+            width = min((k for k in self.integers if k >= size), default=max(self.integers))
+            align = self.integers[width]
+        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
+            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
+        else:
+            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
+                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
+            align = self.floats.get(size)
+        if not size or not align or align < 8 or align & (align - 1):
+            return None
+        return dict(size_bits=(size + align - 1) // align * align, align_bits=align)
 
     def walk(self, ty, steps):
         """Follow one type path. Return `(stride, outer, inner, root)` in bits:
@@ -1752,45 +1817,6 @@ class DataLayout:
                 or stride // 8 >= 2**63 or offset // 8 >= 2**63):
             return None
         return stride // 8, offset // 8
-
-    def compute(self, ty):
-        def aligned(n, align):
-            return (n + align - 1) // align * align
-
-        if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-            elem = self.layout(m[2])
-            if elem:
-                return dict(size_bits=int(m[1]) * elem["size_bits"], align_bits=elem["align_bits"])
-            return None
-        packed = ty.startswith("<{") and ty.endswith("}>")
-        if packed or (ty.startswith("{") and ty.endswith("}")):
-            body = (ty[2:-2] if packed else ty[1:-1]).strip()
-            fields = []
-            end, align = 0, 8 if packed else self.aggregate
-            for item in split_top(body) if body else ():
-                slot = item.strip()
-                child = self.layout(slot)
-                if not child:
-                    return None
-                if not packed:
-                    align = max(align, child["align_bits"])
-                    end = aligned(end, child["align_bits"])
-                fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
-                end += child["size_bits"]
-            return dict(size_bits=aligned(end, align), align_bits=align, members=fields, packed=packed)
-        if m := re.fullmatch(r"i([1-9]\d*)", ty):
-            size = int(m[1])
-            width = min((k for k in self.integers if k >= size), default=max(self.integers))
-            align = self.integers[width]
-        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
-            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
-        else:
-            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
-                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
-            align = self.floats.get(size)
-        if not size or not align or align < 8 or align & (align - 1):
-            return None
-        return dict(size_bits=aligned(size, align), align_bits=align)
 
 
 def iter_layouts(text):

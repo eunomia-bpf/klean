@@ -550,6 +550,12 @@ sequential virtual store. The result does not establish that the call is
 reachable, that its callee returns or preserves any state, or that the final
 transfer succeeds.
 
+Admission requires [canonical fetch spans](../solver/Solver/Isa/FetchSpan.lean)
+for the CALL and each continuation instruction, and a canonical next address
+after each instruction other than RET or JMP. The same rule applies to the
+straight-line store ranges and stack allocations. The minimal image's
+continuation ledger is unchanged by this requirement.
+
 The sweep found 163 sites outside sized functions, 33,805 without a
 straight path to a supported exit inside the symbol and 1,042 without a
 matching executable mapping or symbol binding. Of the 13,046 remaining
@@ -857,6 +863,11 @@ whose immediate names executable file-backed bytes. It finds 10,595 sites
 in the minimal executable. Of these, 7,621 name an address that is not a
 sized function entry. Another 2,129 sit in `.init.text` or `.exit.text`,
 which this file maps without execute permission.
+
+Both the MOV and the entry instruction must occupy canonical addresses, and
+the address after the MOV must be canonical. A proposed site that fails this
+is counted as `noncanonical_fetch`. The minimal image has none and keeps
+845 receipts.
 
 For **845 sites naming 509 distinct entries**, Lean checks the function
 symbol, the instruction bytes and the first instruction at the entry against

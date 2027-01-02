@@ -228,6 +228,15 @@ def address_move(code):
     return GPRS[low + 8 * (code[0] & 1)], value
 
 
+def canonical(addr):
+    """Proposal filter only. Solver.Isa.FetchSpan is the checked rule."""
+    return (addr % 2**64) >> 47 in (0, 0x1ffff)
+
+
+def occupied(pc, size):
+    return canonical(pc) and canonical(pc + size - 1)
+
+
 def decodable(work, windows):
     """Ask the decoder which proposed entry instructions it accepts."""
     windows = sorted(windows)
@@ -275,6 +284,9 @@ def replay_addresses(elf, raw, work, ranges, insns):
         elif (not first or len(first) > extents[pc] or not (text := locate(loads, pc, len(first)))
               or raw[text[1]:text[1]+len(first)] != first):
             missed["no_entry_instruction"] += 1
+        elif not (occupied(site, len(code)) and canonical(site + len(code))
+                  and occupied(pc, len(first))):
+            missed["noncanonical_fetch"] += 1
         else:
             table, symbol = symbols[pc, extents[pc]]
             row = dict(site=hex(site), bytes=code.hex(), reg=reg, pc=hex(pc), first=first.hex(),

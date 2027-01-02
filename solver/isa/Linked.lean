@@ -42,6 +42,10 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   guard (ns.headD 0 != 0)
   return ns
 
+/-- Write receipts only admit windows whose fetches are canonical. -/
+private def fetchable (pc : Nat) (xs : Solver.Binary.Control.Body) : Bool :=
+  (Solver.Binary.lift (Solver.Binary.layout pc xs)).any Solver.EndToEnd.LinkedWrites.fetchable
+
 def main (args : List String) : IO Unit := do
   let [path, spans] := args | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
@@ -81,6 +85,7 @@ def main (args : List String) : IO Unit := do
         let some d := Solver.EndToEnd.LinkedWrites.Continuation.displacement call | continue
         let rip := BitVec.ofNat 64 next
         unless X86.canonical rip && X86.canonical (rip + d) do continue
+        unless Solver.Isa.FetchSpan.occupied pc call.length && fetchable next body do continue
         let some plan := Solver.EndToEnd.LinkedWrites.propose next body | continue
         IO.println (Lean.toJson (pc, Solver.EndToEnd.LinkedWrites.widths plan,
           xs.map (List.map BitVec.toNat))).compress
@@ -105,6 +110,7 @@ def main (args : List String) : IO Unit := do
         IO.println (Lean.toJson (pc, linear, bounded, xs.map (List.map BitVec.toNat))).compress
       else
         let body := xs.map (List.map UInt8.ofBitVec)
+        unless fetchable pc body do continue
         if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body then
           let stores := Solver.EndToEnd.LinkedWrites.widths plan
           IO.println (Lean.toJson (pc, "writes", stores, xs.map (List.map BitVec.toNat))).compress

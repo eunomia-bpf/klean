@@ -1,4 +1,5 @@
 import Solver.Certificate.LinkedBlock
+import Solver.Isa.FetchSpan
 import Solver.Certificate.LoadMap
 import Solver.Binary.MemLoop
 
@@ -308,6 +309,20 @@ structure Row where
   /-- Size of the enclosing function symbol. -/
   extent : Nat
 
+/-- RET and JMP leave the sequential path. Every other instruction can go on
+to the address after its last byte. -/
+def continues : Insn → Bool
+  | .user u => match u.op with
+    | .ret | .jmp _ => false
+    | _ => true
+  | .trap => true
+
+/-- Every instruction occupies canonical addresses, and so does the next RIP
+of each one that can continue. A final RET or JMP may end at the boundary. -/
+def fetchable (g : Graph) : Bool :=
+  g.all fun (pc, op) => Solver.Isa.FetchSpan.occupied pc op.length &&
+    (!continues op || canonical (BitVec.ofNat 64 (pc + op.length)))
+
 /-- Bind a decoded instruction window to executable bytes. The window may
 start anywhere in the text mapping. -/
 def inspectWindow (f : File) (text : Mapping) (pc : Nat) (body : Control.Body)
@@ -315,7 +330,7 @@ def inspectWindow (f : File) (text : Mapping) (pc : Nat) (body : Control.Body)
   let n := body.flatten.length
   decide (text.base ≤ pc ∧ pc + n ≤ text.base + text.len) &&
     f.slice (text.off + (pc - text.base)) n == body.flatten &&
-    (lift (layout pc body)).any accept
+    (lift (layout pc body)).any fun g => fetchable g && accept g
 
 /-- Bind either kind of write plan to a decoded prefix of the named function.
 The extent belongs to the symbol, even when the plan stops earlier. -/
@@ -344,7 +359,7 @@ theorem body_sound {f : File} {img : Image} {text : Mapping} {r : Row}
       ∀ prior, Bound (layout r.pc r.body) (load img prior) := by
   simp only [inspectBody, inspectWindow, acceptRow, Bool.and_eq_true, decide_eq_true_eq,
     beq_iff_eq, Option.any_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨lo, hi⟩, bytes⟩, _, lifted, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, rfl⟩⟩ := ok
+  obtain ⟨⟨⟨lo, hi⟩, bytes⟩, _, lifted, _, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, rfl⟩⟩ := ok
   exact ⟨xs, ck, eq, writes, lifted, fun prior => Control.bound_chunks
     ((fetch_slice valid mem (load_loaded (parse_check parsed) prior) lo hi).trans bytes)⟩
 
@@ -585,6 +600,7 @@ def check (f : File) (text : Mapping) (c : Continuation) : Bool :=
     decide (text.base ≤ c.site ∧ c.site + n ≤ text.base + text.len ∧
       r.pc < 2^64 ∧ r.pc + r.body.flatten.length ≤ 2^64) &&
     f.slice (text.off + (c.site - text.base)) n == c.callBytes &&
+    Solver.Isa.FetchSpan.occupied c.site n &&
     ((displacement c.callBytes).any fun d =>
       canonical (BitVec.ofNat 64 r.pc) && canonical (BitVec.ofNat 64 r.pc + d)) &&
     inspectBody f text r && boundaries r
@@ -598,6 +614,7 @@ def Receipt (f : File) (img : Image) (c : Continuation) : Prop :=
   (c.entry ≤ c.site ∧ c.site + c.callBytes.length = r.pc ∧
     r.pc + r.body.flatten.length ≤ c.entry + r.extent) ∧
   r.pc < 2^64 ∧ Bounded img r ∧ canonical pc = true ∧
+  Solver.Isa.FetchSpan.occupied c.site c.callBytes.length = true ∧
   ∃ d, Binary.decode c.callBytes = some (.user ⟨.call (.rel d), c.callBytes.length⟩) ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before → ∀ i, let a : State := (s.cpus i).arch
@@ -611,14 +628,15 @@ theorem replay {f : File} {img : Image} {text : Mapping} {c : Continuation}
     (mem : text.segment f ∈ img.segments) (ok : check f text c = true) :
     Receipt f img c := by
   simp only [check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at ok
-  obtain ⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, _⟩⟩, bytes⟩, d, disp, canon, target⟩, body⟩, order⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, _⟩⟩, bytes⟩, site⟩, d, disp, canon, target⟩, body⟩,
+    order⟩ := ok
   have call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d) := by
     unfold displacement at disp
     cases h : Solver.Certificate.LinkedFlow.decode c.callBytes with
     | none => simp [h] at disp
     | some op => cases op <;> simp [h] at disp <;> rw [disp]
   have dec := (decodeAs_exact call).1
-  refine ⟨parsed, sym, extent, fits, boundedBody parsed valid mem body order, canon, d, dec, ?_⟩
+  refine ⟨parsed, sym, extent, fits, boundedBody parsed valid mem body order, canon, site, d, dec, ?_⟩
   intro before p s loaded i a rip live
   have fetchEq : fetch s.memory c.site c.callBytes.length = c.callBytes := by
     rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) lo hi, bytes]
@@ -893,7 +911,7 @@ theorem batch {f : File} {img : Image} {text : Mapping} {rows : List Row}
   have h := List.all_eq_true.mp ok r hr
   simp only [inspect, LinkedWrites.inspectPrefix, LinkedWrites.inspectWindow, Bool.and_eq_true,
     decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at h
-  obtain ⟨⟨size, sym⟩, ⟨⟨lo, hi⟩, bytes⟩, _, lifted, good, rfl⟩ := h
+  obtain ⟨⟨size, sym⟩, ⟨⟨lo, hi⟩, bytes⟩, _, lifted, _, good, rfl⟩ := h
   refine ⟨parsed, sym, size, good, lifted, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by

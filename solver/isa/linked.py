@@ -394,6 +394,9 @@ def replay_allocated(elf, work, ranges, insns, raw):
         if not text or not text[2] & 1:
             missed["no_executable_window"] += 1
             continue
+        if not (pointers.occupied(pc, len(data)) and pointers.canonical(pc + len(data))):
+            missed["noncanonical_fetch"] += 1
+            continue
         segment, off, _ = text
         if raw[off:off + len(data)] != data:
             raise ValueError("entry disassembly disagrees with executable bytes")

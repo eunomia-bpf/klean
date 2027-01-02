@@ -2870,10 +2870,13 @@ macro "tv_fields" : tactic => `(tactic|
 
 elab "tv_call_result" : tactic => withMainContext do
   let goal ← getMainTarget
-  if (goal.find? (·.isAppOf ``signedOf)).isSome then
+  if (goal.find? fun e => e.isAppOfArity ``signedOf 2 && e.appFn!.appArg! == mkNatLit 1).isSome then
+    evalTactic (← `(tactic| tv_fields))
+    return
+  if (goal.find? fun e => e.isAppOfArity ``signedOf 2 && e.appFn!.appArg! == mkNatLit 32).isSome then
     evalTactic (← `(tactic| first | exact cdqe _ | exact signedRange _))
     return
-  unless ((← getMainTarget).find? (·.isAppOf ``X86.Mem.writeSize)).isSome do
+  unless (goal.find? (·.isAppOf ``X86.Mem.writeSize)).isSome do
     throwError "no saved argument"
   evalTactic (← `(tactic| (refine Eq.trans ?_ (stackArg _ _ _ _); tv_simp; done)))
 

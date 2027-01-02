@@ -376,6 +376,33 @@ def sample (pc seed : Nat) : X86.Cpu :=
 """
 
 
+DISPATCH = """
+def entrySample (pc seed p value : Nat) : X86.Cpu :=
+  let a := sample pc seed
+  if value = 0 then a else
+    { a with mem := a.mem.writeSize .q (BitVec.ofNat 64 p) (BitVec.ofNat 64 value) }
+
+-- Search for a taken arm. Only the fetched proof can establish execution.
+def dispatchInput (pc : Nat) (g : Solver.Binary.Graph) : Option (Nat × Nat × Nat) := Id.run do
+  let constants := g.filterMap fun inst => match inst.2 with
+    | .user ⟨.bin _ _ _ (.imm v), _⟩ => some v.toNat
+    | _ => none
+  for seed in [1, 0, 2, 18446744073709551615] ++ constants do
+    let base := sample pc seed
+    let slots := g.filterMap fun (ip, ins) => match ins with
+      | .user ⟨.mov _ _ (.mem ea), len⟩ | .user ⟨.bin _ _ (.mem ea) _, len⟩ =>
+        some (ea.addr base (BitVec.ofNat 64 (ip + len))).toNat
+      | _ => none
+    for (p, v) in (0, 0) :: slots.flatMap (fun p => (1 :: 2 :: constants).map (p, ·)) do
+      let mut a := entrySample pc seed p v
+      for _ in [:g.length] do
+        let some (_, .user ins) := g.find? (fun b => b.1 == a.rip.toNat) | break
+        if let .call (.rel _) := ins.op then return some (seed, p, v)
+        a := Symbolic.machineStep ins a
+  return none
+"""
+
+
 def lean(source, work, *, search=False):
     proc = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true",
                            "-M6144", "--stdin", *(["--json"] if search else [])],
@@ -462,9 +489,9 @@ def symbolic(rows, graphs, work):
         yield from (i for line, i in lines.items() if line not in failed)
 
 
-def propose(batch, work):
+def propose(batch, work, *, hints=(), discover=True):
     """Use the executable checker to search. Only the later kernel proofs count."""
-    code = [PRELUDE]
+    code = [PRELUDE, DISPATCH]
     for i, row in enumerate(batch):
         args = arguments(i, row)
         fn, pc, chunks = args.split()
@@ -479,14 +506,8 @@ def propose(batch, work):
       let some (_, Solver.Binary.Insn.user ⟨.call (.indirect (.mem ea)), _⟩) := g[1]? | return
       IO.println ("ea {i} " ++ (reprStr ea).replace "\\n" " ")
     if {str(bool(row.get("direct") and row["optional"])).lower()} then
-      for seed in [1, 0, 2, 48, 18446744073709551615] do
-        let mut a := sample {pc} seed
-        for _ in [:g.length] do
-          let some (_, .user ins) := g.find? (fun b => b.1 == a.rip.toNat) | break
-          if let .call (.rel _) := ins.op then
-            IO.println s!"dispatch {i} {{seed}}"
-            break
-          a := Symbolic.machineStep ins a
+      if let some (seed, p, v) := dispatchInput {pc} g then
+        IO.println s!"dispatch {i} {{seed}} {{p}} {{v}}"
     let body := g.dropWhile fun inst => match inst.2 with
       | .user ⟨.endbr64, _⟩ => true
       | _ => false
@@ -516,8 +537,8 @@ def propose(batch, work):
     inputs, graphs = defaultdict(list), {}
     for line in lean("".join(code), work).splitlines():
         if line.startswith("dispatch "):
-            _, i, seed = line.split()
-            batch[int(i)].setdefault("dispatch_seed", int(seed))
+            _, i, *params = line.split()
+            batch[int(i)]["dispatch_seed"] = list(map(int, params))
         if line.startswith("ea "):
             _, i, ea = line.split(" ", 2)
             batch[int(i)]["ea"] = ea.replace("ripWf := _", "ripWf := by decide")
@@ -538,7 +559,10 @@ def propose(batch, work):
     # Framed stores have a separate theorem without a result-range premise.
     graphs = {i: g for i, g in graphs.items()
               if not ("bounds" in batch[i] and "push" in batch[i] and "callee" not in batch[i])}
-    universal = set(symbolic(batch, graphs, work))
+    # An earlier proof can skip speculative search, never file-bound replay.
+    universal = {i for i in graphs if (batch[i]["pc"], batch[i]["name"], "bounds" in batch[i]) in hints}
+    if discover:
+        universal.update(symbolic(batch, {i: g for i, g in graphs.items() if i not in universal}, work))
     for i, row in enumerate(batch):
         if i in universal:
             yield dict(row, graph=graphs[i]), None, None, None
@@ -614,6 +638,8 @@ def replay_source(batch):
     """Expose the complete file-bound declarations for independent instantiation."""
     include = "import Solver.CallGraph.Linked\n" if any(r.get("indirect") for r, *_ in batch) else ""
     code = [cache.AUDIT_IMPORT, include, "import ElfData\n", PRELUDE]
+    if any("dispatch_seed" in row for row, *_ in batch):
+        code.append(DISPATCH)
     for i, (row, seed, widths, value) in enumerate(batch):
         args = arguments(i, row)
         code.append(declarations(i, row))
@@ -642,7 +668,7 @@ def replay_source(batch):
                 prop += f" ∧ {ns}.Reached binary {row['pc']} {param}"
                 term = f"""by
   refine ⟨{term}, {ns}.reached (g := {row['graph']}) bytes_{i} (by decide +kernel)
-    (sample {row['pc']} {row['dispatch_seed']}) rfl rfl rfl ?_⟩
+    (entrySample {row['pc']} {" ".join(map(str, row["dispatch_seed"]))}) rfl rfl rfl ?_⟩
   repeat' first
     | apply And.intro
     | exact True.intro

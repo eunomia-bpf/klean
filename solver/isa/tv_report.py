@@ -6,6 +6,7 @@ source names alone, and a sampled execution never supplies a proof.
 """
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import tempfile
@@ -13,8 +14,34 @@ import tempfile
 import tv
 
 
-def replay(image, ir, prefix):
-    """Share file binding and common proofs, keeping range proofs separate."""
+def attempts(rows):
+    """One bit per body, then one extra bit per applicable range proof."""
+    for row in sorted(rows, key=lambda r: (r["pc"], r["name"])):
+        yield row
+        if row["body_only"] and row["result_range"]:
+            yield dict(row, body_only=False, bounds=row["result_range"])
+
+
+def key(row):
+    return row["pc"], row["name"], "bounds" in row
+
+
+def proofs(prefix):
+    for scope in ("strict", "body"):
+        with open(prefix + "." + scope + ".jsonl") as stream:
+            for row in map(json.loads, stream):
+                if row["kind"] != "specific_input":
+                    yield key(row)
+
+
+def encode(rows, hints):
+    """Portable proof proposals in ascending entry order, with a leading sentinel."""
+    return hex(int("1" + "".join("1" if key(r) in hints else "0" for r in attempts(rows)), 2))
+
+
+def replay(image, ir, prefix, guide=None, jobs=1, proposals=None):
+    """Re-extract every candidate. A proposal supplies no SSA, bytes or theorem."""
+    hints = set(proofs(guide)) if guide else set()
     elf = tv.Elf(image)
     header, loads, _ = tv.translated.layout(elf.data)
     pop = {}
@@ -26,18 +53,41 @@ def replay(image, ir, prefix):
           open(prefix + ".body.jsonl", "w") as body):
         work = Path(tmp)
         tv.prepare(image, work, header, loads)
-        attempts = []
-        for row in rows:
-            attempts.append(row)
-            if row["body_only"] and row["result_range"]:
-                attempts.append(dict(row, body_only=False, bounds=row["result_range"]))
-        for batch in tv.cache.shards(sorted(attempts, key=lambda r: (r["fuel"], r["size"])), 30):
-            for proofs in tv.cache.shards(tv.propose(batch, work), 16):
-                for receipt in tv.replay(proofs, work):
+        inputs = list(attempts(rows))
+        if proposals:
+            bits = bin(int(proposals, 16))[3:]
+            if len(bits) != len(inputs):
+                raise ValueError("proposal length differs from the extracted candidate population")
+            hints = {key(r) for r, bit in zip(inputs, bits) if bit == "1"}
+
+        def check(batch):
+            selected = tv.propose(batch, work, hints=hints, discover=not proposals)
+            return [r for group in tv.cache.shards(selected, 16) for r in tv.replay(group, work)]
+
+        # Independent single-threaded proof runs share the immutable ELF.
+        batches = tv.cache.shards(sorted(inputs, key=lambda r: (r["fuel"], r["size"]), reverse=True), 30)
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(check, b): b for b in batches}
+            failures = []
+            for future in as_completed(futures):
+                try:
+                    receipts = future.result()
+                except RuntimeError as err:
+                    failures.append(f"{futures[future][0]['name']}: {err}")
+                    continue
+                for receipt in receipts:
                     if "bounds" not in receipt:
                         print(json.dumps(receipt), file=body)
                     if not receipt["body_only"]:
                         print(json.dumps(receipt), file=strict)
+                strict.flush()
+                body.flush()
+            if failures:
+                raise RuntimeError("\n".join(failures))
+    accepted = set(proofs(prefix))
+    if hints - accepted:
+        raise ValueError(f"missing proposed proofs: {sorted(hints - accepted)}")
+    print(encode(rows, accepted))
 
 
 def reconcile(image, prefixes):
@@ -99,11 +149,15 @@ def main():
     modes.add_argument("--replay", nargs=3, metavar=("ELF", "IR", "PREFIX"))
     modes.add_argument("--compare", nargs="+", action="append",
                        help="image label followed by chronological prefixes, repeat per image")
+    parser.add_argument("--jobs", type=int, default=1, help="independent single-threaded proof batches")
+    hints = parser.add_mutually_exclusive_group()
+    hints.add_argument("--proposals", help="recheck a printed hex proposal without repeating speculative search")
+    hints.add_argument("--guide", help="prior receipt prefix for replay hints, all proofs are rechecked")
     parser.add_argument("--identities", type=Path, help="write every identity and its membership mask")
     args = parser.parse_args()
     if args.replay:
         image, ir, prefix = args.replay
-        replay(Path(image).resolve(), Path(ir).resolve(), prefix)
+        replay(Path(image).resolve(), Path(ir).resolve(), prefix, args.guide, args.jobs, args.proposals)
         return
     sets, results, overall = {}, {}, {}
     for image, *prefixes in args.compare:

@@ -200,7 +200,9 @@ jobs:
       - name: Call-graph resource certificates
         run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
       - name: Direct call chain closure
-        run: python3 tests/calls/closure_check.py
+        run: |
+          python3 tests/calls/closure_check.py
+          python3 tests/calls/reader_check.py
       - name: Nested counter summaries
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean

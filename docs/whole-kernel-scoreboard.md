@@ -169,9 +169,15 @@ SSA blocks.
 
 [Proof dependencies](../tests/resource/preempt_deps.lean) retain **22/22**
 live paths from eight entrypoints at `324db143`, including the paths
-introduced at `810cda5f`. The check follows theorem bodies. The eight
-Iris and MoverLogic paths from the two linked roots include the following
-edges through `CounterTransfer.transfer`.
+introduced at `810cda5f`. The check follows theorem bodies. The table
+below scopes the eight Iris and MoverLogic paths from the two linked-counter
+roots only, and the complete Iris and MoverLogic inventory is ten
+root–target pairs across three entrypoints. `PreemptionClosure.replay`
+adds two more ownership pairs, to `Iris.BI.sep_mono_left` and
+`UPred.bupd_ownM_update`, without a `CounterTransfer.transfer` edge: its
+third pair goes to `Solver.Core.Reachable.invariant_induction`. The eight
+linked-counter paths include the following edges through
+`CounterTransfer.transfer`.
 
 | Root | Target | Witness path (from `CounterTransfer.transfer`) |
 | --- | --- | --- |
@@ -185,10 +191,11 @@ edges through `CounterTransfer.transfer`.
 | `LinkedCounter.Fast.replay` `324db143` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
 
 The other 14 paths at `324db143` check the transfer itself from
-`LinkedCounter.Fast.replay`, two ownership dependencies from
-`PreemptionClosure.replay`, five property-specific soundness proofs and
-six paths to `Solver.Core.Reachable.invariant_induction`. The wrapper
-fold at `53483070` preserves these checks.
+`LinkedCounter.Fast.replay`, the three `PreemptionClosure.replay` pairs
+above (two ownership dependencies and one machine-lift path), five
+property-specific soundness proofs and the other five paths to
+`Solver.Core.Reachable.invariant_induction`. The wrapper fold at
+`53483070` preserves these checks.
 
 #### Universal SSA-to-binary translation validation
 

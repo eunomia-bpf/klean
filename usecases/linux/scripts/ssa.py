@@ -1,6 +1,7 @@
 """Share one identity check, SSA emission and audited replay across properties."""
 from collections import Counter
 from contextlib import ExitStack
+from functools import partial
 from hashlib import sha1, sha256
 import json
 import re
@@ -569,14 +570,64 @@ def functions(work, build, pack, inventory):
         source = path.read_text()
         # The return model does not cover a call that returns more than once.
         returns_twice = re.search(r"\breturns_twice\b", source) is not None
+        explicit = {}
+
+        def lowered(name, source=source, explicit=explicit):
+            if not explicit:
+                explicit.update((f["name"], f) for f in extract.iter_functions(
+                    source, asm_rules=rules, expand_addresses=True))
+            return explicit[name]
+
         for fn in extract.iter_functions(source, asm_rules=rules):
             key = quote(fn["name"], safe="$") + "@" + unit
             ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
             if pending.pop(key, None) != ir_hash:
                 raise ValueError("SSA identity mismatch: " + key)
-            yield unit, key, ir_hash, returns_twice, rp.ReducedProduct(fn)
+            product = rp.ReducedProduct(fn)
+            product.explicit = partial(lowered, fn["name"])
+            yield unit, key, ir_hash, returns_twice, product
     if pending:
         raise ValueError("incomplete SSA replay")
+
+
+def admitted(key, product, returns_twice):
+    """The emitted body, the proposals it admits, and what it leaves unread.
+
+    An extra-model instruction admits no proposal. An unread operand admits
+    no step bound.
+    """
+    fn = product.fn
+    proposed = plans(fn, product) | ({} if returns_twice else returning_plans(fn, product))
+    if not returns_twice and (plan := rp.store_plan(fn, product)):
+        proposed["reduced_stores"] = plan
+    proposed |= private_plans(fn, proposed, returns_twice)
+    # The sweep's identity hashes the parsed body; field reads are for replay.
+    definition, marker = rp.emit(call_fields(fn) if RETURNING.keys() & proposed else fn)
+    # The step bound and the reduced store proof make no claim about
+    # effects inside arbitrary assembly calls. Every other proposal
+    # still requires a barrier, except read templates of a proposal
+    # that checks them.
+    strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
+                                RETURNING_LOOPS}
+    if proposed and (not marker or (strict and any(
+            "site" in i and not barrier(i)
+            and not (TEMPLATES in proposed and read_template(i))
+            and not (STEP_TEMPLATES in proposed and straight_template(i))
+            and not (GOTOS in proposed and resumable(i))
+            for _, _, i in extract.instructions(fn)))):
+        raise ValueError("unexpected assembly in SSA replay: " + key)
+    if extract.has_extram(definition):
+        return definition, {}, "extram"
+    unread = extract.unresolved(definition)
+    if unread:
+        for name in STEP_BOUNDS:
+            proposed.pop(name, None)
+    if "Val.undef" in definition:
+        proposed.pop("access_order", None)
+        proposed.pop("returning_access_order", None)
+        proposed.pop("private_access_order", None)
+        proposed.pop("private_returning_access_order", None)
+    return definition, proposed, "operand" if unread else None
 
 
 def candidates(work, build, pack, inventory, selectors=None):
@@ -584,41 +635,28 @@ def candidates(work, build, pack, inventory, selectors=None):
         fn = product.fn
         if selectors:
             selectors(unit, ir_hash, returns_twice, product)
-        proposed = plans(fn, product) | ({} if returns_twice else returning_plans(fn, product))
-        if not returns_twice and (plan := rp.store_plan(fn, product)):
-            proposed["reduced_stores"] = plan
-        proposed |= private_plans(fn, proposed, returns_twice)
-        if not proposed:
-            continue
-        # The identity above hashes the parsed body; field reads are for replay.
-        definition, marker = rp.emit(call_fields(fn) if RETURNING.keys() & proposed else fn)
-        # The step bound and the reduced store proof make no claim about
-        # effects inside arbitrary assembly calls. Every other proposal
-        # still requires a barrier, except read templates of a proposal
-        # that checks them.
-        strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
-                                    RETURNING_LOOPS}
-        if not marker or (strict and any(
-                "site" in i and not barrier(i)
-                and not (TEMPLATES in proposed and read_template(i))
-                and not (STEP_TEMPLATES in proposed and straight_template(i))
-                and not (GOTOS in proposed and resumable(i))
-                for _, _, i in extract.instructions(fn))):
-            raise ValueError("unexpected assembly in SSA replay: " + key)
-        if extract.has_extram(definition):
-            continue
-        if extract.unresolved(definition):
-            for key in STEP_BOUNDS:
-                proposed.pop(key, None)
-        if "Val.undef" in definition:
-            proposed.pop("access_order", None)
-            proposed.pop("returning_access_order", None)
-            proposed.pop("private_access_order", None)
-            proposed.pop("private_returning_access_order", None)
-        if proposed:
-            row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
-                       definition_sha256=sha256(definition.encode()).hexdigest())
-            yield row, definition, proposed
+        definition, proposed, opening = admitted(key, product, returns_twice)
+        bodies = [(fn, definition, proposed, {})]
+        # Keep every proof of the compact body, and its digest. Where that body
+        # is open, add what it lacks from the same function with constant
+        # addresses made explicit at their use sites.
+        if opening and (lower := getattr(product, "explicit", None)):
+            alt = lower()
+            if alt["blocks"] != fn["blocks"]:
+                code, extra, still = admitted(key, rp.ReducedProduct(alt), returns_twice)
+                if not still:
+                    # Loop proposals are left out: the kernel rejects some on
+                    # explicit bodies, and one rejection stops the replay.
+                    extra = {k: v for k, v in extra.items()
+                             if k not in (LOOPS, RETURNING_LOOPS)
+                             and (opening == "extram" or k in STEP_BOUNDS)}
+                    bodies.append((alt, code, extra, dict(explicit_addresses=True)))
+        for body, code, claims, extra in bodies:
+            if claims:
+                row = dict(unit=unit, name=fn["name"], blocks=len(body["blocks"]),
+                           ir_hash=ir_hash, definition_sha256=sha256(code.encode()).hexdigest(),
+                           **extra)
+                yield row, code, claims
 
 
 def certificate(i, name, key, plan):

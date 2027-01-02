@@ -154,14 +154,16 @@ private theorem body_head {s : Rt} {head p i q : Nat} (get : s.get "0" = some (.
 private theorem leave_header (s : Rt) (p i : Nat) :
     finish (header s p i) .ptr (.cbr (.reg "12") "13" "5") =
       some (.jump (if maskU 64 i == 0 then "13" else "5")) := by
-  by_cases zero : maskU 64 i = 0 <;>
-    simp [finish, evalVal, evalScalar, Scalar.concrete, get_set_self, header, zero]
+  unfold header
+  generalize maskU 64 i = n
+  by_cases zero : n = 0 <;>
+    simp [finish, controlWord, maskU, evalVal, evalScalar, Scalar.concrete, get_set_self, zero]
 
 private theorem leave_body (s : Rt) (head p i q : Nat) :
     finish (body s head p i q) .ptr (.cbr (.reg "8") "13" "9") =
       some (.jump (if q == head then "13" else "9")) := by
   by_cases last : q = head <;>
-    simp [finish, evalVal, evalScalar, Scalar.concrete, get_set_self, body, last]
+    simp [finish, controlWord, maskU, evalVal, evalScalar, Scalar.concrete, get_set_self, body, last]
 
 private theorem ret_node (s : Rt) (p i fuel : Nat) :
     runFn fn_seq_list_start (fuel + 1) ((header s p i).arrive "9") "13" = some (.word p) := by
@@ -259,7 +261,8 @@ theorem seq_list_start_total {h : Heap} {head first x n : Nat} {m : Mem}
   have leave : finish tested .ptr (.cbr (.reg "4") "13" "9") =
       some (.jump (if first == head then "13" else "9")) := by
     by_cases empty : first = head <;>
-      simp [finish, evalVal, evalScalar, Scalar.concrete, get_set_self, empty, tested, loaded]
+      simp [finish, controlWord, maskU, evalVal, evalScalar, Scalar.concrete, get_set_self, empty,
+        tested, loaded]
   have run : runEntry fn_seq_list_start (k + 2) [head, i] { mem := m } =
       (runFn fn_seq_list_start (k + 1) (tested.arrive "entry")
         (if first == head then "13" else "9")).bind Scalar.concrete := by

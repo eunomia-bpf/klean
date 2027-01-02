@@ -817,6 +817,22 @@ Linux internal-body count to 107 and records 287 separate caller-only
 proofs for functions that make direct calls; the 96 above is the
 pre-nested internal count of this replay.
 
+### Step bounds through `asm goto`
+
+`StepBound.VerifiedBranching` adds to the returning-call machine a step from
+an output-free inline-assembly `callbr` to any of its listed labels, with
+arbitrary memory. Each branch and each call return counts once; callee and
+assembly instructions do not. `Term.callbr` now carries every indirect label.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with `asm goto` | 58 |
+
+The emitted functions with an output-free `asm goto` include others that have
+further assembly statements or loops; this search does not submit them. The
+replay did not repeat the inventory identity check of the full sweep, so the
+table above keeps its earlier measurement.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)

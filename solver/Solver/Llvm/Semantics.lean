@@ -1088,8 +1088,8 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   | .unreachable => failure
 
 /-- An unmodeled assembly branch cannot produce a successor or a result. -/
-theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t f : String) :
-    finish r ret (.callbr c t f) = none := rfl
+theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t : String) (others : List String) :
+    finish r ret (.callbr c t others) = none := rfl
 
 def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with

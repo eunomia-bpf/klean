@@ -1064,7 +1064,7 @@ sites, 5,258 have no residual site in the assembly command's classification.
 The sweep independently rechecks site keys, lowering, canonical bytes
 and machine proofs. Of 15,818 conditional results, 11,391 direct sites
 use 90 distinct effects lifted by
-[`Instruction.replay`](../solver/Solver/EndToEnd/Instruction.lean) to
+[`Instruction.replay`](../solver/Solver/Isa/Instruction.lean) to
 contracts on the issuing CPU. The `binaryBinding` premise requires dispatch, bytes,
 operand allocation and the sequential step rule. Multi-instruction paths
 and system interfaces receive no credit from a constituent alone.

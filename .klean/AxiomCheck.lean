@@ -50,7 +50,7 @@ import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWritesBound
 import Solver.Flow
 import Solver.Flow.SSA
-import Solver.EndToEnd.Instruction
+import Solver.Isa.Instruction
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg

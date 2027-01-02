@@ -37,6 +37,11 @@ def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
       X64.fetch c raw.length = (Solver.Machine.Image.fetch
         (load img before) pc raw.length).map UInt8.toBitVec
 
+/-- The closed execution carried by a receipt, without its loader clause. -/
+theorem Receipt.closed {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Closed pc xs :=
+  receipt.2.2.1
+
 open Solver.Machine.Image in
 theorem entry_loaded {pc : Nat} {raw : List UInt8} {xs : Block}
     (bound : pc + xs.flatten.length ≤ 2^64) (bytes : xs.flatten = raw.map UInt8.toBitVec)
@@ -71,6 +76,6 @@ theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded
 
 theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs) : Bounded pc xs :=
-  receipt.2.2.1.bounded
+  receipt.closed.bounded
 
 end Solver.EndToEnd.LinkedBlock

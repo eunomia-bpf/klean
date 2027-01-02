@@ -704,6 +704,23 @@ of the full sweep, so the table above keeps its earlier measurement.
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
 
+### Step bounds for ranked loops
+
+The whole-build SSA replay also submits call-free functions with loops to
+`InductiveBound`, which the fixture replay in `solver/flow/forward.py`
+already used. Only certificates Lean can check from their edge rows are
+proposed; path enumeration is not. These functions have no acyclic rank,
+so the row does not overlap the step bound row above.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops | 96 |
+
+All 96 use linear ranking. A bound can be as large as the counter's word
+range and says nothing about successful return. Loops in functions that
+make calls are excluded. The replay did not repeat the inventory identity
+check of the full sweep, so the table above keeps its earlier measurement.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)

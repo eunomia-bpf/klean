@@ -57,8 +57,10 @@ class AccessTypeTest(unittest.TestCase):
                 self.assertEqual(ins["v"], literal)
                 self.assertEqual(K.lean_val(ins["v"]), K.UNSIZED)
 
-    def test_integer_constants_are_unchanged(self):
-        self.assertIn("Val.int 64 (-7)", emit("%r = call i64 @g(i64 -7)"))
+    def test_integer_operands_keep_their_width(self):
+        for width in (8, 64):
+            self.assertIn(f"Val.int {width} ({2**width - 7})",
+                          emit(f"%r = call i64 @g(i{width} -7)"))
         self.assertIn("Val.int 64 (9)", emit("%r = phi i64 [ 9, %entry ]"))
 
 

@@ -64,15 +64,40 @@ def fragment(libc, symbol, resume):
     raise ValueError(f"no move sequence ending in a syscall in {symbol}")
 
 
-def route(libc, start, stop, bias):
-    """Propose a direct-control path. Lean checks fetch, decoding and effects."""
-    listing = run("objdump", "-dw", libc, text=True, capture_output=True).stdout
+def instructions(libc, symbol=None):
+    """Propose instruction boundaries, optionally within a single symbol."""
+    options = [] if symbol is None else [f"--disassemble={symbol}"]
+    listing = run("objdump", "-dw", *options, libc, text=True, capture_output=True).stdout
     code = {}
     for line in listing.splitlines():
         fields = line.split("\t")
         if len(fields) >= 3 and re.fullmatch(r"\s*[0-9a-f]+:", fields[0]):
             pc = int(fields[0].strip()[:-1], 16)
             code[pc] = bytes.fromhex(fields[1]), fields[2].split()
+    return code
+
+
+def return_edges(code, caller, callee, resume, finish, bias):
+    """Propose two installed edges, never infer a RET target from file order."""
+    start = resume - bias
+    if start not in code:
+        raise ValueError("missing resumed instruction")
+    # Only consider the exit caller and the exit function itself. An
+    # arbitrary reference elsewhere in the library need not be on this path.
+    direct = [pc for pc, (_, fields) in caller.items()
+              if fields[0] in ("call", "jmp") and len(fields) > 1
+              and re.fullmatch("[0-9a-f]+", fields[1]) and int(fields[1], 16) == finish]
+    previous = [pc for pc, (raw, fields) in callee.items()
+                if pc + len(raw) == finish and fields[0] not in ("call", "ret", "syscall")
+                and not fields[0].startswith(("j", "nop"))]
+    if not direct and not previous:
+        raise ValueError("missing transfer to exit fragment")
+    transfer, = direct or previous
+    return [(bias + pc, list(code[pc][0])) for pc in (start, transfer)]
+
+
+def route(code, start, stop, bias):
+    """Propose a direct-control path. Lean checks fetch, decoding and effects."""
     pending = deque([start])
     parent = {start: None}
     while pending:
@@ -98,6 +123,20 @@ def route(libc, start, stop, bias):
                 pending.append(dst)
                 parent[dst] = pc
     raise ValueError("no direct route from import to syscall fragment")
+
+
+def client_path(code, app):
+    """Follow descriptor setup through the local wrappers and the write PLT."""
+    pop, = [pc for pc, (_, fields) in app.items() if fields[:2] == ["pop", "%rdi"]]
+    push, = [pc for pc, (raw, fields) in app.items()
+             if fields[0] == "push" and pc + len(raw) == pop]
+    plt, = {int(fields[1], 16) for _, fields in code.values()
+            if fields[0] == "call" and fields[-1] == "<write@plt>"}
+    return route(code, push, plt, 0) + [(plt, list(code[plt][0]))]
+
+
+def slices(cuts):
+    return ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in cuts)
 
 
 def handler_layout(raw, loads, entry, size, count):
@@ -157,10 +196,16 @@ def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     bias = output["bias"]
     if bias != finish["bias"] or bias % 4096:
         raise ValueError("write and exit do not share an aligned load bias")
-    cuts = route(libc, row["pc"], output["pc"], bias)
-    path = ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in cuts)
+    code = instructions(libc)
+    cuts = route(code, row["pc"], output["pc"], bias)
+    edges = return_edges(code, instructions(libc, "exit"), instructions(libc, "_Exit"),
+                         output["resume"], finish["pc"], bias)
+    ends, path = slices(edges), slices(cuts)
     fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
     coords = ", ".join(str(site[k]) for k in fields)
+    client = instructions(image)
+    setup = client_path(client, instructions(image, "echo_main"))
+    code_seg, = {imports.locate(loads, pc, len(raw))[0] for pc, raw in setup}
     j = site["segment"]
     k = layout["segment"]
     params = ", ".join(str(layout[key]) for key in ("va", "pa", "limit", "scratch", "entry", "leave"))
@@ -181,6 +226,9 @@ theorem copied : UserCopy.Receipt binary copySite :=
 def mapping : FullWrite.Layout := ⟨{params}⟩
 def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
+def setupCuts : List Solver.Binary.Slice := [{slices(setup)}]
+def payloadRegs : Payload := ⟨.rbx, .r15⟩
+def returning : ReturnRoute := ⟨{ends}⟩
 def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
 def device : Solver.Machine.PolledOutput.Config :=
   ⟨.pio {ports['data']} {ports['status']}, {ports['mask']}⟩
@@ -195,9 +243,11 @@ def platform : Solver.Core.Platform :=
   ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
 def witness : LinkedBlock.State platform where
   cpus := fun _ =>
-    let rs := ((X86.Regs.set {{}} .rsp 0x80000).set .rdi invocation.fd).set .rsi 0x40000
+    let rs := (X86.Regs.set {{}} .rsp 0x80000).set .rbx 0x40000
     let n := BitVec.ofNat 64 invocation.payload.length
-    ⟨⟨{{ rip := BitVec.ofNat 64 (bias + row0.pc), regs := rs.set .rdx n }},
+    let got := ({{}} : X86.Cpu).mem.writeSize .q (BitVec.ofNat 64 row0.site)
+      (BitVec.ofNat 64 (bias + row0.pc))
+    ⟨⟨{{ rip := BitVec.ofNat 64 {setup[0][0]}, regs := rs.set .r15 n, mem := got }},
     .user, fun _ => 0, fun _ => 0, 0, false, []⟩, [], fun _ => none, ()⟩
   memory := fun _ => 0
   memorySys := ()
@@ -207,15 +257,16 @@ def witness : LinkedBlock.State platform where
   bus := ()
 
 theorem console :
-    ((UserSegment.follow 0 wrapperCuts witness).map fun s => (LinkedBlock.cpu s 0).rip.toNat) =
-      some (bias + invocation.output.pc) ∧
+    ((UserSegment.follow 0 (setupCuts ++ wrapperCuts) witness).map fun s =>
+      (LinkedBlock.cpu s 0).rip.toNat) = some (bias + invocation.output.pc) ∧
     invocation.payload = {list(payload)} ∧
     (invocation.output.resume bias).toNat = {output['resume']} ∧
     (invocation.finish.resume bias).toNat = {finish['resume']} ∧
     copyFunction.matches binary true = true ∧
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
-      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping wrapperCuts := by
+      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device
+      mapping setupCuts wrapperCuts payloadRegs returning := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -224,6 +275,7 @@ theorem console :
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_
+    (by decide +kernel) ?_ Client.ok{code_seg} Client.mem{code_seg} ?_ ?_ ?_
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -255,11 +307,44 @@ theorem console :
       simp
     · change X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .rdx)) = _
       simp
+  · intro a t
+    have same : t.regs =
+        (setupCuts.dropLast.foldl UserSegment.project {{ a with rip := 0 }}).regs :=
+      UserSegment.project_jmp _ (x := ⟨{setup[-1][0]}, {setup[-1][1]}⟩) ⟨_, _, rfl, rfl⟩
+    rw [same]
+    have full : ∀ v : X86.Val, X86.Value.trunc .q v = v := fun v => by
+      change v &&& BitVec.allOnes 64 = v
+      exact BitVec.and_allOnes
+    refine ⟨?_, ?_, ?_⟩
+    · change X86.Value.trunc .d (X86.Value.trunc .d (X86.Value.trunc .d (X86.Value.trunc .d
+        (X86.Value.trunc .d (X86.Value.trunc .d (X86.Value.trunc .d (X86.Value.trunc .d
+          ((a.mem.writeSize .q (a.regs.get .rsp - 8) 1).readSize .q
+            (a.regs.get .rsp - 8))))))))) = 1
+      rw [UserSegment.read_written]
+      rfl
+    · change X86.Value.trunc .q (X86.Value.trunc .q (X86.Value.trunc .q
+        (X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .rbx))))) = a.regs.get .rbx
+      simp only [full]
+    · change X86.Value.trunc .q (X86.Value.trunc .q (X86.Value.trunc .q
+        (X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .r15))))) = a.regs.get .r15
+      simp only [full]
+  · unfold clientCuts TranslatedBlock.Maps
+    decide +kernel
+  · unfold installedCuts TranslatedBlock.Maps
+    decide +kernel
+  · refine ⟨by decide +kernel, ⟨_, rfl⟩, ?_⟩
+    intro a
+    refine ⟨_, rfl, ?_⟩
+    first
+    | exact ⟨rfl, rfl⟩
+    | simp only [X86.step, X86.Cpu.stopped, Option.isSome, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨rfl, rfl⟩
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
-                       output=output, finish=finish, wrapper_cuts=cuts, copy_site=site,
-                       layout=layout, ports=ports), names
+                       output=output, finish=finish, setup_cuts=setup, wrapper_cuts=cuts,
+                       return_edges=edges,
+                       copy_site=site, layout=layout, ports=ports), names
 
 
 def replay(image, libc, kernel, ir, work):
@@ -284,16 +369,21 @@ def replay(image, libc, kernel, ir, work):
                   theorem="Solver.EndToEnd.LinkedWrite.linked", unit="invocation",
                   tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
                              ClosedForProperty=0),
+                  client=dict(instructions=len(evidence["setup_cuts"]), descriptor="kernel checked",
+                              runtime_path="conditional"),
                   wrapper=dict(instructions=len(evidence["wrapper_cuts"]), witness="zero TLS",
                                forwarding="kernel checked", runtime_path="conditional"),
+                  continuation=dict(resume="first instruction checked",
+                                    transfer="destination and liveness checked",
+                                    middle="conditional", status="conditional"),
                   residual=[
-                      "Runtime dispatch and installation, application and library control paths, "
-                      "descriptor, initial payload and runtime branch choices",
+                      "Runtime dispatch and installation, application, client and library control "
+                      "paths, initial payload and runtime branch choices",
                       "Launch configuration and direct map, virtual/physical data coherence, "
                       "execution between handler sites, saved registers and returned count",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
-                      "Caller comparison, live exit PC and process termination"])
+                      "Intervening caller path, status comparison and process termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

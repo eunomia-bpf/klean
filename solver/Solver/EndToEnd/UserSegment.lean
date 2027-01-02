@@ -8,6 +8,24 @@ open Solver.Core Solver.Machine Solver.Machine.Privilege
 open TranslatedBlock (tlb)
 open LinkedBlock (cpu)
 
+theorem read_written (m : X86.Mem) (a v : X86.Val) :
+    (m.writeSize .q a v).readSize .q a = v := by
+  have apart (x y : X86.Val) (h : x ≠ y) : a + x ≠ a + y :=
+    fun e => h ((BitVec.add_right_inj _).mp e)
+  have first (y : X86.Val) (h : 0 ≠ y) : a ≠ a + y := by
+    exact fun e => apart 0 y h ((BitVec.add_zero a).trans e)
+  simp only [X86.Mem.readSize, X86.Mem.writeSize, show X86.Size.q.bytes = 8 by rfl,
+    X86.Mem.readN, X86.Mem.writeN, BitVec.add_assoc]
+  simp (disch := (first | apply apart; decide | apply first; decide)) only
+    [X86.Mem.read_write_same, X86.Mem.read_write_ne]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth]
+  have range : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) ∨
+      (32 ≤ i ∧ i < 40) ∨ (40 ≤ i ∧ i < 48) ∨ (48 ≤ i ∧ i < 56) ∨ 56 ≤ i := by omega
+  rcases range with h | h | h | h | h | h | h | h <;>
+    simp (disch := omega) [decide_eq_true, decide_eq_false] <;> congr 1 <;> omega
+
 def machine (p : Platform) (space : Space) (i : CpuId) (cuts : List Binary.Slice) :
     MachineSemantics (LinkedBlock.platform p) where
   step s l t := ∃ op : _root_.X86.Instr,
@@ -141,6 +159,16 @@ theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
     rw [List.length_cons, List.replicate_succ]
     exact ⟨t, .step one path, result⟩
 
+theorem return_live {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
+    (step : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u) :
+    (cpu u i).stopped = false := by
+  obtain ⟨live, _, j, c, ⟨op, ⟨rfl, rfl⟩, _, exec⟩, rfl⟩ := step
+  have state := congrArg Prod.snd exec
+  change { w.cpus j with arch := Arch.X86.sysret (w.cpus j).arch } = c at state
+  subst c
+  simp only [cpu, replaceCpu, ↓reduceIte]
+  exact live
+
 theorem returned {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
     (step : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u) :
     (u.cpus i).arch.mode = .user ∧ ((u.cpus i).arch.read .efer)[0] = true := by
@@ -173,6 +201,24 @@ def follow (i : CpuId) : List Binary.Slice → LinkedBlock.State p → Option (L
       | _ => none
     else none
 
+theorem follow_append (xs ys : List Binary.Slice) (s : LinkedBlock.State p) :
+    follow i (xs ++ ys) s = (follow i xs s).bind (follow i ys) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.cons_append, follow]
+    split <;> try rfl
+    split <;> try rfl
+    apply ih
+
+/-- A successful replay starts at its first proposed PC. -/
+theorem follow_head {x : Binary.Slice} {xs : List Binary.Slice} {s t : LinkedBlock.State p}
+    (path : follow i (x :: xs) s = some t) : (cpu s i).rip.toNat = x.pc := by
+  rw [follow] at path
+  split at path
+  · rename_i ok; exact ok.1
+  · contradiction
+
 /-- Project away only RIP between cuts, retaining the effects of calls,
 loads and stores. A conditional jump can be skipped in this projection
 when its taken target is canonical. -/
@@ -192,6 +238,26 @@ def project (c : _root_.X86.Cpu) (x : Binary.Slice) : _root_.X86.Cpu :=
       | _ => next
     { out with rip := 0 }
   | _ => c
+
+/-- A jump writes no register, even when its target comes from memory and
+the projection cannot decide whether that target is canonical. -/
+theorem project_jmp (c : _root_.X86.Cpu) {x : Binary.Slice}
+    (jump : ∃ op target, Binary.decode x.bytes = some (.user op) ∧ op.op = .jmp target) :
+    (project c x).regs = c.regs := by
+  obtain ⟨op, target, dec, kind⟩ := jump
+  have keep : (_root_.X86.step op { c with rip := BitVec.ofNat 64 x.pc, ms := none }).regs =
+      c.regs := by
+    unfold _root_.X86.step
+    rw [kind]
+    cases target <;>
+      simp only [_root_.X86.Cpu.setRipChecked] <;>
+      repeat' (first | rfl | split)
+  simp only [project, dec]
+  split
+  · rename_i h; cases kind.symm.trans h
+  · split <;> first | rfl | exact keep
+  · rename_i h; cases kind.symm.trans h
+  · exact keep
 
 private theorem project_step {x : Binary.Slice} {op : _root_.X86.Instr} {c : _root_.X86.Cpu}
     (dec : Binary.decode x.bytes = some (.user op))
@@ -261,5 +327,69 @@ theorem follow_sound {s t : LinkedBlock.State p} {xs : List Binary.Slice}
     refine ⟨.step first rest, Eq.trans ?_ result⟩
     simp only [u, cpu, replaceCpu, ↓reduceIte]
     rfl
+
+/-- Replay just the ISA component, including the real branch targets and flags. -/
+def run : List Binary.Slice → _root_.X86.Cpu → Option _root_.X86.Cpu
+  | [], a => some a
+  | x :: xs, a =>
+    if a.rip.toNat = x.pc ∧ a.stopped = false then
+      match Binary.decode x.bytes with
+      | some (.user op) => run xs (_root_.X86.step op a)
+      | _ => none
+    else none
+
+theorem run_eq (xs : List Binary.Slice) (s : LinkedBlock.State p) :
+    run xs (cpu s i) = (follow i xs s).map (fun t => cpu t i) := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [run, follow]
+    split <;> try rfl
+    split <;> try rfl
+    rw [← ih]
+    simp only [cpu, replaceCpu, ↓reduceIte]
+    rfl
+
+/-- Turn a register-level computation into fetched steps in the original state. -/
+theorem run_sound {xs : List Binary.Slice} {s : LinkedBlock.State p} {a : _root_.X86.Cpu}
+    (result : run xs (cpu s i) = some a)
+    (bound : SyscallEntry.BoundText space (tlb s i) s.memory xs) (sub : xs ⊆ cuts) :
+    ∃ t, Steps (machine p space i cuts) s (List.replicate xs.length .tau) t ∧ cpu t i = a := by
+  rw [run_eq, Option.map_eq_some_iff] at result
+  obtain ⟨t, path, eq⟩ := result
+  exact ⟨t, (follow_sound path bound sub).1, eq⟩
+
+theorem run_append (xs ys : List Binary.Slice) (a : _root_.X86.Cpu) :
+    run (xs ++ ys) a = (run xs a).bind (run ys) := by
+  induction xs generalizing a with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.cons_append, run]
+    split <;> try rfl
+    split <;> try rfl
+    apply ih
+
+/-- The final transfer reaches its destination for every running input.
+No stack contents or branch outcomes are supplied by the caller here. -/
+def Lands (first : Binary.Slice) (rest : List Binary.Slice) (dest : Nat) : Prop :=
+  ∀ a : _root_.X86.Cpu, ∃ b,
+    run (first :: rest) { a with rip := BitVec.ofNat 64 first.pc, ms := none } = some b ∧
+    b.rip.toNat = dest ∧ b.stopped = false
+
+theorem Lands.result {first : Binary.Slice} {rest xs : List Binary.Slice} {dest : Nat}
+    {a b : _root_.X86.Cpu} (lands : Lands first rest dest)
+    (path : run (xs ++ first :: rest) a = some b) :
+    b.rip.toNat = dest ∧ b.stopped = false := by
+  rw [run_append, Option.bind_eq_some_iff] at path
+  obtain ⟨c, _, last⟩ := path
+  obtain ⟨d, calcPath, hit⟩ := lands c
+  have valid : c.rip.toNat = first.pc ∧ c.stopped = false := by
+    apply Classical.byContradiction
+    intro h
+    simp [run, h] at last
+  have ms : c.ms = none := Option.isNone_iff_eq_none.mp (Option.isSome_eq_false_iff.mp valid.2)
+  simp only [← valid.1, BitVec.ofNat_toNat, ← ms] at calcPath
+  have eq : b = d := Option.some.inj (last.symm.trans calcPath)
+  exact eq.symm ▸ hit
 
 end Solver.EndToEnd.UserSegment

@@ -53,6 +53,23 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(console.return_edges(code, {}, callee, 0x2100, 0x200, 0x2000)[1],
                          (0x21fe, [137, 255]))
 
+    def test_client_path(self):
+        app = ("  100:\t6a 01\tpush $0x1\n"
+               "  102:\t5f\tpop %rdi\n"
+               "  103:\te8 f8 00 00 00\tcall 200 <wrap>\n")
+        code = app + ("  200:\te8 fb 00 00 00\tcall 300 <write@plt>\n"
+                      "  300:\tff 25 00 00 00 00\tjmp *0x0(%rip)\n")
+        with patch.object(console, "run") as run:
+            run.return_value.stdout = code
+            whole = console.instructions("client")
+            run.return_value.stdout = app
+            main = console.instructions("client", "echo_main")
+        self.assertEqual([pc for pc, _ in console.client_path(whole, main)],
+                         [0x100, 0x102, 0x103, 0x200, 0x300])
+        # The descriptor must be set by an adjacent push and pop.
+        with self.assertRaises(ValueError):
+            console.client_path(whole, {pc: main[pc] for pc in (0x102, 0x103)})
+
     def test_handler_layout(self):
         # The last segment has zero-filled space beyond its file bytes.
         loads = [(1, 0x8000, 0x1000, 9, 9, 5), (10, 0x9000, 0x2000, 1, 0x100, 6)]
@@ -83,6 +100,10 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(report["host"]["stdout"], "hello world\n")
         self.assertEqual(report["tiers"]["ClosedForProperty"], 0)
         self.assertEqual(report["tiers"]["ConditionallyMachineVerified"], 1)
+        setup = evidence["setup_cuts"]
+        self.assertEqual(report["client"]["instructions"], len(setup))
+        self.assertEqual(report["client"]["descriptor"], "kernel checked")
+        self.assertEqual(report["client"]["runtime_path"], "conditional")
         cuts = evidence["wrapper_cuts"]
         self.assertEqual(cuts[0][0], evidence["output"]["bias"] + evidence["relocation"]["pc"])
         self.assertEqual(report["wrapper"]["instructions"], len(cuts))

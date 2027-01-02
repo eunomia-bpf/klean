@@ -1871,6 +1871,11 @@ def lean_asm_call(ins):
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
+def assumption(ins):
+    """A direct `llvm.assume` call."""
+    return not ins["indirect"] and ins.get("callee") == "llvm.assume"
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2029,6 +2034,10 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
     elif op == "insertvalue" and "idx" in ins:
         body = f"Instr.insertvalue {lean_val(ins['v'])} {lean_val(ins.get('insert'))} {ins['idx']}"
+    elif op == "call" and assumption(ins):
+        # Runs no code. Dropping the condition keeps every defined execution,
+        # and a result-free step keeps statement positions.
+        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

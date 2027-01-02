@@ -68,6 +68,11 @@ calls, unmatched assembly and functions absent from the IR remain premises.
 A function has no summary if its block heights do not stay finite, if it writes
 the counter in another way, or if a callee has no summary.
 
+The checked counter is a natural number.
+[Word](Solver/Resource/Word.lean) carries the result to a wrapping word of any
+width for one thread or an interleaving of threads, when the initial value plus
+the checked peaks fits in that width.
+
 [Nested](Solver/Resource/Nested.lean) lets handlers interrupt a function, and
 each other, between any two steps. For handlers whose summary requires nothing
 and has no nonzero net change, the interrupted function is in a state it also

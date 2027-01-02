@@ -506,6 +506,7 @@ run_meta do
     ``Klean.Llvm.Mem.alloc_wf,
     ``Klean.Llvm.Mem.forget_wf,
     ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.Scalar.ofChoice_surjective,
     ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,

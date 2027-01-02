@@ -2109,3 +2109,17 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} linked call statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.Resource.Correlated.neg_neg,
+    ``Solver.Resource.Correlated.compatible_refl,
+    ``Solver.Resource.Correlated.compatible_symm,
+    ``Solver.Resource.Correlated.neg_compatible,
+    ``Solver.Resource.Correlated.compatible_neg_self,
+    ``Solver.Resource.Correlated.Split.negBoth,
+    ``Solver.Resource.Correlated.drop_idem,
+    ``Solver.Resource.Correlated.drop_none]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} correlated branch statements)"

@@ -116,6 +116,47 @@ def template_names(site, names):
     return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
 
 
+# A branch fact about one SSA value: (base value, assumed value). The base is
+# the value directly tested, or the operand of a `xor i1 %x, true` negation,
+# so a branch on the negation uses the fact about the operand and the reverse.
+# A `freeze` result never enters a fact: it only observes a value, and the
+# fact must not be carried through it.
+def branch_fact(ins, defs):
+    """(base, assumed) for a conditional branch, or None if it tests no
+    tracked value. Only a direct test or a test of `xor i1 %x, true` counts."""
+    cond = ins.get("cond", "")
+    d = defs.get(cond)
+    if d and d.get("op") == "xor" and d.get("ty") == "i1" and d.get("rhs") == "true" \
+            and isinstance(d.get("lhs"), str) and d["lhs"].startswith("%"):
+        return d["lhs"], False
+    if cond.startswith("%") and cond not in defs:
+        return cond, True
+    return None
+
+
+def successor_facts(ins, defs, incoming):
+    """Facts held on each successor of a conditional branch. A new fact is
+    recorded for the edge whose outcome is known; an existing fact on the
+    same base value that disagrees makes that edge infeasible and it is
+    dropped, so the same value tested twice never reaches a block twice
+    along a contradictory path."""
+    if ins.get("op") != "cbr":
+        return None
+    fact = branch_fact(ins, defs)
+    if fact is None:
+        return None
+    out = {}
+    for taken, key in ((True, "t"), (False, "f")):
+        # The base value on this edge: the fact's assumed value when the
+        # condition is taken, its negation otherwise (for a `xor i1, true`
+        # test, `fact[1]` already carries the reversal).
+        base = fact[1] if taken else not fact[1]
+        if any(f[0] == fact[0] and f[1] != base for f in incoming):
+            continue
+        out[key] = [f for f in incoming if f[0] != fact[0]] + [(fact[0], base)]
+    return out
+
+
 def scan(unit, path, rules, resource, flags=0):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
@@ -137,6 +178,12 @@ def scan(unit, path, rules, resource, flags=0):
             yield row
             continue
         blocks = []
+        # SSA definitions of this function, for branch facts: a `xor` of an
+        # `i1` with `true` negates its operand. A value redefined in SSA
+        # cannot occur twice, and a `freeze` result is never a definition
+        # that carries a fact (see `branch_fact`).
+        defs = {ins["result"]: ins for _, block in fn["blocks"] for ins in block
+                if ins.get("result") and ins.get("op") in ("xor", "freeze")}
         for _, block in fn["blocks"]:
             term = block[-1] if block else {}
             op = term.get("op")
@@ -185,7 +232,15 @@ def scan(unit, path, rules, resource, flags=0):
                     acts.append(("call", ins["callee"]))
             if row["reason"]:
                 break
-            blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
+            # A conditional branch keeps its condition, its successor
+            # targets and the function-wide definitions, so `explore` can
+            # prove the fact on each edge from the facts held on the path.
+            # `cfg_of_fn` sorts edges, so the edge order is not `t` then `f`.
+            blocks.append(dict(acts=acts, succ=[], ret=op == "ret",
+                               cond=term.get("cond") if op == "cbr" else None,
+                               t=labels.get(term["t"].lstrip("%")) if op == "cbr" else None,
+                               f=labels.get(term["f"].lstrip("%")) if op == "cbr" else None,
+                               defs=defs))
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
@@ -292,14 +347,21 @@ def choice(name, found):
 
 
 def explore(blocks, summaries, limit):
-    """Reachable block heights under the given callee summaries."""
+    """Reachable block heights under the given callee summaries.
+
+    Successors named in `succ_facts` carry the branch facts proved on the
+    edge, so a later test of the same value (directly, or through an
+    `xor i1, true` negation) prunes the contradictory edge instead of
+    recording a height for a path that cannot run.
+    """
     heights = [set() for _ in blocks]
     heights[0].add(0)
-    todo = [(0, 0)]
+    seen = {(0, 0, ())}
+    todo = [(0, 0, ())]
     low = high = 0
     deltas = set()
     while todo:
-        b, h = todo.pop()
+        b, h, facts = todo.pop()
         block = blocks[b]
         now = {h}
         for kind, callee in block["acts"]:
@@ -314,11 +376,27 @@ def explore(blocks, summaries, limit):
             if block["ret"]:
                 deltas.add(x)
             for j in block["succ"]:
-                if x not in heights[j]:
-                    if len(heights[j]) >= limit:
-                        return None
-                    heights[j].add(x)
-                    todo.append((j, x))
+                incoming = facts
+                if block.get("cond") is not None:
+                    key = "t" if j == block.get("t") else "f" if j == block.get("f") else None
+                    if key is None:
+                        continue
+                    outgoing = successor_facts(
+                        dict(op="cbr", cond=block["cond"]), block["defs"], facts)
+                    if outgoing is None:
+                        pass  # Untracked condition: facts carry over unchanged.
+                    elif key not in outgoing:
+                        continue  # Contradicts a fact already held: infeasible.
+                    else:
+                        incoming = tuple(outgoing[key])
+                state = (j, x, incoming)
+                if state in seen:
+                    continue
+                if x not in heights[j] and len(heights[j]) >= limit:
+                    return None
+                heights[j].add(x)
+                seen.add(state)
+                todo.append(state)
     return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
 
 

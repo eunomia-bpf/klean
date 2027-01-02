@@ -34,6 +34,28 @@ def call(name):
 def straight(name, *body):
     return define(name, "".join(body) + "  ret void\n")
 
+# Branch correlation: a second test of one value (or of its `xor i1, true`
+# negation) must not reach the contradictory edge.
+CORR_UNITS = {
+    "corr.ll": define("neg_after", "  %n = xor i1 %c, true\n"
+                       "  br i1 %c, label %yes, label %no\nyes:\n" + INC
+                       + "  br i1 %n, label %bad, label %out\nno:\n" + DEC
+                       + "  br i1 %n, label %out, label %bad\nbad:\n" + INC
+                       + "  br label %out\nout:\n  ret void\n")
+            + define("direct_after", "  br i1 %c, label %yes, label %no\nyes:\n" + INC
+                       + "  br i1 %c, label %out, label %bad\nno:\n" + DEC
+                       + "  br i1 %c, label %bad, label %out\nbad:\n" + INC
+                       + "  br label %out\nout:\n  ret void\n")
+            # `freeze` must not carry the fact: both edges stay reachable.
+            + define("frozen_after", "  %f = freeze i1 %c\n"
+                       "  br i1 %c, label %yes, label %no\nyes:\n" + INC
+                       + "  br i1 %f, label %out, label %bad\nno:\n" + DEC
+                       + "  br i1 %f, label %bad, label %out\nbad:\n" + INC
+                       + "  br label %out\nout:\n  ret void\n")
+            + straight("via_lock", "  call void @lock(i1 true, i64 0)\n"),
+    "corr_lock.ll": straight("lock", INC),
+}
+
 
 UNITS = {
     "a.ll": straight("unlock", DEC) + straight("lock", INC)
@@ -206,6 +228,20 @@ class ResourceTest(unittest.TestCase):
         for name in ("via_loop", "via_dangling", "via_data"):
             self.assertEqual(found[name], (0, 0, [0], True), name)
         self.assertEqual(report["stats"]["unsummarized"], {})
+
+    def test_correlated_branches(self):
+        code, report = self.run_tool("--propose-only", units=CORR_UNITS)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        # The contradictory `bad` edge (one extra acquire) is unreachable, so
+        # the peak stays at the single acquire on the `yes` edge and the
+        # `no` edge keeps its release height.
+        self.assertEqual(found["neg_after"], (1, 1, [-1, 1]))
+        self.assertEqual(found["direct_after"], (1, 1, [-1, 1]))
+        # A fact must not be carried through `freeze`, so `bad` is reachable
+        # on both edges and every height reaches `out`.
+        self.assertEqual(found["frozen_after"], (1, 2, [-1, 0, 1, 2]))
+        self.assertEqual(found["via_lock"], (0, 1, [1]))
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

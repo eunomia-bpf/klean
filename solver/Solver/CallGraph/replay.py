@@ -160,7 +160,7 @@ def ranked_plan(fn, cfg, previous):
                 return dict(previous, order=labels, loop=(header, latch, (1 << width) - 1))
         return previous
 
-    calls = [(b, ins) for b, body in blocks.items() for ins in body if scc.self_call(ins, fn)]
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if scc.self_call(fn["name"], ins.get("callee"))]
     if not calls or len({b for b, _ in calls}) != len(calls) or any(
             i.get("indirect") for _, _, i in extract.instructions(fn)):
         return None
@@ -236,9 +236,9 @@ def propose(units, elf):
     for c in components:
         if c["recursive"] and len(c["members"]) == 1:
             i, = c["members"]
-            # A rank follows only direct calls spelled as this symbol. Decline
-            # when resolution finds another way back into the implementation.
-            if i in bodies and all(scc.self_site(site, rows[i]["name"])
+            # A rank follows only direct self calls. Decline when resolution
+            # finds another way back into the implementation.
+            if i in bodies and all(not site["indirect"] and scc.self_call(rows[i]["name"], site["operand"][1:])
                                    for site in rows[i]["sites"] if i in site["targets"]):
                 pending[rows[i]["unit"]][rows[i]["name"]] = i
     ranked = {}

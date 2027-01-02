@@ -55,13 +55,16 @@ def lowered(fn):
     """
     pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
              if i["op"] == "call" and "checked" in i}
+    pairs |= {i["result"] for _, ins in fn["blocks"] for i in ins
+             if i["op"] == "insertvalue" and "idx" in i and i["v"] in pairs}
 
     def accepts(ins):
         if "pointer_bits" in ins:
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+        return (ins["op"] in ("extractvalue", "insertvalue")
+                and "idx" in ins and ins["v"] in pairs)
 
     return accepts
 

@@ -2815,12 +2815,22 @@ def memory_operands(raw):
     # both spellings are the suffix; stripping only the leading one let
     # `release syncscope("device")` leak into the address and be read as
     # a plain store.
-    suffix = (r'(?:\s+(?:unordered|monotonic|acquire|release|seq_cst)'
+    # Every LLVM atomic ordering, including `acq_rel` and `consume`:
+    # omitting one let the ordering text leak into the address, and
+    # `lean_val` read only its first token, so an ordered store was
+    # emitted as a plain store of the written value.
+    suffix = (r'(?:\s+(?:unordered|monotonic|acquire|release|acq_rel|consume|seq_cst)'
               r'(?:\s+syncscope\("[^"]*"\))?|\s+syncscope\("[^"]*"\)'
-              r'\s+(?:unordered|monotonic|acquire|release|seq_cst))$')
+              r'\s+(?:unordered|monotonic|acquire|release|acq_rel|consume|seq_cst))$')
     if kind == "load":
         return parts[0], None, re.sub(suffix, "", address)
     if re.search(suffix, address):
+        return None
+    # A `store atomic` with no ordering at all is still an ordered store
+    # for the scalar replay: LLVM requires an ordering on atomic stores,
+    # so a spelling without one is refused rather than read as a plain
+    # store. A plain or volatile store is unaffected.
+    if kind == "store" and re.match(r"store\s+atomic\b", raw):
         return None
     ty, end = read_ty(parts[0], 0)
     return ty, parts[0][end:].strip(), address

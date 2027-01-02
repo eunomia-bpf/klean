@@ -682,4 +682,7 @@ def rowsOf (g : Graph) : List Row :=
   g.map fun ((pc, off, slots), bs) =>
     (pc, off.toNat, slots.map fun (k, v) => (k.toNat, v.toNat), bs.map UInt8.toNat)
 
+open Solver.Core Solver.Machine Solver.CallGraph Klean.Llvm Klean.Llvm.Effect
+open Klean.Llvm.Effect.Hardware
+
 end Solver.Certificate.LinkedStack

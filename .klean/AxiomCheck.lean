@@ -17,6 +17,8 @@ import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
+import Solver.Core.MustReach
+import Solver.Certificate.FrameContract
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedFlow
 import Solver.Certificate.LinkedFrame
@@ -203,6 +205,13 @@ run_meta do
     ``Solver.Certificate.counterexample_sound,
     ``Solver.Certificate.ModuleSafe.excludes,
     ``Solver.Certificate.diagnose_violation_iff,
+    ``Solver.Core.MustReach.of_step,
+    ``Solver.Core.MustReach.bind,
+    ``Solver.Core.MustReach.mono,
+    ``Solver.Core.CutpointSim.total,
+    ``Solver.Certificate.FrameContract.preserve,
+    ``Solver.Certificate.syscall_compose,
+    ``Solver.Certificate.CutpointCert.check_sound,
     ``Solver.Core.CpuRule.interleaveSim,
     ``Solver.Certificate.CheckedImage.preserve,
     ``Solver.Certificate.heap_invariant_reachable,

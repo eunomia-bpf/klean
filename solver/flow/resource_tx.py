@@ -150,8 +150,11 @@ def saved_read(new, defs, flags):
 def written_constant(new, defs, flags):
     """The counter bits `new` writes, if they do not depend on any value."""
     def literal(text):
-        if re.fullmatch(r"\d+", str(text)) and not int(text) & flags:
-            return int(text)
+        # A full-word write sets the counter bits of the literal; flag bits
+        # in it belong to the flags, so they are dropped, not rejected.
+        if re.fullmatch(r"-?\d+", str(text)):
+            value = int(text) % (1 << 64)
+            return value & ~flags
 
     def flags_only(name):
         ins = defs.get(name, {})
@@ -170,17 +173,21 @@ def written_constant(new, defs, flags):
     return None
 
 
-def write_of(ins, block, defs, bound, flags):
+def write_of(ins, block, defs, bound, flags, masks=None):
     """The action of a compare-and-exchange which restores a saved value or sets
     a constant, the SSA value it restores and the success label, if the block
-    branches on its result."""
+    branches on its result. Only the exact 64-bit form `cmpxchgq $3, %gs:$2`
+    writes the full word at the global; other widths write only part of it and
+    the operand order names the old value, so they do not count."""
     site = ins["site"]
     selector = extract.asm_selector(site)
     if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "cmpxchg"
-            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]):
+            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]
+            or extract.asm_text(site).strip().lower().rstrip(";").strip()
+            != f"cmpxchgq $3, %gs:$2"):
         return None
     values = [o for o in site["operands"] if not o.endswith(" @" + selector[1])]
-    new = re.fullmatch(rf"i64 (%{extract.SYMBOL}|\d+)", values[0]) if len(values) == 2 else None
+    new = re.fullmatch(rf"i64 (%{extract.SYMBOL}|-?\d+)", values[0]) if len(values) == 2 else None
     term = block[-1]
     if not new or term["op"] != "cbr" or term["t"] == term["f"]:
         return None
@@ -194,10 +201,13 @@ def write_of(ins, block, defs, bound, flags):
     if any("site" in i or i["op"] in ("call", "callbr") and not i.get("callee", "").startswith(
             "llvm.assume") for i in after):
         return None
-    value = written_constant(new[1], defs, flags)
+    # Pack-declared flag bits count as flags, as elsewhere in the scan, so a
+    # constant touching only those bits is still a counter constant.
+    effective = flags | (masks or {}).get(selector[1], 0)
+    value = written_constant(new[1], defs, effective)
     if value is not None:
         return ("set", value), None, term["t"]
-    name = saved_read(new[1], defs, flags)
+    name = saved_read(new[1], defs, effective)
     read = defs.get(name, {})
     if "site" not in read or extract.asm_selector(read["site"]) != (
             "asm_globals", selector[1], "read") or read["site"]["signature"].split()[-1:] != ["i64"]:
@@ -252,12 +262,16 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             yield row
             continue
         defs = {i["result"]: i for _, b in fn["blocks"] for i in b if i.get("result")}
-        writes = {k: found for k, (_, b) in enumerate(fn["blocks"]) for i in b
-                  if "site" in i and (found := write_of(i, b, defs, bound, flags))}
-        saved = {name for _, name, _ in writes.values() if name}
+        writes = {}
+        for k, (_, b) in enumerate(fn["blocks"]):
+            for i in b:
+                if "site" in i and (found := write_of(i, b, defs, bound, flags, masks)):
+                    writes.setdefault(k, set()).add((id(i), found))
+        saved = {name for _, (act, name, _) in
+                 ((k, w) for k, ids in writes.items() for _, w in ids) if name}
         if len(saved) > 1:
             # One frame holds one saved value.
-            writes = {k: w for k, w in writes.items() if not w[1]}
+            writes = {k: {(i, w) for i, w in ids if not w[1]} for k, ids in writes.items()}
             saved = set()
         blocks = []
         for k, (_, block) in enumerate(fn["blocks"]):
@@ -287,9 +301,16 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                 if "site" in ins and template_names(ins["site"], bound):
                     row["reason"] = "unmodeled counter update"
                     break
-                rule = summary.lookup(selector, rules)
-                if k in writes and "site" in ins and selector[-1] == "cmpxchg":
+                # Only the exact instruction write_of recognized for this
+                # block is exempt; any other cmpxchg naming the counter
+                # falls through to the rule/update checks below and is
+                # rejected there, never silently dropped.
+                if "site" in ins and id(ins) in {i for i, _ in writes.get(k, ())}:
                     continue
+                rule = summary.lookup(selector, rules)
+                if "site" in ins and selector[-1] == "cmpxchg":
+                    row["reason"] = "unmodeled counter update"
+                    break
                 if ins.get("result") in saved:
                     acts.append(("save", 0))
                 elif rule is not None:
@@ -319,15 +340,16 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
             add_branches(blocks, fn["blocks"], labels)
-            for src, (action, _, target) in writes.items():
-                dest, new = labels[target.lstrip("%")], len(blocks)
-                succ = blocks[src]["succ"]
-                succ[succ.index(dest)] = new
-                added = dict(acts=[action], succ=[dest], ret=False)
-                if "arms" in blocks[0]:
-                    blocks[src]["arms"] = [(new if j == dest else j, c) for j, c in blocks[src]["arms"]]
-                    added.update(defs=[], test=None, arms=[(dest, None)])
-                blocks.append(added)
+            for src, ids in writes.items():
+                for _, (action, _, target) in ids:
+                    dest, new = labels[target.lstrip("%")], len(blocks)
+                    succ = blocks[src]["succ"]
+                    succ[succ.index(dest)] = new
+                    added = dict(acts=[action], succ=[dest], ret=False)
+                    if "arms" in blocks[0]:
+                        blocks[src]["arms"] = [(new if j == dest else j, c) for j, c in blocks[src]["arms"]]
+                        added.update(defs=[], test=None, arms=[(dest, None)])
+                    blocks.append(added)
             row["blocks"] = blocks
         yield row
 

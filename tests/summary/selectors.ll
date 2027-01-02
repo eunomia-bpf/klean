@@ -138,3 +138,49 @@ yes:
 no:
   ret i8 0
 }
+
+; The guard is the constant true on the first visit. The back edge changes %i,
+; so widening must restore the exit edge.
+define i8 @changing_guard() {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %body ]
+  %again = icmp ult i8 %i, 4
+  br i1 %again, label %body, label %done
+body:
+  %next = add nuw nsw i8 %i, 1
+  br label %loop
+done:
+  ret i8 %i
+}
+
+; %bit stays zero around the loop, so no execution enters %dead.
+define i8 @dead_arm(i8 %limit) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %bit, %next ], [ 0, %dead ]
+  %bit = and i8 %i, 0
+  %zero = icmp eq i8 %bit, 0
+  br i1 %zero, label %next, label %dead
+next:
+  %again = icmp ult i8 %bit, %limit
+  br i1 %again, label %loop, label %end
+dead:
+  br i1 poison, label %loop, label %end
+end:
+  ret i8 0
+}
+
+define i32 @dead_case(i32 %x) {
+entry:
+  %n = and i32 %x, 0
+  switch i32 %n, label %dead [
+    i32 0, label %live
+  ]
+live:
+  ret i32 0
+dead:
+  br i1 poison, label %live, label %live
+}

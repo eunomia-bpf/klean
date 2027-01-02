@@ -384,7 +384,7 @@ structure Point where
   update : Nat
   yes : Nat
   no : Nat
-  outer : Option Axis
+  outer : List Axis
 
 abbrev Plan := Array Point
 
@@ -1249,6 +1249,114 @@ theorem pointerStep_sound {s : Signal} (run : Run (r.arrive d.pred) xs t) (seen 
   simp only [Point.rank, ← direction, zero, Direction.rising, ↓reduceIte, Point.value, ← bits, size, read, dst]
   exact drop
 
+private theorem keptAt {i j : Nat} {a : Rt} (tail : Run a (xs.drop i) t)
+    (stable : kept src (xs.drop j) = true) (le : j ≤ i) : a.get src = t.get src := by
+  apply Eq.symm
+  apply kept_sound tail
+  rw [← Nat.add_sub_of_le le, ← List.drop_drop]
+  exact List.all_eq_true.mpr fun _ h => List.all_eq_true.mp stable _ (List.mem_of_mem_drop h)
+
+/-- A select with a poison alternative exposes the successful comparison
+whenever the selected pointer is concrete. The comparison is on integer
+projections, so it does not depend on the runtime's pointer order. -/
+def selectedRise (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
+  match xs[d.update]?, xs[d.update+1]?, xs[d.update+2]?, xs[d.update+3]? with
+  | some ⟨some lo, .zext 64 64 (.reg src) false⟩,
+    some ⟨some hi, .zext 64 64 (.reg val) false⟩,
+    some ⟨some flag, .icmp .ult (.int 64) (.reg l) (.reg h)⟩,
+    some ⟨some out, .select (.reg c) _ (.reg v) .poison⟩ =>
+    decide (d.dir = .up ∨ d.dir = .live) && decide (z.dir = .up) && d.bits == 64 &&
+    lo == l && hi == h && flag == c && val == v && out == z.key &&
+    copies d.pred d.key src (xs.take d.update) &&
+    kept lo (xs.drop (d.update+1)) && kept hi (xs.drop (d.update+2)) &&
+    kept val (xs.drop (d.update+1)) && kept flag (xs.drop (d.update+3)) &&
+    kept out (xs.drop (d.update+4)) &&
+    (d.dir.requiresWord || (copies d.pred d.key src xs && guarded {d with key := src} xs s))
+  | _, _, _, _ => false
+
+theorem selectedRise_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
+    (bound : d.allowed r) (seen : Seen t s) (ok : selectedRise d z xs s = true)
+    (bits : d.bits = z.bits) : z.allowed t ∧ z.rank t < d.rank r := by
+  unfold selectedRise at ok
+  split at ok <;> try contradiction
+  rename_i lo src hi val flag l h out c ty v old new cmp sel
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨dir, up⟩, size⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩,
+    cp⟩, klo⟩, khi⟩, kval⟩, kflag⟩, kout⟩, guard⟩ := ok
+  have rising : d.dir.rising = true := by rcases dir with e | e <;> rw [e] <;> rfl
+  have concrete : Concrete r d.key := by
+    rcases Bool.or_eq_true_iff.mp guard with live | use
+    · have le := bound.2 live
+      cases read : r.get d.key with
+      | none => simp [Point.value, read, rising] at le
+      | some x =>
+        cases x with
+        | poison => simp [Point.value, read, rising] at le
+        | word x => exact ⟨x, read⟩
+    · obtain ⟨copy, demand⟩ := Bool.and_eq_true_iff.mp use
+      obtain ⟨x, get⟩ := (guarded_sound run seen demand).1
+      exact ⟨x, (copies_sound run copy).symm.trans get⟩
+  obtain ⟨x, read⟩ := concrete
+  refine ⟨initial_sound (by rw [up]; rfl), ?_⟩
+  simp only [Point.rank, Point.value, rising, up, read, ← bits, size, ↓reduceIte]
+  simp only [Direction.rising, ↓reduceIte]
+  have hx := Nat.mod_lt x (Nat.two_pow_pos 64)
+  cases dst : t.get z.key with
+  | none => simp only [maskU, Word]; omega
+  | some y =>
+    cases y with
+    | poison => simp only [maskU, Word]; omega
+    | word y =>
+      obtain ⟨a, b, pre, st, post⟩ := atStep run old
+      have low := st.scalar rfl
+      simp only [applyInstr, evalScalar, copies_sound pre cp, read, Option.bind_eq_bind,
+        Option.bind_some, Option.pure_def, Option.some.injEq] at low
+      subst b
+      have getLo := (kept_sound post klo).trans (Loop.get_set_self ..)
+      obtain ⟨a, b, pre, st, post⟩ := atStep run sel
+      have exec := st.scalar rfl
+      have dest := (kept_sound post kout).symm.trans dst
+      have reg := keptAt (st.suffix post sel) kval (by omega)
+      have flagVal := keptAt (st.suffix post sel) kflag (by omega)
+      simp only [applyInstr, evalScalar, reg, flagVal, Option.bind_eq_bind,
+        Option.bind_eq_some_iff] at exec
+      obtain ⟨cond, get, res⟩ := exec
+      have good : t.get val = some (.word y) ∧ ∃ k, t.get flag = some (.word k) ∧ k ≠ 0 := by
+        cases cond with
+        | poison =>
+          simp [Option.bind_eq_some_iff] at res
+          obtain ⟨_, _, rfl⟩ := res
+          simp [Rt.bindResult, Loop.get_set_self] at dest
+        | word k =>
+          by_cases nz : k = 0
+          · simp [nz] at res
+            subst b
+            simp [Rt.bindResult, Loop.get_set_self] at dest
+          simp [nz, Option.bind_eq_some_iff] at res
+          obtain ⟨w, hv, rfl⟩ := res
+          simp [Rt.bindResult, Loop.get_set_self] at dest
+          exact ⟨dest ▸ hv, k, get, nz⟩
+      obtain ⟨valRead, k, flagRead, nz⟩ := good
+      obtain ⟨a, b, pre, st, post⟩ := atStep run new
+      have high := st.scalar rfl
+      have valAt := keptAt (st.suffix post new) kval (by omega)
+      simp only [applyInstr, evalScalar, valAt, valRead, Option.bind_eq_bind, Option.bind_some,
+        Option.pure_def, Option.some.injEq] at high
+      subst b
+      have getHi := (kept_sound post khi).trans (Loop.get_set_self ..)
+      obtain ⟨a, b, pre, st, post⟩ := atStep run cmp
+      have test := st.scalar rfl
+      have lowAt := keptAt (st.suffix post cmp) klo (by omega)
+      have highAt := keptAt (st.suffix post cmp) khi (by omega)
+      simp only [applyInstr, evalScalar, lowAt, highAt, getLo, getHi, Option.bind_eq_bind,
+        Option.bind_some, Option.pure_def, Option.some.injEq, evalZext, Scalar.map, Bool.false_eq_true, ↓reduceIte] at test
+      subst b
+      rw [kept_sound post kflag] at flagRead
+      simp [Rt.bindResult, Loop.get_set_self, compareInt, maskU] at flagRead
+      have hy := Nat.mod_lt y (Nat.two_pow_pos 64)
+      simp only [maskU, Word] at *
+      split at flagRead <;> omega
+
 /-- The old value can be tested here or on an earlier edge. Poison has
 rank zero and cannot start a new step without passing the test again. -/
 def prior (d : Point) (op : BinOp) (c : Int) : Direction :=
@@ -1541,7 +1649,7 @@ def pays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
          | .distance stop => distanceStep stop d z xs s
          | .plain => (decide (d.dir = z.dir) &&
            ((decide (d.dir ≠ .down 0) && guarded z xs s && advances d z xs) || pointerStep d z xs s))
-           || beforeStep d z xs s)))
+           || beforeStep d z xs s || selectedRise d z xs s)))
 
 theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     (bound : d.allowed r) (seen : Seen t s) (ok : pays d z xs s = true) :
@@ -1574,11 +1682,12 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
         rename_i hit
         simp only [Point.weight, ← bias, hit]
         simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at move
-        rcases move with ⟨dir, (⟨⟨regular, guard⟩, adv⟩ | ptr)⟩ | old
+        rcases move with (⟨dir, (⟨⟨regular, guard⟩, adv⟩ | ptr)⟩ | old) | rise
         · exact ⟨allowed_guard run seen guard, advances_sound run bound.1 adv
             (guarded_sound run seen guard).1 bits dir regular⟩
         · exact pointerStep_sound run seen ptr bits dir
         · exact beforeStep_sound run bound seen old bits floor
+        · exact selectedRise_sound run bound seen rise bits
       obtain ⟨low, smaller⟩ := strict
       have drop := Nat.mul_le_mul_left d.scale smaller
       rw [Nat.mul_succ] at drop
@@ -1586,69 +1695,92 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
       simp only [Point.credit, ← scale]
       omega
 
-/-- Encode the lexicographic pair in Nat. Keeping the outer rank fixed
-requires a complete inner payment. Changing it must cover the maximum
-inner credit, even if the new counter is unrelated to the old one. -/
-def Point.major (d : Point) (base : Nat) : Point :=
-  let a := d.outer.getD ⟨0, "", 0, .up, 0⟩
-  ⟨d.pred, d.label, base, a.scale, a.key, a.bits, a.dir, a.update, 0, 0, none⟩
+/-- Each enclosing axis adds its own scaled rank. Pay on one axis after
+preserving a common prefix, reserving all less significant successor
+axes at their worst case. -/
+def Axis.point (a : Axis) (pred : String) (base : Nat := 0) : Point :=
+  ⟨pred, "", base, a.scale, a.key, a.bits, a.dir, a.update, 0, 0, []⟩
 
-def Point.total (d : Point) (r : Rt) := (d.major (d.credit r)).credit r
-def Point.maximum (d : Point) := (d.major d.peak).peak
-def Point.valid (d : Point) (r : Rt) :=
-  d.allowed r ∧ (d.major 0).allowed r
+def Axis.value (a : Axis) (r : Rt) := (a.point "").credit r
 
-theorem maximum (d : Point) (r : Rt) : d.total r ≤ d.maximum := by
-  apply Nat.le_trans (peak _ _)
-  exact Nat.add_le_add_right (peak d r) _
+def Axis.cap (a : Axis) := (a.point "").peak
 
-def lexPays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
-  (d.outer.isNone && z.outer.isNone && pays d z xs s) ||
-  (decide (d.outer = z.outer) && kept (d.major 0).key xs &&
-    (d.major 0).dir.bias.stable xs && pays d z xs s) ||
-  ((initialDir z.dir || guarded z xs s) && pays (d.major d.base) (z.major z.peak) xs s)
+def Axis.valid (a : Axis) (r : Rt) := (a.point "").allowed r
+
+def amount (as : List Axis) (r : Rt) := (as.map (·.value r)).sum
+def capacity (as : List Axis) := (as.map Axis.cap).sum
+def allowedAll (as : List Axis) (r : Rt) := ∀ a ∈ as, a.valid r
+
+theorem capacity_bound (as : List Axis) (r : Rt) : amount as r ≤ capacity as := by
+  induction as with
+  | nil => exact Nat.le_refl _
+  | cons a as ih =>
+    simp only [amount, capacity, List.map_cons, List.sum_cons] at *
+    exact Nat.add_le_add (peak (a.point "") r) ih
+
+def Point.axes (d : Point) := d.outer ++ [Axis.mk d.scale d.key d.bits d.dir d.update]
+def Point.total (d : Point) (r : Rt) := d.base + amount d.axes r
+def Point.maximum (d : Point) := d.base + capacity d.axes
+def Point.valid (d : Point) (r : Rt) := allowedAll d.axes r
+
+theorem maximum (d : Point) (r : Rt) : d.total r ≤ d.maximum :=
+  Nat.add_le_add_left (capacity_bound ..) _
+
+def payAxes (d z : Point) (xs : List Stmt) (s : Signal) : List Axis → List Axis → Bool
+  | a :: as, b :: bs =>
+    (decide (a = b) && kept a.key xs && a.dir.bias.stable xs && payAxes d z xs s as bs) ||
+    (bs.all (fun c => initialDir c.dir || guarded (c.point "") xs s) &&
+      pays (a.point d.pred d.base) (b.point z.pred (z.base + capacity bs)) xs s)
+  | _, _ => false
+
+theorem payAxes_sound {s : Signal} (run : Run (r.arrive d.pred) xs t) (seen : Seen t s)
+    {as bs : List Axis} (bound : allowedAll as r) (ok : payAxes d z xs s as bs = true) :
+    allowedAll bs t ∧ xs.length + 1 + (z.base + amount bs t) ≤ d.base + amount as r := by
+  induction as generalizing bs with
+  | nil => cases bs <;> contradiction
+  | cons a as ih =>
+    cases bs with
+    | nil => contradiction
+    | cons b bs =>
+      simp only [payAxes, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at ok
+      have ha := bound a List.mem_cons_self
+      simp only [amount, List.map_cons, List.sum_cons] at *
+      rcases ok with ⟨⟨⟨rfl, keep⟩, stable⟩, tail⟩ | ⟨init, pay⟩
+      · obtain ⟨valid, le⟩ := ih (fun c h => bound c (List.mem_cons_of_mem _ h)) tail
+        have same : t.get a.key = r.get a.key := kept_sound (r := r.arrive d.pred) run keep
+        have eq : a.value t = a.value r := by
+          have w := sameWeight (d := a.point "") (z := a.point "") run rfl rfl rfl stable same
+          unfold Axis.value Point.credit
+          rw [w]
+        refine ⟨?_, by omega⟩
+        intro c mem
+        rcases List.mem_cons.mp mem with rfl | h
+        · simpa only [Axis.valid, Axis.point, Point.allowed, Point.value, same] using ha
+        exact valid _ h
+      · obtain ⟨low, le⟩ := pays_sound (d := a.point d.pred d.base)
+          (z := b.point z.pred (z.base + capacity bs)) run ha seen pay
+        refine ⟨?_, ?_⟩
+        · intro c mem
+          rcases List.mem_cons.mp mem with rfl | h
+          · exact low
+          rcases Bool.or_eq_true_iff.mp (List.all_eq_true.mp init _ h) with zero | guard
+          · exact initial_sound (d := c.point "") zero
+          exact allowed_guard run seen guard
+        · have small := capacity_bound bs t
+          have payment : xs.length + 1 + (z.base + capacity bs + b.value t) ≤ d.base + a.value r := by
+            simp only [Axis.value, Point.credit, Axis.point, Nat.zero_add]
+            exact le
+          unfold amount at small
+          omega
+
+def lexPays (d z : Point) (xs : List Stmt) (s : Signal) := payAxes d z xs s d.axes z.axes
 
 theorem lexPays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     (bound : d.valid r) (seen : Seen t s) (ok : lexPays d z xs s = true) :
-    z.valid t ∧ xs.length + 1 + z.total t ≤ d.total r := by
-  simp only [lexPays, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at ok
-  rcases ok with ((⟨⟨hd, hz⟩, pay⟩ | ⟨⟨⟨eq, keep⟩, stable⟩, pay⟩) | ⟨init, pay⟩)
-  · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
-    refine ⟨⟨low, ?_⟩, ?_⟩
-    · simp [Point.allowed, Point.major, hz, Direction.minimum, Direction.requiresWord]
-    · simpa only [Point.total, Point.major, hd, hz, Option.getD, Point.credit,
-        Nat.zero_mul, Nat.add_zero] using le
-  · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
-    have same : (z.major 0).value t = (d.major 0).value r := by
-      have h : t.get (d.major 0).key = r.get (d.major 0).key := kept_sound (r := r.arrive d.pred) run keep
-      simp only [Point.value, Point.major, ← eq] at h ⊢
-      rw [h]; rfl
-    have rank : (z.major (z.credit t)).weight t = (d.major (d.credit r)).weight r := by
-      change (z.major 0).weight t = (d.major 0).weight r
-      have h : t.get (d.major 0).key = r.get (d.major 0).key := kept_sound (r := r.arrive d.pred) run keep
-      apply sameWeight run _ _ _ stable
-      · simpa only [Point.major, ← eq] using h
-      all_goals simp only [Point.major, eq]
-    refine ⟨⟨low, by unfold Point.allowed; rw [same]; simpa only [Point.allowed, Point.major, eq] using bound.2⟩, ?_⟩
-    change xs.length + 1 + (z.credit t + (z.major 0).scale * (z.major (z.credit t)).weight t) ≤
-      d.credit r + (d.major 0).scale * (d.major (d.credit r)).weight r
-    rw [rank, show (z.major 0).scale = (d.major 0).scale by simp [Point.major, eq]]
-    omega
-  · obtain ⟨low, le⟩ := pays_sound (d := d.major d.base) (z := z.major z.peak) run bound.2 seen pay
-    refine ⟨⟨?_, low⟩, ?_⟩
-    · rcases init with zero | guard
-      · exact initial_sound zero
-      · exact allowed_guard run seen guard
-    · have small := peak z t
-      have large : d.base ≤ d.credit r := Nat.le_add_right ..
-      change xs.length + 1 + (z.peak + (z.major 0).scale * (z.major 0).weight t) ≤
-        d.base + (d.major 0).scale * (d.major 0).weight r at le
-      change xs.length + 1 + (z.credit t + (z.major 0).scale * (z.major 0).weight t) ≤
-        d.credit r + (d.major 0).scale * (d.major 0).weight r
-      omega
+    z.valid t ∧ xs.length + 1 + z.total t ≤ d.total r :=
+  payAxes_sound run seen bound ok
 
-/-- For a switch the first hint contains one base-size digit per target.
-The label and payment are checked at every index, including duplicates. -/
+/-- Switch hints contain one base-size digit per target, including duplicates. -/
 def switchEdges (size : Nat) (go : Nat → String → Signal → Bool) :
     Nat → List String → Bool
   | _, [] => true
@@ -1695,7 +1827,7 @@ theorem joinChecks {a : Plan} {fn : Fn} {lo mid hi : Nat}
 def tableOK (fn : Fn) (a : Plan) (limit : Nat) :=
   a.all (checkPoint fn a) &&
     a[0]?.any fun e => e.pred == "" && e.label == "entry" &&
-      initialDir e.dir && initialDir (e.major 0).dir && decide (e.maximum ≤ limit)
+      e.axes.all (fun a => initialDir a.dir) && decide (e.maximum ≤ limit)
 
 def check (fn : Fn) (a : Plan) (limit : Nat) :=
   Cutpoint.internalBody fn && tableOK fn a limit
@@ -1746,7 +1878,7 @@ theorem points_sound
     let m := budget - (b.body.length + 1)
     have total : m + b.body.length + 1 = budget := by
       unfold m
-      simp only [Point.total, Point.credit, Point.major] at eq
+      unfold Point.total at eq
       omega
     rw [← total]
     have valid : Valid (r.arrive d.pred) ⟨[], none⟩ := ⟨fun _ => trivial, trivial⟩
@@ -1775,7 +1907,7 @@ theorem tableWithin {limit : Nat} (ok : tableOK fn a limit = true) :
   | none => simp [row] at start
   | some d =>
     simp only [row, Option.any_some, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at start
-    obtain ⟨⟨⟨⟨pred, label⟩, low⟩, outer⟩, le⟩ := start
+    obtain ⟨⟨⟨pred, label⟩, low⟩, le⟩ := start
     have mem := Array.mem_of_getElem? row
     have valid : checkPoint fn a d = true := by
       obtain ⟨hi, heq⟩ := Array.getElem?_eq_some_iff.mp row
@@ -1786,7 +1918,8 @@ theorem tableWithin {limit : Nat} (ok : tableOK fn a limit = true) :
     | some b =>
       refine ⟨b, label ▸ found, ?_⟩
       intro args rt
-      have h := points_sound (r := entryState fn args rt) all mem found ⟨initial_sound low, initial_sound outer⟩
+      have h := points_sound (r := entryState fn args rt) all mem found
+        (fun a ha => initial_sound (d := a.point "") (List.all_eq_true.mp low a ha))
       rw [pred] at h
       exact h.mono (Nat.le_trans (maximum d _) le)
 

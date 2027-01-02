@@ -2,7 +2,6 @@
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from io import StringIO
 import json
 import os
 import re
@@ -389,8 +388,10 @@ class CounterLoop:
 def updates(body, test, side):
     """Propose the source and final SSA result. The checker verifies the
     cast, displacement, masking operation and lack of intervening writes."""
-    for pos, op in enumerate(body[:-2]):
+    for pos, op in enumerate(body[:-1]):
         if op["op"] == "gep":
+            if pos >= len(body) - 2:
+                continue
             cast = body[-3]
             if (cast["op"] != "ptrtoint" or cast.get("pointer_bits") != 64
                     or cast["to"] != "i64" or cast["v"] != op["base"]
@@ -486,7 +487,7 @@ def demanded_words(body):
                 live.update(v for _, v in i["steps"])
             elif op in BINARY | {"shl", "lshr", "ashr", "udiv"}:
                 live.update((i["lhs"], i["rhs"]))
-            elif op in ("trunc", "sext", "zext"):
+            elif op in ("trunc", "sext", "zext") or (op == "ptrtoint" and "pointer_bits" in i):
                 live.add(i["v"])
             elif op == "select":
                 live.add(i["cond"])
@@ -562,6 +563,24 @@ def counter_loops(component, blocks, graph, slot):
                     yield CounterLoop(targets, latch, src[1:], result[1:], int(op["ty"][1:]),
                                       0, pos, scale, carried, stop=stop[1:])
 
+        for pos in range(len(body) - 4):
+            rise = reduced_product.selected_rise(body, pos)
+            if not rise or (join := phis.get(rise)) is None:
+                continue
+            src, result = rise
+            carried = until(targets, join, members, graph)
+            if join not in carried or (latch != join and latch in carried):
+                continue
+            for guard in sorted(members):
+                key = result if guard in carried - {join} else src
+                if key not in demanded_words(blocks[guard]):
+                    continue
+                unchecked = until(targets, guard, members, graph)
+                if guard == latch or latch not in unchecked:
+                    yield CounterLoop(targets, latch, src[1:], result[1:], 64, 0, pos,
+                                      scale, carried, live=members - unchecked)
+                    break
+
         for pos, op in enumerate(body[:-1]):
             if op["op"] not in ("add", "sub", "lshr", "udiv"):
                 continue
@@ -612,7 +631,7 @@ def counter_loops(component, blocks, graph, slot):
 
 
 def regions(component, blocks, graph, slot):
-    """Cut an outer latch, then look for disjoint one-latch subloops."""
+    """Cut one latch and recursively price each remaining cyclic component."""
     members = set(component)
     for loop in counter_loops(component, blocks, graph, slot):
         residual = {b: graph[b] & members for b in sorted(members)}
@@ -621,14 +640,10 @@ def regions(component, blocks, graph, slot):
         for sub in cycles(residual):
             if loop.targets.intersection(sub) or loop.latch in sub:
                 break
-            for child in counter_loops(sub, blocks, graph, slot):
-                rest = {b: residual[b].intersection(sub) for b in sub}
-                rest[child.latch].clear()
-                if not cycles(rest):
-                    inner.append((child, set(sub)))
-                    break
-            else:
+            children = regions(sub, blocks, graph, slot)
+            if not children:
                 break
+            inner.extend(children)
         else:
             extra = sum(c.scale + (c.scale << c.bits) for c, _ in inner)
             return [(replace(loop, scale=loop.scale + extra), members), *inner]
@@ -642,13 +657,12 @@ def linear_bound(fn, blocks, graph, *, acyclic=False):
         group = regions(component, blocks, graph, fn.get("entry_slot"))
         if not group:
             return None
-        if len(group) > 1:
-            major.add(group[0][0])
+        major.update(c for c, area in group if any(sub < area for _, sub in group))
         areas.update(group)
     if not areas and not acyclic:
         return None
 
-    # At most two active ranks. A back edge activates its own axis.
+    # A back edge activates its own axis.
     # Leaving a region forgets the rank even on a non-latch exit.
     start = ("", "entry", frozenset())
     ids = {start: 0}
@@ -687,8 +701,8 @@ def linear_bound(fn, blocks, graph, *, acyclic=False):
         edge = ready.popleft()
         pred, label, active = edge
         cost = block_cost(blocks[label]) + base.get(edge, 0)
-        minor, outer = '0, "", 0, 0, 0', "none"
-        for loop in active:
+        minor, outer = '0, "", 0, 0, 0', []
+        for loop in sorted(active, key=lambda c: -len(areas[c])):
             key = loop.result if label in loop.result_blocks else loop.phi
             direction = "(.down 0)" if label in loop.unchecked else str(loop.floor)
             if loop.signed is not None:
@@ -699,7 +713,7 @@ def linear_bound(fn, blocks, graph, *, acyclic=False):
                 direction = ".live" if loop.signed is None else f"(.signedLive {str(loop.signed).lower()})"
             axis = f"{loop.scale}, {json.dumps(key)}, {loop.bits}, {direction}, {loop.update}"
             if loop in major:
-                outer = f"some ⟨{axis}⟩"
+                outer.append(f"⟨{axis}⟩")
             else:
                 minor = axis
         yes, no = (links[edge] + [0, 0])[:2]
@@ -708,7 +722,7 @@ def linear_bound(fn, blocks, graph, *, acyclic=False):
             for target in reversed(links[edge]):
                 yes = yes * len(ids) + target
         rows[ids[edge]] = (f"⟨{json.dumps(pred)}, {json.dumps(label)}, {cost}, "
-                           f"{minor}, {yes}, {no}, {outer}⟩")
+                           f"{minor}, {yes}, {no}, [{', '.join(outer)}]⟩")
         for src in incoming.get(edge, ()):
             reserve = sum(c.scale << c.bits for c in active - src[2])
             base[src] = max(base.get(src, 0), cost + reserve)
@@ -922,47 +936,58 @@ def direct_plan(fn, caller, definitions):
                       limit=caller["limit"] * (plan["limit"] + 2))
 
 
+def step_plans(fn, loop_visits, is_loop):
+    plans = {k: v for k, v in solve(fn, loop_visits=loop_visits).items()
+             if k in ("StepBound", "CallerBound")}
+    if is_loop and not plans and any(
+            i["op"] == "call_asm" or (i["op"] == "call" and i.get("indirect"))
+            for _, _, i in extract.instructions(fn)):
+        # The returning-call machine quantifies over arbitrary replies.
+        if plan := solve(fn, calls=True).get("StepBound"):
+            plans["CallerBound"] = dict(plan, returning=True)
+    return plans
+
+
 def candidates(work, build, counts, loop_visits=0, *, step_only=False):
     for unit, path in cache.inputs(work, build):
-        source = path.read_text()
-        # The return model does not cover a call that returns more than once.
-        returns_twice = re.search(r"\breturns_twice\b", source) is not None
-        functions = list(extract.iter_functions(source))
+        text = path.read_text()
+        # Caller budgets cover one resume per call.
+        excluded = extract.repeated_returns(text)
+        functions = list(extract.iter_functions(text))
         definitions = {f["name"]: f for f in functions}
+        expanded = None
         for fn in functions:
             counts["total"] += 1
             is_loop = step_only and cyclic(fn)
             if is_loop:
                 counts["cyclic"] += 1
-            if step_only:
-                plans = {k: v for k, v in solve(fn, loop_visits=loop_visits).items()
-                         if k in ("StepBound", "CallerBound")}
-                if is_loop and not plans and any(
-                        i["op"] == "call_asm" or (i["op"] == "call" and i.get("indirect"))
-                        for _, _, i in extract.instructions(fn)):
-                    # The returning-call machine quantifies over replies even
-                    # when the ordinary effect machine would fault at the call.
-                    plan = solve(fn, calls=True).get("StepBound")
-                    if plan and not returns_twice:
-                        plans["CallerBound"] = dict(plan, returning=True)
-                if is_loop and not plans and (scan := sentinel_plan(fn)):
-                    plans["Sentinel"] = scan
-                if returns_twice:
-                    plans.pop("CallerBound", None)
-                if "CallerBound" in plans:
-                    levels = local_cycles(fn)
-                    if levels is not None:
-                        plans["CallerBound"]["localCycles"] = levels
-            else:
-                plans = search(fn, loop_visits=loop_visits)
-                if returns_twice:
-                    plans.pop("CallerBound", None)
-            if not plans:
-                continue
-            stream = StringIO()
-            extract.emit_lean_fn(stream, fn)
-            definition, sep, _ = stream.getvalue().partition("\ndef asmSites_")
-            if not sep or "Instr.extram" in definition or extract.UNSUPPORTED in definition:
+            plans = (step_plans(fn, loop_visits, is_loop) if step_only
+                     else search(fn, loop_visits=loop_visits))
+            definition = reduced_product.declaration(fn).removesuffix("\n") if plans else ""
+            retry_address = not plans or extract.UNSUPPORTED in definition or extract.unresolved(definition)
+            if is_loop and not loop_visits and retry_address:
+                # Keep prior proofs on their exact SSA. Retry missing bounds
+                # with address expressions made explicit at their use sites.
+                if expanded is None:
+                    expanded = {f["name"]: f for f in extract.iter_functions(text, expand_addresses=True)}
+                alt = expanded[fn["name"]]
+                if alt["blocks"] != fn["blocks"]:
+                    code = reduced_product.declaration(alt).removesuffix("\n")
+                    if ("Instr.extram" not in code and extract.UNSUPPORTED not in code
+                            and not extract.unresolved(code)):
+                        if retry := step_plans(alt, 0, True):
+                            fn, plans, definition = alt, retry, code
+                            for plan in plans.values():
+                                plan["explicitAddresses"] = True
+            if is_loop and not plans and (scan := sentinel_plan(fn)):
+                plans["Sentinel"] = scan
+                definition = reduced_product.declaration(fn).removesuffix("\n")
+            if "CallerBound" in plans:
+                if excluded and excluded(fn):
+                    del plans["CallerBound"]
+                elif step_only and (levels := local_cycles(fn)) is not None:
+                    plans["CallerBound"]["localCycles"] = levels
+            if not plans or "Instr.extram" in definition or extract.UNSUPPORTED in definition:
                 continue
             if extract.unresolved(definition):
                 for key in ("StepBound", "CallerBound", "Sentinel"):
@@ -976,6 +1001,12 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                 if not plans:
                     continue
             identity = sha256(definition.encode()).hexdigest()
+            # A conditional exit proof still refers to the compact original.
+            original = definitions[fn["name"]]
+            if fn is not original and (scan := sentinel_plan(original)):
+                raw = reduced_product.declaration(original)
+                plans["Sentinel"] = dict(scan, original=True)
+                definition += f"\nnamespace Original\n{raw}end Original\n"
             caller = plans.get("CallerBound")
             if caller and not caller.get("returning") and (pair := direct_plan(fn, caller, definitions)):
                 code, plans["Transitive"] = pair
@@ -1035,7 +1066,8 @@ def replay(work, build, output, *, loop_visits=None, step_only=False):
                 for key, plan in row["plans"].items():
                     if key == "Sentinel":
                         ns = "Solver.Certificate.InductiveBound.Sentinel"
-                        code.append(f"theorem cert_{n} : {ns}.Verified {name} "
+                        scan_name = name.replace(".", ".Original.", 1) if plan.get("original") else name
+                        code.append(f"theorem cert_{n} : {ns}.Verified {scan_name} "
                                     f"{json.dumps(plan['head'])} {json.dumps(plan['exit'])} := "
                                     f"{ns}.verified (w := {plan['rows']}) rfl rfl rfl "
                                     "⟨by decide, by decide, by decide, by decide⟩ (by decide)\n")

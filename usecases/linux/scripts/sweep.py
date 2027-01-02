@@ -396,7 +396,7 @@ def snapshot(work):
 def check_snapshot(work, original, extract):
     hashes, counts = original
     current, current_counts = snapshot(work)
-    if len(hashes) != extract["tus_parsed"] or hashes.keys() != current.keys() or counts != current_counts:
+    if len(hashes) != extract["tus_parsed"] or hashes != current or counts != current_counts:
         raise ValueError("LLVM input set changed during replay")
     for op in ("atomicrmw", "cmpxchg", "fence"):
         if counts[op] != extract["op_counts"].get(op, 0):

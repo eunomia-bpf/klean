@@ -122,18 +122,61 @@ def _fence_run(line):
     return match.group(1)[0], len(match.group(1)), info
 
 
+def _strip_html_comments(line, in_comment):
+    """Strip HTML comment text from one line; return (visible, still_inside).
+
+    Comments may open and close on the same line, span lines, and
+    re-open after a close on the same line. A `<!--` inside a comment
+    is just comment text (HTML comments do not nest). An unterminated
+    comment swallows the rest of the line and every following line
+    until a `-->` appears.
+    """
+    out = []
+    i = 0
+    while i < len(line):
+        if in_comment:
+            end = line.find("-->", i)
+            if end == -1:
+                return "".join(out), True
+            i = end + 3
+            in_comment = False
+        else:
+            start = line.find("<!--", i)
+            if start == -1:
+                out.append(line[i:])
+                break
+            out.append(line[i:start])
+            i = start + 4
+            in_comment = True
+    return "".join(out), in_comment
+
+
 def prose_lines(text):
-    """Yield (lineno, line) outside fenced code blocks."""
+    """Yield (lineno, line) outside fenced code blocks and HTML comments.
+
+    Lines fully inside an HTML comment are dropped; a line carrying
+    visible text next to an inline comment yields only the visible
+    part, keeping its original line number. A line that becomes empty
+    after stripping is still yielded (as ``""``) so downstream
+    line-based state stays aligned.
+    """
     fence = None  # (char, length) of the opening delimiter
+    in_comment = False
     for lineno, line in enumerate(text.splitlines(), 1):
-        run = _fence_run(line)
         if fence is None:
+            # Strip comments first: a fence marker inside a comment is
+            # comment text, not a fence delimiter.
+            visible, in_comment = _strip_html_comments(line, in_comment)
+            run = _fence_run(visible)
             if run is not None:
                 fence = run[:2]
                 continue
-            yield lineno, line
+            yield lineno, visible
             continue
-        # Inside a fence: only a matching closer ends it.
+        # Inside a fence: only a matching closer ends it. The raw line
+        # is tested, never comment-stripped: a closer-looking line
+        # inside a comment nested in a fence is still fence content.
+        run = _fence_run(line)
         if run is not None and run[0] == fence[0] and run[1] >= fence[1] \
                 and not run[2]:
             fence = None
@@ -264,8 +307,13 @@ def check_links(path):
 
 
 def find_shas(text):
-    """Abbreviated commit ids cited in backticks, in first-seen order."""
-    return list(dict.fromkeys(SHA_RE.findall(text)))
+    """Abbreviated commit ids cited in backticks, in first-seen order.
+
+    Fenced examples and HTML comments are not prose, so ids appearing
+    only there are not published citations.
+    """
+    return list(dict.fromkeys(
+        SHA_RE.findall("\n".join(line for _lineno, line in prose_lines(text)))))
 
 
 def find_edges(text):

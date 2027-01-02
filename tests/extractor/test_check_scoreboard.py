@@ -611,6 +611,66 @@ class SubsystemConsistency(unittest.TestCase):
         self.report.write_text("334 PrivAsmTCB, 10,732 closed.\n", encoding="utf-8")
         self.assertEqual(cs.check_subsystem_consistency(plain), [])
 
+    # -- Machine-tier Current cross-check (#1735): the fixture ledger's
+    # canonical row is 22,069 | 21,769 | 15,818 | 12,427.
+
+    CURRENT_TABLE = (
+        "| Measure | Earlier report | After #1430 | Current |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| LocallyCertified | 21,735 | 21,769 | 21,769 |\n"
+        "| ConditionallyMachineVerified | 15,818 | 15,818 | {current} |\n"
+        "| ClosedForProperty | 10,732 | 12,427 | 12,427 |\n")
+
+    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+              "PrivAsmTCB and 12,427 closed.\n")
+
+    def test_matching_current_machine_tier_passes(self):
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_stale_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="14,000") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+        self.assertIn("15,818", errors[0])
+
+    def test_historical_columns_do_not_matter(self):
+        # A historical column holding the ledger's value (or any stale
+        # total) is fine; only Current is cross-checked.
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_current_table_without_machine_row_fails(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n| ClosedForProperty | 12,427 |\n"
+            + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ConditionallyMachineVerified", errors[0])
+
+    def test_duplicate_machine_rows_fail(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n" + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ambiguous", errors[0])
+
+    def test_unparseable_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="many") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+
+    def test_no_current_table_skips_cross_check(self):
+        self.assertEqual(self.check(self.NOTICE), [])
+
+    def test_tracked_current_machine_tier_matches(self):
+        # Real report: Current 17,086 against the real ledger row.
+        self.assertEqual(
+            cs.check_subsystem_consistency(
+                ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
     def test_tracked_report_is_marked(self):
         self.assertEqual(
             cs.check_subsystem_consistency(

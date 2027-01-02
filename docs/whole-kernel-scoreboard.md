@@ -2,13 +2,20 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `de38df78` (PR #1759, the current
-`origin/main` HEAD), superseding the `ee226d6e` (PR #1775)
+This scoreboard is consolidated at `d270d80e` (PR #1797, the current
+`origin/main` HEAD), superseding the `de38df78` (PR #1759)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
-earlier property-specific measurements. The commits after
-`ee226d6e` are a scoreboard provenance refresh (`08e64b3b`,
+earlier property-specific measurements. The commit after
+`de38df78` proves the BusyBox echo real task-comm write and the
+`do_group_exit` to `do_exit` transition from linked ELF bytes
+(`d270d80e`, PR #1797): a new `OutputRoute` checkpoint chain ends
+after the exit-code store at `do_exit + 0x148` via
+`LinkedWrite.closedOutput`, extending the 1,052-instruction
+execution described in the 4-layer handoff section below without
+changing its headline count. The commits after `ee226d6e` are a
+scoreboard provenance refresh (`08e64b3b`,
 PR #1799), HTML comments ignored when scanning scoreboard
 provenance (`9649679e`, PR #1795), surplus operands rejected in
 freeze, casts and aggregate indices (`1d62b356`, PR #1785),
@@ -152,9 +159,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `de38df78`
-(PR #1759) as the provenance index, superseding the `ee226d6e`
-(PR #1775) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `d270d80e`
+(PR #1797) as the provenance index, superseding the `de38df78`
+(PR #1759) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -176,7 +183,8 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `66962af2` (PR #1762) | 1,408 / 5,011 combined comparable; 2,347 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (loop bounds updated at `66962af2`; no other count changed since `aee449b2`) | `de38df78` (PR #1759) | Overlapping inline memcpy rejected; no scoreboard count re-measured since `66962af2` (PR #1762) |
+| Echo task-comm write and `do_group_exit` → `do_exit` transition | `d270d80e` (PR #1797) | `LinkedWrite.closedOutput` ends at `do_exit + 0x148` after the exit-code store; extends the 1,052-instruction execution without changing its headline count |
+| Current `origin/main` HEAD (loop bounds updated at `66962af2`; no other count changed since `aee449b2`) | `d270d80e` (PR #1797) | Echo task-comm write and `do_group_exit` → `do_exit` transition; no scoreboard count re-measured since `66962af2` (PR #1762) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -346,8 +354,14 @@ using `LinkedWrite.closed` plus the constructive non-vacuity
 | ConditionallyMachineVerified | 1 |
 | ClosedForProperty | 1 |
 
-`usecases/busybox/ci/test_closed_replay.py` passes 5/5, with 4/4
-genuine non-OOM Lean-kernel tamper rejections. The separate async TTY
+`usecases/busybox/ci/test_closed_replay.py` passes 5/5 for the
+null-write execution, with 4/4 genuine non-OOM Lean-kernel tamper
+rejections. The comm execution `d270d80e` (PR #1797) extends the
+same fixture through a one-byte write to the task name (`current->comm`
+`[10] + [0]*15`) and the `do_group_exit` to `do_exit` transition,
+ending after the exit-code store at `do_exit + 0x148` in 1,494
+steps (`ClosedForProperty` 1), with `test_closed_output` plus six
+comm tamper-rejection tests. The separate async TTY
 [`usecases/busybox/scripts/console.py`](../usecases/busybox/scripts/console.py)
 row stays honest at Extracted 1, LocallyCertified 1,
 ConditionallyMachineVerified 1, ClosedForProperty 0 (9/9

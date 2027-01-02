@@ -2665,7 +2665,8 @@ def lean_val(x, bits=64):
         return UNSIZED
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
-        return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
+        # LLVM decimal literals are base ten even with a leading zero.
+        return f"(Val.int {bits} ({int(mnum.group(1), 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"

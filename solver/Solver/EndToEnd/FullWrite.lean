@@ -1069,7 +1069,9 @@ def start (h : Handler) (b : Arch.X86.State) (data : X86.Mem) (gs : X86.Val) : _
 end Handler
 
 /-- The register file at SYSRET is the output of the decoded exit, run on a
-state which meets the body's frame obligation for the copied byte count. -/
+state which meets the body's frame obligation for the copied byte count. The
+body state is existential and tied to no kernel execution; see
+`Handled.iff_ready`. -/
 def Handled (x : Context p c) (b : Arch.X86.State) (h : Handler) : Prop :=
   ∃ data gs saved body z, h.Stack (h.start b data gs) ∧
     UserSegment.run h.save (h.start b data gs) = some saved ∧
@@ -1095,5 +1097,45 @@ theorem Handled.ready {x : Context p c} {b : Arch.X86.State} {h : Handler}
   · rw [regs, restored r, ite_eq_right ne]
     rfl
   · rw [regs, restored, ite_eq_left rfl]
+
+/-- Once one body state meeting the frame obligation exists, `Handled` says
+no more than `Ready`. It must not be counted as evidence about the handler
+body, which is not executed. -/
+theorem Handled.iff_ready {x : Context p c} {b : Arch.X86.State} {h : Handler}
+    (ok : h.Checked) {data : _root_.X86.Mem} {gs : _root_.X86.Val}
+    {saved body : _root_.X86.Cpu} (stack : h.Stack (h.start b data gs))
+    (entry : UserSegment.run h.save (h.start b data gs) = some saved)
+    (frame : h.Body (h.start b data gs) saved body (BitVec.ofNat 64 (x.copied b).done)) :
+    Handled x b h ↔ Ready x b := by
+  refine ⟨Handled.ready ok, fun ready => ?_⟩
+  have small : h.store.pc < 2^64 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+      _, _, _, _, _, _, _, _, straight, _⟩ := ok
+    have := straight.2.1
+    omega
+  obtain ⟨saved', entry', after'⟩ := h.restores ok (h.start b data gs) rfl
+    (by
+      change (BitVec.ofNat 64 h.store.pc).toNat = _
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]) stack
+  cases entry.symm.trans entry'
+  obtain ⟨z, leave, restored⟩ := after' body _ frame
+  have same : ∀ r, x.regs.get r = z.regs.get r := by
+    intro r
+    rw [restored r]
+    by_cases result : r = .rax
+    · subst r
+      rw [ite_eq_left rfl]
+      exact ready.2
+    · rw [ite_eq_right result]
+      exact ready.1 r result
+  refine ⟨data, gs, saved, body, z, stack, entry, frame, leave, ?_⟩
+  generalize x.regs = u at same
+  generalize z.regs = v at same
+  cases u
+  cases v
+  rw [X86.Regs.mk.injEq]
+  exact ⟨same .rax, same .rcx, same .rdx, same .rbx, same .rsp, same .rbp, same .rsi,
+    same .rdi, same .r8, same .r9, same .r10, same .r11, same .r12, same .r13, same .r14,
+    same .r15⟩
 
 end Solver.EndToEnd.FullWrite

@@ -112,6 +112,31 @@ theorem denied (live : ((s.cpus i).arch : State).isa.stopped = false)
   simp [replaceCpu]
   rfl
 
+/-- A denied access takes only the page fault gate, whatever the instruction
+would have computed. The saved PC is the faulting instruction, CR2 identifies
+a denied byte, and the virtual store and operand registers are unchanged. -/
+theorem refused (f : Cpu → Cpu) {t : MachineState (platform p)} {l : Label}
+    (bad : ¬Allowed m probe i (s.cpus i))
+    (h : (CpuRule.machine (issue (p := p) m probe site i f)).step s l t) :
+    let a : State := (s.cpus i).arch
+    let b : State := (t.cpus i).arch
+    (t.cpus i).control = (s.cpus i).control ∧ b.isa.mem = a.isa.mem ∧
+    b.isa.regs.get .rax = a.isa.regs.get .rax ∧
+    b.isa.regs.get .rcx = a.isa.regs.get .rcx ∧ b.shadow = false ∧
+    ∃ (k : Fin m.size.bytes) (fault : Fault),
+      probe i a (s.cpus i).tlb m.dir (address a k) = some fault ∧
+      l = .vis (.exceptionEnter i 14 fault.code.toNat.toUInt64) ∧
+      b.cr .cr2 = (address a k).toBitVec ∧ b.mode = .kernel ∧ b.isa.rip = fault.gate.target ∧
+      b.frames.head? =
+        some ⟨a.mode, a.isa.rip, a.isa.regs.get .rsp, flags a, 14, some fault.code⟩ := by
+  obtain ⟨j, d, ⟨hj, _, step⟩, rfl⟩ := h
+  subst j
+  rcases step with ⟨ok, _⟩ | ⟨k, fault, hf, rfl, rfl⟩
+  · exact (bad ok).elim
+  simp only [replaceCpu, ite_true]
+  refine ⟨trivial, ?_, ?_, ?_, ?_, k, fault, hf, rfl, fault_frame _ _ _ _⟩ <;>
+    unfold pageFault enter <;> cases fault.gate.mask <;> rfl
+
 /-- For every possible transition on a denied access, the saved PC is
 the faulting instruction, CR2 identifies a denied byte, and neither
 the load destination nor the virtual store has been committed. -/
@@ -125,14 +150,10 @@ theorem precise {t : MachineState (platform p)} {l : Label}
       probe i a (s.cpus i).tlb m.dir (address a k) = some f ∧
       l = .vis (.exceptionEnter i 14 f.code.toNat.toUInt64) ∧
       b.cr .cr2 = (address a k).toBitVec ∧ b.mode = .kernel ∧ b.isa.rip = f.gate.target ∧
-      b.frames.head? = some ⟨a.mode, a.isa.rip, a.isa.regs.get .rsp, flags a, 14, some f.code⟩ := by
-  obtain ⟨j, d, ⟨hj, _, step⟩, rfl⟩ := h
-  subst j
-  rcases step with ⟨ok, _⟩ | ⟨k, f, hf, rfl, rfl⟩
-  · exact (bad ok).elim
-  simp only [replaceCpu, ite_true]
-  refine ⟨trivial, ?_, ?_, ?_, k, f, hf, rfl, fault_frame _ _ _ _⟩ <;>
-    unfold pageFault enter <;> cases f.gate.mask <;> rfl
+      b.frames.head? = some ⟨a.mode, a.isa.rip, a.isa.regs.get .rsp, flags a, 14, some f.code⟩ :=
+  have ⟨control, mem, _, rcx, shadow, fault⟩ :=
+    refused m probe site i s (X86.step m.instr) bad h
+  ⟨control, mem, rcx, shadow, fault⟩
 
 /-- A fixup changes the saved PC. Returning to the declared successor
 requires the handler to supply that frame after removing the error word.

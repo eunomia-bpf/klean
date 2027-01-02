@@ -464,6 +464,23 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual({f["name"]: (f["req"], f["peak"]) for f in report["functions"]},
                          {"up": (0, 1), "down": (1, 0)})
 
+    def test_word_replay_headroom(self):
+        # `up` is function 0 with peak 1: the last entry count with room for
+        # its add is accepted by the replayed theorem, the next one is not.
+        self.run_tool("--propose-only", units={"f.ll": straight("up", INC)})
+
+        def use(count):
+            return self.source + f"""
+example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
+    (peak : F.sum.peak = 1) (req : F.sum.req = 0) (s : Word.State 63)
+    (run : Word.Steps graph ⟨BitVec.ofNat 63 {count}, [⟨0, 0, B.acts, none⟩]⟩ s) :
+    Safe F.sum {count} ⟨s.count.toNat, false, s.stack⟩ :=
+  replayWord 0 F B hf hb {count} (by omega) (by rw [peak]; decide) s run
+"""
+        done = self.check_source(use(2**63 - 2))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertNotEqual(self.check_source(use(2**63 - 1)).returncode, 0)
+
     def test_add_width_must_match_operand(self):
         # A 32-bit add on a 64-bit operand drops the carry the graph predicts.
         units = {"f.ll": straight("unit", INC) + straight("short_inc", site("incl"))

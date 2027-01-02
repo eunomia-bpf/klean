@@ -15,6 +15,8 @@ import textwrap
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = ROOT / "docs/indirect-scc-ledger.json"
+sys.path.insert(0, str(ROOT / "solver/flow"))
+import scc_summary as scc
 
 SCOPE = {
     "linked": "Defined text symbol present by name. No SSA to binary equivalence claim.",
@@ -38,9 +40,6 @@ SCOPE = {
 
 def check_live_order(report, directory):
     """Run a real recursive certificate twice, changing only block order."""
-    sys.path.insert(0, str(ROOT / "solver/flow"))
-    import scc_summary as scc
-
     rows = report["rows"]
     i = next(c["row"] for c in report["identities"]["recursive"] if c["tail_fields"] and c["return_witness"])
     row = rows[i]
@@ -136,7 +135,8 @@ def project(report, image):
             steps = site.get("step_bound_discharged", False)
             quiet = site.get("read_only_discharged", False)
             for prop, flag in (("step_bound", steps), ("read_only", quiet)):
-                if flag != (not site["needs_ownership"] and all(prop in rows[j] for j in js)):
+                if flag != (not site["needs_ownership"] and not scc.shares_candidates(row, site)
+                            and all(prop in rows[j] for j in js)):
                     raise ValueError(f"inconsistent {prop} at {i}/{k}")
             if "footprint" in site:
                 residual.append("footprint")
@@ -146,13 +146,13 @@ def project(report, image):
                 residual.append("frame")
             sites.append(dict(id=f'{row["implementation"]}:{site["block"]}:{site["index"]}',
                               caller=row["name"], row=i, ordinal=k, binding=kind, family=index,
-                              resolved=True, closed_steps=steps, closed_read_only=quiet,
+                              resolved="installation" not in site, closed_steps=steps, closed_read_only=quiet,
                               caller_read_only="read_only" in row, caller_step_bound="step_bound" in row,
                               own_steps=all("own_steps" in rows[j] for j in js),
                               own_read_only=all(rows[j].get("own_read_only", False) for j in js),
                               write_frame=write_frame, resource_frame=resource_frame,
                               closed_footprint="footprint" in site, residual=residual))
-    if len({s["id"] for s in sites}) != len(sites) or len(sites) != stats["resolved_indirect"]:
+    if len({s["id"] for s in sites}) != len(sites) or sum(s["resolved"] for s in sites) != stats["resolved_indirect"]:
         raise ValueError("duplicate or missing site")
     for kind, totals in stats["indirect_properties"].items():
         subset = [s for s in sites if kind == "all" or s["binding"] ==

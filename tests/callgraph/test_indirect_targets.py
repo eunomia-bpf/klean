@@ -694,6 +694,79 @@ entry:
                         self.assertNotIn("read_only", rows[name])
                         self.assertNotIn("step_bound", rows[name])
 
+    def test_site_sharing_a_candidate_list_stays_open(self):
+        ir = self._header + """
+define internal i32 @left(ptr %p) {
+entry:
+  ret i32 1
+}
+define internal i32 @right(ptr %p) {
+entry:
+  ret i32 2
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define i32 @invoke(ptr %p, i1 %c) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  %a = call i32 %fn(ptr %p)
+  %other = select i1 %c, ptr @left, ptr @right
+  %b = call i32 %other(ptr %p)
+  ret i32 %a
+}
+"""
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
+            rows = {r["name"]: r for r in result["rows"]}
+            candidate, shared = rows["invoke"]["sites"]
+            self.assertIn("installation", candidate)
+            self.assertNotIn("installation", shared)
+            self.assertEqual(candidate["initial"], shared["initial"])
+            for site in (candidate, shared):
+                self.assertNotIn("read_only_discharged", site)
+                self.assertNotIn("step_bound_discharged", site)
+            self.assertEqual(stats["resolved_indirect"], 1)
+            sys.path.insert(0, str(ROOT / "tests/callgraph"))
+            import coverage_ledger
+            sites = coverage_ledger.project(result, image)["sites"]
+            self.assertEqual([s["resolved"] for s in sites], [False, True])
+
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"

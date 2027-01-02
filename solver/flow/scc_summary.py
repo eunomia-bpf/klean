@@ -1037,10 +1037,18 @@ def step_plan(rows, components, cfgs):
     return plans
 
 
+def shares_candidates(row, site):
+    """Imports name a target list, not a call. A list which an installation
+    candidate in the same row shares admits neither site."""
+    return any("installation" in c and c["targets"] and c["initial"] == site["initial"]
+               for c in row["sites"])
+
+
 def discharged(rows, indices):
     closed = set(indices)
     return [(i, s) for i, r in enumerate(rows) for s in r["sites"] if s["targets"]
-            and not s["needs_ownership"] and all(j in closed for j in s["targets"])]
+            and not s["needs_ownership"] and not shares_candidates(r, s)
+            and all(j in closed for j in s["targets"])]
 
 
 def baseline(row, key):

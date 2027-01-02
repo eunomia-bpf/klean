@@ -137,6 +137,76 @@ class NegativeAggregateArity(unittest.TestCase):
         self.assertEqual(first_insn(fn)["member"], 0)
         self.assertIn("Instr.insertvalue Val.undef Val.undef 0", emit(fn))
 
+    def statement(self, line):
+        return first_insn(parse(f"  {line}\n  ret i32 %x"))
+
+    def test_attachment_in_the_index_position_is_extram(self):
+        for line in ("%v = extractvalue { i32, i32 } zeroinitializer, !dbg",
+                     "%v = insertvalue { i32, i32 } zeroinitializer, i32 9, !dbg",
+                     "%v = extractvalue { i64, i1 } %p, !dbg"):
+            with self.subTest(line=line):
+                self.assertIn("Instr.extram", emit(parse(f"  {line}\n  ret i32 %x")))
+
+    def test_incomplete_or_unread_insert_value_is_extram(self):
+        for value, index in (("", 0), ("i64", 0), ("i1", 1), ("i32 %x", 0),
+                             ("i64 %x", 1), ("i64 %x %y", 0), ("i1 true false", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                self.assertEqual(self.statement(line)["op"], "extram")
+
+    def test_whole_insert_values_stay_tracked(self):
+        for value, index in (("i64 %x", 0), ("i64 -7", 0), ("i1 %x", 1), ("i1 true", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                found = self.statement(line)
+                self.assertEqual((found["op"], found["idx"]), ("insertvalue", index))
+
+
+    def test_tab_separator_before_quoted_insert_value(self):
+        # A tab after the member type must not split the quoted SSA name at
+        # the comma inside it; the captured whole operand is read intact.
+        decl = 'define i1 @f(i1 %"a,b", { i8, i1 } %p)'
+        def body(sep):
+            return ("  %v = insertvalue { i8, i1 } %p, i1" + sep + '%"a,b", 1\n'
+                    "  %r = extractvalue { i8, i1 } %v, 1\n"
+                    "  ret i1 %r")
+        space = parse(body(" "), decl=decl)
+        tab = parse(body("\t"), decl=decl)
+        self.assertEqual(tab["blocks"], space["blocks"])
+        self.assertEqual(K.canon_fn(tab), K.canon_fn(space))
+        mine, ref = emit(tab), emit(space)
+        self.assertEqual(mine, ref)
+        self.assertEqual(first_insn(tab)["insert"], '%"a,b"')
+        self.assertIn(r'(Val.reg "\"a,b\"")', mine)
+        self.assertNotIn("<unsupported>", mine)
+        # The unread tail after a valid scalar token is still refused.
+        for tail in ('%"a,b", 1, 2', 'i1 %"a,b" 1, 1'):
+            bad = parse(f'  %v = insertvalue {{ i8, i1 }} %p, {tail}\n', decl=decl)
+            self.assertIn("Instr.extram", emit(bad))
+
+    def test_tab_separated_quoted_insert_value(self):
+        # A tab between the field type and a quoted register name used to
+        # leave the quoted name unread, emitting a placeholder register.
+        body = ('  %p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 1, i8 2)\n'
+                '  %v = insertvalue { i8, i1 } %p, i1SEP%"a,b", 1\n'
+                '  %r = extractvalue { i8, i1 } %v, 1\n'
+                '  ret i1 %r')
+        decl = 'define i1 @f(i1 %"a,b")'
+        space = parse(body.replace("SEP", " "), decl=decl)
+        tab = parse(body.replace("SEP", "\t"), decl=decl)
+        self.assertEqual(tab["blocks"], space["blocks"])
+        self.assertEqual(emit(tab), emit(space))
+        inserted = tab["blocks"][0][1][1]["insert"]
+        self.assertEqual(inserted, '%"a,b"')
+        self.assertIn(r'Val.reg "\"a,b\""', emit(tab))
+        self.assertNotIn("<unsupported>", emit(tab))
+
+    def test_unread_tail_after_quoted_insert_value(self):
+        for sep, tail in ((" ", "%x"), ("\t", "junk")):
+            with self.subTest(sep=sep):
+                line = f'%v = insertvalue {{ i64, i1 }} %p, i1{sep}%"a,b" {tail}, 1'
+                self.assertEqual(self.statement(line)["op"], "extram")
+
 
 if __name__ == "__main__":
     unittest.main()

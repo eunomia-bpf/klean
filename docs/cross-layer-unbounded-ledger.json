@@ -1,0 +1,869 @@
+{
+  "schema": 1,
+  "scope": "Linked write cutpoints and installed x86-64 fragments. The whole images have not been proved to refine the cutpoints.",
+  "versions": {
+    "user": "BusyBox 1.37.0",
+    "lib": "musl 1.2.5",
+    "os": "Linux 7.4"
+  },
+  "provenance": "Release labels describe the supplied artifacts. Digests are provenance only. Addresses are unrelocated virtual addresses. Each PLT window names the import and covers its indirect jump.",
+  "soundness_boundary": {
+    "proved": [
+      "checkBinding compares proposed symbol names, entries, sizes, offsets, instruction chunks, PLT slots, bounds and syscall numbers with a reference. It also checks relative callees, RIP-relative slot arithmetic, instruction shapes and functional lifted graphs. The jump slots refer to write and _exit.",
+      "The cutpoint execution proves MustReach with decreasing ranks for preparation, copying and positive retries. Observations are byte arrays. Only the prefix fitting the physical window is materialized. Disjoint caller and input bytes are invariant at every step. The projected System V call frame preserves SP, RBX, RBP, R12 through R15 and the caller value. A negative return writes four little-endian errno bytes. No errno event means no assignment.",
+      "The installed segments include the input loop's CALL, remaining-count test, caller moves and CALL, trap shuffle and SYSCALL, kernel count and constant-error leaves, REP MOVSB, unsigned result classification, errno store, saved-register pop, both return paths, retry arithmetic and jump, writer epilogue, streaming back edge, exit SYSCALL and relative exit call. The segments have byte-machine Steps and MustReach. SYSRETQ uses the privileged CPU rule with a checked fetch, EFER, mode and canonical address. Its successor is derived.",
+      "linked_installed composes one call with explicit connectors. linked_batch reaches the final header with RBX equal to n, R14 zero and protected memory unchanged. Given the saved stack image and live R12/R13, the decoded move, adjustment, pops and RET return n in RAX, restore RSP and all six nonvolatile System V registers, and return to the actual caller continuation. Captured byte arrays are read from native memory and concatenated in execution order.",
+      "linked_every_length constructs a logical payload, a valid frame and both cutpoint totals for every Nat. The witness also provides disjoint resident storage through 2^62 bytes. It makes no native runtime satisfiability claim.",
+      "linked_read_stream has no whole-input word-size bound. The input loop accepts varying positive resident chunks, executes the write call and nested loop, adds R13 to R15, tests RBX and jumps to the read header. Natural-number induction establishes the complete ordered observation and MustReach to the bound exit entry. The hardware total is n modulo 2^64. The visible caller bytes agree at the read boundaries. stage_interval constructs resident memory for any fitting slice at any logical offset, preserving unrelated memory."
+    ],
+    "assumed": [
+      "ELF table parsing, instruction boundaries and executable PT_LOAD extraction are external. Lean checks the recorded windows and numeric metadata. Live mode extracts these again. Offline mode replays the recorded constants.",
+      "Loader placement, symbol resolution, relocation, executable mappings, MMU translation, non-wrapping buffers, TLS, stack setup, direction flag, canonical addresses, cancellation state and absence of asynchronous interference must match the installed run.",
+      "CallLinks, ReturnLinks, ExitLinks, Connectors and LoopLinks require total execution between the certified fragments. These gaps include PLT resolution and wrapper prologues, syscall table and VFS routing, file selection, source mapping, hardware return-frame restoration, TLS lookup, stack contents, saved registers outside decoded epilogues and application continuation. SYSRETQ requires the ambient execution to agree with the enabled architectural rule. The complete images have not been proved to satisfy these conditions.",
+      "ReadLinks assumes the external input schedule, successful delivery of each positive bounded chunk into a resident buffer, setup before the CALL in bb_full_fd_action, the full_write prologue, the path from the writer return to the outer counter update and eventual EOF with a path to exit. An inner invocation uses the same text and CPU configuration and agrees with all ambient successors while active. Unbounded logical data need not be simultaneously resident. This does not prove the input device, parser, allocation, file lifetime or a booted runtime witness. BatchLinks alone starts at the full_write header. An empty batch skips the write.",
+      "The exit goal is entry to do_group_exit. Later teardown, device delivery, durability and scheduling liveness are outside the result."
+    ],
+    "outcomes": {
+      "copy": "The observable sink accepts a prefix through simple_write_to_buffer and _copy_from_user. Routing to this sink is an assumption. Copied bytes match the logical input at every accepted position.",
+      "discard": "write_null returns RDX unchanged and emits no bytes. Its observation is empty.",
+      "limits": "vfs_write selects min(requested, 0x7ffff000). The total accumulates repeated positive transfers. A single physical write cannot return arbitrary n, and a finite address space cannot fit every n.",
+      "failure": "The signed interval [-4095,-1] yields -1 and positive errno at the cutpoints. The installed comparison verifies this classification. The selected -28 route runs the write_full leaf. Other errors, including -14 and -9, are supplied at dispatch. A short k returns k and exposes only its accepted prefix for a copy. Unrelated external effects need not roll back.",
+      "progress": "The failure theorem follows the selected continuation after one wrapper response. A permanent zero-progress write or repeated interruption need not terminate in the original loop. The native batch requires capped positive progress."
+    }
+  },
+  "profile": {
+    "user": {
+      "prepare": {
+        "symbol": "bb_full_fd_action",
+        "match": "<full_write>",
+        "count": 1
+      },
+      "retry": {
+        "symbol": "full_write",
+        "match": "<safe_write>",
+        "count": 7
+      },
+      "invoke": {
+        "symbol": "safe_write",
+        "match": "<write@plt>",
+        "count": 4,
+        "before": 3
+      },
+      "stop": {
+        "symbol": "_exit_SUCCESS",
+        "match": "<_exit@plt>",
+        "count": 1
+      },
+      "test": {
+        "symbol": "full_write",
+        "match": "^testq %r14,",
+        "count": 2
+      },
+      "epilogue": {
+        "symbol": "full_write",
+        "match": "^movq %rbx, %rax",
+        "count": 7
+      },
+      "repeatBlock": {
+        "symbol": "bb_full_fd_action",
+        "match": "^addq %r13, %r15",
+        "count": 3
+      }
+    },
+    "lib": {
+      "marshal": {
+        "symbol": "write"
+      },
+      "bridge": {
+        "symbol": "__syscall_cp"
+      },
+      "enter": {
+        "symbol": "__syscall_cp_c",
+        "match": "^syscall$",
+        "count": 8,
+        "before": 7
+      },
+      "result": {
+        "symbol": "__syscall_ret"
+      },
+      "tls": {
+        "symbol": "__errno_location"
+      },
+      "quit": {
+        "symbol": "_exit",
+        "match": "<_Exit>",
+        "count": 1
+      },
+      "terminate": {
+        "symbol": "_Exit",
+        "match": "^syscall$",
+        "count": 2,
+        "before": 1,
+        "occurrence": 0
+      }
+    },
+    "os": {
+      "dispatch": {
+        "symbol": "__x64_sys_write",
+        "match": "<ksys_write>",
+        "count": 1
+      },
+      "forward": {
+        "symbol": "ksys_write",
+        "match": "<vfs_write>",
+        "count": 1
+      },
+      "limit": {
+        "symbol": "vfs_write",
+        "match": "^movl .*%r12d",
+        "count": 3
+      },
+      "count": {
+        "symbol": "write_null",
+        "match": "^movq",
+        "count": 2
+      },
+      "reject": {
+        "symbol": "write_full",
+        "match": "^movq",
+        "count": 2
+      },
+      "buffer": {
+        "symbol": "simple_write_to_buffer",
+        "match": "<_copy_from_user>",
+        "count": 1
+      },
+      "copy": {
+        "symbol": "_copy_from_user",
+        "match": "movsb",
+        "count": 1
+      },
+      "leave": {
+        "symbol": "entry_SYSCALL_64",
+        "match": "^sysretq",
+        "count": 1
+      },
+      "finish": {
+        "symbol": "__x64_sys_exit_group",
+        "match": "<do_group_exit>",
+        "count": 1
+      },
+      "target": {
+        "symbol": "do_group_exit",
+        "count": 4
+      }
+    }
+  },
+  "images": {
+    "user": {
+      "file": "busybox_unstripped",
+      "sha256": "214d6e2a4c62ec7a3cf49396f8fa49b344787cab13029fc6c29dba73d8a5d1ee"
+    },
+    "lib": {
+      "file": "libc.so",
+      "sha256": "cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752"
+    },
+    "os": {
+      "file": "vmlinux",
+      "sha256": "b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b"
+    }
+  },
+  "binding": {
+    "user": {
+      "prepare": {
+        "name": "bb_full_fd_action",
+        "entry": 4251931,
+        "size": 218,
+        "offset": 123,
+        "file_offset": 57750,
+        "instructions": [
+          {
+            "pc": 4252054,
+            "hex": "e8a64cffff",
+            "asm": "callq 0x402e41 <full_write>"
+          }
+        ]
+      },
+      "retry": {
+        "name": "full_write",
+        "entry": 4206145,
+        "size": 72,
+        "offset": 30,
+        "file_offset": 11871,
+        "instructions": [
+          {
+            "pc": 4206175,
+            "hex": "e825000000",
+            "asm": "callq 0x402e89 <safe_write>"
+          },
+          {
+            "pc": 4206180,
+            "hex": "4885c0",
+            "asm": "testq %rax, %rax"
+          },
+          {
+            "pc": 4206183,
+            "hex": "780b",
+            "asm": "js 0x402e74 <full_write+0x33>"
+          },
+          {
+            "pc": 4206185,
+            "hex": "4801c3",
+            "asm": "addq %rax, %rbx"
+          },
+          {
+            "pc": 4206188,
+            "hex": "4901c7",
+            "asm": "addq %rax, %r15"
+          },
+          {
+            "pc": 4206191,
+            "hex": "4929c6",
+            "asm": "subq %rax, %r14"
+          },
+          {
+            "pc": 4206194,
+            "hex": "ebde",
+            "asm": "jmp 0x402e52 <full_write+0x11>"
+          }
+        ]
+      },
+      "invoke": {
+        "name": "safe_write",
+        "entry": 4206217,
+        "size": 63,
+        "offset": 22,
+        "file_offset": 11935,
+        "instructions": [
+          {
+            "pc": 4206239,
+            "hex": "89ef",
+            "asm": "movl %ebp, %edi"
+          },
+          {
+            "pc": 4206241,
+            "hex": "4c89f6",
+            "asm": "movq %r14, %rsi"
+          },
+          {
+            "pc": 4206244,
+            "hex": "4889da",
+            "asm": "movq %rbx, %rdx"
+          },
+          {
+            "pc": 4206247,
+            "hex": "e8f4f3ffff",
+            "asm": "callq 0x4022a0 <write@plt>"
+          }
+        ]
+      },
+      "stop": {
+        "name": "_exit_SUCCESS",
+        "entry": 4206128,
+        "size": 8,
+        "offset": 3,
+        "file_offset": 11827,
+        "instructions": [
+          {
+            "pc": 4206131,
+            "hex": "e808f8ffff",
+            "asm": "callq 0x402640 <_exit@plt>"
+          }
+        ]
+      },
+      "test": {
+        "name": "full_write",
+        "entry": 4206145,
+        "size": 72,
+        "offset": 17,
+        "file_offset": 11858,
+        "instructions": [
+          {
+            "pc": 4206162,
+            "hex": "4d85f6",
+            "asm": "testq %r14, %r14"
+          },
+          {
+            "pc": 4206165,
+            "hex": "7424",
+            "asm": "je 0x402e7b <full_write+0x3a>"
+          }
+        ]
+      },
+      "epilogue": {
+        "name": "full_write",
+        "entry": 4206145,
+        "size": 72,
+        "offset": 58,
+        "file_offset": 11899,
+        "instructions": [
+          {
+            "pc": 4206203,
+            "hex": "4889d8",
+            "asm": "movq %rbx, %rax"
+          },
+          {
+            "pc": 4206206,
+            "hex": "4883c408",
+            "asm": "addq $0x8, %rsp"
+          },
+          {
+            "pc": 4206210,
+            "hex": "5b",
+            "asm": "popq %rbx"
+          },
+          {
+            "pc": 4206211,
+            "hex": "415e",
+            "asm": "popq %r14"
+          },
+          {
+            "pc": 4206213,
+            "hex": "415f",
+            "asm": "popq %r15"
+          },
+          {
+            "pc": 4206215,
+            "hex": "5d",
+            "asm": "popq %rbp"
+          },
+          {
+            "pc": 4206216,
+            "hex": "c3",
+            "asm": "retq"
+          }
+        ]
+      },
+      "repeatBlock": {
+        "name": "bb_full_fd_action",
+        "entry": 4251931,
+        "size": 218,
+        "offset": 147,
+        "file_offset": 57774,
+        "instructions": [
+          {
+            "pc": 4252078,
+            "hex": "4d01ef",
+            "asm": "addq %r13, %r15"
+          },
+          {
+            "pc": 4252081,
+            "hex": "4885db",
+            "asm": "testq %rbx, %rbx"
+          },
+          {
+            "pc": 4252084,
+            "hex": "74b7",
+            "asm": "je 0x40e16d <bb_full_fd_action+0x52>"
+          }
+        ]
+      },
+      "plt": {
+        "name": "write",
+        "entry": 4203168,
+        "size": 6,
+        "offset": 0,
+        "file_offset": 8864,
+        "instructions": [
+          {
+            "pc": 4203168,
+            "hex": "ff259a0e0100",
+            "asm": "jmpq *0x10e9a(%rip) # 0x413140 <_GLOBAL_OFFSET_TABLE_+0x158>"
+          }
+        ]
+      },
+      "stopPLT": {
+        "name": "_exit",
+        "entry": 4204096,
+        "size": 6,
+        "offset": 0,
+        "file_offset": 9792,
+        "instructions": [
+          {
+            "pc": 4204096,
+            "hex": "ff25ca0c0100",
+            "asm": "jmpq *0x10cca(%rip) # 0x413310 <_GLOBAL_OFFSET_TABLE_+0x328>"
+          }
+        ]
+      }
+    },
+    "lib": {
+      "marshal": {
+        "name": "write",
+        "entry": 469920,
+        "size": 43,
+        "offset": 0,
+        "file_offset": 469920,
+        "instructions": [
+          {
+            "pc": 469920,
+            "hex": "50",
+            "asm": "pushq %rax"
+          },
+          {
+            "pc": 469921,
+            "hex": "4889d1",
+            "asm": "movq %rdx, %rcx"
+          },
+          {
+            "pc": 469924,
+            "hex": "4889f2",
+            "asm": "movq %rsi, %rdx"
+          },
+          {
+            "pc": 469927,
+            "hex": "4863f7",
+            "asm": "movslq %edi, %rsi"
+          },
+          {
+            "pc": 469930,
+            "hex": "48c7042400000000",
+            "asm": "movq $0x0, (%rsp)"
+          },
+          {
+            "pc": 469938,
+            "hex": "bf01000000",
+            "asm": "movl $0x1, %edi"
+          },
+          {
+            "pc": 469943,
+            "hex": "4531c0",
+            "asm": "xorl %r8d, %r8d"
+          },
+          {
+            "pc": 469946,
+            "hex": "4531c9",
+            "asm": "xorl %r9d, %r9d"
+          },
+          {
+            "pc": 469949,
+            "hex": "e8fe6cffff",
+            "asm": "callq 0x698c0 <__syscall_cp>"
+          },
+          {
+            "pc": 469954,
+            "hex": "4889c7",
+            "asm": "movq %rax, %rdi"
+          },
+          {
+            "pc": 469957,
+            "hex": "58",
+            "asm": "popq %rax"
+          },
+          {
+            "pc": 469958,
+            "hex": "e9a5f6faff",
+            "asm": "jmp 0x22270 <__syscall_ret>"
+          }
+        ]
+      },
+      "bridge": {
+        "name": "__syscall_cp",
+        "entry": 432320,
+        "size": 5,
+        "offset": 0,
+        "file_offset": 432320,
+        "instructions": [
+          {
+            "pc": 432320,
+            "hex": "e95b0d0000",
+            "asm": "jmp 0x6a620 <__syscall_cp_c>"
+          }
+        ]
+      },
+      "enter": {
+        "name": "__syscall_cp_c",
+        "entry": 435744,
+        "size": 213,
+        "offset": 68,
+        "file_offset": 435812,
+        "instructions": [
+          {
+            "pc": 435812,
+            "hex": "4889d8",
+            "asm": "movq %rbx, %rax"
+          },
+          {
+            "pc": 435815,
+            "hex": "4889d7",
+            "asm": "movq %rdx, %rdi"
+          },
+          {
+            "pc": 435818,
+            "hex": "4889ce",
+            "asm": "movq %rcx, %rsi"
+          },
+          {
+            "pc": 435821,
+            "hex": "4c89c2",
+            "asm": "movq %r8, %rdx"
+          },
+          {
+            "pc": 435824,
+            "hex": "4d89ca",
+            "asm": "movq %r9, %r10"
+          },
+          {
+            "pc": 435827,
+            "hex": "4d89d8",
+            "asm": "movq %r11, %r8"
+          },
+          {
+            "pc": 435830,
+            "hex": "4d89f1",
+            "asm": "movq %r14, %r9"
+          },
+          {
+            "pc": 435833,
+            "hex": "0f05",
+            "asm": "syscall"
+          }
+        ]
+      },
+      "result": {
+        "name": "__syscall_ret",
+        "entry": 139888,
+        "size": 34,
+        "offset": 0,
+        "file_offset": 139888,
+        "instructions": [
+          {
+            "pc": 139888,
+            "hex": "4889f8",
+            "asm": "movq %rdi, %rax"
+          },
+          {
+            "pc": 139891,
+            "hex": "4881ff01f0ffff",
+            "asm": "cmpq $-0xfff, %rdi # imm = 0xF001"
+          },
+          {
+            "pc": 139898,
+            "hex": "7215",
+            "asm": "jb 0x22291 <__syscall_ret+0x21>"
+          },
+          {
+            "pc": 139900,
+            "hex": "53",
+            "asm": "pushq %rbx"
+          },
+          {
+            "pc": 139901,
+            "hex": "f7d8",
+            "asm": "negl %eax"
+          },
+          {
+            "pc": 139903,
+            "hex": "4889c3",
+            "asm": "movq %rax, %rbx"
+          },
+          {
+            "pc": 139906,
+            "hex": "e869d0ffff",
+            "asm": "callq 0x1f2f0 <__errno_location>"
+          },
+          {
+            "pc": 139911,
+            "hex": "8918",
+            "asm": "movl %ebx, (%rax)"
+          },
+          {
+            "pc": 139913,
+            "hex": "48c7c0ffffffff",
+            "asm": "movq $-0x1, %rax"
+          },
+          {
+            "pc": 139920,
+            "hex": "5b",
+            "asm": "popq %rbx"
+          },
+          {
+            "pc": 139921,
+            "hex": "c3",
+            "asm": "retq"
+          }
+        ]
+      },
+      "tls": {
+        "name": "__errno_location",
+        "entry": 127728,
+        "size": 14,
+        "offset": 0,
+        "file_offset": 127728,
+        "instructions": [
+          {
+            "pc": 127728,
+            "hex": "64488b042500000000",
+            "asm": "movq %fs:0x0, %rax"
+          },
+          {
+            "pc": 127737,
+            "hex": "4883c034",
+            "asm": "addq $0x34, %rax"
+          },
+          {
+            "pc": 127741,
+            "hex": "c3",
+            "asm": "retq"
+          }
+        ]
+      },
+      "quit": {
+        "name": "_exit",
+        "entry": 465872,
+        "size": 6,
+        "offset": 1,
+        "file_offset": 465873,
+        "instructions": [
+          {
+            "pc": 465873,
+            "hex": "e89ad7faff",
+            "asm": "callq 0x1f370 <_Exit>"
+          }
+        ]
+      },
+      "terminate": {
+        "name": "_Exit",
+        "entry": 127856,
+        "size": 26,
+        "offset": 3,
+        "file_offset": 127859,
+        "instructions": [
+          {
+            "pc": 127859,
+            "hex": "b8e7000000",
+            "asm": "movl $0xe7, %eax"
+          },
+          {
+            "pc": 127864,
+            "hex": "0f05",
+            "asm": "syscall"
+          }
+        ]
+      }
+    },
+    "os": {
+      "dispatch": {
+        "name": "__x64_sys_write",
+        "entry": 18446744071580846080,
+        "size": 22,
+        "offset": 17,
+        "file_offset": 4098065,
+        "instructions": [
+          {
+            "pc": 18446744071580846097,
+            "hex": "e92affffff",
+            "asm": "jmp 0xffffffff811e8740 <ksys_write>"
+          }
+        ]
+      },
+      "forward": {
+        "name": "ksys_write",
+        "entry": 18446744071580845888,
+        "size": 187,
+        "offset": 109,
+        "file_offset": 4097965,
+        "instructions": [
+          {
+            "pc": 18446744071580845997,
+            "hex": "e87efcffff",
+            "asm": "callq 0xffffffff811e8430 <vfs_write>"
+          }
+        ]
+      },
+      "limit": {
+        "name": "vfs_write",
+        "entry": 18446744071580845104,
+        "size": 547,
+        "offset": 134,
+        "file_offset": 4097206,
+        "instructions": [
+          {
+            "pc": 18446744071580845238,
+            "hex": "41bc00f0ff7f",
+            "asm": "movl $0x7ffff000, %r12d # imm = 0x7FFFF000"
+          },
+          {
+            "pc": 18446744071580845244,
+            "hex": "4d39e5",
+            "asm": "cmpq %r12, %r13"
+          },
+          {
+            "pc": 18446744071580845247,
+            "hex": "4d0f42e5",
+            "asm": "cmovbq %r13, %r12"
+          }
+        ]
+      },
+      "count": {
+        "name": "write_null",
+        "entry": 18446744071580619696,
+        "size": 8,
+        "offset": 4,
+        "file_offset": 3871668,
+        "instructions": [
+          {
+            "pc": 18446744071580619700,
+            "hex": "4889d0",
+            "asm": "movq %rdx, %rax"
+          },
+          {
+            "pc": 18446744071580619703,
+            "hex": "c3",
+            "asm": "retq"
+          }
+        ]
+      },
+      "reject": {
+        "name": "write_full",
+        "entry": 18446744071580620224,
+        "size": 12,
+        "offset": 4,
+        "file_offset": 3872196,
+        "instructions": [
+          {
+            "pc": 18446744071580620228,
+            "hex": "48c7c0e4ffffff",
+            "asm": "movq $-0x1c, %rax"
+          },
+          {
+            "pc": 18446744071580620235,
+            "hex": "c3",
+            "asm": "retq"
+          }
+        ]
+      },
+      "buffer": {
+        "name": "simple_write_to_buffer",
+        "entry": 18446744071581034672,
+        "size": 117,
+        "offset": 73,
+        "file_offset": 4286713,
+        "instructions": [
+          {
+            "pc": 18446744071581034745,
+            "hex": "e8629d0300",
+            "asm": "callq 0xffffffff81250660 <_copy_from_user>"
+          }
+        ]
+      },
+      "copy": {
+        "name": "_copy_from_user",
+        "entry": 18446744071581271648,
+        "size": 73,
+        "offset": 31,
+        "file_offset": 4523647,
+        "instructions": [
+          {
+            "pc": 18446744071581271679,
+            "hex": "f3a4",
+            "asm": "rep movsb (%rsi), %es:(%rdi)"
+          }
+        ]
+      },
+      "leave": {
+        "name": "entry_SYSCALL_64",
+        "entry": 18446744071578845248,
+        "size": 174,
+        "offset": 170,
+        "file_offset": 2097386,
+        "instructions": [
+          {
+            "pc": 18446744071578845418,
+            "hex": "480f07",
+            "asm": "sysretq"
+          }
+        ]
+      },
+      "finish": {
+        "name": "__x64_sys_exit_group",
+        "entry": 18446744071579186016,
+        "size": 18,
+        "offset": 13,
+        "file_offset": 2437997,
+        "instructions": [
+          {
+            "pc": 18446744071579186029,
+            "hex": "e85effffff",
+            "asm": "callq 0xffffffff810532d0 <do_group_exit>"
+          }
+        ]
+      },
+      "target": {
+        "name": "do_group_exit",
+        "entry": 18446744071579185872,
+        "size": 135,
+        "offset": 0,
+        "file_offset": 2437840,
+        "instructions": [
+          {
+            "pc": 18446744071579185872,
+            "hex": "f30f1efa",
+            "asm": "endbr64"
+          },
+          {
+            "pc": 18446744071579185876,
+            "hex": "55",
+            "asm": "pushq %rbp"
+          },
+          {
+            "pc": 18446744071579185877,
+            "hex": "4157",
+            "asm": "pushq %r15"
+          },
+          {
+            "pc": 18446744071579185879,
+            "hex": "4156",
+            "asm": "pushq %r14"
+          }
+        ]
+      }
+    },
+    "slot": 4272448,
+    "stopSlot": 4272912,
+    "cap": 2147479552,
+    "maxError": 4095,
+    "number": 1,
+    "stopNumber": 231
+  },
+  "relocations": [
+    {
+      "kind": "R_X86_64_JUMP_SLOT",
+      "symbol": "write",
+      "plt": 4203168,
+      "slot": 4272448,
+      "target": 469920
+    },
+    {
+      "kind": "R_X86_64_JUMP_SLOT",
+      "symbol": "_exit",
+      "plt": 4204096,
+      "slot": 4272912,
+      "target": 465872
+    }
+  ],
+  "theorems": {
+    "cross_layer_unbounded_write_total": "theorem cross_layer_unbounded_write_total (link : LinkedTriple) (payload : Array UInt8) (n : Nat) (F : Frame) (sink : ObservedSink) (bound : n ≤ payload.size) (valid : F.Valid) : Total ⟨link, payload, n, F, sink, none⟩ n (sink.output (payload.extract 0 n)) none",
+    "cross_layer_unbounded_failure_safe": "theorem cross_layer_unbounded_failure_safe (link : LinkedTriple) (payload : Array UInt8) (n : Nat) (err : ErrorOutcome) (F : Frame) (sink : ObservedSink) (bound : n ≤ payload.size) (valid : F.Valid) (ok : err.Valid link.image.maxError link.image.cap n) : Total ⟨link, payload, n, F, sink, some err⟩ err.result (sink.output (payload.extract 0 err.count)) err.error",
+    "cross_layer_satisfiable_forall_len": "theorem cross_layer_satisfiable_forall_len (n : Nat) : Nonempty {x : Payload × Frame // x.1.size = n ∧ x.2.Valid ∧ (∃ a, x.2.visible a) ∧ (n ≤ 2^62 → Resident x.2 x.1 n ∧ n ≤ x.2.capacity)}",
+    "cross_layer_installed": "theorem cross_layer_installed {rt : Runtime} {v : Invocation} (h : Connectors rt v) (a : Native) (dom : rt.domain a) (start : v.call a) : MustReach rt.step (fun k => v.written k ∧ MustReach rt.step (fun z => v.returnedToCaller z ∧ MustReach rt.step (Retired v.link.image.os.target) z) k) a",
+    "cross_layer_batch_total": "theorem cross_layer_batch_total {rt : Runtime} {b : Batch} (links : BatchLinks rt b) (a : Native) (init : b.loop rt 0 a) : MustReach rt.step (fun z => b.loop rt b.n z ∧ b.exited rt z) a",
+    "cross_layer_batch_observed": "theorem cross_layer_batch_observed {rt : Runtime} {b : Batch} (links : BatchLinks rt b) (a : Native) (init : b.loop rt 0 a) (index : Nat) (valid : index < b.n) : MustReach rt.step (fun k => ∃ j, ∃ more : j < b.n, j ≤ index ∧ index < j + b.amount j ∧ (b.part j more).written k) a",
+    "cross_layer_batch_stream": "theorem cross_layer_batch_stream {rt : Runtime} {b : Batch} (links : BatchLinks rt b) (a : Native) (init : b.loop rt 0 a) : b.stream rt (b.sink.output (b.payload.extract 0 b.n)) 0 #[] a",
+    "stage_interval": "theorem stage_interval (payload : Payload) (j count : Nat) (F : Frame) (valid : F.Valid) (bound : j + count ≤ payload.size) (fits : count ≤ F.inputSize) : Nonempty {m : PhysicalMemory // Resident { F with memory := m } (payload.extract j (j + count)) count ∧ WritesWithin (span F.input count) F.memory m ∧ Agree F.visible m F.memory}",
+    "cross_layer_read_stream": "theorem cross_layer_read_stream {rt : Runtime} {r : Reader} (links : ReadLinks rt r) (a : Native) (init : r.atRead rt 0 a) : r.observes rt (r.sink.output (r.payload.extract 0 r.n)) 0 #[] a ∧ MustReach rt.step (fun z => r.atRead rt r.n z ∧ MustReach rt.step (Retired r.link.image.os.target) z) a",
+    "prepared_call": "theorem prepared_call (t : LinkedTriple) (a : Native) (entry : Entry t.image.user.prepare a) (valid : canonical (BitVec.ofNat 64 t.image.user.retry.entry) = true) : ∃ z : Native, InstalledRun t.image.user.prepare a [.tau] z ∧ z.isa.rip = BitVec.ofNat 64 t.image.user.retry.entry ∧ z.isa.regs.get .rsi = a.isa.regs.get .rsi ∧ z.isa.regs.get .rdx = a.isa.regs.get .rdx ∧ z.isa.regs.get .rsp = a.isa.regs.get .rsp - 8",
+    "repeat_read": "theorem repeat_read (t : LinkedTriple) (a : Native) (entry : Entry t.image.user.repeatBlock a) (unlimited : a.isa.regs.get .rbx = 0) (canonicalPC : canonical (nextRead t.image) = true) : ∃ z : Native, InstalledRun t.image.user.repeatBlock a [.tau,.tau,.tau] z ∧ z.isa.rip = nextRead t.image ∧ z.isa.stopped = false ∧ z.isa.mem = a.isa.mem ∧ z.isa.regs.get .r15 = a.isa.regs.get .r15 + a.isa.regs.get .r13",
+    "remaining_test": "theorem remaining_test (t : LinkedTriple) (a : Native) (pc : a.isa.rip = header t.image) (live : a.isa.stopped = false) (canon : canonical (donePC t.image) = true) : ∃ z : Native, InstalledRun t.image.user.test a [.tau,.tau] z ∧ z.isa.rip = (if (a.isa.regs.get .r14).toNat = 0 then donePC t.image else bodyPC t.image) ∧ z.isa.stopped = false ∧ z.isa.regs = a.isa.regs ∧ z.isa.mem = a.isa.mem",
+    "installed_sysret": "theorem installed_sysret (t : LinkedTriple) (rt : Runtime) (a : Native) (ready : ReturnReady t rt a) (z : Native) : ReturnEdge rt a z ↔ z = sysret a",
+    "batch_return": "theorem batch_return (b : Batch) (a : Native) (entry : Entry b.link.image.user.epilogue a) (saved : b.saved a) (regs : b.registers b.n a) (canon : canonical b.continuation = true) : ∃ z : Native, InstalledRun b.link.image.user.epilogue a (List.replicate 7 .tau) z ∧ b.returned z",
+    "errno_return": "theorem errno_return (t : LinkedTriple) (a : Native) (e : Nat) (ready : ErrorStack t a e) (canon : canonical (returnPC t) = true) : ∃ z : Native, InstalledRun (returnSite t.image.lib.result 7) a [.tau,.tau,.tau,.tau] z ∧ z.isa.rip = returnPC t ∧ z.isa.regs.get .rax = -1 ∧ z.isa.regs.get .rbx = a.isa.readMem .q (a.isa.regs.get .rsp) ∧ z.isa.regs.get .rsp = a.isa.regs.get .rsp + 16 ∧ ErrnoBytes z (a.isa.regs.get .rax) e ∧ ∀ x : Val, x.toNat < (a.isa.regs.get .rax).toNat ∨ (a.isa.regs.get .rax).toNat + 4 ≤ x.toNat → z.isa.mem.read x = a.isa.mem.read x",
+    "binding_checked": "theorem binding_checked : checkBinding reference extracted = true",
+    "linked_success": "theorem linked_success (payload : Array UInt8) (n : Nat) (F : Frame) (bound : n ≤ payload.size) (valid : F.Valid) : Total ⟨linked, payload, n, F, .copy, none⟩ n (payload.extract 0 n) none ∧ Total ⟨linked, payload, n, F, .discard, none⟩ n #[] none",
+    "linked_failure": "theorem linked_failure (payload : Array UInt8) (n : Nat) (err : ErrorOutcome) (F : Frame) (sink : ObservedSink) (bound : n ≤ payload.size) (valid : F.Valid) (ok : err.Valid linked.image.maxError linked.image.cap n) : Total ⟨linked, payload, n, F, sink, some err⟩ err.result (sink.output (payload.extract 0 err.count)) err.error",
+    "linked_installed": "theorem linked_installed (payload : Array UInt8) (first n : Nat) (base : X86.Val) (sink : ObservedSink) (raw : Int) (bound : first + n ≤ payload.size) (lo : -(linked.image.maxError : Int) ≤ raw) (hi : raw ≤ (linked.image.cap : Int)) (accepted : raw.toNat ≤ n) (rt : Runtime) (a : Native) (h : Connectors rt ⟨linked, payload, first, n, base, sink, raw, bound, lo, hi, accepted⟩) (dom : rt.domain a) (start : Invocation.call ⟨linked, payload, first, n, base, sink, raw, bound, lo, hi, accepted⟩ a) : Solver.Core.MustReach rt.step (fun k => Invocation.written ⟨linked, payload, first, n, base, sink, raw, bound, lo, hi, accepted⟩ k ∧ Solver.Core.MustReach rt.step (fun z => Invocation.returnedToCaller ⟨linked, payload, first, n, base, sink, raw, bound, lo, hi, accepted⟩ z ∧ Solver.Core.MustReach rt.step (Retired linked.image.os.target) z) k) a",
+    "linked_every_length": "theorem linked_every_length (n : Nat) : Nonempty {x : Payload × Frame // x.1.size = n ∧ x.2.Valid ∧ Total ⟨linked, x.1, n, x.2, .copy, none⟩ n x.1 none ∧ Total ⟨linked, x.1, n, x.2, .discard, none⟩ n #[] none}",
+    "linked_batch": "theorem linked_batch (payload : Array UInt8) (n : Nat) (F : Frame) (sink : ObservedSink) (bound : n ≤ payload.size) (valid : F.Valid) (resident : Resident F payload n) (fits : n < 2^64) (rt : Runtime) (a : Native) : let b : Batch := ⟨linked, payload, n, F, sink, bound, valid, resident, fits⟩ BatchLinks rt b → b.loop rt 0 a → b.stream rt (sink.output (payload.extract 0 n)) 0 #[] a ∧ Solver.Core.MustReach rt.step (fun z => b.loop rt n z ∧ b.exited rt z) a ∧ ∀ index, index < n → Solver.Core.MustReach rt.step (fun k => ∃ j, ∃ more : j < n, j ≤ index ∧ index < j + b.amount j ∧ (b.part j more).written k) a",
+    "linked_read_stream": "theorem linked_read_stream (payload : Array UInt8) (n : Nat) (F : Frame) (sink : ObservedSink) (bound : n ≤ payload.size) (valid : F.Valid) (pending : Nat → X86.Mem → Prop) (rt : Runtime) (a : Native) : let r : Reader := ⟨linked, payload, n, F, sink, bound, valid, pending⟩ ReadLinks rt r → r.atRead rt 0 a → Total ⟨linked, payload, n, F, sink, none⟩ n (sink.output (payload.extract 0 n)) none ∧ r.observes rt (sink.output (payload.extract 0 n)) 0 #[] a ∧ Solver.Core.MustReach rt.step (fun z => r.atRead rt n z ∧ Solver.Core.MustReach rt.step (Retired linked.image.os.target) z) a"
+  }
+}

@@ -1,3 +1,5 @@
+import Solver.Core.Separation
+import Solver.Flow.StepBound
 import Solver.CallGraph.Budget
 import Solver.CallGraph.Relocation
 
@@ -390,5 +392,243 @@ theorem siteSafe {g fn siteCount ordinal} (base : WorldInv (spec f limit) world)
 
 end SSA
 
+open Solver.Core.ByteEffects
+
+/-- A peer can change arbitrary bytes outside the observed region. A later
+link may also introduce new writers, subject to the same contract. -/
+theorem WorldInv.peer {m m' : PhysicalMemory} {frame writes : Region}
+    {observe : PhysicalMemory → Option T} (inv : WorldInv k w)
+    (locality : Separation.Local frame observe) (apart : Separation.Disjoint writes frame)
+    (effect : WritesWithin writes m m') (loaded : observe m = some t)
+    (origin : Produced k w t) (ext : WorldExtension k w d) :
+    WorldInv k (w.link d) ∧ observe m' = some t ∧ Satisfies k (w.link d) t :=
+  ⟨ext.preserve inv, (Separation.disjoint_read locality apart effect).trans loaded,
+   (inv.produced origin).mono fun _ h => List.mem_append_left _ h⟩
+
+namespace Runtime
+open Relocation Solver.Binary.Artifact Solver.Machine Klean.Llvm Klean.Llvm.Effect
+open Solver.EndToEnd
+open Solver.EndToEnd.SSA
+
+/-- Count all prefixes in the returning invocation semantics. Store names
+range over the entire import closure. The caller chooses the naming map. -/
+inductive Observe (img : ReadOnly.Image) (name : String → Nat) (j : Nat) :
+    Nat → (Nat → Prop) → Prop
+  | prefixRun {p : Platform} {d : DeviceSpec} {b : Hardware.Binding} {c : CpuId}
+      {s t : Hardware.System p d} {args rt tr n body}
+      (found : img.lookup j = some body)
+      (entry : enter body.fn args rt = some (s.cpus c).control)
+      (path : InstSteps (StepBound.countedReturning p d b c) (s, 0) tr (t, n)) :
+      Observe img name j n (fun _ => False)
+  | store {ty ptr} (hit : Footprint.Store img j ty ptr) :
+      Observe img name j 0 (fun i => ∃ sym, ptr = .glob sym ∧ name sym = i)
+
+def spec (f : FieldId) (g : Graph) (img : ReadOnly.Image) (fp : Footprint.Spec)
+    (name : String → Nat) (limit : Nat) : FieldContract f Nat Unit where
+  width := 8
+  ready j :=
+    (∃ b, img.lookup j = some b ∧ ∀ args rt, ∃ pc, enter b.fn args rt = some pc) ∧
+    Footprint.Confined img j fp ∧ ∀ event, Footprint.Emits g img j event →
+      (∃ n ∈ fp.globals, event = .store n) ∨ (∃ text ∈ fp.templates, event = .assembly text)
+  invoke _ j _ _ := Observe img name j
+  pre _ := True
+  post _ _ := True
+  stepBound := limit
+  footprint i := ∃ sym ∈ fp.globals, name sym = i
+  balance _ _ := True
+
+def event (f : FieldId) (e : Entry) : Write Nat :=
+  ⟨.store, e.fileOffset, some f, 8, some e.implementation⟩
+
+def delta (f : FieldId) (a : Installation) (writers : List (Write Nat)) : World Nat :=
+  ⟨a.entries.map (event f), writers⟩
+
+def octet (pc k : Nat) := UInt8.ofNat (pc / 256 ^ k)
+def bytes (pc : Nat) := (List.range 8).map (octet pc)
+def decode (a : Installation) (data : List UInt8) : Option Nat :=
+  (a.entries.find? fun e => bytes e.linkedCode.value == data).map Entry.implementation
+
+def readSlot (a : Installation) (slot : PhysAddr) (m : PhysicalMemory) : Option Nat :=
+  decode a ((List.range 8).map fun i => m (UInt64.ofNat i + slot))
+
+def install (slot : PhysAddr) (e : Entry) (m : PhysicalMemory) :=
+  write m slot 8 (octet e.linkedCode.value)
+
+variable {g : Graph} {img : ReadOnly.Image} {obj linked : File} {a : Installation}
+  {fp : Footprint.Spec} {limit : Nat} {name : String → Nat} {e : Entry}
+  {writers : List (Write Nat)} {slot : PhysAddr} {m : PhysicalMemory}
+
+theorem read_local : Separation.Local (span slot 8) (readSlot a slot) := by
+  intro x y agree
+  unfold readSlot
+  congr 1
+  apply List.map_congr_left
+  intro j hj
+  have lt := List.mem_range.mp hj
+  apply agree
+  simp only [span, UInt64.add_sub_cancel, UInt64.toNat_ofNat']
+  omega
+
+theorem read_install (valid : decode a (bytes e.linkedCode.value) = some e.implementation) :
+    readSlot a slot (install slot e m) = some e.implementation := by
+  unfold readSlot
+  refine Eq.trans (congrArg (decode a) (List.map_congr_left ?_)) valid
+  intro j hj
+  have lt := List.mem_range.mp hj
+  have idx : (UInt64.ofNat j + slot - slot).toNat = j := by
+    simp only [UInt64.add_sub_cancel, UInt64.toNat_ofNat']
+    omega
+  exact (write_at (show span slot 8 (UInt64.ofNat j + slot) by unfold span; rw [idx]; exact lt)).trans
+    (congrArg (octet e.linkedCode.value) idx)
+
+structure Checked (f : FieldId) (g : Graph) (img : ReadOnly.Image) (obj linked : File)
+    (a : Installation) (fp : Footprint.Spec) (limit : Nat) (writers : List (Write Nat)) : Prop where
+  input : a.Bound g img obj linked
+  offset : a.field = f.offset
+  coverage : (a.entries.map (event f)).filter (Write.touches f 8) = writers
+  effects : Footprint.check g img a fp = true
+  addresses : ∀ e ∈ a.entries, decode a (bytes e.linkedCode.value) = some e.implementation
+  costs : ∀ e ∈ a.entries, ∃ b r n, img.lookup e.implementation = some b ∧
+    StepBound.VerifiedReturning b.fn r n ∧ n ≤ limit
+
+theorem Checked.extension (cert : Checked f g img obj linked a fp limit writers)
+    {base : World Nat} :
+    WorldExtension (spec f g img fp name limit) base (delta f a writers) := by
+  refine ⟨cert.coverage, ?_⟩
+  intro w mem
+  change w ∈ writers at mem
+  rw [← cert.coverage] at mem
+  obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.mem_filter.mp mem).1
+  obtain ⟨b, r, n, found, verified, le⟩ := cert.costs e he
+  have inside := List.contains_iff_mem.mp
+    (List.all_eq_true.mp (Bool.and_eq_true_iff.mp cert.effects).1 e he)
+  refine ⟨rfl, rfl, e.implementation, rfl, ⟨⟨b, found, ?_⟩,
+    Footprint.confined cert.effects inside, fun _ h => Footprint.sound cert.effects h inside⟩, ?_⟩
+  · intro args rt
+    obtain ⟨pc, entry, _⟩ := verified args rt
+    exact ⟨pc, entry⟩
+  intro _ _ _ _ _ _ _ obs
+  change Observe _ _ _ _ _ at obs
+  cases obs with
+  | prefixRun hit entry path =>
+    cases Option.some.inj (hit.symm.trans found)
+    exact ⟨trivial, Nat.le_trans (verified.bound entry path) le, fun _ h => h.elim, trivial⟩
+  | store hit =>
+    obtain ⟨sym, hs, eq⟩ := Footprint.store cert.effects hit inside
+    refine ⟨trivial, Nat.zero_le _, ?_, trivial⟩
+    rintro i ⟨z, hz, rfl⟩
+    cases Val.glob.inj (hz.symm.trans eq)
+    exact ⟨_, hs, rfl⟩
+
+/-- The monitored slot may be reinstalled any number of times. Peers
+may also update any other state, including data on the same page. -/
+inductive Change (a : Installation) (slot : PhysAddr) : PhysicalMemory → PhysicalMemory → Prop
+  | store {e : Entry} {m : PhysicalMemory} : e ∈ a.entries → Change a slot m (install slot e m)
+  | peer {writes : ByteEffects.Region} {m m' : PhysicalMemory} : Separation.Disjoint writes (span slot 8) →
+      WritesWithin writes m m' → Change a slot m m'
+
+def monitor (p : Platform) (a : Installation) (slot : PhysAddr) : MachineSemantics p where
+  step s _ u := Change a slot s.memory u.memory
+
+private theorem produced {base : World Nat} (mem : e ∈ a.entries) :
+    Produced (spec f g img fp name limit) (base.link (delta f a writers)) e.implementation :=
+  ⟨event f e, List.mem_append_right _ (List.mem_map_of_mem mem),
+    by simp [Write.touches, event, spec], rfl⟩
+
+/-- Log just the selected arm. The family describes possible writers,
+whereas this update describes a single completed physical store. -/
+theorem Checked.publish (cert : Checked f g img obj linked a fp limit writers)
+    {base : World Nat} (inv : WorldInv (spec f g img fp name limit) base)
+    (mem : e ∈ a.entries) (slot : PhysAddr) (m : PhysicalMemory) :
+    let v := base.link ⟨[event f e], [event f e]⟩
+    WorldInv (spec f g img fp name limit) v ∧
+    readSlot a slot (install slot e m) = some e.implementation ∧
+    Satisfies (spec f g img fp name limit) v e.implementation := by
+  intro v
+  have all := (cert.extension.preserve inv).produced (produced mem)
+  -- These SSA observations depend on the body, independently of link order.
+  have sat : Satisfies (spec f g img fp name limit) v e.implementation :=
+    ⟨all.1, fun _ _ => all.2 (base.link (delta f a writers)) (fun _ h => h)⟩
+  refine ⟨WorldExtension.preserve ?_ inv, read_install (cert.addresses e mem), sat⟩
+  refine ⟨by simp [event, Write.touches, spec], ?_⟩
+  intro w hw
+  have eq : w = event f e := List.mem_singleton.mp hw
+  subst w
+  exact ⟨rfl, rfl, _, rfl, sat⟩
+
+/-- Derive the binding from byte writes. In particular there is no
+premise that an observed value belongs to the proposed target list. -/
+theorem Checked.binding (cert : Checked f g img obj linked a fp limit writers)
+    {base : World Nat} {s : MachineState P} (mem : e ∈ a.entries) :
+    Field.Binding (spec f g img fp name limit) (base.link (delta f a writers))
+      (monitor P a slot) {s with memory := install slot e s.memory}
+      (fun u _ _ => readSlot a slot u.memory) := by
+  constructor
+  · intro _ x hx
+    cases Option.some.inj ((read_install (slot := slot) (m := s.memory)
+      (cert.addresses e mem)).symm.trans hx)
+    exact produced mem
+  intro u _ v _ step _ x hit
+  change readSlot a slot v.memory = some x at hit
+  have aux : ∀ {m n}, Change a slot m n → readSlot a slot n = some x →
+      readSlot a slot m = some x ∨
+      Produced (spec f g img fp name limit) (base.link (delta f a writers)) x := by
+    intro m n changeEq read
+    cases changeEq with
+    | store he =>
+      rw [read_install (cert.addresses _ he)] at read
+      cases Option.some.inj read
+      exact .inr (produced he)
+    | peer sep effect => exact .inl ((Separation.disjoint_read read_local sep effect).symm.trans read)
+  exact aux step hit
+
+/-- Every installed pointer still resolves after any finite prefix. The
+result includes the future-world obligation, even for a saved old load. -/
+def Safe (f : FieldId) (g : Graph) (img : ReadOnly.Image) (a : Installation)
+    (fp : Footprint.Spec) (limit : Nat) (writers : List (Write Nat)) : Prop :=
+  ∀ (name : String → Nat) (base : World Nat), WorldInv (spec f g img fp name limit) base →
+    let w := base.link (delta f a writers)
+    WorldInv (spec f g img fp name limit) w ∧
+    ∀ (P : Platform) (s t : MachineState P) slot e, e ∈ a.entries →
+      ∀ (n : Nat) (tr : Trace), tr.length = n →
+      Steps (monitor P a slot) {s with memory := install slot e s.memory} tr t →
+      ∃ j, readSlot a slot t.memory = some j ∧ Satisfies (spec f g img fp name limit) w j
+
+theorem Checked.safe (cert : Checked f g img obj linked a fp limit writers) :
+    Safe f g img a fp limit writers := by
+  intro name base inv w
+  have valid := cert.extension.preserve inv
+  refine ⟨valid, ?_⟩
+  intro P s t slot e he _ _ _ path
+  have existsRead : ∃ j, readSlot a slot t.memory = some j := by
+    refine Steps.invariant_induction (Inv := fun u => ∃ j, readSlot a slot u.memory = some j)
+      ?_ path ⟨_, read_install (cert.addresses _ he)⟩
+    rintro u _ v ⟨j, hj⟩ step
+    have next : ∀ {m n}, Change a slot m n → readSlot a slot m = some j →
+        ∃ x, readSlot a slot n = some x := by
+      intro m n h initial
+      cases h with
+      | store mem => exact ⟨_, read_install (cert.addresses _ mem)⟩
+      | peer sep eff => exact ⟨_, (Separation.disjoint_read read_local sep eff).trans initial⟩
+    exact next step hj
+  obtain ⟨j, hit⟩ := existsRead
+  exact ⟨j, hit, writer_coverage valid (cert.binding (s := s) (slot := slot) he)
+    (i := 0) ⟨_, path⟩ rfl hit⟩
+
+structure Closed (f : FieldId) (g : Graph) (img : ReadOnly.Image) (obj linked : File)
+    (a : Installation) (fp : Footprint.Spec) (limit : Nat) (writers : List (Write Nat))
+    (site : Use) : Prop where
+  dispatch : site.Bound g img obj linked a
+  checked : Checked f g img obj linked a fp limit writers
+  safe : Safe f g img a fp limit writers
+  effects : Footprint.Closed g img site fp
+
+theorem Checked.close (cert : Checked f g img obj linked a fp limit writers) {site : Use}
+    (ok : site.check g img a = true) :
+    Closed f g img obj linked a fp limit writers site :=
+  let use := Use.bound cert.input ok
+  ⟨use, cert, cert.safe, Footprint.closed use cert.effects⟩
+
+end Runtime
 end Field
 end Solver.CallGraph

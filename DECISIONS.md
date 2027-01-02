@@ -58,7 +58,7 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
 
 ## ADR-004: Trust Base and Repository Hygiene
 
-- Lean `v4.35.0`, zero Mathlib, zero `"type": "path"` entries in `lake-manifest.json`, zero external kernel Git submodules (`.gitmodules` prohibited).
+- Lean `v4.35.0`, zero Mathlib, zero `"type": "path"` entries in `lake-manifest.json`, zero external kernel Git submodules — except the single opt-in, shallow, pinned LLVM fork submodule at `toolchain/llvm-project` (ADR-016).
 - Allowed axioms strictly `{propext, Classical.choice, Quot.sound}` — zero `sorry`, `admit`, `native_decide`, `bv_decide`, `opaque`, or custom `axiom` outside `Klean/AxiomSelftest.lean`, and zero `partial def` in verification semantics or checkers.
 
 ---
@@ -149,3 +149,33 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
 - **Pre-Compiled Verified Primitives & Compositional Reduction**: Reusable semantics, logics, ISA instruction families, concurrency/data-structure building blocks, and lower-layer library contracts MUST be proved once and pre-compiled into `.olean` libraries and content-addressed summaries, so upper-layer targets reduce automatically to compositions of already-verified primitives and modules.
 - **Four-Layer Verified Trust Stack**: `Hardware Execution Environment (Layer 0)` → `Complete Bootable Linux Kernel (Layer 1)` → `Verified Standard libc such as musl (Layer 2)` → `Arbitrarily Many End-to-End Verified User-Space C/C++/JIT Tools & Self-Bootstrapping Systems (Layer 3)`.
 - **Headline Demonstrations & Focus**: Primary project demonstrations focus strictly on (1) **Complete Bootable Unmodified Linux + End-to-End Verified Execution** (with `libc` and hardware execution environment) and (2) **Self-Bootstrapping & Mathematically-Gated Autonomy** (self-verification plus certificate-gated autonomous evolution).
+
+---
+
+## ADR-014: SSA-First Unbounded Verification & Thin Binary TV TCB Compression
+
+**Status:** Mandatory (2027-01-02)
+
+- **SSA-First Core Verification**: Core algorithmic verification — `MustReach`, `FrameContract`, `HeapInvariant` / `ListRep` / `TreeRep`, `ModuleCert`, `FieldContract`, `CounterSchedule`, and `PatchEquiv` — runs primarily on architecture-independent LLVM SSA IR, where data-structure, control-flow, and contract reasoning is generic across targets and ISAs.
+- **Thin Binary TV Bridge**: The linked-binary layer serves strictly as a thin, generic trusted-computing-base (TCB)-compression bridge — `Translation`, `CutpointTV.Universal.transfer`, and residual inline-assembly discharge — connecting SSA-level proofs to linked artifacts. It does not duplicate program analysis in machine code: binary checkers consume SSA-derived cutpoints and transfer obligations across the SSA-to-binary boundary instead of re-deriving algorithmic properties per instruction stream.
+- **Unbounded-Proof-Only Standard**: Only unbounded `∀` proofs checked by the Lean 4 kernel count as verification completion. Heuristic search, SMT/CHC proposers, and bounded or fixed-input concrete replays are untrusted speedups or concrete execution witnesses only: they may suggest candidates or produce witnesses, but they never replace unbounded kernel proofs and never count as unbounded completion.
+
+---
+
+## ADR-015: Upstream-First Integration & Zero-Regex Policy
+
+**Status:** Mandatory (2027-01-02) (enforced by CI via `scripts/check_generic_only.py`)
+
+- **Upstream-First Integration**: Never reinvent parsers, decoders, SMT solvers, or standard IR semantics when MIT, BSD, ISC, or Apache-2.0 upstream libraries exist. Reuse the upstream stack: the `llvm-19-dev` C++ IR API (and `opencompl/lean-mlir` for MLIR), `pyelftools` for ELF, `capstone` for assembly decoding, `z3-solver` only as an untrusted proposer whose outputs are re-proved in Lean, `x86lean` and `LNSym` for ISA semantics, and `Iris-Lean` / `eDieSeL` for separation-logic and weak-memory foundations (see ADR-012 for licensing and provenance rules).
+- **Zero-Regex Policy**: Regular expressions (`import re`) are prohibited for parsing LLVM IR, C, ELF, assembly, DWARF, or Lean source in `extractor/` and `solver/`. The anti-regex ratchet `check_no_new_regex()` in `scripts/check_generic_only.py` hard-fails on any new `re` import under those trees and on any legacy file whose `re.*` call-site count exceeds its recorded baseline, driving every legacy file down to 0 with upstream parsers and structured JSON/AST inputs.
+
+---
+
+## ADR-016: Pinned LLVM Fork Submodule at `toolchain/llvm-project`
+
+**Status:** Mandatory (2027-01-02) (enforced by CI via `scripts/check_generic_only.py`)
+
+- **One pinned LLVM, atomically locked**: `toolchain/llvm-project` is a Git submodule pinning the dedicated fork `https://github.com/eunomia-bpf/llvm-project.git`, branch `leancc-llvm-19`, at commit `cd708029e0b2869e80abe31ddb175f7c35361f90` (`llvmorg-19.1.7`). The same commit supplies the `clang`/`lld` that compile the Linux/musl/BusyBox targets and the `libLLVM` that extracts their SSA, so target compilation and Lean SSA extraction can never drift to different LLVM versions. The fork is licensed under Apache-2.0 with the LLVM Exception.
+- **Opt-in and shallow only**: the entry sets `shallow = true` and `update = none`, and the gitlink is registered without fetching the LLVM history. Normal worktrees and GitHub Actions CI never clone it; consumers opt in with `git submodule update --init --depth 1 --checkout toolchain/llvm-project` and build `clang` and `lld` for `X86` and `AArch64`, or reuse a shared prebuilt cache keyed by the exact submodule SHA (see `toolchain/README.md`).
+- **The only permitted submodule**: `.gitmodules` contains exactly this one entry, and the gitlink stays at mode `160000` pinned to the commit above. Any other submodule, any change to the entry's path, URL, branch, or shallow/update settings, and any gitlink drift is a hard CI failure. No other external Git submodule may be added.
+- **Zero-TCB lowering hints and bug reproduction**: because the compiler source is pinned and reproducible, lowering hints it produces are untrusted suggestions re-checked against Lean kernel proofs, and upstream LLVM compiler bugs can be reproduced and patched against the exact source that produced the artifact under verification.

@@ -1,0 +1,75 @@
+{
+  "id": "musl-1.2.5-iconv-euc-kr-utf8-bounds",
+  "target": "musl 1.2.5",
+  "file": "src/locale/iconv.c",
+  "function": "iconv",
+  "patch": "patches/musl-1.2.5-iconv-euc-kr-utf8-bounds.patch",
+  "tarball_sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
+  "upstream_commits": [
+    "e5adcd97b5196e29991b524237381a0202a60659",
+    "c47ad25ea3b484e10326f933e927c0bc8cded3da"
+  ],
+  "build": {
+    "compiler": "clang-19",
+    "flags": "-std=c99 -ffreestanding -nostdinc -D_XOPEN_SOURCE=700 -O1 -S -emit-llvm",
+    "generated_headers": "obj/include/bits/alltypes.h, obj/include/bits/syscall.h, obj/src/internal/version.h (reproduced from the musl Makefile rules in the temp copy)",
+    "patch_check": "patch -p1 --dry-run"
+  },
+  "changes": [
+    {
+      "line": 498,
+      "before": "if (c >= 93 || c>=0xc6-0x81 && d>0x52)",
+      "after": "if (c >= 93 || c > 0xc6-0x81 || (c == 0xc6-0x81 && d > 0x52))",
+      "effect": "Tightens the EUC-KR bound: values above the boundary are rejected unconditionally instead of only when the second byte exceeds the threshold."
+    },
+    {
+      "line": 541,
+      "before": "*out += k;",
+      "after": "if (k>4) goto ilseq;\n\t\t\t*out += k;",
+      "effect": "Guards the UTF-8 output advance by the maximum UTF-8 length before advancing *out and decrementing *outb."
+    }
+  ],
+  "pre_fix_counterexample": {
+    "input": "(0xc8, 0x41)",
+    "mapped": "0xd83a",
+    "effect": "*out - 1",
+    "explanation": "The loose guard admits the pair, the mapped value is a surrogate that encodes to 4 bytes, and the unguarded advance then underflows the output cursor when the remaining budget is exhausted."
+  },
+  "ir_diff": {
+    "post_only": [
+      "icmp ugt i64 ..., 4",
+      "icmp ugt i32 ..., 69",
+      "icmp eq i32 ..., 69"
+    ],
+    "pre_only": [
+      "icmp ugt i32 ..., 68"
+    ],
+    "note": "Comparisons extracted structurally from clang-19 -O1 LLVM IR by line/token parsing; no regular expressions."
+  },
+  "lean": {
+    "module": "Solver.Certificate.PatchEquiv",
+    "file": "solver/Solver/Certificate/PatchEquiv.lean",
+    "generic": true,
+    "theorems": [
+      "Solver.Certificate.PatchEquiv.RangeGuard.c_le",
+      "Solver.Certificate.PatchEquiv.RangeGuard.d_bound",
+      "Solver.Certificate.PatchEquiv.RangeGuard.c_lt_hiBad_or",
+      "Solver.Certificate.PatchEquiv.cntLe_le_length",
+      "Solver.Certificate.PatchEquiv.cntLe_mono",
+      "Solver.Certificate.PatchEquiv.shift_upper_bound",
+      "Solver.Certificate.PatchEquiv.shift_mono",
+      "Solver.Certificate.PatchEquiv.shift_of_guard",
+      "Solver.Certificate.PatchEquiv.out_le_out_add",
+      "Solver.Certificate.PatchEquiv.out_add_le_out_add_outb",
+      "Solver.Certificate.PatchEquiv.out_add_le_out_add_maxStep",
+      "Solver.Certificate.PatchEquiv.outb_sub_lt",
+      "Solver.Certificate.PatchEquiv.outb_sub_le",
+      "Solver.Certificate.PatchEquiv.capacity_preserved",
+      "Solver.Certificate.PatchEquiv.pre_fix_underflow_witness",
+      "Solver.Certificate.PatchEquiv.stream_advance_total"
+    ],
+    "instantiation": "maxStep = 4, lo = 0x20, hi = 93, loBad = 69, hiBad = 82, base = 0xac00, table = ksc entries; the module itself contains no target constants.",
+    "universal": "stream_advance_total holds for every number of steps n (no fuel); guarded advances preserve out <= out + k <= out + outb and strictly decrease outb when k >= 1."
+  },
+  "assumption_boundary": "The Lean theorems are generic statements about abstract bounds, tables, and guarded UInt64 advances. They do not prove that clang's wctomb_utf8 returns at most 4 bytes, that the ksc table is correct, or that the EUC-KR decoding of every other row is correct; those facts are assumed from the upstream implementation and are checked only by the IR diff above. The counterexample is a concrete witness for the pre-fix underflow, not a proof about the whole iconv function."
+}

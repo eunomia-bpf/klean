@@ -56,7 +56,7 @@ theorem Closed.interleaved {pc : Nat} {xs : Block} (closed : Closed pc xs) :
 /-- Every linked replay receipt already carries the interleaved property. -/
 theorem Receipt.interleaved {pc : Nat} {raw : List UInt8} {xs : Block}
     (r : Receipt pc raw xs) : Interleaved pc xs :=
-  Closed.interleaved r.2.2.1
+  r.closed.interleaved
 
 /-- The interference premise admits a byte store by another agent to any
 address outside the bytes still to be executed. -/
@@ -133,7 +133,7 @@ theorem Closed.selectedBounded {pc : Nat} {xs : Block} (closed : Closed pc xs) :
 
 theorem Receipt.selectedBounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (r : Receipt pc raw xs) : SelectedBounded pc xs :=
-  Closed.selectedBounded r.2.2.1
+  r.closed.selectedBounded
 
 end Solver.EndToEnd.LinkedBlock
 

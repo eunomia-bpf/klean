@@ -24,11 +24,12 @@ inductive Action where
   | unary (k : UnKind) (z : Size) (dst : GPR)
   | shift (k : ShiftKind) (z : Size) (dst : GPR) (amt : ShiftAmt)
   | bit (k : BitKind) (z : Size) (dst : GPR) (off : Operand)
-  | scan (backward wide : Bool) (dst : GPR) (src : Operand)
+  | count (k : BitCntKind) (z : Size) (valid : bitcntEncodable k z = true) (dst : GPR) (src : Operand)
   | swap (wide : Bool) (dst : GPR)
   | widen (k : CextKind)
   | multiply (wide : Bool) (dst : GPR) (src : Operand) (imm : Option Val)
-  | rotate (k : RotKind) (z : Size) (dst : GPR) (amt : BitVec 8)
+  | multiply16 (dst : GPR) (src : Operand) (imm : Option Val)
+  | rotate (k : RotKind) (z : Size) (dst : GPR) (amt : ShiftAmt)
   | nop (src : Option Operand)
   | exit
   | jump (disp : Val)
@@ -46,11 +47,12 @@ def Action.op : Action → Op
   | .unary k z d => .un k z (.reg d)
   | .shift k z d amt => .shift k z (.reg d) amt
   | .bit k z d off => .bit k z (.reg d) off
-  | .scan back w d src => .bitcnt (if back then .bsr else .bsf) (X64.width w) d src
+  | .count k z _ d src => .bitcnt k z d src
   | .swap w d => .bswap (X64.width w) d
   | .widen k => .cext k
   | .multiply w d x imm => .imulr (X64.width w) d x imm
-  | .rotate k z d n => .rot k z (.reg d) (.imm8 n)
+  | .multiply16 d x imm => .imulr .w d x imm
+  | .rotate k z d n => .rot k z (.reg d) n
   | .nop x => .nop x
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
@@ -78,13 +80,13 @@ def classify : Op → Option Action
   | .un k z (.reg d false) => some (.unary k z d)
   | .shift k z (.reg d false) n => some (.shift k z d n)
   | .bit k z (.reg d false) x => some (.bit k z d x)
-  | .bitcnt .bsf z d x => some (.scan false (z == .q) d x)
-  | .bitcnt .bsr z d x => some (.scan true (z == .q) d x)
+  | .bitcnt k z d x => if h : bitcntEncodable k z = true then some (.count k z h d x) else none
   | .bswap z d => some (.swap (z == .q) d)
   | .cext k => some (.widen k)
   | .imulr .d d x imm => some (.multiply false d x imm)
   | .imulr .q d x imm => some (.multiply true d x imm)
-  | .rot k z (.reg d false) (.imm8 n) => some (.rotate k z d n)
+  | .imulr .w d x imm => some (.multiply16 d x imm)
+  | .rot k z (.reg d false) n => some (.rotate k z d n)
   | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
@@ -93,7 +95,7 @@ def classify : Op → Option Action
 /-- Both graph and block use the same prefix policy and exact-slice check. -/
 def decodeWith {α : Type} (view : Op → Option α) (op : α → Op) (bs : Bytes) : Option α :=
   match bs with
-  | [] | 0x64 :: _ | 0x65 :: _ | 0x66 :: _ => none
+  | [] | 0x64 :: _ | 0x65 :: _ => none
   | _ => Solver.Binary.decodeAs view op (bs.map UInt8.ofBitVec)
 
 theorem decodeWith_exact {α : Type} {view : Op → Option α} {op : α → Op}
@@ -115,18 +117,16 @@ def check : List Bytes → Bool
 def Action.run (a : Action) (n : Nat) (s : Cpu) : Cpu :=
   X86.step ⟨a.op, n⟩ s
 
-private theorem scan_frame (k : BitCntKind) (hk : k = .bsf ∨ k = .bsr) (z : Size) (hz : z = .d ∨ z = .q)
+private theorem count_frame (k : BitCntKind) (z : Size)
     (d : GPR) (src : Operand) (n : Nat) (s : Cpu) (live : s.stopped = false)
-    (legal : (Op.bitcnt k z d src).lockIllegal = false) :
+    (legal : (Op.bitcnt k z d src).lockIllegal = false)
+    (valid : bitcntEncodable k z = true) :
     (X86.step ⟨.bitcnt k z d src, n⟩ s).mem = s.mem ∧
     (X86.step ⟨.bitcnt k z d src, n⟩ s).rip = s.rip + BitVec.ofNat 64 n ∧
     (X86.step ⟨.bitcnt k z d src, n⟩ s).stopped = false := by
-  simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
-  rcases hk with rfl | rfl <;> rcases hz with rfl | rfl <;>
-    simp only [bitcntEncodable, Bool.false_eq_true, ite_false, bitScanStep] <;>
-    (repeat' split) <;> first
-      | (rename_i h; exact absurd h (by decide))
-      | (simp [Cpu.undefBit, Cpu.setRip, Cpu.setFlags, Cpu.setReg] <;> exact live)
+  simp only [X86.step, live, legal, Bool.false_eq_true, ite_false, valid, Bool.not_true]
+  cases k <;> simp only [bitScanStep] <;> (repeat' split) <;>
+    (simp [Cpu.undefBit, Cpu.setRip, Cpu.setFlags, Cpu.setReg] <;> exact live)
 
 theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
     (legal : a.op.lockIllegal = false) :
@@ -140,9 +140,8 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
     rw [run, same]
     exact ⟨h.1, fun _ => ⟨h.2.1, h.2.2.1⟩⟩
   cases a
-  case scan back w d src =>
-    have h := scan_frame (if back then .bsr else .bsf) (by cases back <;> simp)
-      (X64.width w) (by cases w <;> simp [X64.width]) d src n s live legal
+  case count k z valid d src =>
+    have h := count_frame k z d src n s live legal valid
     exact ⟨h.1, fun _ => h.2⟩
   case landing => exact scalar .rax .landing rfl rfl
   case lea z d ea => exact scalar d (.addr z ea) rfl rfl
@@ -155,6 +154,7 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   case unary k z d => exact scalar d (.unary k z false) rfl rfl
   case shift k z d amt => exact scalar d (.shift k z amt) rfl rfl
   case multiply w d x imm => exact scalar d (.multiply (X64.width w) x imm) rfl (by cases w <;> rfl)
+  case multiply16 d x imm => exact scalar d (.multiply .w x imm) rfl rfl
   case rotate k z d amt => exact scalar d (.rotate k z amt) rfl rfl
   case nop src => exact scalar .rax (.nop src) rfl rfl
   all_goals simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]

@@ -45,6 +45,47 @@ theorem moves {i : Tid} {before after : Nat} {op : (Tid → Var) → Action}
   simp only [a, b] at swap
   exact swap
 
+/-- Publish the two observed actions as one yielding thread. Drop may
+block in general, so both instructions are typed at the right-mover bound. -/
+def transaction (cell : Tid → Var) : Stmt :=
+  .seq .yield (.seq (.act (bump cell)) (.act (drop cell)))
+
+def Reducible (i : Tid) (before peak after : Nat) : Prop :=
+  ∀ (cell : Tid → Var), (∀ t u, cell t = cell u → t = u) →
+  ∀ σ : Store, σ (cell i) = before →
+    let mid := upd σ (cell i) peak
+    bump cell i σ mid ∧ drop cell i mid (upd mid (cell i) after) ∧
+    ∃ R G P Q e, Judg (counterMovers cell) (fun _ => none) R G (transaction cell) P Q e ∧
+      e ≠ Effect.E ∧ ∀ es : List Effect, Effect.seqFold es = e → Effect.accepts es
+
+theorem reducible {i : Tid} {before peak after : Nat}
+    (up : Moves i before peak bump) (down : Moves i peak after drop) :
+    Reducible i before peak after := by
+  intro cell inj σ initial mid
+  refine ⟨(up cell inj σ initial).1, (down cell inj mid (by simp [mid, upd])).1, ?_⟩
+  let threads := List.replicate (i + 1) (transaction cell)
+  let any : Pred2 := fun _ _ _ => True
+  have action (P : Pred2) (A : Action) (ok : A = bump cell ∨ A = drop cell) :
+      Judg (counterMovers cell) (fun _ => none) any any (.act A) P (compPA P A) .R := by
+    apply Judg.action
+    · apply sSup_le
+      rintro _ ⟨t, s, _, _, rfl⟩
+      simp [counterMovers, ok]
+      <;> decide
+    · exact fun h => absurd h (by decide)
+  have verified : StateValid (counterMovers cell) (fun _ => none) ⟨threads, σ⟩ := by
+    refine ⟨any, any, by simp, counter_valid cell inj, fun _ _ => trivial, ?_,
+      fun _ _ _ _ _ _ => trivial⟩
+    intro t stmt hit
+    have eq : stmt = transaction cell :=
+      (List.mem_replicate.mp (List.mem_of_getElem? hit)).2
+    subst stmt
+    have start : Judg (counterMovers cell) (fun _ => none) any any .yield any
+        (yieldP any any) .Y := .yield (fun _ _ _ h => h) rfl
+    exact ⟨_, _, _, .seq start (.seq (action _ _ (.inl rfl)) (action _ _ (.inr rfl))),
+      by decide, fun _ _ _ _ => trivial, ⟨.seqL .hole _, rfl⟩, trivial⟩
+  exact thread_effect_reducible verified (i := i) (s := transaction cell) (by simp [threads])
+
 variable {P : Platform}
 
 /-- The two edges are the concrete block endpoints of one execution. -/
@@ -81,6 +122,7 @@ structure Transfer (cfg : Cfg) (key : String) (i : Tid) (s h u v : MachineState 
   release : ∀ R : UPred (Auth Nat), StateInterp count h 1 ∗ R ⊢ |==> (StateInterp count u 0 ∗ R)
   inc : Moves i (count s) (count h) bump
   dec : Moves i (count h) (count u) drop
+  reduction : Reducible i (count s) (count h) (count u)
   restored : count v = count s
 
 theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
@@ -103,15 +145,19 @@ theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
     · rintro _ _ _ _ ⟨_, ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩⟩ _
       · simp [Flow.update, first, next, start]
       · simp [Flow.update, next, last, finish]
+  have inc : Moves i (count s) (count h) bump := by
+    apply moves (.inl rfl)
+    intro cell σ val
+    simp [bump, val, up]
+  have dec : Moves i (count h) (count u) drop := by
+    apply moves (.inr rfl)
+    intro cell σ val
+    simp [drop, val, down, up]
   refine ⟨Flow.verified bound checked _ _ _ ledger,
     FlowOwnership.verified _ (FlowOwnership.snapshot_updates cfg) read bound checked ledger,
     ⟨by rw [acts]; exact gain, by simp [acts, balanceListK, lose], up, down⟩,
     view_valid_iff.mpr (by omega), stateInterp_update (frame := count s) rfl up,
-    stateInterp_update up down, moves (.inl rfl) ?_, moves (.inr rfl) ?_, kept.trans down⟩
-  · intro cell σ val
-    simp [bump, val, up]
-  · intro cell σ val
-    simp [drop, val, down, up]
+    stateInterp_update up down, inc, dec, reducible inc dec, kept.trans down⟩
 
 /-- Contract silent SSA blocks on either side of the release branch. Keep
 the original walk and its invariant in addition to the two observed cuts. -/

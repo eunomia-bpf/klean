@@ -1,3 +1,4 @@
+import Solver.Binary.MemLoop
 import Solver.Certificate.LinkedStep
 import Solver.Certificate.CounterTransfer
 import Solver.Certificate.LinkedArray
@@ -229,14 +230,262 @@ theorem closed {img : Image} {slot : Val} {cfg : Cfg} {dst : Nat} {key : String}
   · rw [after, branch]
     exact congrArg BitVec.toNat ((return_word a x.isa live).trans (values a x.isa).2.symm)
 
+/-! ### Preemption between the instructions
+
+The Iris bridge is instantiated with the two real counter actions. Between any
+two selected instructions an outside step may change other data memory and
+other CPUs. It keeps this CPU's registers and flags, the text, and the counter
+word. That last clause is a rely, not a consequence of the bytes. No fairness,
+and no atomicity against another writer of this word, is claimed. -/
+
+/-- One selected instruction while RSP is still the entry value, or an outside
+step that respects the rely. -/
+def preempted (p : Platform) (i : CpuId) (code : List Solver.Binary.Slice) (a sp : Val) :
+    MachineSemantics (platform p) where
+  step s l t :=
+    (((s.cpus i).arch : Arch).isa.regs.get .rsp = sp ∧
+      ∃ op, fromBytes code s.memory ((s.cpus i).arch : Arch).isa.rip.toNat op ∧
+        Solver.Binary.ready op (s.cpus i).arch ∧ l = (Solver.Binary.effect op i (s.cpus i).arch).1 ∧
+        t = replaceCpu s i { s.cpus i with arch := (Solver.Binary.effect op i (s.cpus i).arch).2 }) ∨
+    (t.memory = s.memory ∧ ∃ m : _root_.X86.Mem,
+      ((t.cpus i).arch : Arch) =
+        { ((s.cpus i).arch : Arch) with isa := { ((s.cpus i).arch : Arch).isa with mem := m } } ∧
+      word a { ((s.cpus i).arch : Arch).isa with mem := m } =
+        word a ((s.cpus i).arch : Arch).isa)
+
+def pair : Resource.Block := ⟨[.acq 1, .rel 1], [], true, [0]⟩
+
+def summary : Resource.Fn := ⟨⟨0, 1, [0]⟩, [pair]⟩
+
+def invocation (held : Nat) : Solver.Resource.Shared.Thread := ⟨0, summary, pair, held⟩
+
+/-- The abstract call stack is read from RIP, and is empty once RSP moved. -/
+def stack (pc : Val) (c x : Cpu) : List Resource.Frame :=
+  if x.stopped = true ∨ x.regs.get .rsp ≠ c.regs.get .rsp then []
+  else if x.rip = pc + 4 + 8 then [⟨0, 0, [.rel 1]⟩]
+  else if x.rip = pc + 4 + 8 + 8 ∨ x.rip = pc + 4 + 8 + 8 + 2 then [⟨0, 0, []⟩]
+  else [⟨0, 0, [.acq 1, .rel 1]⟩]
+
+def observe (i : CpuId) (pc a : Val) (c : Cpu) (s : MachineState (platform p)) : Solver.Resource.Shared.World :=
+  ⟨(word a ((s.cpus i).arch : Arch).isa).toNat, false,
+    [stack pc c ((s.cpus i).arch : Arch).isa]⟩
+
+private def At (pc a : Val) (c x : Cpu) : Prop :=
+  (x.stopped = false ∧ x.regs.get .rsp = c.regs.get .rsp ∧ x.gsBase = c.gsBase ∧
+    ((x.rip = pc ∧ word a x = word a c) ∨
+     (x.rip = pc + 4 ∧ word a x = word a c) ∨
+     (x.rip = pc + 4 + 8 ∧ word a x = word a c + 1) ∨
+     (x.rip = pc + 4 + 8 + 8 ∧ x.flags.zf = false ∧ word a x = word a c) ∨
+     (x.rip = pc + 4 + 8 + 8 + 2 ∧ word a x = word a c))) ∨
+  ((x.stopped = true ∨ x.regs.get .rsp ≠ c.regs.get .rsp) ∧ word a x = word a c)
+
+private theorem apart (pc : Val) :
+    pc ≠ pc + 4 + 8 ∧ pc + 4 ≠ pc + 4 + 8 ∧
+    pc ≠ pc + 4 + 8 + 8 ∧ pc + 4 ≠ pc + 4 + 8 + 8 ∧
+    pc ≠ pc + 4 + 8 + 8 + 2 ∧ pc + 4 ≠ pc + 4 + 8 + 8 + 2 ∧
+    pc + 4 + 8 + 8 ≠ pc + 4 + 8 ∧ pc + 4 + 8 + 8 + 2 ≠ pc + 4 + 8 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> bv_omega
+
+private theorem stack_before {pc : Val} {c x : Cpu} (live : x.stopped = false)
+    (rsp : x.regs.get .rsp = c.regs.get .rsp) (at_ : x.rip = pc ∨ x.rip = pc + 4) :
+    stack pc c x = [⟨0, 0, [.acq 1, .rel 1]⟩] := by
+  have d := apart pc
+  unfold stack
+  rw [ite_eq_right (by simp [live, rsp])]
+  rcases at_ with h | h <;> rw [h]
+  · rw [ite_eq_right d.1, ite_eq_right (not_or.mpr ⟨d.2.2.1, d.2.2.2.2.1⟩)]
+  · rw [ite_eq_right d.2.1, ite_eq_right (not_or.mpr ⟨d.2.2.2.1, d.2.2.2.2.2.1⟩)]
+
+private theorem stack_held {pc : Val} {c x : Cpu} (live : x.stopped = false)
+    (rsp : x.regs.get .rsp = c.regs.get .rsp) (at_ : x.rip = pc + 4 + 8) :
+    stack pc c x = [⟨0, 0, [.rel 1]⟩] := by
+  unfold stack
+  rw [ite_eq_right (by simp [live, rsp]), ite_eq_left at_]
+
+private theorem stack_after {pc : Val} {c x : Cpu} (live : x.stopped = false)
+    (rsp : x.regs.get .rsp = c.regs.get .rsp)
+    (at_ : x.rip = pc + 4 + 8 + 8 ∨ x.rip = pc + 4 + 8 + 8 + 2) :
+    stack pc c x = [⟨0, 0, []⟩] := by
+  have d := apart pc
+  have other : x.rip ≠ pc + 4 + 8 := by
+    rcases at_ with h | h <;> rw [h]
+    · exact d.2.2.2.2.2.2.1
+    · exact d.2.2.2.2.2.2.2
+  unfold stack
+  rw [ite_eq_right (by simp [live, rsp]), ite_eq_right other, ite_eq_left at_]
+
+private theorem ret_moves (a : Val) (x : Cpu) (live : x.stopped = false) :
+    let y := X86.step ⟨.ret, 1⟩ x
+    (y.stopped = true ∨ y.regs.get .rsp ≠ x.regs.get .rsp) ∧ word a y = word a x := by
+  have m : x.ms = none := by simpa [Cpu.stopped] using live
+  simp [X86.step, live]
+  split
+  · simp [word, Cpu.readMem, Cpu.setReg, Value.writeView]
+  · simp [word, Cpu.readMem, Cpu.halt, m, Cpu.stopped]
+
+/-- The loaded acquire/release pair refines the two counter actions of
+`summary` under preemption, for every split of the incoming word. -/
+def Preempted (img : Image) (pc slot : Val) (xs : Control.Body) : Prop :=
+  ∀ {p : Platform} (s : MachineState (platform p)) (i : CpuId) (x : Arch),
+    (s.cpus i).arch = x → Solver.Machine.Image.Loaded img s.memory →
+    x.isa.rip = pc → x.isa.stopped = false →
+    let a := x.isa.gsBase + slot
+    let v := word a x.isa
+    v ≠ 0 → v.toNat + 1 < 2^64 → ∀ frame held, v.toNat = frame + held →
+    Solver.Resource.Shared.Adequate (preempted p i (Binary.layout pc.toNat xs) a (x.isa.regs.get .rsp)) s
+      (observe i pc a x.isa) frame (invocation held)
+
+theorem preempt {img : Image} {slot : Val} (inc dec jump : Val)
+    (decoded : lift (Binary.layout pc.toNat xs) = some (graph pc inc dec jump))
+    (nd : ((graph pc inc dec jump).map Prod.fst).Nodup)
+    (incAddr : pc + 4 + 8 + inc = slot) (decAddr : pc + 4 + 8 + 8 + dec = slot)
+    (fetch : ∀ m, Solver.Machine.Image.Loaded img m → Bound (Binary.layout pc.toNat xs) m) :
+    Preempted img pc slot xs := by
+  intro p s i x cpu loaded rip live a v nz room frame held split
+  apply Solver.Resource.Shared.adequate (t := .leaf 0 summary) (by decide) ⟨rfl, rfl, Nat.zero_le _⟩ rfl
+  let c := x.isa
+  let M := preempted p i (Binary.layout pc.toNat xs) a (c.regs.get .rsp)
+  let Inv := fun u : MachineState (platform p) =>
+    Bound (Binary.layout pc.toNat xs) u.memory ∧ At pc a c ((u.cpus i).arch : Arch).isa
+  have one : ∀ u l w, Inv u → M.step u l w →
+      Inv w ∧ Solver.Resource.Shared.Steps (.leaf 0 summary) (observe i pc a c u) (observe i pc a c w) := by
+    rintro u l w ⟨bound, here⟩ (⟨sp, op, sel, ready, _, rfl⟩ | ⟨same, m, arch, kept⟩)
+    · generalize hy : ((u.cpus i).arch : Arch).isa = y at here sp sel
+      have member : (y.rip.toNat, op) ∈ graph pc inc dec jump := by
+        rw [lift_exact decoded]
+        obtain ⟨z, hz, at_, dec'⟩ := sel
+        exact ⟨z, hz, at_, by simpa [bound z hz] using dec'⟩
+      have running : y.stopped = false := by rw [← hy]; exact ready.1
+      have next : ∀ q : Instr, op = .user q →
+          (((replaceCpu u i { u.cpus i with
+            arch := (Solver.Binary.effect op i (u.cpus i).arch).2 }).cpus i).arch : Arch).isa =
+              X86.step q y := by
+        rintro q rfl
+        rw [← hy]
+        simp [replaceCpu, Solver.Binary.effect]
+        rfl
+      have only : ∀ q : Instr, (y.rip.toNat, Insn.user q) ∈ graph pc inc dec jump →
+          op = .user q := fun q hit => unique nd member hit
+      unfold Inv observe
+      rw [hy]
+      rcases here with ⟨_, rsp, gs, at0 | at1 | at2 | at3 | at4⟩ | ⟨moved, _⟩
+      · obtain ⟨pos, val⟩ := at0
+        have eq := next _ (only ⟨.endbr64, 4⟩ (by rw [pos]; exact .head _))
+        have run : X86.step ⟨.endbr64, 4⟩ y = y.advance 4 := by
+          simp [X86.step, running, Cpu.advance]
+          rfl
+        rw [eq, run]
+        have pos' : (y.advance 4).rip = pc + 4 := by change y.rip + 4 = _; rw [pos]
+        refine ⟨⟨bound, .inl ⟨running, rsp, gs, .inr (.inl ⟨pos', val⟩)⟩⟩, ?_⟩
+        have st : stack pc c (y.advance 4) = stack pc c y :=
+          (stack_before (x := y.advance 4) running rsp (.inr pos')).trans
+            (stack_before running rsp (.inl pos)).symm
+        rw [st]
+        exact .refl _
+      · obtain ⟨pos, val⟩ := at1
+        have eq := next _ (only (update .inc inc) (by rw [pos]; exact .tail _ (.head _)))
+        have addr : y.gsBase + (y.rip + 8 + inc) = a := by rw [gs, pos, incAddr]
+        rw [eq, inc_step y running, addr]
+        have pos' : (change .inc a y).rip = pc + 4 + 8 := by change y.rip + 8 = _; rw [pos]
+        have val' : word a (change .inc a y) = word a c + 1 := by rw [read_inc, val]
+        refine ⟨⟨bound, .inl ⟨running, rsp, gs, .inr (.inr (.inl ⟨pos', val'⟩))⟩⟩, ?_⟩
+        have st := stack_before (c := c) running rsp (.inr pos)
+        have st' := stack_held (c := c) (x := change .inc a y) running rsp pos'
+        have up : (word a c + 1).toNat = (word a c).toNat + 1 := by
+          rw [BitVec.toNat_add]
+          exact Nat.mod_eq_of_lt room
+        rw [st, st', val', val, up]
+        exact .tail (.refl _) (.thread [] [] .acq)
+      · obtain ⟨pos, val⟩ := at2
+        have eq := next _ (only (update .dec dec)
+          (by rw [pos]; exact .tail _ (.tail _ (.head _))))
+        have addr : y.gsBase + (y.rip + 8 + dec) = a := by rw [gs, pos, decAddr]
+        rw [eq, dec_step y running, addr]
+        have pos' : (change .dec a y).rip = pc + 4 + 8 + 8 := by change y.rip + 8 = _; rw [pos]
+        have val' : word a (change .dec a y) = word a c := by
+          rw [read_dec, val, BitVec.add_sub_cancel]
+        have zf : (change .dec a y).flags.zf = false := by
+          change Value.isZero .q (Flags.subResult .q (word a y) 1) = false
+          rw [Flags.subResult, Value.trunc_q, val, BitVec.add_sub_cancel]
+          simp [Value.isZero]
+          exact nz
+        refine ⟨⟨bound, .inl ⟨running, rsp, gs, .inr (.inr (.inr (.inl ⟨pos', zf, val'⟩)))⟩⟩, ?_⟩
+        have st := stack_held (c := c) running rsp pos
+        have st' := stack_after (c := c) (x := change .dec a y) running rsp (.inl pos')
+        have up : (word a c + 1).toNat = (word a c).toNat + 1 := by
+          rw [BitVec.toNat_add]
+          exact Nat.mod_eq_of_lt room
+        rw [st, st', val', val, up]
+        refine .tail (.refl _) (.thread [] [] ?_)
+        simpa using Resource.Step.rel (t := .leaf 0 summary) (c := (word a c).toNat + 1)
+          (f := 0) (b := 0) (n := 1) (r := []) (k := []) (Nat.le_add_left _ _)
+      · obtain ⟨pos, zf, val⟩ := at3
+        have eq := next _ (only ⟨.jcc .e jump, 2⟩
+          (by rw [pos]; exact .tail _ (.tail _ (.tail _ (.head _)))))
+        have run : X86.step ⟨.jcc .e jump, 2⟩ y = y.advance 2 := by
+          simp [X86.step, running, Cc.eval, zf, Cpu.advance]
+          rfl
+        rw [eq, run]
+        have pos' : (y.advance 2).rip = pc + 4 + 8 + 8 + 2 := by change y.rip + 2 = _; rw [pos]
+        refine ⟨⟨bound, .inl ⟨running, rsp, gs, .inr (.inr (.inr (.inr ⟨pos', val⟩)))⟩⟩, ?_⟩
+        have st : stack pc c (y.advance 2) = stack pc c y :=
+          (stack_after (x := y.advance 2) running rsp (.inr pos')).trans
+            (stack_after running rsp (.inl pos)).symm
+        rw [st]
+        exact .refl _
+      · obtain ⟨pos, val⟩ := at4
+        have eq := next _ (only ⟨.ret, 1⟩
+          (by rw [pos]; exact .tail _ (.tail _ (.tail _ (.tail _ (.head _))))))
+        obtain ⟨gone, mem⟩ := ret_moves a y running
+        rw [rsp] at gone
+        rw [eq]
+        refine ⟨⟨bound, .inr ⟨gone, mem.trans val⟩⟩, ?_⟩
+        have st := stack_after (c := c) running rsp (.inr pos)
+        have st' : stack pc c (X86.step ⟨.ret, 1⟩ y) = [] := ite_eq_left gone
+        rw [st, st', mem]
+        exact .tail (.refl _) (.thread [] [] (.ret (F := summary) (B := pair) rfl rfl rfl))
+      · rcases moved with halted | away
+        · simp [running] at halted
+        · exact absurd sp away
+    · have isa : ((w.cpus i).arch : Arch).isa = { ((u.cpus i).arch : Arch).isa with mem := m } :=
+        congrArg Solver.Machine.Arch.X86.State.isa arch
+      refine ⟨⟨same ▸ bound, ?_⟩, ?_⟩
+      · rw [isa]
+        unfold At at here ⊢
+        rw [kept]
+        exact here
+      · have eq : observe i pc a c w = observe i pc a c u := by
+          unfold observe
+          rw [isa, kept]
+          rfl
+        rw [eq]
+        exact .refl _
+  have entry : Inv s := by
+    refine ⟨fetch _ loaded, ?_⟩
+    rw [cpu]
+    exact .inl ⟨live, rfl, rfl, .inl ⟨rip, rfl⟩⟩
+  refine ⟨?_, fun u l w reach step => ?_, trivial⟩
+  · change _ = Solver.Resource.Shared.start frame [invocation held]
+    have st := stack_before (c := c) (x := x.isa) live rfl (.inl rip)
+    have count : (word a x.isa).toNat = frame + held := split
+    simp only [observe, cpu]
+    change Solver.Resource.Shared.World.mk (word a x.isa).toNat false [stack pc c x.isa] = _
+    rw [st, count]
+    rfl
+  · have inv : Inv u := Reachable.invariant_induction (M := M) (init := s) (Inv := Inv) entry
+      (fun u l w h step => (one u l w h step).1) u reach
+    exact (one u l w inv step).2
+
 /-- Both named symbols, the executable mapping and the Flow certificate
-belong to the same receipt. Only the entry prefix through RET is executed. -/
+belong to the same receipt. Only the entry prefix through RET is executed. The Iris bridge under
+preemption is over the same image and bytes. -/
 def Receipt (f : File) (fn obj : Symbol) (xs : Control.Body) (cfg : Cfg)
     (dst : Nat) (key : String) : Prop :=
   fn.matches f true = true ∧ obj.matches f false = true ∧ obj.size = 8 ∧
   xs.flatten.length ≤ fn.size ∧ accepts cfg dst key = true ∧
   ∃ img, parse f.bytes false = some img ∧
-    Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs cfg dst key
+    Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs cfg dst key ∧
+    Preempted img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs
 
 theorem replay {f : File} {img : Image} {r : Mapping} {fn obj : Symbol}
     {cfg : Cfg} {dst : Nat} {key : String}
@@ -247,14 +496,18 @@ theorem replay {f : File} {img : Image} {r : Mapping} {fn obj : Symbol}
     (size : xs.flatten.length ≤ fn.size ∧ fn.addr < 2^64)
     (ok : accepts cfg dst key = true)
     (proof : (∀ m, Loaded img m → Bound (Binary.layout (BitVec.ofNat 64 fn.addr).toNat xs) m) →
-      Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs cfg dst key) :
+      Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs cfg dst key)
+    (shared : (∀ m, Loaded img m → Bound (Binary.layout (BitVec.ofNat 64 fn.addr).toNat xs) m) →
+      Preempted img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) xs) :
     Receipt f fn obj xs cfg dst key := by
-  refine ⟨sym.1, sym.2.1, sym.2.2, size.1, ok, img, parsed, proof ?_⟩
-  intro m loaded
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt size.2]
-  exact Control.bound_chunks ((fetch_slice valid mem loaded extent.1 extent.2).trans raw)
+  have bound : ∀ m, Loaded img m →
+      Bound (Binary.layout (BitVec.ofNat 64 fn.addr).toNat xs) m := by
+    intro m loaded
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt size.2]
+    exact Control.bound_chunks ((fetch_slice valid mem loaded extent.1 extent.2).trans raw)
+  exact ⟨sym.1, sym.2.1, sym.2.2, size.1, ok, img, parsed, proof bound, shared bound⟩
 
-/-! General call-free walks. Keep the straight-line theorem above for
+/-! General routed walks. Keep the straight-line theorem above for
 entries that require only headroom and a nonzero initial word. -/
 namespace Fast
 open Solver.Certificate
@@ -269,6 +522,7 @@ structure Plan where
   test : Slice
   tail : List Slice
   ret : Slice
+  callees : List Symbol
 
 def Plan.code (q : Plan) :=
   q.front ++ [q.inc] ++ q.body ++ [q.dec, q.test] ++ q.tail ++ [q.ret]
@@ -334,25 +588,238 @@ theorem through_path (i : CpuId) {bs : List Slice} (lifted : lift code = some g)
     exact ⟨(single i lifted (sub (.head _)) here op).append tail,
       keep.trans (scalar_mem live legal good)⟩
 
-def dest (s : Slice) (slot : Val) := slot - (BitVec.ofNat 64 s.pc + 8)
+/-- Byte separation is checked at the effective address, including wrapping
+accesses. It is independent of the stored value and of the counter value. -/
+def apart (a : Val) (z : Size) (p : Val) : Bool :=
+  (Mem.span .q a).all fun b => decide (b ∉ Mem.span z p)
+
+theorem frame {a p : Val} {z : Size} (m : Mem) (v : Val) (ok : apart a z p = true) :
+    (m.writeSize z p v).readSize .q a = m.readSize .q a := by
+  apply Mem.readN_congr
+  intro i hi
+  apply Solver.Binary.Transfer.frame 1 ⟨.fill, z, false, p, 0, v⟩ m
+  simpa only [Solver.Binary.Transfer.writes, List.append_nil] using
+    of_decide_eq_true (List.all_eq_true.mp ok _
+      (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+
+inductive Action where
+  | basic (act : LinkedFlow.Action)
+  | store (z : Size) (ea : Ea) (src : Operand)
+  | unary (k : UnKind) (z : Size) (ea : Ea)
+  | alu (k : BinKind) (z : Size) (ea : Ea) (src : Operand)
+  | widen
+
+def Action.op : Action → _root_.X86.Op
+  | .basic act => act.op
+  | .store z ea src => .mov z (.mem ea) src
+  | .unary k z ea => .un k z (.mem ea)
+  | .alu k z ea src => .bin k z (.mem ea) src
+  | .widen => .cext .cdqe
+
+def classify (op : _root_.X86.Op) : Option Action :=
+  match LinkedFlow.classify op with
+  | some act => some (.basic act)
+  | none =>
+    match op with
+    | .mov z (.mem ea) src => some (.store z ea src)
+    | .un k z (.mem ea) => some (.unary k z ea)
+    | .bin k z (.mem ea) src => some (.alu k z ea src)
+    | .cext .cdqe => some .widen
+    | _ => none
+
+def safe (a : Val) (c : Cpu) (n : Nat) : Action → Bool
+  | .basic (.plain _ op) => op.valid
+  | .basic (.call _) | .basic (.push _) => apart a .q (c.regs.get .rsp - 8)
+  | .store z ea _ | .unary _ z ea | .alu _ z ea _ =>
+    apart a z (ea.addr c (c.rip + BitVec.ofNat 64 n))
+  | _ => true
+
+set_option maxHeartbeats 1300000 in
+theorem safe_word {act : Action} {a : Val} {c : Cpu} {n : Nat}
+    (live : c.stopped = false) (legal : act.op.lockIllegal = false)
+    (ok : safe a c n act = true) :
+    word a (X86.step ⟨act.op, n⟩ c) = word a c := by
+  have ms : c.ms = none := by simpa [Cpu.stopped] using live
+  have unchanged {d : Cpu} (eq : d.mem = c.mem) : word a d = word a c :=
+    congrArg (·.readSize .q a) eq
+  cases act with
+  | basic act =>
+    cases act with
+    | plain d op => exact unchanged (LinkedFlow.scalar_frame d op n c live legal ok).1
+    | branch _ _ | jump _ | ret | pop _ | leave =>
+      apply unchanged
+      simp only [X86.step, live, Bool.false_eq_true, ite_false,
+        Action.op, LinkedFlow.Action.op, Cpu.setRipChecked, Cpu.halt, ms]
+      repeat' first | rfl | split
+    | call _ =>
+      simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+      simp only [Action.op, LinkedFlow.Action.op, Cpu.halt, ms]
+      split
+      · simp only [word, Cpu.readMem, Cpu.push, Cpu.writeMem, Cpu.setReg, Cpu.setRip]
+        apply frame; exact ok
+      · rfl
+    | push _ =>
+      simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+      simp only [Action.op, LinkedFlow.Action.op]
+      simp only [word, Cpu.readMem, Cpu.push, Cpu.writeMem, Cpu.setReg, Cpu.setRip]
+      apply frame; exact ok
+  | widen => simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]; rfl
+  | unary k z ea =>
+    simp only [safe] at ok
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    cases k <;>
+      simp only [Action.op, word, Cpu.readMem, Cpu.setFlags, Cpu.setRip,
+        Cpu.writeOperand, Cpu.writeMem] <;>
+      apply frame <;> exact ok
+  | store z ea src =>
+    simp only [safe] at ok
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, Cpu.halt, ms]
+    split
+    · rfl
+    · simp only [word, Cpu.readMem, Cpu.setRip, Cpu.writeOperand, Cpu.writeMem]
+      apply frame; exact ok
+  | alu k z ea src =>
+    simp only [safe] at ok
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, Cpu.halt, ms]
+    split
+    · rfl
+    · cases k
+      case cmp | test => rfl
+      all_goals
+        simp only [word, Cpu.readMem, Cpu.setFlags, Cpu.setRip, Cpu.writeOperand,
+          Cpu.writeMem, Cpu.undefBit]
+      all_goals apply frame; exact ok
+
+/-- Unit immediate arithmetic differs from INC/DEC in length and carry.
+Both encodings use the next RIP for the address and produce the same ZF. -/
+def unitOp (k : UnKind) (n : Nat) (d : Val) : Instr :=
+  if n = 8 then update k d
+  else ⟨.bin (if k = .inc then .add else .sub) .q (operandAt d) (.imm 1), n⟩
+
+def adjust (k : UnKind) (n : Nat) (a : Val) (c : Cpu) : Cpu :=
+  let v := word a c
+  let f := if k = .inc then Flags.inc .q v c.flags else Flags.dec .q v c.flags
+  let carry := if k = .inc then Flags.addCF .q v 1 else Flags.subCF .q v 1
+  let flags := { f with cf := if n = 8 then c.flags.cf else carry }
+  let result := if k = .inc then Flags.addResult .q v 1 else Flags.subResult .q v 1
+  ((c.setFlags flags).writeMem .q a result).advance n
+
+theorem unit_step (c : Cpu) (live : c.stopped = false) (n : Nat) (d : Val) {k : UnKind}
+    (kind : k = .inc ∨ k = .dec) :
+    X86.step (unitOp k n d) c =
+      adjust k n (c.gsBase + (c.rip + BitVec.ofNat 64 n + d)) c := by
+  rcases kind with rfl | rfl <;> by_cases hn : n = 8
+  · subst n; rw [unitOp, ite_eq_left rfl, inc_step _ live]; rfl
+  · simp [unitOp, hn, operandAt, X86.step, live, adjust, Cpu.readOperand,
+      Cpu.writeOperand, Ea.addr, Ea.offset, word, wellFormed2, Operand.isMem]
+    <;> rfl
+  · subst n; rw [unitOp, ite_eq_left rfl, dec_step _ live]; rfl
+  · simp [unitOp, hn, operandAt, X86.step, live, adjust, Cpu.readOperand,
+      Cpu.writeOperand, Ea.addr, Ea.offset, word, wellFormed2, Operand.isMem]
+    <;> rfl
+
+theorem rise (n : Nat) (a : Val) (c : Cpu) : word a (adjust .inc n a c) = word a c + 1 :=
+  read_inc a c
+
+theorem fall_word (n : Nat) (a : Val) (c : Cpu) : word a (adjust .dec n a c) = word a c - 1 :=
+  read_dec a c
+
+def dest (s : Slice) (slot : Val) :=
+  slot - (BitVec.ofNat 64 s.pc + BitVec.ofNat 64 s.bytes.length)
 
 def writes (slot base : Val) (k : UnKind) (s : Slice) (x : Arch) : Bool :=
   atPC x s && x.isa.gsBase == base &&
-    decide (decode s.bytes = some (.user (update k (dest s slot))))
+    decide (decode s.bytes = some (.user (unitOp k s.bytes.length (dest s slot))))
 
 theorem write_path (i : CpuId) {base slot : Val} {k : UnKind}
     (lifted : lift code = some g) (mem : b ∈ code) (ok : writes slot base k b x = true)
     (kind : k = .inc ∨ k = .dec) :
-    Path g i x [.tau] (retire x (change (if k = .inc then .inc else .dec) (base + slot) x.isa)) := by
+    Path g i x [.tau] (retire x (adjust k b.bytes.length (base + slot) x.isa)) := by
   simp only [writes, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
   obtain ⟨⟨here, gs⟩, op⟩ := ok
   have run := single i lifted mem here op
   simp only [atPC, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at here
-  have eq : x.isa.rip + 8 + dest b slot = slot := by
+  have eq : x.isa.rip + BitVec.ofNat 64 b.bytes.length + dest b slot = slot := by
     rw [dest, ← here.2, BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.add_comm, BitVec.sub_add_cancel]
-  rcases kind with rfl | rfl
-  · rw [inc_step _ here.1, eq, gs] at run; exact run
-  · rw [dec_step _ here.1, eq, gs] at run; exact run
+  rw [unit_step _ here.1 _ _ kind, eq, gs] at run
+  exact run
+
+/-- Each call saves its continuation, stack pointer and counter depth.
+The callee can use additional balanced pairs but cannot release a caller's
+holding. No word equality is tested at a return or a cut. -/
+abbrev Stack := List (Val × Val × Nat)
+
+def resume (act : Action) (n depth : Nat) (c d : Cpu) (stack : Stack) : Option Stack := do
+  match act with
+  | .basic (.call _) => return (c.rip + BitVec.ofNat 64 n, c.regs.get .rsp, depth) :: stack
+  | .basic .ret =>
+    let (pc, sp, saved) :: rest := stack | none
+    guard (!d.stopped && d.rip == pc && d.regs.get .rsp == sp && depth == saved)
+    return rest
+  | _ => return stack
+
+def run (slot base : Val) : List Slice → Arch → Stack → Nat → Option Arch
+  | [], x, stack, depth => if stack.isEmpty && depth == 0 then some x else none
+  | b :: bs, x, stack, depth => do
+    let a := base + slot
+    if !stack.isEmpty && writes slot base .inc b x then
+      guard ((word a x.isa).toNat + 1 < 2^64)
+      run slot base bs (retire x (adjust .inc b.bytes.length a x.isa)) stack (depth + 1)
+    else if !stack.isEmpty && writes slot base .dec b x then
+      guard (stack.head!.2.2 < depth)
+      run slot base bs (retire x (adjust .dec b.bytes.length a x.isa)) stack (depth - 1)
+    else
+      let act ← decodeAs classify Action.op b.bytes
+      guard (atPC x b && safe a x.isa b.bytes.length act)
+      let y := retire x (X86.step ⟨act.op, b.bytes.length⟩ x.isa)
+      let rest ← resume act b.bytes.length depth x.isa y.isa stack
+      run slot base bs y rest depth
+
+theorem run_path (i : CpuId) {bs : List Slice} {slot base : Val} {stack : Stack} {depth : Nat}
+    (lifted : lift code = some g) (sub : bs ⊆ code) (ok : run slot base bs x stack depth = some y) :
+    Path g i x (List.replicate bs.length .tau) y ∧
+      word (base + slot) y.isa + BitVec.ofNat 64 depth = word (base + slot) x.isa := by
+  induction bs generalizing x stack depth with
+  | nil =>
+    simp only [run] at ok
+    split at ok
+    · next h =>
+        have zero := beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+        cases Option.some.inj ok
+        exact ⟨.done _, by simp [zero]⟩
+    · contradiction
+  | cons b bs ih =>
+    have next : bs ⊆ code := fun _ h => sub (.tail _ h)
+    have hit : b ∈ code := sub (.head _)
+    rw [List.length_cons, List.replicate_succ]
+    simp only [run] at ok
+    split at ok
+    · next cond =>
+        simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+        obtain ⟨_, _, rest⟩ := ok
+        obtain ⟨tail, keep⟩ := ih next rest
+        refine ⟨(write_path i lifted hit (Bool.and_eq_true_iff.mp cond).2 (.inl rfl)).append tail, ?_⟩
+        rw [BitVec.ofNat_add, ← BitVec.add_assoc] at keep
+        exact (BitVec.add_left_inj 1).mp (keep.trans (rise _ _ _))
+    · split at ok
+      · next cond =>
+          simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+          obtain ⟨_, pos, rest⟩ := ok
+          have lt := guarded pos
+          obtain ⟨tail, keep⟩ := ih next rest
+          refine ⟨(write_path i lifted hit (Bool.and_eq_true_iff.mp cond).2 (.inr rfl)).append tail, ?_⟩
+          have eq := keep.trans (fall_word _ _ _)
+          rw [show depth = depth - 1 + 1 by omega, BitVec.ofNat_add, ← BitVec.add_assoc, eq]
+          exact BitVec.sub_add_cancel _ _
+      · simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+        obtain ⟨act, dec, _, pass, _, _, rest⟩ := ok
+        obtain ⟨here, good⟩ := Bool.and_eq_true_iff.mp (guarded pass)
+        have live : x.isa.stopped = false := by simp [atPC] at here; exact here.1
+        obtain ⟨op, legal⟩ := decodeAs_exact dec
+        obtain ⟨tail, keep⟩ := ih next rest
+        exact ⟨(single i lifted hit here op).append tail, keep.trans (safe_word live legal good)⟩
 
 theorem branch_flags {c : Cpu} {j : Instr} (live : c.stopped = false)
     (cond : ∃ cc d, j.op = .jcc cc d) : (X86.step j c).flags = c.flags := by
@@ -379,19 +846,24 @@ theorem test_flags (ok : zeroTest b = true) (run : through [b] x = some y) :
     rename_i d len eq
     exact ⟨_, _, congrArg Instr.op (Insn.user.inj (Option.some.inj eq))⟩
 
-/-- Compute the branch domain from the entry CPU. No test of the final
-word or intermediate counter values is part of path selection. -/
+/-- At the release branch the prologue may still own stack slots. -/
+def cut (c x : Cpu) : Option Nat :=
+  if x.stopped || x.regs.get .rsp == c.regs.get .rsp + 8 then none
+  else if x.rip = c.rip then some 0 else some 1
+
+/-- Select a walk from the entry CPU, including address separation,
+nested headroom and return checks. Restoration is a conclusion. -/
 def select (q : Plan) (slot : Val) (x : Arch) : Option (Arch × Arch × Arch) := do
   let a := x.isa.gsBase + slot
-  let p ← through q.front x
+  let p ← run slot x.isa.gsBase q.front x [] 0
   guard (writes slot x.isa.gsBase .inc q.inc p)
-  let h := retire p (change .inc a p.isa)
-  let m ← through q.body h
+  let h := retire p (adjust .inc q.inc.bytes.length a p.isa)
+  let m ← run slot x.isa.gsBase q.body h [] 0
   guard (writes slot x.isa.gsBase .dec q.dec m && zeroTest q.test)
-  let d := retire m (change .dec a m.isa)
+  let d := retire m (adjust .dec q.dec.bytes.length a m.isa)
   let u ← through [q.test] d
-  guard (location 0 1 x.isa u.isa == some 1)
-  let z ← through q.tail u
+  guard (cut x.isa u.isa == some 1)
+  let z ← run slot x.isa.gsBase q.tail u [] 0
   guard (atPC z q.ret && z.isa.regs.get .rsp == x.isa.regs.get .rsp &&
     decide (decode q.ret.bytes = some (.user ⟨.ret, 1⟩)))
   return (h, u, retire z (X86.step ⟨.ret, 1⟩ z.isa))
@@ -407,11 +879,11 @@ def Plan.last (q : Plan) : Trace := List.replicate q.tail.length .tau ++ [.tau]
 
 theorem finish (c z : Cpu) (live : z.stopped = false) (sp : z.regs.get .rsp = c.regs.get .rsp) :
     let t := X86.step ⟨.ret, 1⟩ z
-    t.mem = z.mem ∧ location 0 1 c t = none := by
+    t.mem = z.mem ∧ cut c t = none := by
   simp [X86.step, live]
   split
-  · simp [location, Cpu.setReg, Value.writeView, sp]
-  · simp [location, Cpu.halt, show z.ms = none by simpa [Cpu.stopped] using live, Cpu.stopped]
+  · simp [cut, Cpu.setReg, Value.writeView, sp]
+  · simp [cut, Cpu.halt, show z.ms = none by simpa [Cpu.stopped] using live, Cpu.stopped]
 
 set_option maxHeartbeats 2000000 in
 theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
@@ -419,7 +891,7 @@ theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
     (lifted : lift q.code = some g) (ok : select q slot x = some (h, u, t)) :
     let a := x.isa.gsBase + slot
     Path g i x q.first h ∧ Path g i h q.second u ∧ Path g i u q.last t ∧
-    location 0 1 x.isa u.isa = some 1 ∧ location 0 1 x.isa t.isa = none ∧
+    cut x.isa u.isa = some 1 ∧ cut x.isa t.isa = none ∧
     u.isa.flags.zf = false ∧
     word a h.isa = word a x.isa + 1 ∧ word a u.isa = word a x.isa ∧ word a t.isa = word a u.isa := by
   intro a
@@ -430,10 +902,11 @@ theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
   have inc := write_path i lifted (b := q.inc) (by simp [Plan.code]) (guarded pOk) (.inl rfl)
   have dec := write_path i lifted (b := q.dec) (by simp [Plan.code])
     (Bool.and_eq_true_iff.mp (guarded mOk)).1 (.inr rfl)
-  obtain ⟨pre, pm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) pRun
-  obtain ⟨mid, mm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) mRun
+  obtain ⟨pre, pm⟩ := run_path i lifted (by intro b hb; simp [Plan.code, hb]) pRun
+  obtain ⟨mid, mm⟩ := run_path i lifted (by intro b hb; simp [Plan.code, hb]) mRun
   obtain ⟨test, vm⟩ := through_path i lifted (by simp [Plan.code]) vRun
-  obtain ⟨post, zm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) zRun
+  obtain ⟨post, zm⟩ := run_path i lifted (by intro b hb; simp [Plan.code, hb]) zRun
+  simp at pm mm zm
   have pass := guarded zOk
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at pass
   obtain ⟨⟨here, sp⟩, ret⟩ := pass
@@ -441,9 +914,8 @@ theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
   have live : z.isa.stopped = false := by simp [atPC] at here; exact here.1
   obtain ⟨tm, exit⟩ := finish x.isa z.isa live sp
   have midVal : word a m.isa = word a x.isa + 1 := by
-    have eq : word a m.isa = word a (change .inc a p.isa) := congrArg (·.readSize .q a) mm
-    rw [eq, read_inc]
-    simp only [word, Cpu.readMem, pm]
+    change word a m.isa = word a (adjust .inc q.inc.bytes.length a p.isa) at mm
+    rw [mm, rise, pm]
   refine ⟨pre.append inc, mid.append (dec.append test), post.append last,
     beq_iff_eq.mp (guarded loc), exit, ?_, ?_, ?_, ?_⟩
   · rw [test_flags (Bool.and_eq_true_iff.mp (guarded mOk)).2 vRun]
@@ -451,11 +923,11 @@ theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
     rw [Flags.subResult, Value.trunc_q, midVal, BitVec.add_sub_cancel]
     simp [Value.isZero]
     exact nz
-  · change word a (change .inc a p.isa) = _
-    rw [read_inc]; simp only [word, Cpu.readMem, pm]
-  · have eq : word a v.isa = word a (change .dec a m.isa) := congrArg (·.readSize .q a) vm
-    rw [eq, read_dec, midVal, BitVec.add_sub_cancel]
-  · exact congrArg (·.readSize .q a) (tm.trans zm)
+  · change word a (adjust .inc q.inc.bytes.length a p.isa) = _
+    rw [rise, pm]
+  · have eq : word a v.isa = word a (adjust .dec q.dec.bytes.length a m.isa) := congrArg (·.readSize .q a) vm
+    rw [eq, fall_word, midVal, BitVec.add_sub_cancel]
+  · exact (congrArg (·.readSize .q a) tm).trans zm
 
 /-- Nonempty invocation domain and universal execution on that domain.
 The selected CPU reaches RET through actual fetched steps. -/
@@ -470,7 +942,7 @@ def Closed (img : Image) (pc slot : Val) (q : Plan) (cfg : Cfg) (r : Route) (key
         (tr.length = (q.first ++ q.second).length → z = (u.cpus i).arch) ∧
         (tr.length = (q.first ++ q.second ++ q.last).length → z = (t.cpus i).arch)) ∧
       (u.cpus i).arch.isa.flags.zf = false ∧
-      Routed r cfg key i s h u t (fun y => location 0 1 x.isa (y.cpus i).arch.isa)
+      Routed r cfg key i s h u t (fun y => cut x.isa (y.cpus i).arch.isa)
         (fun y => (word (x.isa.gsBase + slot) (y.cpus i).arch.isa).toNat)
 
 theorem closed {img : Image} {slot : Val} {q : Plan} {cfg : Cfg} {inv : Inv} {r : Route}
@@ -499,7 +971,7 @@ theorem closed {img : Image} {slot : Val} {q : Plan} {cfg : Cfg} {inv : Inv} {r 
       deterministic nd other ((first.append second).append last)⟩
   refine ⟨by rw [branch]; exact flag, ?_⟩
   apply routed checked ok
-  · simp [cpu, location, live]
+  · simp [cpu, cut, live]
   · rw [branch]; exact loc
   · rw [after]; exact exit
   · rw [peak, cpu, up, BitVec.toNat_add]
@@ -507,9 +979,29 @@ theorem closed {img : Image} {slot : Val} {q : Plan} {cfg : Cfg} {inv : Inv} {r 
   · rw [branch, cpu, down]
   · rw [after, branch, kept]
 
+/-- Validate every nested entry against a named ELF symbol, keeping the
+caller and callee extents separate. Symbols occur in dynamic call order. -/
+def symbolWalk : List Slice → Symbol → List Symbol → List Symbol → Bool
+  | [], _, _, _ => false
+  | b :: bs, fn, stack, targets =>
+    fn.addr ≤ b.pc && b.pc + b.bytes.length ≤ fn.addr + fn.size &&
+    match decode b.bytes with
+    | some (.user ⟨.call (.rel d), n⟩) =>
+      match targets with
+      | callee :: rest =>
+        (BitVec.ofNat 64 (b.pc + n) + d).toNat == callee.addr &&
+          symbolWalk bs callee (fn :: stack) rest
+      | [] => false
+    | some (.user ⟨.ret, _⟩) =>
+      match stack with
+      | caller :: rest => symbolWalk bs caller rest targets
+      | [] => bs.isEmpty && targets.isEmpty
+    | _ => symbolWalk bs fn stack targets
+
 def Receipt (f : File) (fn obj : Symbol) (q : Plan) (cfg : Cfg) (r : Route)
     (key : String) : Prop :=
   fn.matches f true = true ∧ obj.matches f false = true ∧ obj.size = 8 ∧
+  (q.callees.all (·.matches f true) && symbolWalk q.code fn [] q.callees) = true ∧
   r.check cfg key = true ∧ ∃ img, parse f.bytes false = some img ∧
     Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) q cfg r key
 
@@ -517,7 +1009,8 @@ theorem replay {f : File} {img : Image} {m : Mapping} {fn obj : Symbol}
     {q : Plan} {cfg : Cfg} {inv : Inv} {r : Route} {key : String}
     (parsed : parse f.bytes false = some img) (valid : m.ok f) (mem : m.segment f ∈ img.segments)
     (sym : fn.matches f true = true ∧ obj.matches f false = true ∧ obj.size = 8)
-    (raw : q.code.all (fun s => decide (fn.addr ≤ s.pc ∧ s.pc + s.bytes.length ≤ fn.addr + fn.size ∧
+    (names : (q.callees.all (·.matches f true) && symbolWalk q.code fn [] q.callees) = true)
+    (raw : q.code.all (fun s => decide (
       m.base ≤ s.pc ∧ s.pc + s.bytes.length ≤ m.base + m.len ∧
       f.slice (m.off + (s.pc-m.base)) s.bytes.length = s.bytes)) = true)
     (lifted : (lift q.code).isSome = true)
@@ -528,9 +1021,9 @@ theorem replay {f : File} {img : Image} {m : Mapping} {fn obj : Symbol}
     Receipt f fn obj q cfg r key := by
   obtain ⟨g, eq⟩ := Option.isSome_iff_exists.mp lifted
   rw [eq, Option.getD_some] at nd
-  refine ⟨sym.1, sym.2.1, sym.2.2, ok, img, parsed, closed eq nd checked ok sample ?_⟩
+  refine ⟨sym.1, sym.2.1, sym.2.2, names, ok, img, parsed, closed eq nd checked ok sample ?_⟩
   intro memory loaded s hit
-  obtain ⟨_, _, lo, hi, bytes⟩ := of_decide_eq_true (List.all_eq_true.mp raw s hit)
+  obtain ⟨lo, hi, bytes⟩ := of_decide_eq_true (List.all_eq_true.mp raw s hit)
   exact (fetch_slice valid mem loaded lo hi).trans bytes
 
 end Fast

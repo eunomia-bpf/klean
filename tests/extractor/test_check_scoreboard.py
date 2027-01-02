@@ -615,6 +615,35 @@ class CalleeSweepProducers(unittest.TestCase):
         self.assertEqual(
             cs.check_callee_sweep_producers(self.TABLE), [])
 
+    def test_bang_heading_still_checked(self):
+        text = self.make(write_sha="beeee83a").replace(
+            "### Write exclusion through direct callees",
+            "### Write exclusion through direct callees!")
+        errors = cs.check_callee_sweep_producers(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("beeee83a", errors[0])
+
+    def test_second_citation_before_count_binds_to_second(self):
+        text = self.make().replace(
+            "On `16ac775f` with the IR snapshot below, 241 functions",
+            "On `16ac775f` (#1038) the harness was updated, while on "
+            "`beeee83a` with the IR snapshot below, 241 functions")
+        errors = cs.check_callee_sweep_producers(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("beeee83a", errors[0])
+
+    def test_ledger_requires_sections_and_unique_pairs(self):
+        self.assertTrue(cs.check_callee_sweep_producers(
+            self.TABLE, require_ledger=True))
+        dup = self.TABLE + self.TABLE.splitlines()[1] + "\n"
+        self.assertTrue(cs.check_callee_sweep_producers(
+            dup, require_ledger=True))
+
+    def test_fixture_exemption_is_explicit(self):
+        self.assertEqual(cs.check_callee_sweep_producers(self.TABLE), [])
+        self.assertTrue(cs.check_callee_sweep_producers(
+            self.TABLE, require_ledger=True))
+
     def test_real_scoreboard_passes(self):
         text = (ROOT / "docs" / "whole-kernel-scoreboard.md").read_text(
             encoding="utf-8")

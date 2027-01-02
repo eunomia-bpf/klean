@@ -1157,7 +1157,7 @@ unbound symbol and no LLVM intrinsic without a scalar evaluator. Callees
 may store.
 
 On `637ce749` (#1196) with the minimal build IR, 201 functions with direct calls
-are closed, 157 of them through a callee in another unit. The median bound
+are closed (the minimal build IR input snapshot was `23835f86`), 157 of them through a callee in another unit. The median bound
 is 32 steps, the largest 156, and the largest tree has 7 callees. The step
 bound row counts functions without returning calls, so the two rows are
 disjoint. A function here can also occur in the

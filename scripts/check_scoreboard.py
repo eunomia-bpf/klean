@@ -590,81 +590,133 @@ def check_loop_bound_anchor(text):
 # not state "<count> functions with direct calls" and are not treated
 # as producer statements.
 CALLEE_SWEEP_PRODUCERS = (
-    ("Write exclusion with callee execution",
-     "### Write exclusion through direct callees"),
-    ("Step bound with callee execution",
-     "### Step bounds through direct callees"),
+    "Write exclusion with callee execution",
+    "Step bound with callee execution",
 )
+# The count must belong to the citation that opens the clause: no
+# second backticked citation may intervene between the producer sha
+# and the count, so "On `X` ... while on `Y` ... <count> functions
+# with direct calls are closed" binds the count to `Y`, not `X`.
 CALLEE_SWEEP_STATEMENT_RE = re.compile(
-    r"On `([0-9a-f]{7,12})`(?:\s*\([^)]*\))?[^.\n]*?"
+    r"On `([0-9a-f]{7,12})`(?:\s*\([^)]*\))?[^.\n`]*?"
     r"(\d[\d,]*)\s+functions with direct calls\s+are closed", re.IGNORECASE)
 
 
-def _section_lines(lines, heading):
-    """Prose lines from `heading` up to the next heading of its level."""
-    level = len(heading) - len(heading.lstrip("#"))
-    start = next((i for i, (_n, line) in enumerate(lines)
-                  if line.strip() == heading), None)
-    if start is None:
-        return None
+def _section_by_anchor(lines, anchor):
+    """Prose lines of the unique heading whose GitHub slug is `anchor`.
+
+    Resolves by anchor, not literal heading text, so a heading edit
+    that preserves the slug (e.g. adding `!`) does not orphan the
+    section. Returns (section, duplicates): section is None when the
+    anchor is absent, and duplicates counts extra headings with the
+    same slug.
+    """
+    matches = []
+    for i, (_n, line) in enumerate(lines):
+        m = HEADING_RE.match(line)
+        if m and github_slug(m.group(2)) == anchor:
+            matches.append(i)
+    if not matches:
+        return None, 0
+    start = matches[0]
+    level = len(HEADING_RE.match(lines[start][1]).group(1))
     end = len(lines)
     for j in range(start + 1, len(lines)):
-        stripped = lines[j][1].lstrip()
-        if stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= level:
+        m = HEADING_RE.match(lines[j][1])
+        if m and len(m.group(1)) <= level:
             end = j
             break
-    return lines[start:end]
+    return lines[start:end], len(matches) - 1
 
 
-def check_callee_sweep_producers(text):
+def check_callee_sweep_producers(text, require_ledger=False):
     """Each callee-sweep section must cite its row's producer and count.
 
-    The producer statement is the one ending ``are closed``; the
-    conditional template run in the write-exclusion section states
-    ``49 further functions with direct calls are
+    Sections are resolved from the metric rows' own `#anchor` links,
+    so both the row and its section must be present and unique when
+    `require_ledger` is set. Without it (small fixtures) a text with
+    no callee-sweep row and no matching section carries no claim and
+    passes; the exemption is only that absence case. The producer
+    statement is the one ending ``are closed``; the conditional
+    template run states ``49 further functions with direct calls are
     `ConditionallyMachineVerified` `` and is a separate population.
     A section restating a different commit (however resolvable) or a
     different closed count than the metric table contradicts the
-    ledger even though every individual id exists. Sections that are
-    absent (fixtures) carry no claim and pass; a present section
-    without exactly one producer statement fails.
+    ledger. A present section without exactly one producer statement
+    fails, as does a duplicate row or duplicate anchor.
     """
     lines = list(prose_lines(text))
     rows, _row_errors = check_rows(text)
+    # A ledger carrying any callee-sweep row or section must carry
+    # both pairs; a text with no callee-sweep content at all is a
+    # small fixture and stays exempt even under require_ledger.
+    has_callee_content = any(label in row["label"]
+                             for label in CALLEE_SWEEP_PRODUCERS
+                             for row in rows) or any(
+        HEADING_RE.match(line) and github_slug(HEADING_RE.match(line).group(2))
+        in {"write-exclusion-through-direct-callees",
+            "step-bounds-through-direct-callees"}
+        for _n, line in lines)
     errors = []
-    for label, heading in CALLEE_SWEEP_PRODUCERS:
-        section = _section_lines(lines, heading)
-        if section is None:
-            continue
-        joined = " ".join(line.strip() for _n, line in section)
-        statements = list(CALLEE_SWEEP_STATEMENT_RE.finditer(joined))
-        if len(statements) != 1:
-            errors.append(
-                f"{heading}: expected exactly one producer statement "
-                f"(`On `<sha>`, <count> functions with direct calls are closed`), "
-                f"found {len(statements)}")
-            continue
-        sha, count = statements[0].group(1), statements[0].group(2)
+    for label in CALLEE_SWEEP_PRODUCERS:
         matches = [row for row in rows if label in row["label"]]
+        if not matches:
+            if require_ledger and has_callee_content:
+                errors.append(
+                    f"no metric row for {label!r}: canonical ledger "
+                    "requires exactly one")
+            continue
         if len(matches) != 1:
             errors.append(
-                f"{heading}: expected exactly one metric row for "
-                f"{label!r}, found {len(matches)}")
+                f"expected exactly one metric row for {label!r}, "
+                f"found {len(matches)}")
             continue
         row = matches[0]
         row_shas = SHA_RE.findall(row["label"])
         if len(row_shas) != 1:
             errors.append(
-                f"{heading}: metric row for {label!r} has "
-                f"{len(row_shas)} producer citations, expected one")
+                f"metric row for {label!r} has {len(row_shas)} producer "
+                "citations, expected one")
             continue
+        anchors = []
+        for m in LINK_RE.finditer(row["label"]):
+            target = m.group(1)
+            if target.startswith("#") and target[1:]:
+                anchors.append(unquote(target[1:]))
+        if len(anchors) != 1:
+            errors.append(
+                f"metric row for {label!r} has {len(anchors)} section "
+                "anchors, expected one")
+            continue
+        anchor = anchors[0]
+        section, duplicates = _section_by_anchor(lines, anchor)
+        if section is None:
+            if require_ledger:
+                errors.append(
+                    f"no section for anchor #{anchor} of metric row "
+                    f"{label!r}: canonical ledger requires exactly one")
+            continue
+        if duplicates:
+            errors.append(
+                f"anchor #{anchor} for {label!r} matches "
+                f"{duplicates + 1} headings, expected one")
+            continue
+        joined = " ".join(line.strip() for _n, line in section)
+        statements = list(CALLEE_SWEEP_STATEMENT_RE.finditer(joined))
+        if len(statements) != 1:
+            errors.append(
+                f"#{anchor}: expected exactly one producer statement "
+                f"(`On `<sha>`, <count> functions with direct calls are closed`), "
+                f"found {len(statements)}")
+            continue
+        sha, count = statements[0].group(1), statements[0].group(2)
         if sha != row_shas[0]:
             errors.append(
-                f"{heading}: section cites producer `{sha}` but the "
+                f"#{anchor}: section cites producer `{sha}` but the "
                 f"metric row cites `{row_shas[0]}` for {label}")
         if int(count.replace(",", "")) != row["ClosedForProperty"]:
             errors.append(
-                f"{heading}: section states {count} functions with "
+                f"#{anchor}: section states {count} functions with "
                 f"direct calls but the metric row closes "
                 f"{row['ClosedForProperty']:,} for {label}")
     return errors
@@ -1164,8 +1216,11 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 "git": {"checked": False, "status": "skipped", "shas": []}}
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
+    _canonical = (Path(path).parent.name == "docs"
+                  and (Path(path).parent.parent / "usecases" / "linux").is_dir())
     errors = (row_errors + link_errors + check_loop_bound_series(text)
-              + check_callee_sweep_producers(text))
+              + check_callee_sweep_producers(
+                  text, require_ledger=require_ledger and _canonical))
     if require_ledger:
         errors += check_subsystem_consistency(path)
         # Canonical-only requirements (anchor, consolidation revision)

@@ -162,6 +162,7 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+          python3 -m unittest tests/callgraph/test_field_contract.py
           python3 -m unittest tests/callgraph/test_scc_depth.py
           python3 -m unittest tests/callgraph/test_scc_order.py
           python3 tests/binary/test_linked_array.py

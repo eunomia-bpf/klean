@@ -55,11 +55,11 @@ private def move4 (dst src len vol : Val) : Instr :=
   [(.reg "q"), (.reg "p"), (.int 32 2)], none, false⟩) = false
 #guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) (.int 1 0)) = true
 
--- The volatile flag must be a defined word: poison or an unbound register
--- rejects, while a concrete flag (either value) runs.
+-- The volatile flag must be zero. Poison, an unbound register and a set flag
+-- reject: a volatile access is observable and has no effect to carry it.
 #guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) .poison) = false
 #guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) (.reg "missing")) = false
-#guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) (.int 1 1)) = true
+#guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) (.int 1 1)) = false
 
 -- A zero length accesses nothing, but the destination is still read first:
 -- a poison destination rejects, while a defined-but-unallocated source

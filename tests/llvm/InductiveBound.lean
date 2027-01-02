@@ -364,6 +364,11 @@ example : tableOK (leaf (.br "entry")) leafPlan 1 = false := by decide +kernel
 example : LoopBound.Direct.boundTo (withCall (.fn "other") "v") (leaf (.ret none)) = false :=
   by decide +kernel
 
+-- A memory intrinsic is not a direct call, even to a body with its name.
+example : LoopBound.Direct.boundTo (withCall (.fn "llvm.memset.p0.i64") "v")
+    { leaf (.ret (some (.int 64 3))) with name := "llvm.memset.p0.i64" } = false := by
+  decide +kernel
+
 -- A transitive receipt needs the caller to receive the callee's exact value.
 private def returning (ret : Ty) (call : Ty) : Fn × Fn :=
   ({ name := "observe", params := [], ret := .i 64, blocks := [
@@ -395,7 +400,7 @@ example (rt : Rt) : ∃ f k,
   let frame : Effect.Frame :=
     ⟨caller, caller.blocks.head (by decide), Klean.Llvm.entryState caller [] rt⟩
   obtain ⟨k, call, resumed⟩ := LoopBound.Direct.resume_word (leaf := leaf) (f := frame)
-    (fun _ _ _ => none) (w := 3) (b := 64) rfl rfl rfl rfl rfl (by decide)
+    (fun _ _ _ => none) (w := 3) (b := 64) rfl rfl rfl rfl rfl rfl (by decide)
   refine ⟨frame, ?_⟩
   have ordinary : Klean.Llvm.isMemName leaf.name = false :=
     show Klean.Llvm.isMemName (returning (.i 64) (.i 64)).2.name = false by decide +kernel

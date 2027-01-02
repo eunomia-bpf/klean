@@ -151,6 +151,7 @@ result register of the caller may change. -/
 private def Resumes (P : Control → Prop) (f : Frame) : Prop :=
   ∀ name a rest (t : Rt), f.block.body = ⟨name, .call a⟩ :: rest →
     Effect.localCall a = false → (∀ m, name ≠ some m → t.get m = f.rt.get m) →
+    memCall a = none →
     P (Effect.resume f rest t)
 
 /-- Universal over resolutions, effect replies and call returns, including
@@ -170,8 +171,8 @@ theorem Within.mono {n m : Nat} {u : Control} (h : Within n u) (le : n ≤ m) :
     | zero => omega
     | succ m =>
       cases u <;> try trivial
-      refine ⟨fun resolve => ?_, fun name a rest t body external keeps =>
-        ih (h.2 name a rest t body external keeps) (by omega)⟩
+      refine ⟨fun resolve => ?_, fun name a rest t body external keeps ordinary =>
+        ih (h.2 name a rest t body external keeps ordinary) (by omega)⟩
       have step := h.1 resolve
       cases out : next resolve _ <;> rw [out] at step
       · exact ih step (by omega)
@@ -256,12 +257,14 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
       ih ht test (fun u trace => go u (.cons step trace))
     have back (name : Option String) (c : Call) (eq : st = ⟨name, .call c⟩)
-        (external : Effect.localCall c = false) (t : Rt)
+        (external : Effect.localCall c = false)
+        (ordinary : memCall c = none) (t : Rt)
         (keeps : ∀ m, name ≠ some m → t.get m = r.get m) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) := by
       subst eq
       have move : Transfer ⟨name, .call c⟩ r t :=
-        ⟨trivial, keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true,
+        ⟨trivial, keeps, fun inside => by
+          simp [internal, privateMem, external, ordinary] at inside,
           by intro _ _ _ _ eq; cases eq⟩
       have none : scalarCall c = none := by
         cases h : scalarCall c <;> simp_all [Effect.localCall]
@@ -271,10 +274,10 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       rw [eq]
       refine ⟨Reduced.update (st := ⟨name, .call c⟩) (t := t) h keeps (fun _ _ => ?_), trivial⟩
       simp [Reduced.inferValue, Reduced.scalarValue, none, Reduced.satisfies]
-    refine ⟨fun resolve => ?_, fun name c rest' t body external keeps => ?_⟩
+    refine ⟨fun resolve => ?_, fun name c rest' t body external keeps ordinary => ?_⟩
     case refine_2 =>
       obtain ⟨rfl, rfl⟩ := List.cons.inj body
-      exact back name c rfl external t keeps
+      exact back name c rfl external ordinary t keeps
     simp only [next, List.length_cons, ← Nat.add_assoc]
     split
     · rename_i inside
@@ -291,15 +294,20 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       case call c =>
         have ext : scalarCall c = none := by
           cases h : scalarCall c <;> simp_all [Effect.localCall]
-        have reply := back name c rfl (Bool.eq_false_iff.mpr outside)
-        have bind (v : Scalar) := reply (r.bindResult name v) (by
-          intro m ne
-          cases name with
-          | none => rfl
-          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
         dsimp only
         split
-        · intro res
+        · split
+          · intro res
+            cases res <;> exact stopped ..
+          rename_i absent
+          have reply := back name c rfl (Bool.eq_false_iff.mpr fun h => outside (by simp [h]))
+            (Option.not_isSome_iff_eq_none.mp absent)
+          have bind (v : Scalar) := reply (r.bindResult name v) (by
+            intro m ne
+            cases name with
+            | none => rfl
+            | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
+          intro res
           cases res <;> cases c.ret <;> first | exact bind _ | exact reply r (fun _ _ => rfl) | exact stopped ..
         · exact fun _ => stopped ..
       case load ty ptr al =>
@@ -498,13 +506,13 @@ theorem decrease (run : SSA.selected bind c s l t) (h : Within n (s.cpus c).cont
 theorem decreaseReturn (run : Dispatch.CallReturn c s l t) (h : Within n (s.cpus c).control) :
     ∃ m < n, Within m (t.cpus c).control := by
   cases run with
-  | resume u f name a rest rt pc body external keeps =>
+  | resume u f name a rest rt pc body external keeps ordinary =>
     rw [pc] at h
     cases n with
     | zero => contradiction
     | succ n =>
       refine ⟨n, Nat.lt_succ_self _, ?_⟩
-      simpa only [setControl, ↓reduceIte] using h.2 name a rest rt body external keeps
+      simpa only [setControl, ↓reduceIte] using h.2 name a rest rt body external keeps ordinary
 
 private theorem budget {R : System p d × Nat → Label → System p d × Nat → Prop}
     {ran : System p d → Label → System p d → Prop}
@@ -810,7 +818,8 @@ def boundTo (fn leaf : Fn) : Bool :=
 /-- An admitted reply resumes the caller with the callee's word unchanged. -/
 theorem resume_word {leaf : Fn} {f : Frame} (resolve) {name n c rest w b}
     (body : f.block.body = ⟨some name, .call c⟩ :: rest) (callee : c.callee = .fn n)
-    (external : localCall c = false) (ok : returns leaf (some name) c = true)
+    (external : localCall c = false) (ordinary : memCall c = none)
+    (ok : returns leaf (some name) c = true)
     (ty : leaf.ret = .i b) (fits : w < 2 ^ b) :
     ∃ k, next resolve f = .vis (.call n) k ∧
       k (.word w.toUInt64) = resume f rest (f.rt.bindResult (some name) (.word w)) := by
@@ -826,7 +835,8 @@ theorem resume_word {leaf : Fn} {f : Frame} (resolve) {name n c rest w b}
     Nat.lt_of_lt_of_le fits (Nat.pow_le_pow_right (by decide) wide)
   have exactWord : w.toUInt64.toNat = w := UInt64.toNat_ofNat_of_lt' word
   have same : maskU b w = w := Nat.mod_eq_of_lt fits
-  simp only [next, body, internal, external, callee, ret, Bool.false_eq_true, ↓reduceIte]
+  simp only [next, body, internal, privateMem, external, ordinary, callee, ret, Bool.false_eq_true,
+    Bool.or_self, Option.isSome_none, ↓reduceIte]
   exact ⟨_, rfl, by simp only [Ty.bits, exactWord, same]⟩
 
 def Entry (leaf : Fn) (limit : Nat) :=

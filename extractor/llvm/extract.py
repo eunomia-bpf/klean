@@ -1287,6 +1287,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
+    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction."""
@@ -1306,6 +1307,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         ended = op in TERMINATORS
 
     def push_insn(t):
+        nonlocal last_src
+        last_src = t
         place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1320,13 +1323,26 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
 
     for raw in lines:
         st = raw.strip()
+        consumed = False
         # A call's trailing group or metadata may start on the next line.
         if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
+                # A comma-led operand line belongs to the `alloca` above it:
+                # re-parse the joined instruction so its count, alignment
+                # and unsupported form are decided together, not as a
+                # separate instruction. `place` already numbered it.
+                joined = last_src + "\n" + st
+                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    blocks[-1][1][-1] = reparsed
+                    last_src = joined
+                    consumed = True
+            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
+        if consumed:
+            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:

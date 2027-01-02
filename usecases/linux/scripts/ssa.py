@@ -854,6 +854,10 @@ def candidates(work, build, pack, inventory, selectors=None):
                 # explicit bodies, and one rejection stops the replay.
                 claims.pop(LOOPS, None)
                 claims.pop(RETURNING_LOOPS, None)
+                # An unread store has no address, so a proof about this body
+                # would say nothing about the source access.
+                if extract.UNREAD_STORE in code:
+                    claims = {}
                 bodies.append((alt, code, claims, dict(explicit_addresses=True)))
         for body, code, claims, extra in bodies:
             if claims:

@@ -2393,8 +2393,11 @@ def explicit_addresses(lines, header, abi, *, constants_only=False):
             if re.match(r"^(?:%[-\w.$]+ = )?(?:load|store) ", text):
                 match = re.search(r", ptr (getelementptr (inbounds )?\(i8, ptr (@[-\w.$]+), "
                                   r"i64 ([0-9]+)\))(?=,|$)", text)
-                if byte_stride and match and int(match[4]) < 1 << 63:
-                    out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {match[4]}")
+                # Bound the digit count before converting: `int` refuses very
+                # long decimals, even when they are only zero padding.
+                offset = match[4].lstrip("0") or "0" if match else ""
+                if byte_stride and match and len(offset) <= 19 and int(offset) < 1 << 63:
+                    out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {offset}")
                     line = line.replace(match[1], tmp)
             elif re.match(r"^%[-\w.$]+ = (add|sub) (?:n[us]w )*i64 ", text):
                 match = re.search(r", (ptrtoint \((ptr @[-\w.$]+ to i64)\))(?=,|$)", text)
@@ -2900,6 +2903,8 @@ def lean_call(ins):
 # `lean_val` reads a prefix, so a stored value must be one of these in full.
 # A global's address is omitted: an 8-byte store drops its block number.
 STORED = rf"%{SYMBOL}|-?[0-9]+|null|zeroinitializer|undef|poison|true|false"
+# The form emitted for a store whose operands were not read.
+UNREAD_STORE = "Instr.store (Ty.i 64) Val.undef Val.undef 0"
 
 
 def memory_operands(raw):

@@ -76,6 +76,28 @@ class ExplicitAddressSweep(unittest.TestCase):
         self.assertIn("step_bounds", plans)
         self.assertEqual([], rows(vector + tail))
 
+    def test_unread_store_withholds_the_retry(self):
+        load = f"  %v = load i64, {GLOBAL}, align 8\n"
+        read = f"  store i32 7, {GLOBAL}, align 4\n"
+        unread = ("  store i32 7, ptr getelementptr "
+                  "([32 x i8], ptr @g, i64 0, i64 16), align 4\n")
+        tail = "  ret i64 %v\n"
+        (row, definition, plans), = rows(load + read + tail)
+        self.assertTrue(row["explicit_addresses"])
+        self.assertNotIn(K.UNREAD_STORE, definition)
+        self.assertIn("step_bounds", plans)
+        for body in (load + unread + tail, unread + load + tail):
+            self.assertEqual([], rows(body))
+
+    def test_long_constant_index_does_not_abort(self):
+        for digits, expanded in (("0" * 4400 + "8", True), ("1" * 4400, False)):
+            address = f"ptr getelementptr (i8, ptr @g, i64 {digits})"
+            lines = [f"  %v = load i64, {address}, align 8"]
+            out = K.explicit_addresses(
+                lines, "define i64 @read() {", K.DataLayout('target datalayout = "e-p:64:64-i64:64"', {}),
+                constants_only=True)
+            self.assertEqual(2 if expanded else 1, len(out))
+
 
 if __name__ == "__main__":
     unittest.main()

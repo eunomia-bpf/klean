@@ -32,6 +32,7 @@ import Solver.Certificate.Reclamation
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
+import Solver.Machine.EdslBridge
 import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
@@ -2319,3 +2320,34 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} symbolic translation statements)"
+
+run_cmd do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Machine.EdslBridge.segmentOf_byte,
+    ``Solver.Machine.EdslBridge.selected_inside_pages,
+    ``Solver.Machine.EdslBridge.load_of_success,
+    ``Solver.Machine.EdslBridge.install_preserves_existing,
+    ``Solver.Machine.EdslBridge.physical_of_cell,
+    ``Solver.Machine.EdslBridge.map_inside_physical,
+    ``Solver.Machine.EdslBridge.map_frame_physical,
+    ``Solver.Machine.EdslBridge.unmap_frame_physical,
+    ``Solver.Machine.EdslBridge.protect_preserves_physical,
+    ``Solver.Machine.EdslBridge.map_success,
+    ``Solver.Machine.EdslBridge.map_preserves_existing,
+    ``Solver.Machine.EdslBridge.lockedWrite_endpoint,
+    ``Solver.Machine.EdslBridge.lockedWrite_path,
+    ``Solver.Machine.EdslBridge.read_unique,
+    ``Solver.Machine.EdslBridge.write_unique,
+    ``Solver.Machine.EdslBridge.readsFrom_source,
+    ``Solver.Machine.EdslBridge.acyclic_of_clock,
+    ``Solver.Machine.EdslBridge.publication_chain,
+    ``Solver.Machine.EdslBridge.cardinality_clear_add_one,
+    ``Solver.Machine.EdslBridge.countInvariant_step,
+    ``Solver.Machine.EdslBridge.countInvariant_finish,
+    ``Solver.Machine.EdslBridge.signed32_bounds,
+    ``Solver.Machine.EdslBridge.absSquare_natAbs,
+    ``Solver.Machine.EdslBridge.neg32_toNat]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} EDSL bridge statements)"

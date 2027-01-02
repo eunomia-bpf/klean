@@ -2048,6 +2048,13 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         ins.setdefault("ret_promises", []).extend(found)
                     if ins["op"] == "gep" and not abi.word_gep(ins.get("addrspace", 0)):
                         ins["unsupported_index_width"] = True
+                    if (ins["op"] == "gep" and ins.get("addrspace")
+                            and (not abi.available or ins["addrspace"] in abi.non_integral)):
+                        # A nonzero, non-integral address space has no
+                        # checked word model: pointer offsets need not
+                        # be byte offsets. The scalar and aggregate
+                        # paths below must not emit a plain `Instr.gep`.
+                        ins["unsupported_addrspace"] = True
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -2139,7 +2146,7 @@ def canon_insn(ins):
                 + (f", align {ins['align']}" if ins.get("align") else "")
                 + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -2504,6 +2511,10 @@ def emit_insn(ins, entry_slot=None):
         # A narrower index wraps inside the low bits of the address; the word
         # evaluator would carry into the high bits. No receipt may read this.
         body = f'Instr.extram "unsupported index width" 0 {UNSUPPORTED} Val.poison'
+    elif ins.get("unsupported_addrspace"):
+        # A nonzero, non-integral address space has no checked word model;
+        # the base keeps its own register but no receipt may read this.
+        body = f'Instr.extram "unsupported address space" 0 {UNSUPPORTED} Val.poison'
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"

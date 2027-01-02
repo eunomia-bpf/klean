@@ -2432,10 +2432,13 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
     while i < n:
         line = lines[i]
         if line.startswith("define "):
-            m = DEF_RE.match(line)
+            # A trailing comment can name a phantom parameter (`; , i32 %x`)
+            # or a closing parenthesis, so parse the comment-stripped header.
+            # `strip_comment` keeps semicolons inside quoted strings.
+            m = DEF_RE.match(strip_comment(line))
             if not m:
                 # longer header with attrs after {, or params span
-                m2 = re.search(r'@([A-Za-z0-9_.$]+)\((.*)\)', line)
+                m2 = re.search(r'@([A-Za-z0-9_.$]+)\((.*)\)', strip_comment(line))
                 name = m2.group(1) if m2 else None
                 params = m2.group(2) if m2 else ""
                 ret = line
@@ -2543,7 +2546,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                 debug.annotate(body, blocks)
             # return type: first type token after linkage/calling-convention keywords
             ret_ty = "void"
-            pre = line[:line.find("@" + (name or ""))]
+            pre = strip_comment(line)[:strip_comment(line).find("@" + (name or ""))]
             pre = re.sub(r"^define\s+", "", pre)
             for _ in range(8):
                 pre2 = re.sub(r"^(dso_local|local_unnamed_addr|internal|private|global|weak|"
@@ -2556,7 +2559,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             pre = strip_attrs(pre)
             rt, _ = read_ty(pre, 0)
             ret_ty = str(rt) if rt else "void"
-            debug_id = re.search(r"!dbg (!\d+)\b", re.sub(QUOTED, "", line)) if tags else None
+            debug_id = re.search(r"!dbg (!\d+)\b", re.sub(QUOTED, "", strip_comment(line))) if tags else None
             yield {"name": name, "header": line, "body": body, "blocks": blocks,
                    "pointer_widths": widths, "btf_decl_tags": tags.get(debug_id[1], []) if debug_id else [],
                    "ptypes": ptypes, "pnames": pnames, "ret": ret_ty, "entry_slot": entry_slot,

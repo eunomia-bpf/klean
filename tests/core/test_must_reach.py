@@ -297,6 +297,20 @@ class MustReachTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     emit(SSA.replace(old, new, 1))
 
+    def test_header_comment_control(self):
+        """A comment on a `define` header names no parameter: the emitted
+        declarations stay byte-identical to the recorded subject, so the
+        Lean benchmark and the fresh `--emit` input are the same proof
+        subject. The control is positive only: body mutations are still
+        refused by `test_input_mutations`."""
+        subject = emit(SSA)
+        header = ("define dso_local noundef i64 @strlen(ptr noundef %s) "
+                  "local_unnamed_addr #0 {")
+        self.assertIn(header, SSA)
+        commented = SSA.replace(header, header + " ; , i32 %unused)", 1)
+        self.assertEqual(emit(commented), subject)
+        self.assertIn("params := [(\"s\", Ty.ptr)]", emit(commented))
+
     def test_attribute_group_controls(self):
         """Group renumbering and token order do not change the subject."""
         self.assertEqual(emit(SSA.replace("#0", "#7")), emit(SSA))

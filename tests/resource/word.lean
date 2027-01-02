@@ -55,3 +55,34 @@ example : SharedSteps (w := 2) (.leaf 0 one) (start 2 0 [holder, holder])
     ⟨0, [held [.rel 1], held [.rel 1]]⟩ :=
   .tail (.tail (.refl _) (.thread [] [held once.acts] (.acq (c := 2) (n := 1))))
     (.thread [held [.rel 1]] [] (.acq (c := 3) (n := 1)))
+
+
+
+/-! Every checked action, including restore and set, has a word move. -/
+
+/-- A checked restore is mirrored by a word restore to the saved value. -/
+example : ∃ c' : BitVec 4, Word.Step (.leaf 0 nest)
+    ⟨0, [⟨0, 0, [.restore], some 2⟩]⟩ ⟨c', [⟨0, 0, [], some 2⟩]⟩ ∧
+    c' = BitVec.ofNat 4 2 :=
+  have ⟨c', h, eq⟩ := Step.lift (t := .leaf 0 nest) (w := 4)
+    (Solver.Resource.Step.restore (t := .leaf 0 nest)
+      (c := 0) (f := 0) (b := 0) (r := []) (v := 2) (k := [])) (by decide)
+  ⟨c', h, eq rfl⟩
+
+/-- A checked constant set is mirrored by a word set to that constant. -/
+example : ∃ c' : BitVec 4, Word.Step (.leaf 0 nest)
+    ⟨0, [⟨0, 0, [.set 5], none⟩]⟩ ⟨c', [⟨0, 0, [], none⟩]⟩ ∧
+    c' = BitVec.ofNat 4 5 :=
+  have ⟨c', h, eq⟩ := Step.lift (t := .leaf 0 nest) (w := 4)
+    (Solver.Resource.Step.set (t := .leaf 0 nest)
+      (c := 0) (f := 0) (b := 0) (n := 5) (r := []) (v := none) (k := [])) (by decide)
+  ⟨c', h, eq rfl⟩
+
+/-- A short release fails and still has a word move to the same stack. -/
+example : ∃ c' : BitVec 4, Word.Step (.leaf 0 nest)
+    ⟨0, [⟨0, 0, [.rel 3], none⟩]⟩ ⟨c', [⟨0, 0, [], none⟩]⟩ :=
+  have ⟨c', h, _⟩ := Step.lift (t := .leaf 0 nest) (w := 4)
+    (Solver.Resource.Step.relShort (t := .leaf 0 nest)
+      (c := 0) (f := 0) (b := 0) (n := 3) (r := []) (v := none) (k := []) (by decide))
+    (by decide)
+  ⟨c', h⟩

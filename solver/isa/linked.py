@@ -17,6 +17,8 @@ else:
     import translated
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "extractor/elf"))
+from pyelf import ELF64
 
 
 def digest(path):
@@ -25,13 +27,9 @@ def digest(path):
 
 def inventory(elf):
     ranges = defaultdict(set)
-    symbols = subprocess.check_output(["readelf", "-Ws", elf], text=True)
-    for line in symbols.splitlines():
-        cols = line.split(maxsplit=7)
-        if len(cols) == 8 and cols[3] == "FUNC" and cols[6].isdigit():
-            pc, size = int(cols[1], 16), int(cols[2], 0)
-            if size:
-                ranges[pc, size].add(cols[7])
+    for sym, name in ELF64(elf).named_functions():
+        if sym.size:
+            ranges[sym.value, sym.size].add(name)
     if not ranges:
         raise ValueError("no sized function symbols")
     return ranges

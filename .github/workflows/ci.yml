@@ -85,6 +85,7 @@ jobs:
             curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - run: sudo apt-get update -qq && sudo apt-get install -y python3-pyelftools python3-z3
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then

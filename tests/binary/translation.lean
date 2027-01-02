@@ -67,6 +67,15 @@ example {file} (link : Installed file choose 4096 (code)) :
     Symbolic.Universal file choose 4096 (code) :=
   Symbolic.sound (fuel := 4) (g := graph) link (by decide +kernel) (by tv_symbolic)
 
+example : Symbolic.Check choose 4096 (code) 4 graph (some (1, 0)) := by tv_symbolic
+
+-- The taken arm returns seven, exactly the excluded upper endpoint.
+example : ¬ Symbolic.Check choose 4096 (code) 4 graph (some (0, 7)) := by
+  intro ok
+  have bad := ok (cpu 0) {mem := Mem.empty}
+  have h := bad.1 (by decide +kernel)
+  exact h.2.2 (by decide +kernel)
+
 example : Solver.Binary.lift (Solver.Binary.layout 4096 (code 0x75)) ≠ some graph := by
   decide +kernel
 
@@ -146,20 +155,72 @@ example {file} (link : Installed file one 4096 stackCode) :
   Symbolic.Spill.sound (fuel := 3) (g := stackGraph) (x := .imm 1) link
     (by decide +kernel) (by decide +kernel) (by tv_symbolic)
 
+private def landing : Chunks := [243,15,30,250] :: stackCode
+private def landingGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.endbr64, 4⟩), (4100, .user ⟨.push .q (.imm 1), 2⟩),
+   (4102, .user ⟨.pop .q (.reg .rax), 1⟩), (4103, .user ⟨.ret, 1⟩)]
+
+example {file} (link : Installed file one 4096 landing) :
+    Symbolic.Spill.Universal file one 4096 landing :=
+  Symbolic.Spill.sound (fuel := 4) (g := landingGraph) (x := .imm 1) link
+    (by decide +kernel) (by decide +kernel) (by tv_symbolic)
+
+example : Symbolic.Spill.prologue (.imm 2) 4096 landing = false := by decide +kernel
+example : Symbolic.Spill.prologue (.imm 1) 4096 ([243,15,30,251] :: stackCode) = false := by
+  decide +kernel
+
 private def displaced : Solver.Binary.Graph :=
   [(4096, .user ⟨.mov .q (.reg .rax) (.mem {base := some .rdi, disp := 8}), 4⟩),
    (4100, .user ⟨.ret,1⟩)]
 
-private def wrongOffset : Chunks := [[72,139,71,8],[195]]
+private def offsetCode : Chunks := [[72,139,71,8],[195]]
 
-example : Solver.Binary.lift (Solver.Binary.layout 4096 wrongOffset) = some displaced := by
+example : Solver.Binary.lift (Solver.Binary.layout 4096 offsetCode) = some displaced := by
   decide +kernel
 
 -- Even a correctly lifted graph must read the same address as the SSA load.
-example : ¬ Symbolic.Load.Check fetchWord 4096 wrongOffset none displaced := by
+example : ¬ Symbolic.Load.Check fetchWord 4096 offsetCode none displaced := by
   intro ok
   let a := { cpu 32 with mem := X86.Mem.empty.writeN 32 42 8 }
-  have bad := (ok a).2.2.2.2
+  have bad := (ok a).2.2.2.2.2.2
+  revert bad
+  decide +kernel
+
+private def fieldWord : Fn :=
+  ⟨"fieldWord", [("p", .ptr)], .i 64,
+    [⟨"entry", [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 8⟩]⟩,
+      ⟨some "v", .load (.i 64) (.reg "q") 8⟩], .ret (some (.reg "v"))⟩], false⟩
+
+example {file} (link : Installed file fieldWord 4096 offsetCode) :
+    Symbolic.Load.Universal file fieldWord 4096 offsetCode none :=
+  Symbolic.Load.sound (g := displaced) link rfl (by decide +kernel) (by tv_symbolic)
+
+example : ¬ Symbolic.Load.Check fieldWord 4096 readCode none readGraph := by
+  intro ok
+  let a := { cpu 32 with mem := X86.Mem.empty.writeN 40 42 8 }
+  have bad := (ok a).2.2.2.2.2.2.2
+  revert bad
+  decide +kernel
+
+private def negative : Fn :=
+  ⟨"negative", [("x", .i 32)], .i 1,
+    [⟨"entry", [⟨some "c", .icmp .slt 32 (.reg "x") (.int 32 3)⟩],
+      .ret (some (.reg "c"))⟩], false⟩
+
+private def less (cc : X86.Cc) : Solver.Binary.Graph :=
+  [(4096, .user ⟨.bin .cmp .d (.reg .rdi) (.imm 3), 3⟩),
+   (4099, .user ⟨.setcc cc (.reg .rax), 3⟩), (4102, .user ⟨.ret, 1⟩)]
+
+private def compareCode (op : UInt8) : Chunks := [[131,255,3],[15,op,192],[195]]
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 (compareCode 156)) = some (less .l) := by
+  decide +kernel
+example : Symbolic.Check negative 4096 (compareCode 156) 3 (less .l) := by tv_symbolic
+example : Solver.Binary.lift (Solver.Binary.layout 4096 (compareCode 157)) ≠ some (less .l) := by
+  decide +kernel
+example : ¬ Symbolic.Check negative 4096 (compareCode 157) 3 (less .ge) := by
+  intro ok
+  have bad := (ok (cpu 0) {mem := Mem.empty}).2.2.2.2.2.2.2
   revert bad
   decide +kernel
 

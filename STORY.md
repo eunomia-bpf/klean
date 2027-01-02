@@ -28,8 +28,9 @@ Leancc achieves both mathematical unity and ecosystem scale by combining **one p
 Layer 0 — Hardware Execution Environment & Core Primitives (verified once, pre-compiled .olean)
           Public ISA semantics (x86lean, LNSym, bpflean) + Solver.Machine (MMU/TLB, TSO/C23 weak memory,
           interrupt controllers/timers, MMIO/PIO, DMA/IOMMU, boot/reset, standard device classes)
-          + Solver.ThirdParty (MIT MoverLogic rely-guarantee/reduction; Apache-2.0 EDSL C23 atomic,
-          TSO, linearizability, ELF64 loader, word math, C23/C++26 source semantics & VCG; Iris CSL)
+          + Solver.ThirdParty (MIT MoverLogic rely-guarantee/reduction; Iris CSL)
+          + EDSL (Apache-2.0, pinned Lake dependency: C23 atomic, TSO, linearizability,
+          ELF64 loader, word math)
             │
             ▼  Compositional reduction + content-addressed module summaries
 Layer 1 — Complete Bootable Unmodified Linux Kernel (`usecases/linux/`)
@@ -80,7 +81,7 @@ Following **ADR-010**, every verification report separates four evidence tiers f
 | System | Strengths | Key Boundary vs Leancc |
 | --- | --- | --- |
 | **seL4 / CertiKOS / MIT `xv6iris` (`MachCSL`)** | End-to-end implementation-to-machine refinement (including hardware/interrupts/DMA in `MachCSL`) | Requires dedicated small kernels or months of bespoke proof engineering; Leancc imports the same machine-refinement discipline while targeting **complete unmodified Linux builds** and a reusable multi-layer trust stack via pre-compiled primitives and reflective certificates. |
-| **CompCert / CompCert4Lean / ProofCert** | Verified compilation and source-level C semantics | Leancc links ProofCert `CsemDirect` for source-C proofs and connects extracted LLVM/ELF/ISA artifacts into one parameterized machine semantics alongside zero-dependency C23/C++26 source VCG (`EDSL.Source`). |
+| **CompCert / CompCert4Lean / ProofCert** | Verified compilation and source-level C semantics | Leancc links ProofCert `CsemDirect` for source-C proofs and connects extracted LLVM/ELF/ISA artifacts into one parameterized machine semantics alongside the pinned `EDSL` Lake dependency. |
 | **Verus / Aeneas / RefinedC / CN** | Expressive ownership/separation specs and strong automation | Requires Rust rewrites or invasive C annotations; Leancc keeps upstream C/C++ untouched via external declarative contracts and pre-compiled verified primitives so code changes re-verify automatically in CI. |
 | **Kani / CBMC / Smatch / Coccinelle** | Fast bug finding and Linux-scale engineering applicability | Leancc turns Linux-scale external search into independently replayable, artifact-bound Lean 4 certificates with explicit assumption ledgers and progressive implementation discharge. |
 

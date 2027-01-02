@@ -1,4 +1,5 @@
 import Solver.Machine.Arch.X86
+import Solver.ThirdParty.MachCSL.BvLemmas
 
 /-! Asynchronous translation invalidation in long mode. Each recipient,
 including the issuer, may process outstanding requests in any order.
@@ -39,6 +40,12 @@ def Request.context (r : Request) (tag : Tag) : Bool :=
 
 /-- The low count field specifies additional pages. -/
 def Request.count (r : Request) := (r.ecx.setWidth 16).toNat
+
+/-- Widening the truncated 16-bit count back to 32 bits preserves its value. -/
+theorem Request.count_eq (r : Request) :
+    r.count = ((r.ecx.setWidth 16).setWidth 32).toNat :=
+  (MachCSL.zext32_toNat (r.ecx.setWidth 16)).symm
+
 def Request.start (r : Request) := r.rax.toNat >>> 12 <<< 12
 def Request.stride (r : Request) : Nat := if r.ecx[31] then 2^21 else 2^12
 def Request.address (r : Request) (n : Nat) := r.start + n * r.stride

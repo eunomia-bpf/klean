@@ -83,7 +83,7 @@ compcertlean / compcertlean-verifier / bpflean / x86lean / lnsym
   - `Solver/Llvm` MUST NOT import `Solver/Isa`, `X86`, or `Arm`.
 - **Vendored Permissive-License Foundations (`solver/Solver/ThirdParty/`)**:
   - `Solver/ThirdParty/MoverLogic/`: MIT-licensed ECOOP 2024 Mover Logic (concurrency reduction + Rely-Guarantee soundness, `stephenfreund/MoverLogicLeanProof`).
-  - `Solver/ThirdParty/EDSL/`: Apache-2.0 foundations (`Irvinwop/eDieSeL`) covering C23 atomic weak-memory semantics (`HappensBefore`, `ReleaseSequence`, `OrderCoherence`, proved sound reflection checker), x86-TSO (`TSOWord`), linearizability, kernel-checked ELF64 format & loader (`ELF.Format`, `ELF.Loader`, `OS.AddressSpace`), 64-bit word math, and GNU C23/C++26 executable source semantics & VCG (`EDSL.Source`).
+  - `EDSL` (Apache-2.0, `Irvinwop/eDieSeL`): pinned external Lake dependency (see `lakefile.toml`), imported as `EDSL.*` — C23 atomic weak-memory semantics (`HappensBefore`, `ReleaseSequence`, `OrderCoherence`, proved sound reflection checker), x86-TSO (`TSOWord`), linearizability, kernel-checked ELF64 format & loader (`ELF.Format`, `ELF.Loader`, `OS.AddressSpace`), and 64-bit word math.
   - Planned Lake dependency: Apache-2.0 `iris-lean` (`v4.35.0`, zero Mathlib) for higher-order concurrent separation logic (`Iris.BI`, `Iris.Algebra`, `Iris.ProofMode`) and MIT-licensed hardware CSL building blocks (`MachCSL`).
 
 ---
@@ -143,9 +143,9 @@ Hardware interaction is a core, zero-kernel-coupling subsystem parameterized by 
    - Unifies reclamation safety across CPU, IRQ, and DMA:
      `Free(region) ⇒ NoLiveCPU ∧ NoDeviceRights ∧ NoOutstandingDMA ∧ NoStaleTranslations`.
 5. **Boot, Reset, Firmware Hand-off & Standard Platform Classes (`Machine/Image.lean`, `EndToEnd/Boot.lean`, `EnvSpec/Hardware.lean`)**:
-   - Models ELF/`bzImage` loading into physical/virtual address spaces (`Solver.Machine.Image` + `Solver.ThirdParty.EDSL.ELF.Loader`), reset-to-entry transitions (memory map `e820`/DTB/ACPI hand-off, early `.S` startup and page-table activation into kernel entry), standard interrupt controllers & timers (LAPIC/IOAPIC/GIC, IPI, EOI, timer ticks), and generic standard device classes (e.g., UART, VirtIO block/net) via declarative `EnvSpec.Hardware` specs rather than vendor/driver hardcoding.
+   - Models ELF/`bzImage` loading into physical/virtual address spaces (`Solver.Machine.Image` + `EDSL.ELF.Loader`), reset-to-entry transitions (memory map `e820`/DTB/ACPI hand-off, early `.S` startup and page-table activation into kernel entry), standard interrupt controllers & timers (LAPIC/IOAPIC/GIC, IPI, EOI, timer ticks), and generic standard device classes (e.g., UART, VirtIO block/net) via declarative `EnvSpec.Hardware` specs rather than vendor/driver hardcoding.
    - Cross-checks executable hardware/ISA models against real QEMU/hardware traces (`klean-solve conformance`) while keeping physical silicon adherence as an explicit theorem premise.
-6. **Parameterized Memory Model (`Machine/Memory/`, `ThirdParty/EDSL/Concurrency/`)**:
+6. **Parameterized Memory Model (`Machine/Memory/`, `EDSL/Concurrency/`)**:
    - Instantiates `Sequential`, `SC`, `x86-TSO`, `Arch` (ARM/RISC-V), and `Device` ordering profiles without conflating compiler barriers, LLVM atomic orderings, `smp_mb`, `mfence`, `LOCK`, `dma_wmb`, and MMIO readbacks.
 
 ---
@@ -173,7 +173,7 @@ Packs strictly distinguish three typed sections (validated with zero silent plat
 Leancc scales to tens of thousands of kernel functions—and from Linux upward through `libc` to arbitrary user-space tools—by reducing target programs to compositions of **pre-compiled (`.olean`) verified primitives and cached module summaries** rather than re-proving low-level behavior per target:
 
 0. **Pre-Compiled Verified Primitives & Trust-Stack Composition**:
-   - **Layer 0 (Hardware & Logic Primitives)**: ISA instruction families (`Solver.Isa.*`), symbolic LLVM & loop rules (`Solver.Llvm.*`), resource flow (`Solver.Flow`), concurrency/weak-memory logics (`Solver.EndToEnd.RelyGuarantee`, `Solver.ThirdParty.MoverLogic`, `Solver.ThirdParty.EDSL.Concurrency`), and hardware/ELF models (`Solver.Machine.*`, `EDSL.ELF`) are proved once and pre-compiled into `.olean` libraries.
+   - **Layer 0 (Hardware & Logic Primitives)**: ISA instruction families (`Solver.Isa.*`), symbolic LLVM & loop rules (`Solver.Llvm.*`), resource flow (`Solver.Flow`), concurrency/weak-memory logics (`Solver.EndToEnd.RelyGuarantee`, `Solver.ThirdParty.MoverLogic`, `EDSL.Concurrency`), and hardware/ELF models (`Solver.Machine.*`, `EDSL.ELF`) are proved once and pre-compiled into `.olean` libraries.
    - **Layer 1 (Complete Bootable Linux Kernel)**: Discharges kernel functions, inline assembly, `.S` entry code, and hardware protocols into verified syscall/ABI/memory contracts.
    - **Layer 2 (Verified Standard `libc`, e.g. `musl`)**: Verifies allocator, string/memory, stdio, synchronization, and socket primitives against Layer 1's kernel contracts and exports them as pre-compiled verified module summaries.
    - **Layer 3 (Downstream C/C++/JIT Tools)**: Reduces each user program automatically to combinations of verified Layer 0–2 primitives plus local reflective certificates, delivering full-stack hardware-to-application proofs with incremental CI re-verification on code edits.

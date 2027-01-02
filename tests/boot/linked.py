@@ -1,11 +1,14 @@
 """Exercise linked replay on assembled ranges, including aliases and rejected stores."""
 import json
 import os
+from hashlib import sha256
 import re
 import struct
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
@@ -89,6 +92,58 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def against(proof, elf):
+    """Copy a generated proof, pointing it at `elf` instead of the retained input."""
+    text = proof.read_text()
+    retained = json.dumps(str(proof.parent.resolve() / "input.elf"))
+    assert retained in text, proof
+    copy = proof.with_name("Changed" + proof.name)
+    copy.write_text(text.replace(retained, json.dumps(str(elf.resolve()))))
+    return copy
+
+
+def check_input_snapshot(work):
+    """Change the caller's file between capture and the final check of one replay."""
+    sys.path.insert(0, str(ROOT / "solver/isa"))
+    import linked
+
+    source, elf, out = work / "snapshot.S", work / "snapshot", work / "retained"
+    source.write_text(".text\n.globl _start\n.type _start,@function\n"
+                      "_start: ret\n.size _start,.-_start\n")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf],
+                   check=True)
+    original = elf.read_bytes()
+    # An ELF identification padding byte: no reader interprets it.
+    changed = original[:9] + bytes([original[9] ^ 1]) + original[10:]
+    inventory, translate = linked.inventory, linked.translated.replay
+
+    def change(path):
+        elf.write_bytes(changed)
+        return inventory(path)
+
+    def restore(*args):
+        result = translate(*args)
+        elf.write_bytes(original)
+        return result
+
+    with mock.patch.object(linked, "inventory", change), \
+            mock.patch.object(linked.translated, "replay", restore):
+        report = linked.replay(elf, out)
+    assert elf.read_bytes() == original
+    assert report["elf_sha256"] == sha256(original).hexdigest()
+    assert (out / "input.elf").read_bytes() == original
+    assert report["tiers"]["ClosedForProperty"] == 1
+    # The literal the kernel read holds the captured byte, not the transient one.
+    elf.unlink()
+    literal = out / "Literal.lean"
+    literal.write_text("import ElfData\n"
+                       f"example : binary.data.read 9 = {original[9]} := by decide +kernel\n")
+    env = dict(os.environ, LEAN_PATH=str(out))
+    subprocess.run(["lake", "env", "lean", literal], cwd=ROOT, env=env, check=True)
+    for name in ("LinkedReplay.lean", "Pointers.lean"):
+        subprocess.run(["lake", "env", "lean", out / name], cwd=ROOT, check=True)
+
+
 def check_halt_windows(work):
     source, elf, out = work / "idle.S", work / "idle", work / "halt"
     source.write_text(""".text
@@ -121,6 +176,7 @@ example : haltCheck binary {{ text{base} with len := {pc + 1} - {base} }} {pc} =
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_input_snapshot(work)
         check_range_bounds(work)
         check_halt_windows(work)
         elf = work / "image"
@@ -208,10 +264,12 @@ def main():
         # different RSP operation must both fail the instruction lift.
         proof = (allocated / "Allocated.lean").read_text()
 
-        def reject_frame(old, new):
+        def reject_frame(old, new, target=None):
             assert proof.count(old) == 1
             bad = allocated / "WrongReservation.lean"
             bad.write_text(proof.replace(old, new))
+            if target:
+                bad = against(bad, target)
             rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
@@ -222,9 +280,9 @@ def main():
         original = image[end-4:end]
         changed = bytearray(original)
         changed[2] ^= 0x28  # SUB /5 to ADD /0, same operand, width and immediate.
-        elf.write_bytes(image[:end-4] + changed + image[end:])
-        reject_frame(str(list(original)), str(list(changed)))
-        elf.write_bytes(image)
+        other = work / "changed-frame"
+        other.write_bytes(image[:end-4] + changed + image[end:])
+        reject_frame(str(list(original)), str(list(changed)), other)
         out = work / "result"
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
@@ -286,7 +344,7 @@ def main():
         modified = image.copy()
         modified[off + 3] ^= 1
         elf.write_bytes(modified)
-        stale = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+        stale = subprocess.run(["lake", "env", "lean", against(out / "Writes.lean", elf)], cwd=ROOT,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert stale.returncode and "decide" in stale.stdout, stale.stdout
         elf.write_bytes(image)
@@ -474,7 +532,7 @@ def main():
 
         # The original receipt must reject changes in code, slot or symbol extent.
         def rejected():
-            stale = subprocess.run(["lake", "env", "lean", out / "Pointers.lean"],
+            stale = subprocess.run(["lake", "env", "lean", against(out / "Pointers.lean", elf)],
                                    cwd=ROOT, stdout=subprocess.PIPE, text=True)
             assert stale.returncode and "decide" in stale.stdout, stale.stdout
 

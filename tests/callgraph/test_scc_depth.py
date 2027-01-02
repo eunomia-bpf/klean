@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -505,6 +506,35 @@ done:
         rows, _, _, ranked = replay.propose({"tree.ll": ir}, None)
         self.assertEqual([site["targets"] for site in rows[0]["sites"]], [[0], [0]])
         self.assertFalse(ranked)
+
+        import scc_summary as scc
+        # Straight-line assembly sends the function to the atomic-import fallback.
+        opaque = ir.replace("visit:\n", 'visit:\n  call void asm sideeffect "", ""()\n')
+        # Without the second call both variants are ranked: the controls.
+        again = "  call void %again(ptr %root, i1 %c)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            source, code = Path(tmp) / "tree.ll", Path(tmp) / "Proposal.lean"
+            for text, count in ((ir, 0), (ir.replace(again, ""), 1),
+                                (opaque, 0), (opaque.replace(again, ""), 1)):
+                self.assertEqual(len(scc.snapshot_inputs({"tree.ll": text}, None)[3]), count, text)
+                if "asm sideeffect" in text:
+                    continue
+                source.write_text(text)
+                subprocess.run([sys.executable, "solver/flow/scc_summary.py", "--ir", source,
+                                "--out-lean", code, "--propose-only"],
+                               cwd=ROOT, check=True, stdout=subprocess.PIPE)
+                self.assertEqual("theorem ranked0 " in code.read_text(), bool(count), text)
+
+        # ELF refinement can add a self target to a site which had none.
+        def refine(obj, image, rows, *rest):
+            site, = (s for s in rows[0]["sites"] if s["indirect"])
+            site["targets"] = [0]
+
+        unknown = ir.replace("select i1 %c, ptr @descend, ptr @descend", "load ptr, ptr %p")
+        for text in (unknown, unknown.replace('visit:\n', 'visit:\n  call void asm sideeffect "", ""()\n')):
+            self.assertEqual(len(scc.snapshot_inputs({"tree.ll": text}, None)[3]), 1)
+            with mock.patch.object(scc.indirect, "relocation_slots", refine):
+                self.assertFalse(scc.snapshot_inputs({"tree.ll": text}, (None, None))[3])
 
     def test_saved_continuations(self):
         with tempfile.TemporaryDirectory() as tmp:

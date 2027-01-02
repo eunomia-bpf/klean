@@ -201,6 +201,7 @@ jobs:
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_conversion_direction.py
           python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
           python3 tests/extractor/test_negative_step_bound_ranks.py
@@ -222,6 +223,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeBounds.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeAggregates.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeConversionDirection.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeInsertValue.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePtrtoint.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeMemoryAccess.lean

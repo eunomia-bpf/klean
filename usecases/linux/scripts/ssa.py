@@ -750,6 +750,8 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
+                        if receipt.get("form") == "block_shape":
+                            counts["block_shape"] += 1
                     for subset in ("assembly", "nonblank_assembly"):
                         if receipt.get(subset):
                             assembly[key, subset, "checked"] += 1
@@ -796,11 +798,20 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
             result["step_bounds"][row_key][name] = tiers(
                 inventory["functions_extracted"],
                 {c: assembly[key, subset, c] for c in ("checked", "closed")})
+    # Shape statements are counted as checked and not closed; name their theorem.
+    for entry, key in ((result["step_bounds"], "step_bounds"),
+                       (result["step_bounds"]["returning_calls"], "returning_step_bounds")):
+        entry["block_shape"] = dict(theorem="Solver.EndToEnd.StepBound.forShape",
+                                    residual=["sourceShape"],
+                                    checked=totals[key]["block_shape"])
     result["step_bounds"]["asm_goto"] = row(
         "upper bound on own steps, functions with asm goto; each return and "
         "branch counts once, callee and assembly instructions excluded",
         "Solver.EndToEnd.StepBound.VerifiedBranching",
         "Solver.EndToEnd.StepBound.branching", GOTOS)
+    result["step_bounds"]["asm_goto"]["block_shape"] = dict(
+        theorem="Solver.EndToEnd.StepBound.forShape", residual=["sourceShape"],
+        checked=totals[GOTOS]["block_shape"])
     result["read_only"]["read_templates"] = row(
         "no RAM or MMIO writes by own steps and recognized read templates; "
         "callee writes excluded", "Solver.EndToEnd.ReadOnly.verifiedTemplates",

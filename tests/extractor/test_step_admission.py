@@ -171,6 +171,26 @@ class StepAdmission(unittest.TestCase):
                     plans, _ = self.forward_plans(source, step_only)
                     self.assertFalse({"StepBound", "CallerBound"} & plans)
 
+    def test_replay_counts_shape_bounds_apart_from_closed_ones(self):
+        source = straight(SCALAR, "  store atomic i32 1, ptr %p seq_cst, align 4\n")
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            (work / "ir").mkdir()
+            (work / "ir/unit.ll").write_text(source)
+            (work / "pack.toml").write_text("")
+            inventory = {quote(fn["name"], safe="$") + "@unit.ll":
+                         sha1(K.canon_fn(fn).encode()).hexdigest()[:16]
+                         for fn in K.iter_functions(source)}
+            result = ssa.replay(work, None, work / "pack.toml", work / "lock",
+                                dict(function_hashes=inventory, functions_extracted=1),
+                                {"unit.ll": {}})
+            [receipt] = map(json.loads, (work / "step-bounds.jsonl").read_text().splitlines())
+        self.assertEqual((receipt["form"], receipt["residual"]), ("block_shape", ["sourceShape"]))
+        bounds = result["step_bounds"]
+        self.assertEqual(bounds["block_shape"]["checked"], 1)
+        self.assertEqual(bounds["block_shape"]["theorem"], "Solver.EndToEnd.StepBound.forShape")
+        self.assertEqual(bounds["tiers"]["ClosedForProperty"], 0)
+
     def test_read_operands_close_the_bound(self):
         [(row, definition, proposed)] = self.ssa_rows(straight(SCALAR))
         receipt = ssa.published(row, definition, "step_bounds", proposed["step_bounds"])

@@ -721,6 +721,23 @@ range and says nothing about successful return. Loops in functions that
 make calls are excluded. The replay did not repeat the inventory identity
 check of the full sweep, so the table above keeps its earlier measurement.
 
+### Step bounds for ranked loops in functions that make calls
+
+The same edge rows are checked on the returning-call machine
+(`LoopBound.VerifiedReturning`). A return from a call counts as one step of
+the caller and may leave any value in the result register, so a counter that
+depends on a call result stays unranked. Callee steps are excluded, and
+neither termination of a callee nor a return from it is claimed. Functions
+with an assembly template that is not blank are not proposed.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with ranked loops and calls | 295 |
+
+These functions make external calls, and the rows above for ranked loops and
+for returning calls do not include them. The replay did not repeat the
+inventory identity check of the full sweep.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)

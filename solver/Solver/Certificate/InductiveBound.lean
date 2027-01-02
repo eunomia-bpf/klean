@@ -115,7 +115,6 @@ private theorem branches_sound {go : Nat → String → Env → Bool} {term : Te
       by_cases eq : x = 0 <;> simpa [known, eq] using ok
 
 private theorem visit_sound {e : Env} {back : Env → Bool}
-    (inside : Cutpoint.internalBody fn = true)
     (found : fn.blocks.find? (·.label == d.cut.label) = some b)
     (ih : ∀ z ∈ rows, z.limit < n → Covered fn z.cut.pred z.cut.label z.cut.regs z.limit)
     (ok : visit rows d b n e back = true)
@@ -125,8 +124,6 @@ private theorem visit_sound {e : Env} {back : Env → Bool}
   intro blk hit r holds
   have sameBlock := Option.some.inj (found.symm.trans hit)
   subst b
-  have localBody := (Bool.and_eq_true_iff.mp
-    (List.all_eq_true.mp inside blk (List.mem_of_find?_eq_some hit))).2
   obtain ⟨cost, branchesOK⟩ := Bool.and_eq_true_iff.mp ok
   have lt : blk.body.length < n := of_decide_eq_true cost
   let a := start { d.cut with regs := e }
@@ -135,9 +132,6 @@ private theorem visit_sound {e : Env} {back : Env → Bool}
   suffices Within (m + blk.body.length + 1) (.running ⟨fn, blk, r.arrive d.cut.pred⟩) by
     simpa only [show m + blk.body.length + 1 = n by unfold m; omega] using this
   apply block_sound (g := none) valid trivial
-  · intro st mem c eq
-    have hs := List.all_eq_true.mp localBody st mem
-    rwa [eq] at hs
   · intro t ht hg l run dst target
     obtain ⟨i, out, go, kept⟩ := branches_sound branchesOK ht hg run
     split at go
@@ -168,7 +162,6 @@ theorem descent {e : Env} {key : String} {lo k x : Nat} (pos : 0 < k)
   exact ⟨y, Nat.lt_of_lt_of_le (Nat.lt_of_le_of_lt le (Nat.sub_lt pos (by decide))) high, get⟩
 
 private theorem bands_sound {key : String} {lo hi : Nat} {ks : List Nat} {x : Nat}
-    (inside : Cutpoint.internalBody fn = true)
     (found : fn.blocks.find? (·.label == d.cut.label) = some b)
     (ih : ∀ z ∈ rows, z.limit < n → Covered fn z.cut.pred z.cut.label z.cut.regs z.limit)
     (ok : bands rows d b key lo ks hi n = true)
@@ -177,7 +170,7 @@ private theorem bands_sound {key : String} {lo hi : Nat} {ks : List Nat} {x : Na
   induction x using Nat.strongRecOn generalizing r hi ks n with
   | ind x drop =>
     induction ks generalizing hi n with
-    | nil => exact visit_sound inside found ih ok (by simp) b found r h
+    | nil => exact visit_sound found ih ok (by simp) b found r h
     | cons k ks lower =>
       simp only [bands, Bool.and_eq_true, decide_eq_true_eq] at ok
       obtain ⟨⟨⟨pos, _⟩, top⟩, bottom⟩ := ok
@@ -194,7 +187,7 @@ private theorem bands_sound {key : String} {lo hi : Nat} {ks : List Nat} {x : Na
         · subst m; exact ⟨x, get, ha, hb⟩
         · rwa [ite_eq_right eq] at v
       by_cases high : k ≤ x
-      · refine visit_sound inside found ih top ?_ b found r (narrow high u)
+      · refine visit_sound found ih top ?_ b found r (narrow high u)
         intro out sub target locate t ht
         have next := subset_sound ht sub
         obtain ⟨z, less, val⟩ := descent (by omega) high next
@@ -203,8 +196,7 @@ private theorem bands_sound {key : String} {lo hi : Nat} {ks : List Nat} {x : Na
       · have below := narrow l (Nat.le_sub_one_of_lt (Nat.lt_of_not_ge high))
         exact (lower (fun z mem lt => ih z mem (by omega)) bottom below).mono (Nat.sub_le ..)
 
-theorem rows_sound (inside : Cutpoint.internalBody fn = true)
-    (all : rows.all (checkRow fn rows) = true) (mem : d ∈ rows) :
+theorem rows_sound (all : rows.all (checkRow fn rows) = true) (mem : d ∈ rows) :
     Covered fn d.cut.pred d.cut.label d.cut.regs d.limit := by
   generalize eq : d.limit = budget
   induction budget using Nat.strongRecOn generalizing d with
@@ -221,7 +213,7 @@ theorem rows_sound (inside : Cutpoint.internalBody fn = true)
     | some blk =>
       simp only [found, Option.any_some] at ok
       split at ok
-      · exact visit_sound inside found smaller ok (by simp)
+      · exact visit_sound found smaller ok (by simp)
       · rename_i key ks _
         split at ok <;> try contradiction
         rename_i s hit
@@ -230,7 +222,7 @@ theorem rows_sound (inside : Cutpoint.internalBody fn = true)
         rw [hit] at v
         obtain ⟨x, get, l, u⟩ := v
         cases Option.some.inj (locate.symm.trans found)
-        exact bands_sound inside found smaller ok (restrict_sound h get l u) get
+        exact bands_sound found smaller ok (restrict_sound h get l u) get
 
 /-- The step contract quantifies over *all* argument lists. Seed the
 first parameter only when an empty list faults on the first instruction. -/
@@ -243,10 +235,17 @@ def seed (fn : Fn) (b : Block) : Env :=
   | (name, _) :: _, st :: _ => if strictFirst st.body then [(name, none)] else []
   | _, _ => []
 
-def check (fn : Fn) (rows : Table) (limit : Nat) : Bool :=
-  Cutpoint.internalBody fn && rows.all (checkRow fn rows) && decide (0 < limit) &&
+/-- The rows and the entry budget, independent of how calls are treated. -/
+def covers (fn : Fn) (rows : Table) (limit : Nat) : Bool :=
+  rows.all (checkRow fn rows) && decide (0 < limit) &&
     (fn.blocks.find? (·.label == "entry")).any fun blk =>
       edge rows limit 0 "" "entry" (seed fn blk)
+
+def check (fn : Fn) (rows : Table) (limit : Nat) : Bool :=
+  Cutpoint.internalBody fn && covers fn rows limit
+
+def checkReturning (fn : Fn) (rows : Table) (limit : Nat) : Bool :=
+  LoopBound.returningBody fn && covers fn rows limit
 
 private theorem empty_fault {st : Stmt} {rest : List Stmt} {label : String} {term : Term}
     (rt : Rt) (pos : 0 < n) (strict : strictFirst st.body = true) :
@@ -254,7 +253,10 @@ private theorem empty_fault {st : Stmt} {rest : List Stmt} {label : String} {ter
   cases n with
   | zero => contradiction
   | succ n =>
-    intro resolve
+    refine ⟨fun resolve => ?_, fun name a rest' t body _ _ => ?_⟩
+    case refine_2 =>
+      cases (List.cons.inj body).1
+      cases strict
     unfold strictFirst at strict
     split at strict <;> try contradiction
     all_goals
@@ -262,18 +264,18 @@ private theorem empty_fault {st : Stmt} {rest : List Stmt} {label : String} {ter
       simp [next, eq, internal, applyInstr, evalScalar, entryState, Rt.get, fault]
       exact fun _ => stopped ..
 
-theorem entryWithin {limit : Nat} (ok : check fn rows limit = true) :
+private theorem covered {limit : Nat} (ok : covers fn rows limit = true) :
     ∃ b, fn.blocks.find? (·.label == "entry") = some b ∧
       ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩) := by
-  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨inside, all⟩, pos⟩, entry⟩ := ok
+  simp only [covers, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨all, pos⟩, entry⟩ := ok
   cases found : fn.blocks.find? (·.label == "entry") with
   | none => simp [found] at entry
   | some blk =>
     simp only [found, Option.any_some] at entry
     refine ⟨blk, rfl, ?_⟩
     intro args rt
-    have start := edge_sound (fn := fn) (fun _ mem _ => rows_sound inside all mem)
+    have start := edge_sound (fn := fn) (fun _ mem _ => rows_sound all mem)
       entry blk found (entryState fn args rt)
     suffices Holds (entryState fn args rt) (seed fn blk) ∨
         Within limit (.running ⟨fn, blk, entryState fn args rt⟩) from this.elim start id
@@ -298,11 +300,21 @@ theorem entryWithin {limit : Nat} (ok : check fn rows limit = true) :
       · exact .inl (fun _ => trivial)
     · exact .inl (fun _ => trivial)
 
+theorem entryWithin {limit : Nat} (ok : check fn rows limit = true) :
+    ∃ b, fn.blocks.find? (·.label == "entry") = some b ∧
+      ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩) :=
+  covered (Bool.and_eq_true_iff.mp ok).2
+
 theorem verified {limit : Nat} (ok : check fn rows limit = true) :
     LoopBound.Verified fn limit := by
   obtain ⟨_, found, within⟩ := entryWithin ok
-  simp only [check, Bool.and_eq_true] at ok
-  exact verified_of_within ok.1.1.1 found within
+  exact verified_of_within (Bool.and_eq_true_iff.mp ok).1 found within
+
+theorem verifiedReturning {limit : Nat} (ok : checkReturning fn rows limit = true) :
+    LoopBound.VerifiedReturning fn limit := by
+  obtain ⟨inside, rest⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨_, found, within⟩ := covered rest
+  exact verifiedReturning_of_within inside found within
 
 /-- A private refinement can discharge its existential block budget
 using the very same table, without assuming that a fault returns. -/
@@ -647,10 +659,16 @@ def checkPoint (fn : Fn) (a : Plan) (d : Point) : Bool :=
     decide (b.body.length < d.base) &&
       successorsOK d go b.term
 
-def check (fn : Fn) (a : Plan) (limit : Nat) :=
-  Cutpoint.internalBody fn && a.all (checkPoint fn a) &&
+def covers (fn : Fn) (a : Plan) (limit : Nat) :=
+  a.all (checkPoint fn a) &&
     a[0]?.any fun e => e.pred == "" && e.label == "entry" &&
       e.floor == 0 && decide (e.peak ≤ limit)
+
+def check (fn : Fn) (a : Plan) (limit : Nat) :=
+  Cutpoint.internalBody fn && covers fn a limit
+
+def checkReturning (fn : Fn) (a : Plan) (limit : Nat) :=
+  LoopBound.returningBody fn && covers fn a limit
 
 variable {a : Plan}
 
@@ -672,8 +690,7 @@ theorem jump {term : Term} {ty : Ty} {l : String}
     · exact ⟨d.no, some (c, false), by simpa [h] using no, x, hx, by simp [h]⟩
     · exact ⟨d.yes, some (c, true), by simpa [h] using yes, x, hx, by simp [h]⟩
 
-theorem points_sound (inside : Cutpoint.internalBody fn = true)
-    (all : a.all (checkPoint fn a) = true) (mem : d ∈ a)
+theorem points_sound (all : a.all (checkPoint fn a) = true) (mem : d ∈ a)
     (found : fn.blocks.find? (·.label == d.label) = some b)
     (bound : d.floor ≤ d.value r) :
     Within (d.credit r) (.running ⟨fn, b, r.arrive d.pred⟩) := by
@@ -693,11 +710,6 @@ theorem points_sound (inside : Cutpoint.internalBody fn = true)
     rw [← total]
     have valid : Valid (r.arrive d.pred) ⟨[], none⟩ := ⟨fun _ => trivial, trivial⟩
     apply block_run (g := none) valid trivial
-    · intro st h c body
-      have localBody := (Bool.and_eq_true_iff.mp
-        (List.all_eq_true.mp inside b (List.mem_of_find?_eq_some found))).2
-      have hs := List.all_eq_true.mp localBody st h
-      rwa [body] at hs
     · intro t trace _ _ l run target hit
       obtain ⟨i, s, go, seen⟩ := jump (d := d)
         (go := fun i l s => a[i]?.any fun z =>
@@ -713,10 +725,10 @@ theorem points_sound (inside : Cutpoint.internalBody fn = true)
         exact (ih (z.credit t) (by omega) (Array.mem_of_getElem? row) hit low rfl).mono
           (by unfold m; omega)
 
-theorem verified {limit : Nat} (ok : check fn a limit = true) :
-    LoopBound.Verified fn limit := by
-  simp only [check, Bool.and_eq_true] at ok
-  obtain ⟨⟨inside, all⟩, start⟩ := ok
+private theorem covered {limit : Nat} (ok : covers fn a limit = true) :
+    ∃ b, fn.blocks.find? (·.label == "entry") = some b ∧
+      ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩) := by
+  obtain ⟨all, start⟩ := Bool.and_eq_true_iff.mp ok
   cases row : a[0]? with
   | none => simp [row] at start
   | some d =>
@@ -730,11 +742,22 @@ theorem verified {limit : Nat} (ok : check fn a limit = true) :
     cases found : fn.blocks.find? (·.label == d.label) with
     | none => simp [checkPoint, found] at valid
     | some b =>
-      apply verified_of_within inside (label ▸ found : fn.blocks.find? (·.label == "entry") = some b)
-      intro args rt
-      have h := points_sound (r := entryState fn args rt) inside all mem found (by simp [low])
+      refine ⟨b, label ▸ found, fun args rt => ?_⟩
+      have h := points_sound (r := entryState fn args rt) all mem found (by simp [low])
       rw [pred] at h
       exact h.mono (Nat.le_trans (peak d _) le)
+
+theorem verified {limit : Nat} (ok : check fn a limit = true) :
+    LoopBound.Verified fn limit := by
+  obtain ⟨inside, rest⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨_, found, within⟩ := covered rest
+  exact verified_of_within inside found within
+
+theorem verifiedReturning {limit : Nat} (ok : checkReturning fn a limit = true) :
+    LoopBound.VerifiedReturning fn limit := by
+  obtain ⟨inside, rest⟩ := Bool.and_eq_true_iff.mp ok
+  obtain ⟨_, found, within⟩ := covered rest
+  exact verifiedReturning_of_within inside found within
 
 end Linear
 end Solver.Certificate.InductiveBound

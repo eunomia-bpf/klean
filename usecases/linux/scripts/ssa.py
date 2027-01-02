@@ -27,6 +27,7 @@ RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_
 TEMPLATES = "template_read_only"
 # Cyclic functions, so no row overlaps the acyclic step-bound search.
 LOOPS = "loop_step_bounds"
+RETURNING_LOOPS = "returning_loop_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
@@ -170,6 +171,14 @@ def loop_step_plan(fn):
     return plan if isinstance(plan, dict) else None
 
 
+def returning_loop_step_plan(fn):
+    """The same rows for loops in functions that make calls, on the returning machine."""
+    if not calls_out(fn) or any(i["op"] == "call_asm" and not barrier(i)
+                                for _, ins in fn["blocks"] for i in ins):
+        return None
+    return forward.solve(fn, calls=True).get("StepBound")
+
+
 def store_sources(fn, *, calls=False):
     """Infer a register invariant backwards from every store, including loop bodies."""
     if not fn["blocks"] or fn["blocks"][0][0] != "entry":
@@ -303,6 +312,8 @@ def returning_plans(fn):
         result["returning_read_only"] = {}
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+    elif loop := returning_loop_step_plan(fn):
+        result[RETURNING_LOOPS] = loop
     # Only propose an empty ledger across returns. A callee may leave both
     # memory and its own result arbitrary, even for a previously read address.
     if (sources := store_sources(fn, calls=True)) and not sources[1]:
@@ -349,6 +360,7 @@ def candidates(work, build, pack, inventory):
                 continue
             if extract.UNSUPPORTED in definition:
                 proposed.pop(LOOPS, None)
+                proposed.pop(RETURNING_LOOPS, None)
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
                 proposed.pop("returning_access_order", None)
@@ -364,8 +376,8 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
-    if key == LOOPS:
-        return forward.statement(i, name, "StepBound", plan)
+    if key in (LOOPS, RETURNING_LOOPS):
+        return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
     base = RETURNING.get(key, key)
@@ -393,7 +405,7 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(LOOPS in proposed for _, _, proposed in batch):
+    if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
@@ -420,7 +432,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS]}
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS, RETURNING_LOOPS]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -460,6 +472,13 @@ def replay(work, build, pack, lock, inventory, units):
         machine="Klean.Llvm.Effect.Hardware.machine",
         tiers=tiers(inventory["functions_extracted"], totals[LOOPS]),
         receipts_sha256=sha256(paths[LOOPS].read_bytes()).hexdigest())
+    result["step_bounds"]["returning_loops"] = dict(
+        property="upper bound on own steps, functions with ranked loops that make calls; "
+                 "callee steps excluded",
+        theorem="Solver.Certificate.LoopBound.VerifiedReturning",
+        machine="Solver.EndToEnd.Dispatch.returning",
+        tiers=tiers(inventory["functions_extracted"], totals[RETURNING_LOOPS]),
+        receipts_sha256=sha256(paths[RETURNING_LOOPS].read_bytes()).hexdigest())
     result["read_only"]["read_templates"] = dict(
         property="no RAM or MMIO writes by own steps and recognized read templates; "
                  "callee writes excluded",

@@ -111,6 +111,20 @@ def straight(name, *body):
     return define(name, "".join(body) + "  ret void\n")
 
 
+def straight_quoted(name, *body):
+    """A definition whose name is quoted, as LLVM prints it for odd names."""
+    return f'define void @"{name}"(i1 %c, i64 %v) {{\n' + "".join(body) + "  ret void\n}\n"
+
+
+def call_quoted(name):
+    return f'  call void @"{name}"(i1 true, i64 0)\n'
+
+
+def call_escaped(name):
+    # `name` is a raw LLVM spelling with single-backslash hex escapes.
+    return f'  call void @"{name}"(i1 true, i64 0)\n'
+
+
 UNITS = {
     "a.ll": straight("unlock", DEC) + straight("lock", INC)
             + straight("nested", call("lock"), call("lock"), call("unlock"), call("unlock"))
@@ -575,6 +589,46 @@ out:
         self.assertEqual(blockers(rows), [
             {"unit": "c.ll", "name": "root",
              "reason": "unmodeled counter update", "affected": 4}])
+
+    def test_symbol_identity_public_competition(self):
+        # @callee (acquires) and @"callee" (releases) are one public symbol
+        # spelled two ways, so the caller sees both summaries, in either
+        # input order, and the escaped spelling reaches the same pair.
+        units = {
+            "a.ll": straight("callee", INC),
+            "b.ll": straight_quoted("callee", DEC),
+            "c.ll": straight("via_plain", call("callee"))
+                    + straight("via_quoted", call_quoted("callee"))
+                    + straight("via_escaped", call_escaped(r"cal\6c\65\65")),
+        }
+        for order in (units, dict(reversed(list(units.items())))):
+            code, report = self.run_tool("--propose-only", units=order)
+            self.assertEqual(code, 0)
+            found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                     for f in report["functions"]}
+            for name in ("via_plain", "via_quoted", "via_escaped"):
+                self.assertEqual(found[name], (1, 1, [-1, 1], False), name)
+            self.assertEqual(report["stats"]["unsummarized"], {})
+
+    def test_symbol_identity_unique_public_and_local_namesake(self):
+        # A uniquely defined public symbol matches across spellings, and a
+        # local namesake in the caller's own unit wins over the public one.
+        units = {
+            "a.ll": straight_quoted("only", INC),
+            "b.ll": straight("via_only", call_escaped(r"on\6cy")),
+            "c.ll": straight("shared", INC),
+            # The caller's own unit defines an internal `shared` (releasing),
+            # which wins over the public definition in c.ll.
+            "d.ll": 'define internal void @shared(i1 %c, i64 %v) {\n' + DEC + "  ret void\n}\n"
+                    + straight("via_local_shared", call("shared")),
+        }
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                 for f in report["functions"]}
+        self.assertEqual(found["via_only"], (0, 1, [1], False))
+        self.assertEqual(found["via_local_shared"], (1, 0, [-1], False))
+        self.assertEqual(report["stats"]["unsummarized"], {})
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

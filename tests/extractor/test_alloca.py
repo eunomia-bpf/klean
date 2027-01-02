@@ -35,6 +35,19 @@ class AllocaTypeTest(unittest.TestCase):
         # A bare `alloca` keeps the single-element default.
         self.assertIn("Instr.alloca (Ty.i 64) none", emit("%p = alloca i64"))
 
+    def test_count_keeps_its_declared_width(self):
+        for count, want in (("i8 -1", "(some (Val.int 8 (-1))) 8"),
+                            ("i8 255", "(some (Val.int 8 255)) 8"),
+                            ("i32 4", "(some (Val.int 32 4)) 32"),
+                            ("i64 -1", "(some (Val.int 64 (-1)))"),
+                            ("i8 %n", '(some (Val.reg "n")) 8'),
+                            ("i128 %n", '(some (Val.reg "n")) 128')):
+            with self.subTest(count):
+                self.assertIn(f"Instr.alloca (Ty.i 8) {want}",
+                              emit(f"%p = alloca i8, {count}"))
+        # A count type that is not an integer has no modelled width.
+        self.assertNotIn("Instr.alloca", emit("%p = alloca i8, <2 x i8> %n"))
+
     def test_array_and_aggregate_types(self):
         self.assertIn("Instr.alloca (Ty.arr 64 (Ty.i 8)) none",
                       emit("%p = alloca [64 x i8], align 8"))
@@ -79,6 +92,69 @@ class AllocaTypeTest(unittest.TestCase):
                 self.assertIn("Instr.extram", emitted(layout)[0])
         # LLVM's default aligns i64 to 32 bits, but a lone one has stride 8.
         self.assertIn("Instr.alloca", emitted(narrow, "%inner")[0])
+
+    def test_directive_whitespace_does_not_hide_the_layout(self):
+        def emitted(layout, ty="ptr"):
+            fn = module(f"  %p = alloca {ty}", layout)
+            ins = fn["blocks"][0][1][0]
+            return K.emit_insn(ins), K.canon_insn(ins)
+
+        spec = '"e-p:32:32"'
+        narrow = emitted(f"target datalayout = {spec}")
+        self.assertIn("Instr.extram", narrow[0])
+        for layout in (f"  target datalayout = {spec}",
+                       f"\ttarget  datalayout={spec}",
+                       f"target\ndatalayout\n  =\n{spec}",
+                       f"target ; gap\n datalayout = {spec}",
+                       f'source_filename = "x" target datalayout = {spec}'):
+            with self.subTest(layout=layout):
+                self.assertEqual(emitted(layout), narrow)
+        wide = '  target datalayout = "e-p:64:64"'
+        self.assertIn("Instr.alloca", emitted(wide)[0])
+        # Commented-out or quoted text declares nothing.
+        for layout in (f"; target datalayout = {spec}",
+                       f"source_filename = \"target datalayout = 'e-p:32:32'\""):
+            with self.subTest(layout=layout):
+                self.assertIn("Instr.alloca", emitted(layout)[0])
+        # A declared layout that cannot be read gives no stride evidence.
+        for layout in ('target datalayout = "e-pbad"',
+                       '  target datalayout = "e\\2Dp:32:32"',
+                       "target datalayout"):
+            for ty in ("ptr", "i32", "[2 x ptr]"):
+                with self.subTest(layout=layout, ty=ty):
+                    self.assertIn("Instr.extram", emitted(layout, ty)[0])
+            self.assertIn("Instr.alloca", emitted(layout, "[64 x i8]")[0])
+
+    def test_comma_led_operands_join_the_alloca(self):
+        # A newline before the first comma does not end the instruction:
+        # the split spelling must parse, emit and canonicalize exactly
+        # like the single-line spelling.
+        split = module("  %p = alloca i8\n  , i64 2, align 8")
+        single = module("  %p = alloca i8, i64 2, align 8")
+        self.assertEqual(K.canon_fn(split), K.canon_fn(single))
+        self.assertEqual(K.emit_insn(split["blocks"][0][1][0]),
+                         K.emit_insn(single["blocks"][0][1][0]))
+        ins = split["blocks"][0][1][0]
+        self.assertEqual((ins["ty"], ins["count"], ins["align"]), ("i8", "2", 8))
+        self.assertEqual(len(split["blocks"][0][1]), 2)  # alloca + ret only
+        self.assertNotIn("Instr.extram", K.emit_insn(ins))
+
+    def test_split_count_keeps_its_distinction(self):
+        def canon(body):
+            return K.canon_fn(module(body))
+        self.assertNotEqual(canon("  %p = alloca i8\n  , i64 2"),
+                            canon("  %p = alloca i8\n  , i64 3"))
+
+    def test_split_addrspace_is_one_refused_allocation(self):
+        # Splitting before `, addrspace(1)` must refuse the whole
+        # allocation, not emit an ordinary one plus a synthetic instruction.
+        fn = module("  %p = alloca i8\n  , addrspace(1)")
+        insns = fn["blocks"][0][1]
+        self.assertEqual(len(insns), 2)  # alloca + ret only
+        self.assertEqual(insns[0].get("unsupported_alloca_form"), "addrspace(1)")
+        self.assertIn('Instr.extram "unsupported alloca form"',
+                      K.emit_insn(insns[0]))
+        self.assertNotIn("Instr.alloca", K.emit_insn(insns[0]))
 
     def test_unresolvable_types_have_no_result(self):
         # Opaque or forward-declared named types, vectors and floats must not

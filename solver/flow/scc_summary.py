@@ -1,6 +1,7 @@
 """Infer property-relative SCC summaries from a snapshot of Clang LLVM IR.
 
   klean-solve flow scc --linked executable --out-lean calls.lean --json calls.json
+  klean-solve flow scc --snapshot --work-dir ir --slot-elf object image --json identities.json
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
   klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
@@ -22,7 +23,12 @@ absolute ELF64 relocations and linked words. A mismatch leaves the symbolic
 result without a linked receipt. The ranked counts are separate from Budget:
 depth bounds self-call nesting, block_bound also charges local loops and
 continuations. Both use the SSA control projection with atomic imports.
-Cached proposals are checked again on every hit.
+Structural proofs quantify over a checked topological order of the field
+loads, including loads after atomic callbacks. In --snapshot mode, installed
+sites require the load to observe the named phi store. The own_steps and
+own_read_only columns use the returning-call machine: they exclude callee
+steps, assembly execution and device effects. Frame columns use the graph
+projection and its binding obligations. Cached proposals are checked again.
 """
 import argparse
 from collections import defaultdict, deque
@@ -40,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 
+import barrier
 import indirect_targets as indirect
 import object_frame
 import summary
@@ -95,7 +102,7 @@ def ssa_body(fn, layout, edges):
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-    if not marker or "Instr.extram " in definition or extract.UNSUPPORTED in definition:
+    if not marker or extract.has_extram(definition) or extract.UNSUPPORTED in definition:
         return None
     # The emitter narrows a register immediately before a narrow switch.
     cfg = []
@@ -211,7 +218,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
         if body and not memory and any(s["operand"] == "@" + fn["name"] for s in imports):
-            row["recursion"] = recursion_plan(fn, body[1])
+            row["recursion"] = (recursion_plan(fn, body[1]) or guarded_reset(fn, body[1])
+                                or structural_plan(fn, body[1]))
         if memory and body:
             # Imports use original instruction indices. A split table GEP
             # needs both bindings from the function given to the emitter.
@@ -290,13 +298,16 @@ def resolve(rows, rules, frames, *, symbols=None):
     """Local linkage wins. A unique definition and matching ABI are necessary
     even for direct calls. Actual linkage remains in the binding premise."""
     public, local, abis = defaultdict(list), {}, {}
+    ruled = {name for kind, name in rules if kind == "calls"}
     for i, row in enumerate(rows):
-        key = row["unit"], row["name"]
+        identity = extract.symbol_identity(row["name"])
+        key = row["unit"], identity
         if key in local:
-            raise ValueError(f"duplicate definition: {key}")
+            raise ValueError(f'duplicate definition: {(row["unit"], row["name"])}')
         local[key] = i
-        if not row["local"]:
-            public[row["name"]].append(i)
+        # Only its own unit can name a numbered slot.
+        if not row["local"] and not identity[0]:
+            public[identity].append(i)
         row["abi_id"] = abis.setdefault(digest(row["abi"]), len(abis))
 
     graph = {}
@@ -318,24 +329,26 @@ def resolve(rows, rules, frames, *, symbols=None):
                         sources.add((unit, ref.table, ref.module))
                     else:
                         unit, name = row["unit"], ref
-                    if symbols and site["indirect"] and (unit, name) in symbols.aliases:
+                    alias_key = unit, extract.symbol_identity(name)
+                    if symbols and site["indirect"] and alias_key in symbols.aliases:
                         _, (ret, _), *args = sig[1]
                         types = f"{ret} ({', '.join(ty for ty, _ in args)})"
                         binding = symbols.alias_chain(unit, name, types)
-                        if not binding or (unit, binding[0]) not in local:
+                        if not binding or (unit, extract.symbol_identity(binding[0])) not in local:
                             break
                         name, chain = binding
                         aliases.update((unit, n, t) for n, t in chain.items())
-                    idx = local.get((unit, name))
-                    if idx is None or not rows[idx]["local"]:
+                    identity = extract.symbol_identity(name)
+                    idx = local.get((unit, identity))
+                    if idx is None or not (rows[idx]["local"] or identity[0]):
                         # A ptr relocation can name data, an ifunc or an
                         # unsupported alias. Only import declared functions.
-                        if symbols and (name in symbols.conflicts or
-                                        (idx is None and (unit, name) not in symbols.declarations)):
+                        if symbols and (identity in symbols.conflicts or
+                                        (idx is None and (unit, identity) not in symbols.declarations)):
                             break
-                        if len(public[name]) != 1:
+                        if len(public.get(identity, ())) != 1:
                             break
-                        idx = public[name][0]
+                        idx = public[identity][0]
                     if rows[idx]["abi"] != sig:
                         break
                     resolved[ref] = idx
@@ -350,13 +363,15 @@ def resolve(rows, rules, frames, *, symbols=None):
                     if aliases:
                         site["aliases"] = [dict(unit=u, name=n, target=t) for u, n, t in sorted(aliases)]
                     edges.update(ids)
-                    if (any(("calls", rows[j]["name"]) in rules for j in ids) or
-                            any(("calls", n) in rules for _, n, _ in aliases)):
+                    called = [rows[j]["name"] for j in ids] + [n for _, n, _ in aliases]
+                    if any(extract.global_name(n) in ruled for n in called):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site.pop("callback_inputs", None)
             site.pop("callback_ports", None)
             site["targets"] = []
+            if site["indirect"] and sig:
+                site["call_abi"] = sig
             # Narrowing creates an ExternalsBound premise at this exact
             # implementation and instruction. No contract is discharged here.
             key = f'{row["implementation"]}:{site["block"]}:{site["index"]}'
@@ -611,7 +626,7 @@ def read_only_plan(rows, components, definitions):
     closed = set()
     for component in components:
         members = component["members"]
-        if "write" in component["effects"] or any(i not in definitions for i in members):
+        if "write" in component["effects"] or any(i not in definitions or rows[i].get("binding_only") for i in members):
             continue
         inside = set(members)
         if all(s["targets"] and not s["needs_ownership"] and
@@ -619,6 +634,101 @@ def read_only_plan(rows, components, definitions):
                for i in members for s in rows[i]["sites"]):
             closed.update(inside)
     return sorted(closed)
+
+
+def guarded_reset(fn, cfg):
+    """Check the additional two-stage and parameter reset shapes."""
+    blocks = dict(fn["blocks"])
+    defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
+    if len(calls) != 1:
+        return None
+    target, call = calls[0]
+    first = blocks["entry"][-1]
+    if first["op"] != "cbr":
+        return None
+    graph = {label: out for label, _, out in cfg}
+    if any("entry" in out for out in graph.values()):
+        return None
+    for label in ("entry", first["f"][1:]):
+        term = blocks[label][-1]
+        if term["op"] != "cbr" or term["t"] == term["f"] or term["f"][1:] != target:
+            continue
+        if any(target in out and b != label or label in out and b != "entry" for b, out in graph.items()):
+            continue
+        if any(a["op"] in ("store", "call", "extram") for b in {"entry", label} for a in blocks[b]):
+            continue
+        cmp = defs.get(term["cond"], {})
+        if cmp.get("pred") != "eq" or cmp["ty"] != "ptr":
+            continue
+
+        def loaded(v):
+            load = defs.get(v, {})
+            if load.get("op") == "load" and (parts := extract.memory_operands(load["raw"])):
+                gep = defs.get(parts[2], {})
+                if parts[0] == "ptr" and gep.get("base") in fn["pnames"]:
+                    base = gep["base"]
+                    if (off := indirect.byte_field(gep, base)) is not None:
+                        return fn["pnames"].index(base), parts[2], off
+
+        left = loaded(cmp["lhs"])
+        if not left or left[0] >= len(call["args"]) or call["args"][left[0]] != fn["pnames"][left[0]]:
+            continue
+        prefix = blocks[target][:blocks[target].index(call)]
+        if label == "entry" and cmp["rhs"] in fn["pnames"]:
+            arg = fn["pnames"].index(cmp["rhs"])
+            if (arg >= len(call["args"]) or call["args"][arg] != cmp["lhs"]
+                    or any(a["op"] in ("call", "store", "extram") for a in prefix)):
+                continue
+            measure = f"fieldArgument {left[0]}"
+        elif label != "entry" and (right := loaded(cmp["rhs"])):
+            if (left[0] != right[0] or abs(left[2] - right[2]) < 8 or len(prefix) != 1
+                    or extract.memory_operands(prefix[0].get("raw", "")) != ("ptr", cmp["rhs"], left[1])):
+                continue
+            arg, measure = left[0], "guardedGap"
+        else:
+            continue
+        parts = list(tarjan(graph))
+        order = [c[0] for c in parts] if all(len(c) == 1 and c[0] not in graph[c[0]] for c in parts) else []
+        return dict(arg=arg, measure=measure, positive=[target], order=order, loop=None)
+
+
+def structural_plan(fn, cfg):
+    """Propose field descent for direct self calls. Local cycles keep nesting only."""
+    graph = {label: out for label, _, out in cfg}
+    parts = list(tarjan(graph))
+    if any(len(c) != 1 or c[0] in graph[c[0]] for c in parts):
+        parts = []
+    defs, calls = {}, []
+    for _, block in fn["blocks"]:
+        count = 0
+        for ins in block:
+            if ins["op"] == "store":
+                return None
+            if ins.get("result"):
+                defs[ins["result"]] = ins
+            if ins.get("callee") == fn["name"]:
+                calls.append(ins["args"])
+                count += 1
+        if count > 2:
+            return None
+
+    def child(value, base):
+        load = defs.get(value, {})
+        if load.get("op") != "load":
+            return None
+        parts = extract.memory_operands(load["raw"])
+        if not parts or parts[0] != "ptr":
+            return None
+        if parts[2] == base:
+            return 0
+        return indirect.byte_field(defs.get(parts[2], {}), base)
+
+    for i, (base, ty) in enumerate(zip(fn["pnames"], fn["ptypes"])):
+        if ty == "ptr" and base and calls and all(i < len(a) for a in calls):
+            fields = [child(a[i], base) for a in calls]
+            if None not in fields:
+                return dict(arg=i, measure="structural", fields=fields, order=[c[0] for c in parts])
 
 
 def recursion_plan(fn, cfg):
@@ -737,6 +847,16 @@ def render_ranked(rows, ranked):
     lines = ["namespace Recursion", "open Solver.CallGraph.Ranked"]
     for i, plan in ranked.items():
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
+        if plan["measure"] == "structural":
+            cert = f'{plan["arg"]} {json.dumps(plan["order"])}'
+            prop, proof = "Verified", "verified"
+            if not plan["order"]:
+                prop, proof, cert = "DepthVerified", "depthVerified", str(plan["arg"])
+            lines.extend([f"theorem ranked{i} : Solver.CallGraph.Structural.{prop} {name} {cert} :=",
+                          f"  Solver.CallGraph.Structural.{proof} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
+                          '  throwError "recursive proof failed"'])
+            continue
         loop = "none"
         if plan["loop"]:
             h, b, n = plan["loop"]
@@ -790,7 +910,7 @@ def step_plan(rows, components, cfgs):
         if component["recursive"]:
             continue
         i = component["members"][0]
-        if i in cfgs and (plan := rank_blocks(cfgs[i], rows[i]["sites"], plans)):
+        if i in cfgs and not rows[i].get("binding_only") and (plan := rank_blocks(cfgs[i], rows[i]["sites"], plans)):
             plans[i] = plan
     return plans
 
@@ -1111,7 +1231,7 @@ def replay_results(header, chunks, results):
         def check(name, code, export):
             path = directory / f"{name}.lean"
             path.write_text(code)
-            cmd = ["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-R", temp]
+            cmd = ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "-R", temp]
             if export:
                 cmd.extend(["-o", str(path.with_suffix(".olean"))])
             subprocess.run([*cmd, str(path)], cwd=ROOT, env=env, check=True)
@@ -1161,7 +1281,7 @@ def replay(args, db, components, code, parts=None):
         if parts is not None:
             replay_results(*parts)
         else:
-            subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+            subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
                            input=code, text=True, cwd=ROOT, check=True)
         with db:
             db.executemany("INSERT OR REPLACE INTO summaries VALUES (?, ?)",
@@ -1169,8 +1289,11 @@ def replay(args, db, components, code, parts=None):
 
 
 def write_report(args, stats, version, components, rows):
-    args.json.write_text(json.dumps(dict(stats=stats, version=version, components=components,
-                                         required_frames=args.require_frame, owned=args.owned, rows=rows), indent=1))
+    report = dict(stats=stats, version=version, components=components,
+                  required_frames=args.require_frame, owned=args.owned, rows=rows)
+    if "ranked" in stats:
+        report["identities"] = identities(rows, {i: r["ranked"] for i, r in enumerate(rows) if "ranked" in r})
+    args.json.write_text(json.dumps(report, indent=1))
 
 
 def dispatch_main(ap, args, paths, rules):
@@ -1187,7 +1310,7 @@ def dispatch_main(ap, args, paths, rules):
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
+    sources = [__file__, barrier.__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
                summary.flow.__file__, ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Flow/SSA.lean", ROOT / "solver/Solver/Flow/Dispatch.lean",
                *sorted((ROOT / "solver/Solver/Llvm").glob("*.lean")),
@@ -1241,7 +1364,7 @@ def render(rows):
         # need only one witness. Relocation receipts address a call-site
         # ordinal, so rows that carry one keep every occurrence.
         calls = list(map(call, row["sites"]))
-        if not any("relocations" in s for s in row["sites"]):
+        if not any("relocations" in s or "installation" in s for s in row["sites"]):
             calls = dict.fromkeys(calls)
         sites = ", ".join(calls)
         return (f'⟨0x{row["implementation"]}, {row["component_height"]}, {row["abi_id"]}, {effects(row["direct"])}, '
@@ -1397,7 +1520,7 @@ def linked_main(ap, args):
     if args.out_lean:
         args.out_lean.write_text(code)
     if not args.propose_only:
-        subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+        subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
                        input=code, text=True, cwd=ROOT, check=True)
     if raw != path.read_bytes():
         raise ValueError("ELF changed during replay")
@@ -1429,6 +1552,10 @@ def slot_targets(rows, definitions):
                 del site["relocations"]
             else:
                 targets.update(site["initial"])
+    for i, row in enumerate(rows):
+        for site in row["sites"]:
+            if binding := site.get("installation"):
+                targets.update((i, binding["writer"], *site["initial"]))
     return sorted(targets)
 
 
@@ -1437,6 +1564,10 @@ def render_targets(rows):
     indices = sorted({j for row in rows for site in row["sites"] if "relocations" in site
                       for j in site["initial"]})
 
+    return target_image(rows, indices, "targets")
+
+
+def target_image(rows, indices, label):
     def tree(lo, hi):
         if hi - lo == 1:
             i = indices[lo]
@@ -1445,7 +1576,7 @@ def render_targets(rows):
         mid = (lo + hi) // 2
         return f"(.fork {indices[mid]} {tree(lo, mid)}\n{tree(mid, hi)})"
 
-    return f"def targets : Solver.CallGraph.ReadOnly.Image := {tree(0, len(indices))}"
+    return f"def {label} : Solver.CallGraph.ReadOnly.Image := {tree(0, len(indices))}"
 
 
 def render_relocations(rows, paths):
@@ -1469,11 +1600,7 @@ def render_relocations(rows, paths):
                 continue
             entries = []
             for (table, offset), j, r in zip(site["slots"], site["initial"], site["relocations"], strict=True):
-                symbols = " ".join("⟨" + ", ".join(map(str, r[key])) + "⟩" for key in
-                                   ("input_object", "input_function", "object", "function"))
-                entries.append(f'⟨{j}, {list(table.encode())}, {list(rows[j]["name"].encode())}, {offset}, '
-                               f'{r["rela"]}, {r["index"]}, ' + symbols.replace("⟩ ⟨", "⟩, ⟨") +
-                               f', {r["ph"]}, {r["file_offset"]}⟩')
+                entries.append(render_entry(rows, table, offset, j, r))
             key = f'{i}_{ordinal}'
             lines.append(f'def column{key} : Column := ⟨{i}, {ordinal}, [{", ".join(entries)}]⟩')
             lines.append(f'theorem bound{key} : column{key}.Bound graph targets reads obj linked :=\n'
@@ -1481,6 +1608,195 @@ def render_relocations(rows, paths):
             count += 1
     lines.append("end SlotReplay")
     return "\n".join(lines) if count else ""
+
+
+def installed_modules(rows, inputs):
+    """Share the installer proof across all reads of one field."""
+    groups = defaultdict(list)
+    indices = set()
+    for i, r in enumerate(rows):
+        for k, s in enumerate(r["sites"]):
+            if a := s.get("installation"):
+                groups[a["writer"], a["phi"], a["field"]].append((i, k, s))
+                indices.update((i, a["writer"], *s["initial"]))
+    if not groups:
+        return
+    prelude = ("open Solver.CallGraph.Relocation\nnamespace SlotReplay\n"
+               "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n")
+    lines = [f"import {inputs}\nimport Images\n" + prelude, target_image(rows, sorted(indices), "installed")]
+    uses = []
+    for number, ((writer, reg, field), sites) in enumerate(groups.items()):
+        site = sites[0][2]
+        entries = [render_entry(rows, rows[writer]["name"], r["offset"], j, r)
+                   for j, r in zip(site["initial"], site["installation"]["records"], strict=True)]
+        lines.append(f'def family{number} : Installation := '
+                     f'⟨{writer}, {json.dumps(reg)}, {field}, [{", ".join(entries)}]⟩')
+        lines.append(f"theorem stored{number} : family{number}.Bound graph installed obj linked := "
+                     "Installation.bound (by decide +kernel)")
+        for i, k, _ in sites:
+            uses.append(f"theorem use{i}_{k} : Use.Bound graph installed obj linked family{number} "
+                        f"⟨{i}, {k}⟩ := Use.bound stored{number} (by decide +kernel)")
+    yield "InstallProof", "\n".join(lines) + "\nend SlotReplay\n"
+    for i in range(0, len(uses), 32):
+        yield f"UseProof{i}", ("import InstallProof\n" + prelude +
+                               "\n".join(uses[i:i+32]) + "\nend SlotReplay\n")
+
+
+def render_entry(rows, table, offset, j, r):
+    symbols = ", ".join("⟨" + ", ".join(map(str, r[key])) + "⟩" for key in
+                        ("input_object", "input_function", "object", "function"))
+    return (f'⟨{j}, {list(table.encode())}, {list(rows[j]["name"].encode())}, {offset}, '
+            f'{r["rela"]}, {r["index"]}, {symbols}, {r["ph"]}, {r["file_offset"]}⟩')
+
+
+def check_module(output, name, code):
+    path = output / (name + ".lean")
+    path.write_text(code)
+    subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                    "-R", output, "-o", path.with_suffix(".olean"), path],
+                   env={**os.environ, "LEAN_PATH": str(output)}, cwd=ROOT, check=True)
+
+
+def snapshot_inputs(units, elf):
+    """Reuse the partitioned replay's graph, static discovery and rankings."""
+    from solver.Solver.CallGraph import replay as modules
+
+    rows, components, bodies, ranked = modules.propose(units, None)
+    if not elf:
+        return rows, components, bodies, ranked
+    indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows))
+    graph = {i: sorted({j for s in r["sites"] for j in s["targets"]}) for i, r in enumerate(rows)}
+    needed = set()
+    for i, r in enumerate(rows):
+        for key in ("rank", "component_height", "effects"):
+            del r[key]
+        for s in r["sites"]:
+            s.pop("call_abi", None)
+            if "installation" in s:
+                needed.update((i, s["installation"]["writer"]))
+            if "installation" in s or "relocations" in s:
+                needed.update(s["initial"])
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE summaries (id TEXT PRIMARY KEY, effects TEXT NOT NULL)")
+        components, _ = infer(rows, graph, VERSION, db)
+    single = {c["members"][0] for c in components if c["recursive"] and len(c["members"]) == 1}
+    ranked = {i: plan for i, plan in ranked.items() if i in single}
+
+    # Identity evidence can use extracted definitions with assembly and
+    # unsupported statements. Never put them into an execution closure.
+    missing = defaultdict(dict)
+    for i in needed - bodies.keys():
+        missing[rows[i]["unit"]][rows[i]["name"]] = i
+    for unit, names in missing.items():
+        for fn in extract.iter_functions(units[unit]):
+            if fn["name"] in names:
+                i = names[fn["name"]]
+                out = StringIO()
+                extract.emit_lean_fn(out, fn)
+                definition = out.getvalue().split("\ndef asmSites_")[0]
+                cfg = []
+                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and extract.UNSUPPORTED not in definition:
+                    label, block = fn["blocks"][0]
+                    if label == "entry" and block and block[-1]["op"] == "ret":
+                        cfg = [(label, len(block), [])]
+                bodies[i] = (definition, cfg)
+                rows[i]["binding_only"] = True
+    return rows, components, bodies, ranked
+
+
+def own_properties(rows, bodies, inputs):
+    """Returning-call properties charge only the selected invocation."""
+    lines = [f"import {inputs}", "open Solver.EndToEnd", "set_option maxRecDepth 100000",
+             "set_option maxHeartbeats 0"]
+    for j in sorted({j for r in rows for s in r["sites"]
+                     if "relocations" in s or "installation" in s for j in s["targets"]}):
+        if j not in bodies:
+            continue
+        row = rows[j]
+        name = f'Input{j}.fn_{extract.lean_symbol(row["name"])}'
+        _, cfg = bodies[j]
+        if not cfg:
+            continue
+        if plan := rank_blocks(cfg, [], {}):
+            ranks = ", ".join(f"({json.dumps(b)}, {n})" for b, n in plan[0])
+            lines.append(f"theorem steps{j} : StepBound.VerifiedReturning {name} [{ranks}] {plan[1]} := "
+                         "StepBound.verifiedReturning (by decide +kernel)")
+            row["own_steps"] = plan[1]
+        if (not row.get("binding_only") and "write" not in row["direct"]
+                and not any(s["operand"].startswith("@llvm.") for s in row["sites"])):
+            lines.append(f"theorem quiet{j} : ReadOnly.VerifiedReturning {name} := "
+                         "ReadOnly.verifiedReturning (by decide +kernel)")
+            row["own_read_only"] = True
+    return "\n".join(lines)
+
+
+def identities(rows, ranked):
+    return dict(scope=dict(structural="checked acyclic input covering all recursive field loads",
+                           installed="load observes the indicated installation on this receiver",
+                           initializer="linked initial contents, subject to selector and preservation",
+                           symbolic="no ELF receipt",
+                           own="returning SSA invocation only, excluding callees and assembly execution",
+                           frame="projected effects under table, external and execution bindings"),
+                recursive=[dict(row=i, name=rows[i]["name"], unit=rows[i]["unit"],
+                                implementation=rows[i]["implementation"], measure=p["measure"],
+                                fields=p.get("fields"), block_bound=bool(p["order"]),
+                                theorem=("Solver.CallGraph.Structural.depthVerified"
+                                         if p["measure"] == "structural" and not p["order"]
+                                         else "Solver.CallGraph.Structural.verified" if p["measure"] == "structural"
+                                         else "Solver.CallGraph.Ranked.verified"))
+                           for i, p in sorted(ranked.items())],
+                indirect=indirect.identity_report(rows))
+
+
+def snapshot_modules(rows, components, bodies, ranked, elf):
+    from solver.Solver.CallGraph import replay as modules
+
+    inputs = "GraphProof"
+    images = False
+    for name, code in modules.replay_modules(rows, components, bodies, ranked, elf):
+        if name.startswith("Inputs"):
+            inputs = name
+        if name == "Images":
+            images = True
+        yield name, code
+    if not images and any("installation" in s for r in rows for s in r["sites"]):
+        obj, linked = elf
+        yield "Images", ("import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n"
+                         "namespace SlotReplay\nopen Solver.Binary.Artifact\n"
+                         f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
+                         f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
+                         "end SlotReplay\n")
+    yield from installed_modules(rows, inputs)
+    yield "OwnProof", own_properties(rows, bodies, inputs)
+
+
+def snapshot_report(rows, components, ranked):
+    from solver.Solver.CallGraph import replay as modules
+
+    report = modules.report(rows, components, ranked)
+    report["identities"] = identities(rows, ranked)
+    totals = report["identities"]["indirect"]["totals"]
+    stats = report["stats"]
+    stats["indirect_properties"] = totals
+    stats["elf_bound_sites"] = totals["initializer"]["sites"] + totals["installed"]["sites"]
+    stats["ranked"]["structural"] = sum(p["measure"] == "structural" for p in ranked.values())
+    return report
+
+
+def snapshot_main(args, paths):
+    sys.path.insert(0, str(ROOT))
+    units = {unit: path.read_text() for unit, path in paths}
+    rows, components, bodies, ranked = snapshot_inputs(units, args.slot_elf)
+    del units
+    if not rows:
+        raise ValueError("no definitions in input")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, code in snapshot_modules(rows, components, bodies, ranked, args.slot_elf):
+            check_module(Path(tmp), name, code)
+    report = snapshot_report(rows, components, ranked)
+    if args.json:
+        args.json.write_text(json.dumps(report, indent=1))
+    print(json.dumps(report["stats"]))
 
 
 def main():
@@ -1492,6 +1808,8 @@ def main():
     ap.add_argument("--max-sites", type=int, help="limit linked replay, prioritizing indirect and nested calls")
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
     inputs.add_argument("--ir", type=Path, help="one .ll translation unit")
+    ap.add_argument("--snapshot", action="store_true",
+                    help="partitioned whole-snapshot replay with static fields and identity breakdown")
     ap.add_argument("--slot-elf", type=Path, nargs=2, metavar=("OBJECT", "IMAGE"),
                     help="also replay matched x86-64 ELF64 relocation and linked slot bytes")
     ap.add_argument("--pack", type=Path)
@@ -1517,11 +1835,16 @@ def main():
         ap.error("--closed-dso requires SSA summary replay")
     if args.max_sites is not None and (not args.linked or args.max_sites < 1):
         ap.error("--max-sites expects a positive count and --linked")
+    if args.snapshot and (not args.work_dir or args.dispatch or args.memory or args.pack or args.owned
+                          or args.require_frame or args.closed_dso or args.out_lean or args.propose_only or args.cache):
+        ap.error("--snapshot takes --work-dir and optional --slot-elf and --json")
     if args.linked:
         return linked_main(ap, args)
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p) for p in sorted(args.work_dir.rglob("*.ll"))])
     rules = summary.load_pack(args.pack) if args.pack else {}
+    if args.snapshot:
+        return snapshot_main(args, paths)
     if args.dispatch:
         return dispatch_main(ap, args, paths, rules)
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
@@ -1547,7 +1870,7 @@ def main():
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, forward.__file__, indirect.__file__, object_frame.__file__,
+    sources = [__file__, barrier.__file__, forward.__file__, indirect.__file__, object_frame.__file__,
                summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",
@@ -1628,6 +1951,8 @@ def main():
         for i, plan in ranked.items():
             rows[i]["ranked"] = plan
         stats["ranked"] = dict(theorem="Solver.CallGraph.Ranked.verified",
+                               structural_theorem="Solver.CallGraph.Structural.verified",
+                               structural=sum(p["measure"] == "structural" for p in ranked.values()),
                                property="SSA control projection with atomic non-self imports",
                                candidates=sum(len(c["members"]) for c in components if c["recursive"]),
                                depth=len(ranked), block_bound=sum(bool(p["order"]) for p in ranked.values()))

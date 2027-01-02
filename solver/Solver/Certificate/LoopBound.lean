@@ -98,11 +98,11 @@ def successors (e : Env) (term : Term) : List String :=
   match term with
   | .cbr c yes no =>
     match constant e 1 c with
-    | some x => [if x != 0 then yes else no]
+    | some x => [if maskU 1 x != 0 then yes else no]
     | none => SSA.targets term
   | .switch v d cases =>
     match constant e 64 v with
-    | some x => [((cases.find? fun c => mask 64 c.value == x).map Case.target).getD d]
+    | some x => [((cases.find? fun c => mask 64 c.value == maskU 64 x).map Case.target).getD d]
     | none => SSA.targets term
   | _ => SSA.targets term
 
@@ -114,7 +114,7 @@ theorem successors_sound {r : Rt} {e : Env} {ty : Ty} {term : Term} {l : String}
   all_goals
     split <;> try exact all
     rename_i x known
-    simp [finish, evalVal, constant_sound h known, Scalar.concrete] at run
+    simp [finish, controlWord, evalVal, constant_sound h known, Scalar.concrete] at run
     simp [← run]
 
 structure Visit where

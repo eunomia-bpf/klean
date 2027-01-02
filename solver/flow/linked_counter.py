@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import summary
+from barrier import is_barrier
 from resource_tx import boolean_branches, names_global, template_names
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,7 @@ import translated
 def quiet(ins):
     if "site" in ins:
         s = ins["site"]
-        return (s["kind"] == "emptyMemoryClobber" or
+        return (is_barrier(ins) or
                 (re.fullmatch(r"mov[lq] %gs:(?:\$1|\$\{1:a\}), \$0", s["text"])
                  and s["constraints"].startswith(("=r,*m,", "=r,i,")) and not s["flags"]))
     if ins["op"] == "call":
@@ -75,7 +76,17 @@ def unclassified_access(ins, obj):
         if quiet(ins) or update(ins, obj):
             return False
         return template_names(site, [obj]) or any(names_global(arg, obj) for arg in site["operands"])
-    return ins["op"] != "load" and names_global(str(ins), obj)
+    return ins["op"] != "load" and any(names_global(text, obj) for text in strings(ins))
+
+
+def strings(value):
+    """The string fields of an instruction. The repr of their container
+    re-escapes backslashes, which hides an escaped global name."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from strings(item)
 
 
 def branch_arms(defs, cond, jump):
@@ -107,6 +118,23 @@ def branch_arms(defs, cond, jump):
     return ()
 
 
+def condition_key(defs, cond):
+    """Normalize a synthetic per-block test to the SSA value it tests."""
+    test = defs.get(cond)
+    if (isinstance(cond, tuple) and cond[:1] == ("nonzero",) and test
+            and test.get("op") == "icmp" and test.get("pred") == "ne"
+            and test.get("rhs") == "0" and test.get("lhs") == cond[1]):
+        return cond[1]
+    return cond
+
+
+def assign(facts, cond, value):
+    """Record one branch outcome, or reject a conflicting repeated test."""
+    if (cond, not value) in facts:
+        return None
+    return facts | {(cond, value)}
+
+
 def route(fn, row, obj, key, events, stores, spills=0):
     """Match a lowered switch or flag-producing operation on the original CFG.
 
@@ -119,11 +147,11 @@ def route(fn, row, obj, key, events, stores, spills=0):
     blocks = fn["blocks"]
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
-    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0)])
+    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
     while queue:
-        b, pos, path, split, writes, copies = queue.popleft()
-        state = b, pos, writes, copies, split is not None
+        b, pos, path, split, writes, copies, facts = queue.popleft()
+        state = b, pos, writes, copies, split is not None, facts
         if state in seen or b in path:
             continue
         seen.add(state)
@@ -172,8 +200,9 @@ def route(fn, row, obj, key, events, stores, spills=0):
                 continue
             term = body[-1]
 
-            def push(label, end):
-                queue.append((labels[label], end, path, split, writes, copies))
+            def push(label, end, nf=None):
+                queue.append((labels[label], end, path, split, writes, copies,
+                              facts if nf is None else nf))
 
             if term["op"] == "ret":
                 if split and pos == len(events) and writes <= stores <= writes + copies + spills:
@@ -181,7 +210,9 @@ def route(fn, row, obj, key, events, stores, spills=0):
             elif term["op"] == "br":
                 push(term["target"], pos)
             elif split == len(path):
-                push(term["f"], pos)
+                nf = assign(facts, condition_key(defs, term["cond"]), False)
+                if nf is not None:
+                    push(term["f"], pos, nf)
             elif term["op"] == "switch":
                 # A switch can lower to a sequence of conditional jumps.
                 for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
@@ -190,8 +221,10 @@ def route(fn, row, obj, key, events, stores, spills=0):
                     for label in [term["default"], *(dst for _, dst in term["cases"])]:
                         push(label, end + 1)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
+                cond = condition_key(defs, term["cond"])
                 for arm in branch_arms(defs, term["cond"], events[pos]):
-                    push(term[arm], pos + 1)
+                    if (nf := assign(facts, cond, arm == "t")) is not None:
+                        push(term[arm], pos + 1, nf)
 
 
 def pair(fn, row, rules):
@@ -658,7 +691,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
             receipts.append(dict(symbol=row["name"], ir_hash=row["ir_hash"], pc=hex(fn["addr"]),
                                  size=fn["size"], counter=counter["name"], slot=hex(counter["addr"]),
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="preempted", residual=[]))
         for row, key, fn, slot, j, literal, path, pcs, chunks, seed, calls, nested in general:
             i = len(receipts)
             out.write(fast_certificate(i, row, key, fn, slot, j, literal, path, seed))
@@ -667,7 +700,7 @@ def replay(elf, ir, pack, work, *, examples=samples):
                                  bytes=bytes(sum(chunks, [])).hex(), resource=key,
                                  pcs=list(map(hex, pcs)), lengths=list(map(len, chunks)),
                                  blocks=path, calls=calls, nested_updates=nested, witness=seed, domain=f"Fast.domain plan{i}",
-                                 theorem=f"counter{i}", residual=[]))
+                                 theorem=f"counter{i}", contract="sequential", residual=[]))
     if len({r["pc"] for r in receipts}) != len(receipts):
         raise ValueError("duplicate entry address")
     profile["executed_calls"] = sum(bool(r.get("calls")) for r in receipts)
@@ -694,8 +727,10 @@ def replay(elf, ir, pack, work, *, examples=samples):
                   pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1",
                                  "follow the recorded data branches where present"],
-                  preemption="acquire/release adequacy between selected instructions; outside "
-                             "steps are assumed to keep this CPU's registers, the text and the word",
+                  preemption=dict(
+                      receipts=sum(r["contract"] == "preempted" for r in receipts),
+                      property="acquire/release adequacy between selected instructions",
+                      assumption="outside steps keep this CPU's registers, the text and the word"),
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),
                              ClosedForProperty=len(receipts)), receipts=receipts)

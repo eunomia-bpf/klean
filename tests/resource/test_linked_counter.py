@@ -134,6 +134,42 @@ class CounterTest(unittest.TestCase):
             for events in (["je", "inc", "dec"], ["jne", "inc"], ["jne", "dec", "inc"]):
                 self.assertIsNone(linked_counter.route(view, row, obj, key, events, 0))
 
+    def test_repeated_condition_assignments(self):
+        body = IR[IR.index("define"):IR.index("!0 =")].replace(
+            "void @invoke_pair()", "void @invoke_pair(i1 %p)").replace(
+            '  call void asm "incq', 'pair:\n  call void asm "incq')
+
+        def route(prefix, events):
+            text = (IR[:IR.index("define")] + body.replace(
+                "entry:", "entry:\n" + prefix, 1) + IR[IR.index("!0 ="):])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(text)
+                pack = root / "pair.toml"
+                pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                    "__preempt_count", "depth"))
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(pack))
+                return linked_counter.route(boolean_branches(fn), row, obj, key, events, 0)
+
+        same = ("  br i1 %p, label %second, label %done\n"
+                "second:\n  br i1 %p, label %pair, label %done")
+        opposite = ("  br i1 %p, label %second, label %done\n"
+                    "second:\n  br i1 %p, label %done, label %pair")
+        reconverge = ("  br i1 %p, label %second, label %other\n"
+                      "second:\n  br i1 %p, label %pair, label %done\n"
+                      "other:\n  br i1 %p, label %pair, label %done")
+        # Same-arm repetition reaches the pair with a repeated truth value.
+        self.assertEqual(route(same, ["jne", "jne", "inc", "dec"]), ([0, 1, 2], [4]))
+        self.assertIsNone(route(same, ["jne", "je", "inc", "dec"]))
+        # Opposite arms of one SSA value cannot both be taken.
+        self.assertIsNone(route(opposite, ["jne", "je", "inc", "dec"]))
+        self.assertIsNone(route(opposite, ["jne", "jne", "inc", "dec"]))
+        # Pruning one path's assignment keeps the feasible alternative.
+        self.assertEqual(route(reconverge, ["jne", "jne", "inc", "dec"]), ([0, 1, 3], [5]))
+        self.assertIsNone(route(reconverge, ["jne", "je", "inc", "dec"]))
+        self.assertIsNone(route(reconverge, ["je", "jne", "inc", "dec"]))
+
     def test_switch_and_unknown_effects(self):
         text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
             "entry:", "entry:\n  switch i32 %n, label %take [ i32 3, label %done\n"
@@ -162,6 +198,81 @@ class CounterTest(unittest.TestCase):
         site = dict(body[0]["site"], text="andq $$1, %gs:$0")
         body[1] = dict(body[0], site=site)
         self.assertIsNone(match(fn, events, 1))
+
+    def test_barrier_admission(self):
+        pack_text = (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+            "__preempt_count", "depth")
+        blank = "call void asm sideeffect \"\", \"~{memory}\"()"
+        source = IR.replace("invoke_pair()", "invoke_pair(i1 %p)").replace(
+            "entry:", "entry:\n  " + blank + "\n  br i1 %p, label %take, label %done\ntake:")
+
+        def route_with(line):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(source.replace(blank, line))
+                (root / "pair.toml").write_text(pack_text)
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+                return linked_counter.route(fn, row, obj, key, ["jne", "inc", "dec"], 0)
+
+        # Blank clobber-only calls, including literal whitespace, keep the route.
+        for line in (blank, 'call void asm sideeffect " \t", "~{memory}"()',
+                     'call void asm sideeffect "", "~{flags},~{memory}"()',
+                     'call void asm sideeffect "", "~{memory},~{flags}"()'):
+            with self.subTest(line=line):
+                self.assertEqual(route_with(line), ([0, 1], [3]))
+        # Result, output, input, non-sideeffect, escaped whitespace and a
+        # branching site tagged emptyMemoryClobber all fail the barrier arm.
+        noresult = 'call void asm sideeffect "\\0A\\09", "~{memory}"()'
+        for line in (
+                "%r = call i32 asm sideeffect \"\", \"=r,~{memory}\"()",
+                'call void asm sideeffect "", "=r,~{memory}"()',
+                'call void asm sideeffect "", "~{memory}"(i32 1)',
+                'call void asm "", "~{memory}"()',
+                noresult,
+                'callbr void asm sideeffect "", "~{memory}"() to label %take [label %done]'):
+            with self.subTest(line=line):
+                self.assertIsNone(route_with(line))
+        # A synthetic site keeps its emptyMemoryClobber tag with an arrow.
+        for field, value in (("result", "%r"), ("callbr", True),
+                             ("successors", ["%take"]), ("operands", ["i32 1"])):
+            site = dict(triple="x86_64-pc-linux-gnu", callbr=False, text="",
+                        flags=["sideeffect"], constraints="~{memory}",
+                        clobbers=["memory"], signature="void", operands=[],
+                        kind="emptyMemoryClobber")
+            site[field] = value
+            ins = dict(op="call_asm", result=None, site=site)
+            with self.subTest(field=field):
+                self.assertFalse(linked_counter.is_barrier(ins))
+
+    def test_escaped_counter_store_is_the_counter(self):
+        update = "  %z ="
+        pack_text = (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+            "__preempt_count", "depth")
+        for symbol, same in (("@depth", True), (r'@"de\70th"', True), ("@other", False)):
+            with self.subTest(symbol=symbol), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(
+                    IR.replace(update, f"  store i64 0, ptr {symbol}\n{update}"))
+                (root / "pair.toml").write_text(pack_text)
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+                found = linked_counter.route(fn, row, obj, key, ["inc", "dec"], 1)
+                self.assertEqual(found, None if same else ([0], [2]))
+
+    def test_sequential_receipts_claim_no_preemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, elf, pack = root / "routed.ll", root / "routed", root / "pair.toml"
+            src.write_text(IR.replace(BODY, ROUTED))
+            pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                "__preempt_count", "depth"))
+            subprocess.run(["clang", "-O2", "-fPIE", "-no-pie", "-nostdlib", "-Wl,-e,read_pair",
+                            src, "-o", elf], check=True)
+            report = linked_counter.replay(elf, root, pack, root / "out")
+            self.assertEqual([(r["symbol"], r["contract"]) for r in report["receipts"]],
+                             [("read_pair", "sequential")])
+            self.assertEqual(report["preemption"]["receipts"], 0)
 
     def test_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,7 +315,14 @@ release = "pinned"
             self.assertEqual(receipt["symbol"], "invoke_pair")
             self.assertEqual(receipt["counter"], "depth")
             # The checked proof also carries the two counter actions under preemption.
-            self.assertIn("LinkedCounter.preempt ", (work / "Counter.lean").read_text())
+            # The routed receipt covers sequential execution only.
+            proof_text = (work / "Counter.lean").read_text()
+            self.assertEqual((receipt["contract"], routed["contract"]), ("preempted", "sequential"))
+            for item in report["receipts"]:
+                self.assertEqual(f"theorem {item['theorem']} : LinkedCounter.Receipt " in proof_text,
+                                 item["contract"] == "preempted", item["symbol"])
+            self.assertEqual(report["preemption"]["receipts"],
+                             proof_text.count("(LinkedCounter.preempt "))
 
             self.assertEqual(routed["symbol"], "read_pair")
             self.assertEqual(routed["blocks"], [[0, 2], [4]])

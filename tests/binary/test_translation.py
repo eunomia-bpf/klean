@@ -1,4 +1,6 @@
 """Replay exact symbols, reject wrong argument and branch, and count functions once."""
+import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -209,7 +211,8 @@ join:
         assert tv.report(rows, population) == dict(
             population, unmatched_entries=0, ineligible_matches=5,
             without_receipt=population["eligible_candidates"] - 26,
-            universal_spills=1, universal_writes=0, universal_direct_calls=0, universal_tail_transfers=0,
+            universal_spills=1, universal_writes=0, universal_direct_calls=0, universal_indirect_calls=0,
+            universal_tail_transfers=0,
             universal_const=3, universal_symbolic=18, universal_branching=4,
             universal_memory=3, universal_setcc=1, universal_void=0,
             universal_total=24, sample_only=2, contract_transfers=24,
@@ -245,8 +248,8 @@ join:
         assert list(tv.validate(image, work, work)) == []
 
 
-def check_pairs(pairs, args, targets=()):
-    assembly, ir = [], []
+def check_pairs(pairs, args, targets=(), layout=None, eligible=None):
+    assembly, ir = [], [f'target datalayout = "{layout}"\n'] if layout else []
     for name in targets:
         assembly.append(f".globl {name}\n.type {name},@function\n{name}: ret\n.size {name},1\n")
         ir.append(f"declare i32 @{name}(i32)\n")
@@ -265,8 +268,19 @@ def check_pairs(pairs, args, targets=()):
         (work / "input.ll").write_text("".join(ir))
         population = {}
         rows = list(tv.validate(image, work, work, population))
-        assert population["eligible_candidates"] == 2 * len(pairs)
+        assert population["eligible_candidates"] == (2 * len(pairs) if eligible is None else eligible)
         return rows
+
+
+def test_index_width():
+    # A 32-bit index wraps in the low word, where -1(%rdi) borrows from the high one.
+    pairs = {"displaced": ("i32", "mov -1(%rdi),%eax; ret", "mov -2(%rdi),%eax; ret",
+                           """%p = getelementptr i8, ptr %x, i64 -1
+  %v = load i32, ptr %p
+  ret i32 %v""")}
+    wide = check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:64")
+    assert [(r["name"], r["kind"]) for r in wide] == [("displaced", "universal_memory")]
+    assert check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:32", eligible=0) == []
 
 
 def test_read_paths():
@@ -309,11 +323,20 @@ def test_read_paths():
   %r = select i1 %c, i32 %w, i32 0
   ret i32 %r"""),
     }
+    # An indexed argument must still compare equal to another with the same address.
+    pairs["alias"] = (
+        "mov (%rdi),%ecx; xor %eax,%eax; cmp %rsi,%rdi; sete %al; ret",
+        "mov (%rdi),%ecx; xor %eax,%eax; ret",
+        """%p = getelementptr i8, ptr %x, i64 0
+  %v = load i32, ptr %p
+  %c = icmp eq ptr %p, %y
+  %r = zext i1 %c to i32
+  ret i32 %r""")
     rows = check_pairs({k: ("i32", *v) for k, v in pairs.items()}, "ptr %x, ptr %y")
     assert {r["name"] for r in rows} == set(pairs)
     assert all(r["kind"] == "universal_memory" for r in rows)
     assert tv.report(rows)["universal_branching"] == 1
-    assert tv.report(rows)["universal_setcc"] == 2
+    assert tv.report(rows)["universal_setcc"] == 3
 
 
 def test_scalar_guards_and_frames():
@@ -423,6 +446,10 @@ def test_report_partitions_body_only():
     assert totals["universal_total"] == 2 and totals["sample_only"] == 1
     assert totals["body_universal_total"] == 2 and totals["body_sample_only"] == 1
     assert totals["body_universal_const"] == 2 and totals["body_receipts"] == 3
+    # A one-shot iterator must give the identical report: the partition is a
+    # single traversal, not two passes over the input.
+    assert tv.report(iter(receipts)) == totals
+    assert totals["receipts"] + totals["body_receipts"] == len(receipts)
 
 
 def test_stores():
@@ -470,6 +497,272 @@ end:
     assert counts["universal_direct_calls"] == 4
     assert counts["universal_tail_transfers"] == 3
     assert counts["universal_branching"] == counts["universal_spills"] == 1
+
+
+# The goal in each negative run is a complete check over the same function
+# and a graph lifted from the changed bytes. Replay the original theorem
+# as the proof term. The kernel must reject the changed statement.
+def mutation_cases():
+    store = """define void @put(ptr %p, i64 %x) {
+entry:
+  store i64 %x, ptr %p
+  ret void
+}"""
+    branch = """define i32 @choose(i32 %x) {
+entry:
+  %c = icmp eq i32 %x, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 7
+no:
+  ret i32 %x
+}"""
+    read = """define i32 @read(ptr %p) {
+entry:
+  %v = load i32, ptr %p
+  ret i32 %v
+}"""
+    call = """define i32 @forward(i32 %x) {
+entry:
+  %r = call i32 @next(i32 %x)
+  ret i32 %r
+}"""
+    return {
+        "store_address": (store, [[72, 137, 55], [195]], [[72, 137, 119, 8], [195]]),
+        "store_value": (store, [[72, 137, 55], [195]], [[72, 137, 63], [195]]),
+        "store_width": (store, [[72, 137, 55], [195]], [[137, 55], [195]]),
+        "load_address": (read, [[139, 7], [195]], [[139, 71, 4], [195]]),
+        "return_register": (read, [[139, 7], [195]], [[139, 15], [195]]),
+        "guard_polarity": (branch, [[133, 255], [116, 3], [137, 248], [195], [184, 7, 0, 0, 0], [195]],
+                           [[133, 255], [117, 3], [137, 248], [195], [184, 7, 0, 0, 0], [195]]),
+        "callee_target": (call, [[232, 3, 0, 0, 0], [195]], [[232, 4, 0, 0, 0], [195]]),
+        "stack_restore": (call, [[83], [232, 2, 0, 0, 0], [91], [195]],
+                          [[83], [232, 2, 0, 0, 0], [144], [195]]),
+    }
+
+
+def reject_mutation(case):
+    ir, original, mutant = mutation_cases()[case]
+    fn, = tv.extract.iter_functions(ir + "\n")
+    ops = [i["op"] for _, block in fn["blocks"] for i in block]
+    extra = (tv.effect_candidate(fn, {"next": (4104, 1, 1, 2)}, original, ops)
+             if "call" in ops or "store" in ops else {})
+    rows = [dict(extra, pc=4096, name=fn["name"], chunks=chunks, fuel=8, obj=None,
+                 load="load" in ops, body=tv.linked_value.emit_definition(fn, tv.extract))
+            for chunks in (original, mutant)]
+    # The negative test runs separately, so an error during lift or on the
+    # positive control can never pass as a semantic refusal.
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
+        work = Path(tmp)
+        if case == "stack_restore":
+            for row in rows:
+                row["push"] = "X86.Operand.reg .rbx false"
+        code = tv.PRELUDE + "".join(tv.declarations(i, r) for i, r in enumerate(rows))
+        lift = "".join(f"""run_cmd do
+  let some g := Solver.Binary.lift (Solver.Binary.layout 4096 Input{i}.code)
+    | throwError "decode failed"
+  IO.println ((reprStr g).replace "\\n" " ")
+""" for i in range(2))
+        graphs = tv.lean(code + lift, work).replace("ripWf := _", "ripWf := by decide").splitlines()
+        assert len(graphs) == 2 and graphs[0] != graphs[1]
+        for i, (r, graph) in enumerate(zip(rows, graphs)):
+            ns, param, witness = tv.proof_args(r, graph)
+            code += f"""example : Solver.Binary.lift (Solver.Binary.layout 4096 Input{i}.code) =
+    some {graph} := by decide +kernel
+def obligation{i} : Prop := {ns}.Check {tv.arguments(i, r)} {param} {witness}
+"""
+        code += "theorem accepted : obligation0 := by unfold obligation0; tv_symbolic\n"
+        tv.lean(code, work)
+        # Bypass elaborator coercions and submit the unchanged proof term
+        # directly to the declaration checker at the mutated type.
+        code += """open Lean Elab Command in
+run_cmd do
+  liftCoreM <| addDecl (.thmDecl { name := `mutant, levelParams := [], type := mkConst ``obligation1, value := mkConst ``accepted })
+"""
+        proc = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                              cwd=ROOT, input=code, capture_output=True, text=True,
+                              env=dict(os.environ, LAKE_JOBS="1", LEAN_NUM_THREADS="1"))
+        output = proc.stdout + proc.stderr
+        assert proc.returncode > 0, output
+        assert "excessive memory consumption" not in output.lower(), output
+        assert "(kernel)" in output and "type mismatch" in output and "mutant" in output, output
+
+
+def test_mutate_store_address():
+    reject_mutation("store_address")
+
+
+def test_mutate_store_value():
+    reject_mutation("store_value")
+
+
+def test_mutate_store_width():
+    reject_mutation("store_width")
+
+
+def test_mutate_load_address():
+    reject_mutation("load_address")
+
+
+def test_mutate_return_register():
+    reject_mutation("return_register")
+
+
+def test_mutate_guard_polarity():
+    reject_mutation("guard_polarity")
+
+
+def test_mutate_callee_target():
+    reject_mutation("callee_target")
+
+
+def test_mutate_stack_restore():
+    reject_mutation("stack_restore")
+
+
+def production_cases(elf, rows):
+    """Select by instruction and effect shape, independent of symbol names."""
+    cases = {}
+    for row in rows:
+        if row.get("indirect"):
+            cases.setdefault("indirect", row)
+        elif row.get("direct") and not row.get("optional") and not row["obj"]:
+            offset = row["target"] - elf.base
+            if (elf.text[offset:offset+1] == b"\xc3" and "bounds" not in row
+                    and all(chunk[0] not in range(80, 88) for chunk in row["chunks"])):
+                cases.setdefault("direct", row)
+        elif row.get("write") and not row["obj"] and row["chunks"][-2:] == [[72, 199, 7, 0, 0, 0, 0], [195]]:
+            cases.setdefault("write", row)
+        elif (row["branch"] and row["load"] and "callee" not in row and not row["obj"]
+              and row["chunks"][0] == [184, 1, 0, 0, 0]):
+            cases.setdefault("read", row)
+    return cases
+
+
+def production_witness(kind, row, loads):
+    """Supply concrete data and, for calls, a real nonempty callee trace."""
+    fn = tv.arguments(0, row).split()[0]
+    pc = row["pc"]
+    src = f"""
+open Solver.Core Solver.Machine.Image Solver.Binary.Artifact
+open Solver.Certificate.Translation.Symbolic.Modular
+def startCPU : X86.Cpu := sample {pc} 1
+"""
+    if kind == "indirect":
+        # The pointer slot and function entry both come from the file.
+        disp = int(re.search(r"disp := (0x[0-9a-fA-F]+)", row["ea"])[1], 16)
+        src += f"""
+def caller : X86.Cpu :=
+  {{ startCPU with
+    regs := startCPU.regs.set .rdi {(row["pointer"] - disp) % 2**64},
+    mem := startCPU.mem.writeSize .q {row["pointer"]} {row["target"]} }}
+"""
+    else:
+        src += "def caller := startCPU\n"
+    src += f"""
+def Live (a : X86.Cpu) : Prop :=
+  a.stopped = false ∧ a.rip.toNat = {pc} ∧ X86.canonical (dst a) = true ∧
+    ∃ x, Symbolic.Load.entry {fn} a none = some x
+theorem live : Live caller := ⟨rfl, rfl, rfl, _, rfl⟩
+"""
+    if kind == "read":
+        return src + "theorem inhabitedEntry : ∃ a, Live a := ⟨caller, live⟩\n"
+    src += f"def graph : Solver.Binary.Graph := {row['graph']}\n"
+    if kind == "write":
+        return src + """
+theorem inhabitedStore : ∃ a, Live a ∧
+    walk graph none a (fun c => pending c.act = true ∧ Requires (fun _ => 0) a a c)
+      (Input0.code.length + 1) false a := by
+  refine ⟨caller, live, ?_⟩
+  repeat' first | apply And.intro | rfl
+  change Separate caller .q 1
+  simp [Separate, show sp caller = 0x1008 from rfl, X86.Mem.span, X86.Size.bytes, List.range_succ]
+  all_goals decide +kernel
+"""
+    target = row["target"]
+    seg = tv.translated.executable(loads, target, row["target_size"])
+    if kind == "indirect":
+        site, t = tv.proof_args(row, row["graph"])[1].split("⟩ ⟨")
+        src += f"""
+def site : Indirect.Site := {site}⟩
+def importKey : Target := ⟨{t}
+def chosen := Indirect.cut caller site importKey
+theorem selectedSlot :
+    Indirect.slot caller site = {row["pointer"]} ∧
+    (Indirect.table importKey).matches [Indirect.row caller site importKey]
+      (Indirect.read caller) = true := ⟨rfl, rfl⟩
+theorem actualPointer : ∀ prior,
+    let mem := Solver.EndToEnd.LinkedPointer.store ⟨{row["image_entry"]}, virt⟩ prior
+    (Solver.EndToEnd.LinkedPointer.pointer (Indirect.slot caller site).toNat).load
+       (Solver.EndToEnd.LinkedBlock.mirror mem) 0 = (Indirect.word caller site).toNat := by
+  intro prior
+  obtain ⟨img, ⟨parseEq, linked⟩, _⟩ := cert_0.2
+  rw [virtParsed] at parseEq
+  cases parseEq
+  exact (linked prior).2.1
+"""
+        chunks = [[243, 15, 30, 250], [195]]
+        graph = f"[({target}, .user ⟨.endbr64, 4⟩), ({target+4}, .user ⟨.ret, 1⟩)]"
+        first = """  obtain ⟨n, p⟩ := fetched lift bound (a := chosen.cpu) rfl
+    (i := ⟨.endbr64, 4⟩) (by decide +kernel)
+  obtain ⟨m, q⟩ := fetched lift bound (a := Symbolic.machineStep ⟨.endbr64, 4⟩ chosen.cpu)
+    rfl (i := ⟨.ret, 1⟩) (by decide +kernel)
+  exact ⟨⟨n, [m], p.trans q, rfl, rfl⟩, fun _ => rfl⟩"""
+    else:
+        param = tv.proof_args(row, row["graph"])[1]
+        count = next(i+1 for i, chunk in enumerate(row["chunks"]) if chunk[0] == 232)
+        resume = pc + sum(map(len, row["chunks"][:count]))
+        src += f"""
+def importKey : Target := {param[6:-1]}
+def atTarget := (graph.take {count}).foldl (fun a ins => match ins.2 with
+  | .user i => Symbolic.machineStep i a
+  | _ => a) caller
+def chosen : Cut := ⟨atTarget, .invoke importKey atTarget, some {resume}⟩
+theorem actualCall :
+    walk graph (some importKey) caller (fun c => c = chosen)
+      (Input0.code.length + 1) false caller := by
+  repeat' first | apply And.intro | rfl
+"""
+        chunks = [[195]]
+        graph = f"[({target}, .user ⟨.ret, 1⟩)]"
+        first = """  obtain ⟨n, edge⟩ := fetched lift bound (a := chosen.cpu) rfl
+    (i := ⟨.ret, 1⟩) (by decide +kernel)
+  exact ⟨⟨n, [], edge, rfl, rfl⟩, fun _ => rfl⟩"""
+    return src + f"""
+def leaf : Chunks := {chunks}
+theorem inhabitedCall : ∃ a post, Live a ∧ ∀ before,
+    Requires (load ⟨{row["image_entry"]}, virt⟩ before) a post chosen := by
+  refine ⟨caller, chosen.cpu, live, fun before => ?_⟩
+  have bytes : fetch (load ⟨{row["image_entry"]}, virt⟩ before) {target} leaf.flatten.length =
+      leaf.flatten := by
+    rw [fetch_slice virt{seg}Valid virt{seg}Mem (load_loaded (parse_check virtParsed) before)
+      (by decide +kernel) (by decide +kernel)]
+    decide +kernel
+  have bound := Solver.Binary.Control.bound_chunks bytes
+  have lift : Solver.Binary.lift (Solver.Binary.layout {target} leaf) = some {graph} := by decide +kernel
+{first}
+"""
+
+
+@unittest.skipUnless(all(os.environ.get(k) for k in ("VMLINUX", "KIR", "MUSL_LIBC", "MIR")),
+                     "requires linked images and matching IR directories")
+def test_production_witnesses():
+    completed = set()
+    for image, ir in (("VMLINUX", "KIR"), ("MUSL_LIBC", "MIR")):
+        path = Path(os.environ[image]).resolve()
+        elf = tv.Elf(path)
+        header, loads, _ = tv.translated.layout(elf.data)
+        cases = production_cases(elf, tv.candidates(elf, Path(os.environ[ir]), loads))
+        with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
+            work = Path(tmp)
+            tv.prepare(path, work, header, loads)
+            for kind, row in cases.items():
+                proposals = list(tv.propose([row], work))
+                assert len(proposals) == 1 and "graph" in proposals[0][0], kind
+                case = dict(proposals[0][0], image_entry=header[0])
+                tv.lean(tv.replay_source(proposals) + production_witness(kind, case, loads), work)
+                completed.add(kind)
+    assert completed == {"read", "write", "direct", "indirect"}
 
 
 def load_tests(loader, tests, pattern):

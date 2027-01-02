@@ -12,9 +12,12 @@ open Klean.Llvm
 
 private def empty : Rt := { mem := Mem.empty }
 
--- A `cbr` condition is read at width 1: a word 2 is non-zero (taken), a
--- poison condition is UB, and an `undef` condition is word 0 (else).
+-- A `cbr` condition is read at width 1: a word 2 reads as 0 (else) and a
+-- word 3 as 1 (taken), a poison condition is UB, and an `undef` condition
+-- is word 0 (else).
 #guard (match finish { empty with regs := [("c", .word 2)] } .void (.cbr (.reg "c") "a" "b") with
+  | some (.jump "b") => true | _ => false)
+#guard (match finish { empty with regs := [("c", .word 3)] } .void (.cbr (.reg "c") "a" "b") with
   | some (.jump "a") => true | _ => false)
 #guard (finish { empty with regs := [("c", .poison)] } .void (.cbr (.reg "c") "a" "b")).isNone
 #guard (match finish empty .void (.cbr .undef "a" "b") with

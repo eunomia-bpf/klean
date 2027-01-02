@@ -271,6 +271,12 @@ theorem evalVal_below {r t : Rt} (h : StateBelow r t) {w : Nat} {v : Val} {x : W
   | poison => simp [Scalar.concrete] at hc
   | word y => cases below.word; exact ⟨_, hb, hc⟩
 
+theorem controlWord_below {r t : Rt} (h : StateBelow r t) {w : Nat} {v : Val} {x : Word}
+    (hx : controlWord r w v = some x) : controlWord t w v = some x := by
+  simp only [controlWord, Option.map_eq_some_iff] at hx ⊢
+  obtain ⟨y, hy, rfl⟩ := hx
+  exact ⟨y, evalVal_below h hy, rfl⟩
+
 theorem evalList_below {α : Type} {r t : Rt} (h : StateBelow r t) (w : α → Nat) (v : α → Val)
     (xs : List α) :
     Forward ListBelow (xs.mapM fun a => evalScalar r (w a) (v a))
@@ -438,18 +444,19 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
       generalize evalScalar t ty.bits a = p' at left ⊢
       generalize evalScalar t ty.bits b = q' at right ⊢
       simp only [Option.pure_def] at rest ⊢
-      obtain ⟨z, hz, rfl⟩ : ∃ z, (if v != 0 then p else q) = some z ∧
+      generalize maskU 1 v = bit at rest ⊢
+      obtain ⟨z, hz, rfl⟩ : ∃ z, (if bit != 0 then p else q) = some z ∧
           out = r.bindResult name z := by
         rcases p with - | (p | -) <;> rcases q with - | (q | -) <;>
-          cases e : v != 0 <;> simp [e] at rest ⊢ <;> exact rest.symm
-      have arm : Forward Below (if v != 0 then p else q) (if v != 0 then p' else q') := by
+          cases e : bit != 0 <;> simp [e] at rest ⊢ <;> exact rest.symm
+      have arm : Forward Below (if bit != 0 then p else q) (if bit != 0 then p' else q') := by
         split
         · exact left
         · exact right
       obtain ⟨z', hz', bz⟩ := arm z hz
       refine ⟨t.bindResult name z', ?_, h.bind name bz⟩
       rcases p' with - | (p' | -) <;> rcases q' with - | (q' | -) <;>
-        cases e : v != 0 <;> simp [e] at hz' ⊢ <;> subst hz' <;> rfl
+        cases e : bit != 0 <;> simp [e] at hz' ⊢ <;> subst hz' <;> rfl
   | zext from_ to v nneg =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -474,20 +481,21 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨p, hp, x, hx, rfl⟩ := run
     rw [mem]
     exact ⟨_, ⟨p, evalVal_below h hp, x, hx, rfl⟩, h.bind name (.refl _)⟩
-  | alloca elem count =>
+  | alloca elem count bits =>
     cases count with
     | none =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
-        Option.some.injEq] at run ⊢
-      subst run
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at run ⊢
+      obtain ⟨_, extent, rfl⟩ := run
       rw [mem]
-      exact ⟨_, rfl, (h.bind name (.refl _)).memory _⟩
+      exact ⟨_, ⟨_, extent, rfl⟩, (h.bind name (.refl _)).memory _⟩
     | some c =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-        Option.some.injEq] at run ⊢
-      obtain ⟨n, hn, rfl⟩ := run
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.map_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at run ⊢
+      obtain ⟨_, ⟨n, hn, rfl⟩, _, extent, rfl⟩ := run
       rw [mem]
-      exact ⟨_, ⟨n, evalVal_below h hn, rfl⟩, (h.bind name (.refl _)).memory _⟩
+      exact ⟨_, ⟨_, ⟨n, evalVal_below h hn, rfl⟩, _, extent, rfl⟩,
+        (h.bind name (.refl _)).memory _⟩
   | phi ty incoming =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -596,12 +604,12 @@ theorem finish_below {r t : Rt} (h : StateBelow r t) (ret : Ty) (term : Term) :
     simp only [finish, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
     obtain ⟨x, hx, rfl⟩ := run
-    exact ⟨_, ⟨x, evalVal_below h hx, rfl⟩, rfl⟩
+    exact ⟨_, ⟨x, controlWord_below h hx, rfl⟩, rfl⟩
   | switch v fallback cases_ =>
     simp only [finish, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
     obtain ⟨x, hx, rfl⟩ := run
-    exact ⟨_, ⟨x, evalVal_below h hx, rfl⟩, rfl⟩
+    exact ⟨_, ⟨x, controlWord_below h hx, rfl⟩, rfl⟩
 
 /-- Whole executions of the fragment: a run from a less defined state is
 matched by a run from every more defined one, with the same control path. -/

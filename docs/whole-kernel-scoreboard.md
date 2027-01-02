@@ -34,7 +34,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
-| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `c7e99b45` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
+| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `7ddec28d` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |

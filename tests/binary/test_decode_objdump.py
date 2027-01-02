@@ -146,7 +146,7 @@ def xmem(ea, width):
     return ("mem", width, effective(ea))
 
 
-def expected(op, length):
+def expected(op, length, code=b""):
     """The acceptable mnemonics and the operands in destination-first order."""
     if isinstance(op, str):
         op = [op]
@@ -226,10 +226,27 @@ def expected(op, length):
     if kind == "nop":
         if args[0] == "none":
             # `90` prints as `nop` and `66 90` as `xchg ax,ax`; the
-            # expected pair records the byte length so only that alias
-            # may use the exchange spelling.
-            return ("nop", "xchg"), ("nop_alias", length)
-        return "nop", None
+            # expected pair records the exact bytes so only that alias
+            # may use the exchange spelling (`f3 90` is `pause`, a
+            # different operation the decoder does not accept).
+            return ("nop", "xchg"), ("nop_alias", code.hex())
+        # `Op.nop (some rm)` retains the ModR/M operand but not the size
+        # prefix. Derive the width spelling from the accepted encoding:
+        # REX.W selects 64 bits, and otherwise `66` selects 16 bits.
+        word = False
+        wide = False
+        for byte in code:
+            if byte == 0x66:
+                word = True
+            elif 0x40 <= byte <= 0x4f:
+                wide = byte & 8 != 0
+            elif byte in (0x0f, 0x1f):
+                break
+        z = "q" if wide else "w" if word else "d"
+        value = args[0]
+        if tail(value[0]) == "some":
+            value = value[1]
+        return "nop", [operand(value, z)]
     if kind == "xchg":
         return "xchg", [operand(args[1], size(args[0])), operand(args[2], size(args[0]))]
     if kind == "xadd":
@@ -362,7 +379,7 @@ def disassemble(codes):
 
 def mismatch(code, length, op, slot, shown):
     """Describe how a decoding differs from objdump's line at `slot`, or None."""
-    result = expected(op, length)
+    result = expected(op, length, code)
     names, wanted = result[0], result[1]
     addr32 = result[2] if len(result) > 2 else None
     names = (names,) if isinstance(names, str) else names
@@ -376,9 +393,11 @@ def mismatch(code, length, op, slot, shown):
     if not words or words[0] not in names:
         return f"mnemonic {names}: {text}"
     if wanted and wanted[0] == "nop_alias":
-        # `90` prints as `nop`; only the two-byte `66 90` alias is
-        # printed as an exchange, and only the identity `xchg ax,ax`.
-        ok = (length == 1 and words == ["nop"]) or (length == 2 and words == ["xchg", "ax,ax"])
+        # Keyed on the exact bytes: `90` prints as `nop` and only the
+        # `66 90` alias is printed as the identity `xchg ax,ax`. A
+        # same-length `f3 90` prints as `pause`, which must not pass.
+        spelling = {"90": ["nop"], "6690": ["xchg", "ax,ax"], "f390": ["pause"]}
+        ok = words == spelling.get(code.hex())
         return None if ok else f"nop alias {wanted}: {text}"
     if wanted is None:
         return None
@@ -426,7 +445,8 @@ def main():
              "0fb1c3", "480fb1c3", "0fb10b", "0fb103",
              "87c3", "0fc103",
              "f00103", "f00fb103", "f0ff8303000000", "ff8303000000",
-             "67e0fe", "67e1fe", "6690"]
+             "67e0fe", "67e1fe", "6690",
+             "0f1f00", "0f1f01", "660f1f00", "0f1fc0"]
     rows = decode(fixed + samples())
     missing = set(fixed) - {code.hex() for code, _, _ in rows}
     if missing:
@@ -474,16 +494,58 @@ def main():
 
     # `nop none` is spelled by objdump as `xchg ax,ax` only for the `66 90`
     # alias; other exchanges decode as `xchg` and must not pass as `nop`.
-    nop_probes = decode(["90", "6690"])
-    nop_lines = disassemble([code for code, _, _ in nop_probes])
-    for (code, length, op), slot, line in zip(nop_probes, (0, SLOT), nop_lines):
+    # `f3 90` is `pause`: the decoder rejects it, so it earns no credit,
+    # and its two-byte length must not borrow the `66 90` spelling.
+    nop_probes = decode(["90", "6690", "f390"])
+    if [code.hex() for code, _, _ in nop_probes] != ["90", "6690"]:
+        sys.exit(f"nop probes accepted {[code.hex() for code, _, _ in nop_probes]}")
+    genuine = [bytes.fromhex(h) for h in ("90", "6690", "f390")]
+    genuine_lines = disassemble(genuine)
+    if [line[1] for line in genuine_lines] != ["nop", "xchg   ax,ax", "pause"]:
+        sys.exit(f"nop genuine lines {genuine_lines}")
+    for (code, length, op), slot, line in zip(nop_probes, (0, SLOT), genuine_lines):
         if mismatch(code, length, op, slot, line) is not None:
             sys.exit(f"nop probe {code.hex()} does not match: {line}")
     for code, length, op, slot, wrong in (
+            (nop_probes[0][0], nop_probes[0][1], nop_probes[0][2], 0, "xchg ax,ax"),
+            (nop_probes[0][0], nop_probes[0][1], nop_probes[0][2], 0, "pause"),
             (nop_probes[0][0], nop_probes[0][1], nop_probes[0][2], 0, "xchg ebx,eax"),
-            (nop_probes[1][0], nop_probes[1][1], nop_probes[1][2], SLOT, "nop")):
+            (nop_probes[1][0], nop_probes[1][1], nop_probes[1][2], SLOT, "nop"),
+            (nop_probes[1][0], nop_probes[1][1], nop_probes[1][2], SLOT, "pause"),
+            (genuine[2], 2, parse_repr("X86.Op.nop none"), 2 * SLOT, "nop"),
+            (genuine[2], 2, parse_repr("X86.Op.nop none"), 2 * SLOT, "xchg ax,ax")):
         if mismatch(code, length, op, slot, (length, wrong)) is None:
             sys.exit(f"nop probe {code.hex()} accepted {wrong}")
+    # Multi-byte NOPs retain their ModR/M operand and size spelling in the
+    # oracle. Genuine lines must match; removing the operand, swapping the
+    # base register at the same length, or changing a register must fail.
+    nop_rm_probes = decode(["0f1f00", "0f1f01", "660f1f00", "0f1fc0", "480f1fc0"])
+    if [code.hex() for code, _, _ in nop_rm_probes] != [
+            "0f1f00", "0f1f01", "660f1f00", "0f1fc0", "480f1fc0"]:
+        sys.exit(f"nop operand probes accepted {[code.hex() for code, _, _ in nop_rm_probes]}")
+    nop_rm_lines = disassemble([code for code, _, _ in nop_rm_probes])
+    if [line[1] for line in nop_rm_lines] != [
+            "nop    DWORD PTR [rax]", "nop    DWORD PTR [rcx]",
+            "nop    WORD PTR [rax]", "nop    eax", "nop    rax"]:
+        sys.exit(f"nop operand genuine lines {nop_rm_lines}")
+    for (code, length, op), slot, line in zip(
+            nop_rm_probes, (i * SLOT for i in range(len(nop_rm_probes))), nop_rm_lines):
+        if mismatch(code, length, op, slot, line) is not None:
+            sys.exit(f"nop operand probe {code.hex()} does not match: {line}")
+    for code, length, op, slot, wrong in (
+            (nop_rm_probes[0][0], nop_rm_probes[0][1], nop_rm_probes[0][2], 0, "nop"),
+            (nop_rm_probes[0][0], nop_rm_probes[0][1], nop_rm_probes[0][2], 0,
+             "nop DWORD PTR [rcx]"),
+            (nop_rm_probes[1][0], nop_rm_probes[1][1], nop_rm_probes[1][2], SLOT,
+             "nop DWORD PTR [rax]"),
+            (nop_rm_probes[2][0], nop_rm_probes[2][1], nop_rm_probes[2][2], 2 * SLOT,
+             "nop DWORD PTR [rax]"),
+            (nop_rm_probes[3][0], nop_rm_probes[3][1], nop_rm_probes[3][2], 3 * SLOT,
+             "nop ecx"),
+            (nop_rm_probes[4][0], nop_rm_probes[4][1], nop_rm_probes[4][2], 4 * SLOT,
+             "nop eax")):
+        if mismatch(code, length, op, slot, (length, wrong)) is None:
+            sys.exit(f"nop operand probe {code.hex()} accepted {wrong}")
     for code, length, op in decode(["87c3", "8703"]):
         if mismatch(code, length, op, 0, (length, "nop")) is None:
             sys.exit(f"xchg {code.hex()} accepted as nop")

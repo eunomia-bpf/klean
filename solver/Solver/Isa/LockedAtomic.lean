@@ -438,6 +438,8 @@ open _root_.X86
 
 inductive Update where
   | inc | dec
+  | xchg (src : GPR)
+  | arith (subtract : Bool) (src : Operand)
   | xadd (src : GPR)
   | cmpxchg (src : GPR)
   | bit (set : Bool) (index : Val)
@@ -445,6 +447,8 @@ inductive Update where
 def Update.op (sz : Size) (e : Ea) : Update → Op
   | .inc => .un .inc sz (.mem e)
   | .dec => .un .dec sz (.mem e)
+  | .xchg r => .xchg sz (.mem e) (.reg r)
+  | .arith sub src => .bin (if sub then .sub else .add) sz (.mem e) src
   | .xadd r => .xadd sz (.mem e) r
   | .cmpxchg r => .cmpxchg sz (.mem e) r
   | .bit set i => .bit (if set then .bts else .btr) sz (.mem e) (.imm i)
@@ -456,6 +460,11 @@ def Update.result (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu) : Cpu 
   let t := match k with
     | .inc => (s.setFlags (Flags.inc sz old s.flags)).writeMem sz a (Flags.addResult sz old 1)
     | .dec => (s.setFlags (Flags.dec sz old s.flags)).writeMem sz a (Flags.subResult sz old 1)
+    | .xchg r => (s.writeMem sz a (s.getReg sz r)).setReg sz r old
+    | .arith sub src =>
+      let v := s.readOperand sz (s.rip + BitVec.ofNat 64 len) src
+      if sub then (s.setFlags (Flags.sub sz old v s.flags)).writeMem sz a (Flags.subResult sz old v)
+      else (s.setFlags (Flags.add sz old v s.flags)).writeMem sz a (Flags.addResult sz old v)
     | .xadd r =>
       let v := s.getReg sz r
       let t := (s.setFlags (Flags.add sz old v s.flags)).setReg sz r old
@@ -480,6 +489,19 @@ theorem Update.effect (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu)
     step ⟨k.op sz e, len⟩ s = k.result sz e len s ∧
     (k.result sz e len s).stopped = false := by
   cases k with
+  | xchg r =>
+    simp [op, supported] at ok
+    refine ⟨?_, live⟩
+    simp [op, result, step, live, Op.lockIllegal, Op.anyLocked, Op.lockable,
+      Operand.locked, Operand.isMem, Operand.isImm, wellFormed2, ok, Cpu.readOperand,
+      Cpu.writeOperand, Cpu.advance, Cpu.setRip]
+    <;> rfl
+  | arith sub src =>
+    cases sub <;> cases src <;> simp [op, supported, Operand.isMem] at ok <;>
+      refine ⟨?_, live⟩ <;>
+      simp [op, result, step, live, Op.lockIllegal, Op.anyLocked, Op.lockable,
+        Operand.locked, Operand.isMem, wellFormed2, ok, Cpu.readOperand,
+        Cpu.writeOperand, addr_setFlags, Cpu.advance, Cpu.setRip]
   | xadd r =>
     simp [op, supported] at ok
     have moved : ∀ (f : Flags) (v : Val) (nr : Val),
@@ -506,5 +528,49 @@ theorem Update.effect (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu)
       simp [op, result, step, live, Op.lockIllegal, Op.anyLocked, Op.lockable,
         Operand.locked, Operand.isMem, ok, Cpu.readOperand, Cpu.writeOperand,
         addr_setFlags, Cpu.advance, bitValue, Cpu.undefBit] <;> rfl
+
+end Solver.Isa.LockedAtomic
+
+/-! Memory bit strings with signed register offsets, with or without LOCK.
+The ISA checks the selected byte before changing flags or memory. -/
+namespace Solver.Isa.LockedAtomic
+open _root_.X86
+
+def bitResult (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu) : Cpu :=
+  let a := bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)
+  if !canonical a then
+    s.halt (.unimplemented "non-canonical bit-string byte address (#GP(0) in hardware)")
+  else
+    let old := s.readMem .b a
+    let n := (s.getReg .q r).toNat % 8
+    let (pf, t) := s.undefBit
+    let (af, t) := t.undefBit
+    let (sf, t) := t.undefBit
+    let (ofl, t) := t.undefBit
+    let t := t.setFlags { s.flags with cf := old.getLsbD n, pf, af, sf, «of» := ofl }
+    (t.writeMem .b a (bitValue (if set then .bts else .btr) .b old n)).advance len
+
+theorem bit_effect (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu)
+    (live : s.stopped = false) :
+    step ⟨.bit (if set then .bts else .btr) .q (.mem e) (.reg r), len⟩ s =
+      bitResult set e r len s := by
+  cases set <;> simp [bitResult, step, live, bitValue, Op.lockIllegal, Op.anyLocked,
+    Op.lockable, Operand.locked, Operand.isMem, Cpu.advance, Cpu.setRip]
+
+theorem bit_outcome (set : Bool) (e : Ea) (r : GPR) (len : Nat) (s : Cpu)
+    (live : s.stopped = false) :
+    let a := bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)
+    let t := bitResult set e r len s
+    let n := (s.getReg .q r).toNat % 8
+    let old := s.readMem .b a
+    if canonical a then
+      t.stopped = false ∧ t.flags.cf = old.getLsbD n ∧ t.rip = s.rip + BitVec.ofNat 64 len ∧
+      t.mem = s.mem.writeSize .b a (Value.trunc .b
+        (if set then old ||| ((1 : Val) <<< n) else old &&& ~~~((1 : Val) <<< n)))
+    else t.stopped = true ∧ t.rip = s.rip ∧ t.mem = s.mem ∧ t.flags = s.flags := by
+  have running : s.ms = none := by simpa [Cpu.stopped] using live
+  cases set <;> by_cases h : canonical (bitStringByte s .q e r false (s.rip + BitVec.ofNat 64 len)) <;>
+    simp [bitResult, h, bitValue, Cpu.advance, Cpu.writeMem, Cpu.setFlags, Cpu.undefBit,
+      Cpu.stopped, Cpu.halt, running] <;> rfl
 
 end Solver.Isa.LockedAtomic

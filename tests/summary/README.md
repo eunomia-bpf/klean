@@ -125,6 +125,199 @@ One axis then pays for the block and the worst-case reset of every lower
 axis. Every branch, including early exits, must pay for its successor.
 Strong induction on total credit bounds the whole execution.
 
+### Replay of production cyclic functions
+
+[Summary](production/summary.json) · [all cyclic identities and complete tables](production/cycles.jsonl) · [historical internal replays](production/retained.json)
+
+The unit of counting is a pair of IR file and function name. The input
+is the Clang 19.1.7 snapshot of musl 1.2.5, BusyBox 1.37.0 and Linux 7.4
+(2,238 files, 19,498 extracted functions). The search uses zero loop
+visits. Each checked row has one budget. A separate locality proof can
+also contribute to the call-free column. Counts for nested ranks are by
+function, regardless of depth.
+
+| Inventory | Cyclic | Internal | Direct | Comparable | Returning | Expanded | Call-free cycles | Nested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Published #1489 | 5,011 | 262 | 609 | 871 | 348 | 1,219 | 532 | 115 |
+| Published #1762 | 5,011 | 359 | 1,049 | 1,408 | 939 | 2,347 | 851 | 153 |
+| musl 1.2.5 | 362 | 42 | 128 | 170 | 57 | 227 | 86 | 16 |
+| BusyBox 1.37.0 | 224 | 35 | 78 | 113 | 22 | 135 | 54 | 5 |
+| Linux 7.4 | 4,425 | 374 | 1,217 | 1,591 | 1,735 | 3,326 | 940 | 173 |
+| Total | 5,011 | 451 | 1,423 | 1,874 | 1,814 | 3,688 | 1,080 | 194 |
+
+**Coverage boundaries.** The first two columns of proofs cover the
+internal machine and direct callers. Their sum is the comparable
+measurement. The expanded measurement adds callers on the returning
+machine. All three are prefix bounds. They allow a fault and make no
+claim about wall-clock time.
+
+Of the remaining 1,323 functions, 1,322 have no proposed certificate.
+The combined replay for Linux `HUF_decompress4X1_usingDTable_internal_bmi2`
+stayed open under the 4 GiB limit. It contributes to none of the proof
+columns. The inventory records `pricingGraph` for every checked row.
+An offset table with zero induction axes counts as acyclic even when
+its table format is called `linear`.
+
+The offset proof propagates a conditional fact through pointer loads,
+successful pointer-to-integer conversions, preserved registers and phi
+copies. A concrete pointer accepted by such a conversion has block zero,
+even when the result is dead. Poison cannot satisfy a demand for a
+concrete word. The SSA semantics rejects a nonzero change of offset on
+block zero. A later conversion can justify a cut only if the original
+register survives to the conversion. Lean checks each omitted edge on
+the complete declaration, including all instructions before that edge.
+
+| Pricing graph | Internal | Comparable | Expanded | Nested |
+| --- | ---: | ---: | ---: | ---: |
+| Recurrence rank | 291 | 942 | 1,337 | 194 |
+| Acyclic after invariant cuts | 160 | 932 | 2,351 | 0 |
+
+Of the recurrence proofs, 118 also use offset facts.
+[Edge pricing](production/pricing.py) can stop one incoming edge at a
+join while retaining the others. Restricting cuts to an unranked component
+or one label can preserve enclosing and inner ranks. The 775-point table
+for Linux `check_func_args` exceeded the replay heap. Its checked fallback
+on the same SSA has limit 16 and an acyclic pricing graph.
+
+1,361 rows use the explicit-address emission. This exposes
+conversions that can fault before the first back edge, even when a
+native address calculation would succeed. 95 rows use nonvolatile
+byte transfers (36 internal, 67 nested), including
+3 with `moveLoops`. Moves bypass zero length and copy in
+descending order for a higher destination. These classifications overlap.
+The claims concern emitted SSA only. They establish neither equivalence
+under interference nor native memory safety.
+
+All 262 internal bodies from #1489 replay at their original SSA identities.
+The current run has 260 identical internal receipts. The earlier
+declarations and proofs for `arch_irq_stat_cpu` and the 32-bit boot
+`strncmp` are in `retained.json`. They contribute nothing extra to the
+current denominator or totals.
+
+**Successful completion.** [Heap certificates](production/heap.json) include
+the entire emitted bodies, predicates, arguments and kernel proofs.
+There are 18 successful return proofs. Three Linux searches with a zero
+needle work for every `Sentinel.terminated` span. The predicate requires
+initialized, private, non-poison bytes up to the first zero at distance n
+and defined unit increments without offset wrap. Each theorem returns the
+pointer at displacement n, including when n is zero.
+
+| Function | Block visits |
+| --- | ---: |
+| `strchrnul` | n + 3 |
+| `strchr` | 2n + 2 |
+| `strrchr` | n + 3 |
+
+Sixteen byte-array examples include the 12 original sentinel mutations
+and add Linux `memcmp`, `strncat`, `memchr_inv` and the compressed boot
+implementation of `strchr`. Changing byte 2 from zero to 88 (66 for
+`memchr_inv`) breaks the span predicate and the expected observation.
+The copy examples also check the destination bytes. Both `strlen` proofs
+remain exit-only.
+
+[Mutable cells](production/Cells.lean.in) handle Linux `llist_reverse_order`
+and BusyBox `llist_rev`. In any heap of distinct keys containing the
+aligned 64-bit links 8 → 24 → 16 → 0, each load reads the current heap
+and each store changes it. Only allocated cells can reply. Both functions
+return 16 with links 16 → 24 → 8 → 0, in 22 and 27 instructions respectively.
+The proof includes the exact effect steps and allows unrelated allocations
+and any ordering of the cells. Changing the last link to 8 violates the
+invariant and prevents that return at the same step count. These two
+conditional results quantify over heap extensions of a fixed layout.
+They do not establish reversal for arbitrary list lengths.
+
+**Executed calls.** [Full certificates](production/pairs.json) contain both
+bodies, every call site, caller and callee tables, return types and the
+complete Lean proofs. A prefix may end in a callee or resume through a
+matched pop. The bound is C × (L + 2), where C is the caller limit and L
+the maximum checked target limit. In `xattr_supports_user_prefix` the bound
+covers both `strncmp` and the additional noncyclic call to `is_bad_inode`.
+Only a target called inside a cyclic component counts toward the 32
+cyclic budgets and 24 executed cyclic sites. Nine additional callers have
+a cyclic body and a site outside the cycle. Cross-unit targets need a
+unique strong definition in the Linux archive. Three cyclic budgets
+involve pointer-returning targets. Their 64-bit response interface has an
+exact round trip only for words below 2^64. The budget itself covers every
+prefix.
+
+[Trace](production/Trace.lean) distinguishes a supplied register state
+at a real instruction from a path starting at caller entry. A local
+witness checks the call, callee execution to a word, matched reply,
+destination and one resumed step. Nine distinct callers additionally
+reach the site from entry. In each case the proof evaluates the operands
+at that frame, checks arity, compares each argument with its callee entry
+register and applies the composed budget. Three reached sites lie inside
+cycles, including `__uuid_parse` after 605 caller steps. Two of the nine
+calls have no arguments. These traces use explicit shared-memory replies.
+
+Six entry paths also return from the enclosing caller. The two in-cycle
+cases are `tty_value_to_baud(0)` in 25 steps and `prandom_bytes_state`
+with a four-byte request in 54. The other four are `find_equiv_id`,
+`xattr_resolve_name`, `hash` and `check_cb_pad`. A separate
+[repeated execution](production/Rounds.lean.in) makes a 32-byte request.
+Eight calls to `prandom_u32_state` have matched arguments, returns and
+resumptions in the same execution. For each i from 1 through 8 there is
+a bounded prefix of length 4 + 47i. Three more steps complete the caller
+at 383. Each caller counts once regardless of visit count.
+
+The [cross-tab](production/cross-tab.json) joins endpoints by unit and
+symbol against all 201 historical roots and their reachable callees.
+Indices refer to `pairs.json`. The independent reconstruction uses
+#1196 at `637ce749` on the same IR (157 cross-unit roots, maximum limit
+156). No caller is a historical root. Four cyclic targets occur among
+the descendants of six historical roots.
+
+**Shared invariants.** [Inference](../../solver/flow/reduced_product.py)
+computes `ReducedProduct.cuts` with `infer`. [The replay](production/reuse.py)
+counts actual invocations across construction and projection. All 12
+production definitions use one fixed point each for selectors, explicit
+store payloads and step bounds. They have 92 cutpoints in total, with
+4–29 per function. The [receipts](production/reuse.json)
+include parsed definitions, interval maps, rows and proofs. Offline replay
+reruns inference, checks object identity, compares the regenerated cuts
+and rows, and checks each theorem in Lean.
+
+Three Linux loops exercise the full sweep, including the same parameter
+assumption for `step_cuts` and `cuts`. Nine acyclic functions across all
+three corpora spend longest-path credit at the same cuts. Their
+`atArity` theorem assumes matching argument count. These nine stay
+outside the cyclic totals.
+
+| Linux function | Self-edge register | Interval | Step limit |
+| --- | --- | --- | ---: |
+| `early_ioremap_setup` | `%6` | [1, 7] | 66 |
+| `wait_bit_init` | `%6` | [1, 255] | 2,562 |
+| `xz_crc32_init` | `%40` | [1, 255] | 10,754 |
+
+Narrowing each loop's back-edge interval to [1, 1] causes all three
+checks to reject it. For each acyclic function the mutation narrows one
+non-singleton interval to its lower endpoint. All 36 rejections keep
+the remaining cutpoints and emitted bodies fixed.
+
+**Reproduction.** With both certificate modules built, run
+`python3 tests/summary/production/replay.py` to audit the archived heap,
+call and reuse proofs directly, including their negative tests. The full
+inventory replay below also requires the IR.
+
+Run from the repository root. Use a fresh output directory. IR filenames below each of
+`busybox/`, `linux/` and `musl/` are flattened relative source paths with
+a `.ll` suffix. The build directory contains the Linux compilation database
+and `vmlinux.a`. Historical proposals use the specified commits in memory.
+All Lean checks use the current implementation.
+
+```sh
+export LAKE_JOBS=1 LEAN_NUM_THREADS=1
+p=tests/summary/production
+python3 "$p/cycles.py" "$ir" "$out" --loop-visits 0
+python3 "$p/history.py" internal "$ir" "$build" "$out/prior"
+python3 "$p/cycles.py" "$ir" "$out/prior" --loop-visits 0 --phase check
+python3 "$p/history.py" direct "$ir" "$build" "$out"
+python3 "$p/heap.py" "$ir"
+python3 "$p/pairs.py" "$ir" "$build"
+python3 "$p/reuse.py" "$ir"
+python3 "$p/report.py" "$out" "$out/prior" "$out/201.json" "$out/results.json"
+```
+
 ### Explicit addresses and nested ranks for #1016
 
 Run the zero-visit command below once per Clang 19.1.7 inventory. Count

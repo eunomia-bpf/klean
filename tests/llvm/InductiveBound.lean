@@ -160,8 +160,8 @@ private def checkedWalk (pred : IcmpPred) (fallback : Val) (addr : String) : Fn 
       ⟨some "x", .phi .ptr [(.reg "p", "entry"), (.reg "next", "loop")]⟩,
       ⟨some "byte", .load (.i 8) (.reg addr) 1⟩,
       ⟨some "q", .gep (.i 8) (.reg "x") [⟨.i 64, .int 64 1⟩]⟩,
-      ⟨some "lo", .zext 64 64 (.reg "x") false⟩,
-      ⟨some "hi", .zext 64 64 (.reg "q") false⟩,
+      ⟨some "lo", .ptrtoint 64 (.reg "x")⟩,
+      ⟨some "hi", .ptrtoint 64 (.reg "q")⟩,
       ⟨some "ok", .icmp pred 64 (.reg "lo") (.reg "hi")⟩,
       ⟨some "next", .select (.reg "ok") .ptr (.reg "q") fallback⟩],
       .cbr (.reg "byte") "loop" "exit"⟩,
@@ -397,6 +397,8 @@ example (rt : Rt) : ∃ f k,
   obtain ⟨k, call, resumed⟩ := LoopBound.Direct.resume_word (leaf := leaf) (f := frame)
     (fun _ _ _ => none) (w := 3) (b := 64) rfl rfl rfl rfl rfl (by decide)
   refine ⟨frame, ?_⟩
+  have ordinary : Klean.Llvm.isMemName leaf.name = false :=
+    show Klean.Llvm.isMemName (returning (.i 64) (.i 64)).2.name = false by decide +kernel
   have entry : Effect.enter leaf [] rt = some (.running
     ⟨leaf, ⟨"entry", [], .ret (some (.int 64 3))⟩, Klean.Llvm.entryState leaf [] rt⟩) := rfl
   have ret : LoopBound.Direct.Steps (.running
@@ -412,8 +414,62 @@ example (rt : Rt) : ∃ f k,
     rw [← word, resumed]
     exact .step (.tau (fun _ _ _ => none) rfl)
       (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
-  exact ⟨k, rfl, call, .push _ call entry (.stop _),
-    .pop _ call entry ret (.inr rfl) after, branch⟩
+  exact ⟨k, rfl, call, .push _ ordinary call entry (.stop _),
+    .pop _ ordinary call entry ret (.inr rfl) after, branch⟩
+
+-- A body that shares a memory intrinsic's name is not its implementation.
+private def intrinsic : String := "llvm.memset.p0.i64"
+
+private def fill : Fn :=
+  { name := "fill", params := [], ret := .i 64, blocks := [⟨"entry", [⟨none,
+      .call ⟨.fn intrinsic, [.null, .int 8 0, .int 64 8, .int 1 0], none, false⟩⟩],
+      .ret (some (.int 64 0))⟩] }
+
+private def impostor : Fn := { leaf (.ret (some (.int 64 3))) with name := intrinsic }
+private def other : Fn := leaf (.ret (some (.int 64 3)))
+
+example : LoopBound.Direct.boundTo fill impostor = false := by decide +kernel
+example : LoopBound.Direct.Pair.binds fill impostor other = false := by decide +kernel
+example : LoopBound.Direct.Pair.binds fill other impostor = false := by decide +kernel
+
+private def fillFrame (rt : Rt) : Effect.Frame :=
+  ⟨fill, fill.blocks.head (by decide), Klean.Llvm.entryState fill [] rt⟩
+
+-- The request stays visible, and neither trace relation can get past it.
+example (rt : Rt) (resolve : Effect.Resolve) :
+    ∃ k, Effect.next resolve (fillFrame rt) = .vis (.call intrinsic) k := ⟨_, rfl⟩
+
+private theorem no_local (rt : Rt) (x : Effect.Control) :
+    ¬ LoopBound.Direct.Local (.running (fillFrame rt)) x := by
+  intro step
+  cases step with
+  | tau resolve eq => cases eq
+  | ret resolve eq => cases eq
+  | effect resolve res eq visible => cases eq; exact visible _ rfl
+
+example (rt : Rt) (n : Nat)
+    (path : LoopBound.Direct.Prefix impostor (.running (fillFrame rt)) n) : n = 0 := by
+  cases path with
+  | stop => rfl
+  | step step _ => exact absurd step (no_local rt _)
+  | push _ ordinary => exact absurd ordinary (by decide +kernel)
+  | pop _ ordinary => exact absurd ordinary (by decide +kernel)
+
+example (rt : Rt) (n : Nat)
+    (path : LoopBound.Direct.Pair.Trace impostor other (.running (fillFrame rt)) n) : n = 0 := by
+  have rejected : ∀ {leaf : Fn}, leaf = impostor ∨ leaf = other →
+      Solver.Core.EffectRequest.call intrinsic = .call leaf.name → Klean.Llvm.isMemName leaf.name = false →
+      False := by
+    rintro _ (rfl | rfl) name ordinary
+    · exact absurd ordinary (by decide +kernel)
+    · exact absurd (Solver.Core.EffectRequest.call.inj name) (by decide)
+  cases path with
+  | stop => rfl
+  | step step _ => exact absurd step (no_local rt _)
+  | push _ target ordinary eq =>
+    exact (rejected target (Solver.Core.LocalOutcome.vis.inj eq).1 ordinary).elim
+  | pop _ target ordinary eq =>
+    exact (rejected target (Solver.Core.LocalOutcome.vis.inj eq).1 ordinary).elim
 
 open InductiveBound.Sentinel
 

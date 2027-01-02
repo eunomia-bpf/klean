@@ -97,7 +97,7 @@ libraries, and future self-bootstrapping.
 - Every theorem registered in `.klean/AxiomCheck.lean` must depend **only** on
   standard Lean 4 axioms `{propext, Classical.choice, Quot.sound}`.
 - No checked-in generated `*Src.lean`, `*Prog.lean`, or `*Names.lean` dumps.
-- No `.gitmodules` and no `"type": "path"` entries in `lake-manifest.json`.
+- No `.gitmodules` entries beyond the single opt-in, shallow LLVM fork pin at `toolchain/llvm-project` (DECISIONS.md, ADR-016), and no `"type": "path"` entries in `lake-manifest.json`.
 - Target-code resilience: proofs must be produced automatically from fresh
   extraction so ordinary C/C++ changes in target projects re-verify in CI
   without rewriting manual proofs.

@@ -116,15 +116,65 @@ rule rejects it. The proof bounds selected steps on emitted SSA. It
 does not establish that memory accesses are valid or that a fault cannot
 occur.
 
-For a nested component the search removes an outer back edge and checks
-the remaining cyclic components for independent inner latches. A plan
-with `ranking` set to `lexicographic` uses two ranks. Its Nat budget is
-`base + innerScale * innerRank + outerScale * outerRank`. While the outer
-rank is preserved, the inner payment covers the current block. Restarting
-the inner loop spends an outer decrease or a separately prepaid reset.
-The outer scale includes initialization and the entire inner range. Every
-reachable branch, including early exits, has to pay for its successor.
-The checker proves strict descent of total credit by strong induction.
+For nested components the search cuts a latch, then recursively ranks
+each remaining cyclic component. A lexicographic plan stores its
+enclosing axes from outermost to innermost. Total credit is the base
+plus the sum of each scale times its rank. The checker can skip a common
+prefix only when its registers and any distance endpoints are preserved.
+One axis then pays for the block and the worst-case reset of every lower
+axis. Every branch, including early exits, must pay for its successor.
+Strong induction on total credit bounds the whole execution.
+
+### Explicit addresses and nested ranks for #1016
+
+Run the zero-visit command below once per Clang 19.1.7 inventory. Count
+one kernel-checked inductive receipt per (IR file, function). The two
+comparison rows distinguish the published measurement from a fresh run
+at its merge commit.
+
+| Snapshot | Cyclic | Internal | Direct | Internal + direct | Returning | All inductive | Call-free cycles | Nested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 362 | 39 | 82 | 121 | 13 | 134 | 73 | 13 |
+| BusyBox 1.37.0 | 224 | 29 | 38 | 67 | 7 | 74 | 42 | 5 |
+| Linux 7.4 | 4,425 | 194 | 489 | 683 | 328 | 1,011 | 417 | 97 |
+| Total | 5,011 | 262 | 609 | 871 | 348 | 1,219 | 532 | 115 |
+| Replay at a7fc2dfc | 5,011 | 224 | 508 | 732 | 283 | 1,015 | 440 | 92 |
+| Published #1422 | 5,011 | 224 | 479 | 703 | 277 | 980 | 434 | 85 |
+
+The recursive allocation layout expansion in #1409 accounts for the
+35 additional callers at the merge commit. Using the earlier allocation
+resolver on the same IR excludes 3 musl, 3 BusyBox and 29 Linux bodies.
+The remaining 980 emitted definitions match the replay by file, function
+and SSA identity. All 1,015 pairs retain their proof category. Only the
+three previously unsized musl bodies change SSA. No inductive receipt
+uses an unsized placeholder.
+
+**What the bounds cover.** Internal checks the entire emitted body.
+The 270 additional call-free proofs establish cycle locality separately
+from their caller budgets. Nested counts functions once regardless of
+depth. Neither a caller budget nor a step bound proves memory safety,
+a successful return, or execution time on a linked machine.
+
+**Address arithmetic.** With `--step-only --loop-visits 0`, an open
+cycle can retry with `explicitAddresses` in its plan. Extraction makes
+constant global byte addresses and integer projections explicit at
+their uses. On integral 64-bit layouts a positive single-index inbounds
+GEP retains its pointer result only when the new unsigned offset exceeds
+the old offset. The alternative is poison. The checker follows both
+casts, the comparison and select, and requires a concrete old word.
+An unchecked GEP can wrap. A load can repeat the same byte indefinitely.
+Neither alone proves descent. A conditional sentinel proof still checks
+the original compact body, separately from any expanded step bound.
+
+**Concrete transfers.** For little-endian IR, constant byte stores of
+one, two, four or eight bytes can use integer stores. A non-atomic,
+non-volatile 128-bit integer vector copy can use two 64-bit accesses at
+each original transfer site. All uses of a split load must be matching
+stores. This accounts for each emitted step and changes access granularity.
+It gives no atomicity or equivalence guarantee. Vector arithmetic and
+unresolved operands remain excluded. In units with `returns_twice`,
+the forward pass checks declarations, definitions and call-site
+attribute groups before proposing locality. Unknown targets stay open.
 
 ### Address-dependent induction and direct execution for #1016
 
@@ -213,8 +263,9 @@ Run once per snapshot on the same three Clang 19.1.7 IR inventories
 as #1136. Use a fresh JSON path for each run.
 
 ```sh
-LEAN_NUM_THREADS=1 lake build Solver.Certificate.LoopBound Solver.Certificate.InductiveBound
-LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+export LAKE_JOBS=1 LEAN_NUM_THREADS=1
+lake build Solver.Certificate.LoopBound Solver.Certificate.InductiveBound
+python3 solver/flow/solve.py --work-dir "$IR" \
     --step-only --loop-visits 0 --cutpoints "$OUT.json"
 ```
 

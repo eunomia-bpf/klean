@@ -135,6 +135,15 @@ def load_pack(path):
     data = read_pack(path)
     target = data.pop("target", None)
     bindings = extract.asm_global_rules(data.pop("asm_globals")) if "asm_globals" in data else {}
+    flag_masks = data.pop("flag_masks", {})
+    if not isinstance(flag_masks, dict):
+        raise ValueError("expected a [flag_masks] table of global names to bit masks")
+    for name, mask in flag_masks.items():
+        if ("asm_globals", name) not in bindings:
+            raise ValueError(f"flag mask for unbound global: {name}")
+        if not isinstance(mask, int) or isinstance(mask, bool) or mask < 0:
+            raise ValueError(f"invalid flag mask for {name}: {mask!r}")
+        rules[("flag_masks", name)] = mask
     for section, table in data.items():
         if section not in ("calls", "asm", "functions") or not isinstance(table, dict):
             raise ValueError(f"invalid Flow section: {section}")

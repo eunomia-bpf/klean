@@ -80,6 +80,45 @@ theorem Step.mirror {t : Tree} {c c' : BitVec w} {k k' : List Frame}
   case jump hf hB hj hN => exact ⟨h, false, .jump hf hB hj hN, fun _ => rfl⟩
   case ret hf hB hr => exact ⟨h, false, .ret hf hB hr, fun _ => rfl⟩
 
+/-- Each checked move from a count that fits in the word has a word move
+to the same successor stack. The word count is the `BitVec` image of the
+checked successor when the move did not fail; a failed move may end at any
+word. This converse of `Step.mirror` checks that every checked action,
+including restore and set, is present in the word semantics. -/
+theorem Step.lift {t : Tree} {h h' : Nat} {f' : Bool} {k k' : List Frame}
+    (step : Resource.Step t ⟨h, false, k⟩ ⟨h', f', k'⟩) (small : h < 2 ^ w) :
+    ∃ c' : BitVec w, Step t ⟨BitVec.ofNat w h, k⟩ ⟨c', k'⟩ ∧
+      (f' = false → c' = BitVec.ofNat w h') := by
+  cases step with
+  | acq =>
+    exact ⟨_, .acq, fun _ => (BitVec.ofNat_add h _).symm⟩
+  | rel le =>
+    exact ⟨_, .rel, fun _ => BitVec.ofNat_sub_ofNat_of_le h _ (by omega) le⟩
+  | relShort _ =>
+    exact ⟨_, .rel, nofun⟩
+  | need =>
+    exact ⟨_, .need, fun _ => rfl⟩
+  | needZero =>
+    exact ⟨_, .need, nofun⟩
+  | save =>
+    have mark : (BitVec.ofNat w h).toNat = h := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]
+    exact ⟨BitVec.ofNat w h, by simpa [mark] using (Step.save (t := t)
+      (c := BitVec.ofNat w h) (f := _) (b := _) (r := _) (v := _) (k := _)), fun _ => rfl⟩
+  | restore =>
+    exact ⟨_, .restore, fun _ => rfl⟩
+  | restoreUnset =>
+    exact ⟨BitVec.ofNat w h, Step.restoreUnset (t := t) (c := BitVec.ofNat w h)
+      (c' := BitVec.ofNat w h) (f := _) (b := _) (r := _) (k := _), nofun⟩
+  | set =>
+    exact ⟨_, .set, fun _ => rfl⟩
+  | call hg hB =>
+    exact ⟨_, .call hg hB, fun _ => rfl⟩
+  | jump hf hB hj hN =>
+    exact ⟨_, .jump hf hB hj hN, fun _ => rfl⟩
+  | ret hf hB hr =>
+    exact ⟨_, .ret hf hB hr, fun _ => rfl⟩
+
 /-- The word is the exact count of an execution of the checked counter. -/
 def Tracks (t : Tree) (init : Resource.State) (s : State w) : Prop :=
   ∃ n, s.count = BitVec.ofNat w n ∧ n < 2 ^ w ∧ Resource.Steps t init ⟨n, false, s.stack⟩

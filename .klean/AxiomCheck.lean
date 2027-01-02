@@ -1842,6 +1842,7 @@ run_meta do
     ``Solver.Resource.Shared.owned_step,
     ``Solver.Resource.Shared.verified,
     ``Solver.Resource.Word.Step.mirror,
+    ``Solver.Resource.Word.Step.lift,
     ``Solver.Resource.Word.tracks,
     ``Solver.Resource.Word.sound,
     ``Solver.Resource.Word.shared_tracks,

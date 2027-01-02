@@ -990,7 +990,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1051,7 +1052,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
                 if lbl.startswith("%"):
                     lbl = lbl[1:]
                 blocks.append((lbl, []))
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if (("callbr" in buf or "invoke" in buf)
                 and re.match(rf"^(?:%{SYMBOL}\s*=\s*)?(?:callbr|invoke)\s", buf)

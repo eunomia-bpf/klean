@@ -66,7 +66,11 @@ METRICS = ("Extracted", "LocallyCertified",
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*```")
+# A fence delimiter is a run of >= 3 backticks or tildes (after optional
+# leading whitespace). Opening and closing must share the delimiter
+# character, and a closer's run must be at least as long as the opener's,
+# with only trailing whitespace after it; see prose_lines().
+FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
@@ -103,13 +107,36 @@ HISTORICAL_INLINE_ASM_CLOSED = "10,732"
 
 
 def prose_lines(text):
-    """Yield (lineno, line) outside fenced code blocks."""
-    in_fence = False
+    """Yield (lineno, line) outside fenced code blocks.
+
+    A fence opens on a run of >= 3 backticks or tildes (with an optional
+    info string) and closes only on a run of the same character at
+    least as long, followed by whitespace alone. A shorter run or the
+    other delimiter inside a fence is content, not a closer, so a
+    four-backtick example containing a three-backtick line stays fenced
+    until its real closer, and a tilde-fenced example never leaks
+    edges. Fence delimiter lines themselves are never yielded, and
+    yielded lines keep their original 1-based line numbers.
+    """
+    fence_char = None
+    fence_len = 0
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        match = FENCE_RE.match(line)
+        if match:
+            run = match.group(2)
+            rest = line[match.end():]
+            if fence_char is None:
+                if run[0] == "`" and "`" in rest:
+                    pass  # malformed opener: not a fence, fall through as prose
+                else:
+                    fence_char, fence_len = run[0], len(run)
+                    continue
+            if run[0] == fence_char and len(run) >= fence_len \
+                    and rest.strip() == "":
+                fence_char = None
+                fence_len = 0
+                continue
+        if fence_char is None:
             yield lineno, line
 
 

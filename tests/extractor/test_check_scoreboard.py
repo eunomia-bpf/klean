@@ -186,6 +186,52 @@ class CheckGit(unittest.TestCase):
         self.assertEqual(cs.check_git(self.root / "docs.md", []), ("ok", []))
 
 
+class RequireGitOk(CheckGit):
+    """--require-git-ok: a skipped or failed git check must not pass."""
+
+    def test_ok_on_full_history(self):
+        repo, head = self.make_repo()
+        path = repo / "scoreboard.md"
+        path.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
+    def test_missing_id_fails(self):
+        repo, _ = self.make_repo()
+        path = repo / "scoreboard.md"
+        path.write_text("# T\n\nCited `0000000`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("git" in e for e in report["errors"]), report["errors"])
+
+    def test_shallow_clone_fails(self):
+        repo, head = self.make_repo()
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1",
+                        "file://" + str(repo), str(shallow)], check=True)
+        path = shallow / "scoreboard.md"
+        path.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "skipped")
+
+    def test_outside_repo_fails(self):
+        path = self.root / "scoreboard.md"
+        path.write_text("# T\n\nCited `abc1234`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+
+    def test_require_implies_check_git_in_main(self):
+        repo, head = self.make_repo()
+        inside = repo / "scoreboard.md"
+        inside.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        self.assertEqual(cs.main([str(inside), "--require-git-ok"]), 0)
+        outside = self.root / "scoreboard.md"
+        outside.write_text("# T\n\nCited `abc1234`.\n", encoding="utf-8")
+        self.assertEqual(cs.main([str(outside), "--require-git-ok"]), 1)
+
+
 class CheckScoreboard(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -860,3 +860,141 @@ theorem pops (xs : List (Binary.Slice × GPR)) (tail : List Binary.Slice)
       exact (out.kept r ne out'.2).trans (keep r ne out'.1)
 
 end Solver.EndToEnd.UserSegment
+
+/-! Scalar execution across privilege changes. Instruction and data accesses
+use the same RAM. A transient ISA store contains just the operands of this
+instruction. Only the newly written prefix is committed. -/
+namespace Solver.EndToEnd.UserSegment.Physical
+open Solver.Core Solver.Machine Solver.Machine.Privilege
+open _root_.X86 (Val Operand Size)
+open LinkedBlock (State cpu)
+open TranslatedBlock (tlb)
+
+structure Map where
+  space : Privilege.Space
+  text : Region
+  image : PhysicalMemory
+  fpPending : Bool
+
+variable {p : Platform}
+
+def translate (m : Map) (s : State p) (i : CpuId) (v : Val) : Option PhysAddr := do
+  guard (_root_.X86.canonical v)
+  let a : Arch.X86.State := (s.cpus i).arch
+  let addr : CpuVA := ⟨UInt64.ofBitVec v⟩
+  match a.mode with
+  | .user => phys m.space (tlb s i) v
+  | .kernel => (MMU.translate m.space.kernel (tlb s i) addr).1
+
+def fetch (m : Map) (s : State p) (i : CpuId) (n : Nat) : Option (List UInt8) := do
+  guard (0 < n && n ≤ 15)
+  (List.range n).mapM fun j => do
+    let pa ← translate m s i ((cpu s i).rip + BitVec.ofNat 64 j)
+    guard (m.text pa)
+    return s.memory pa
+
+/-- The supported scalar instructions have at most one explicit memory
+operand. RET and POP read the pre-instruction stack. Indirect CALL reads
+its target before the return address is pushed. -/
+def reads (a : _root_.X86.Cpu) (ins : _root_.X86.Instr) : Option (List Val) :=
+  let nr := a.rip + BitVec.ofNat 64 ins.len
+  let src : Size → Operand → List Val := fun z o => match o with
+    | .mem ea => X86.Mem.span z (ea.addr a nr)
+    | _ => []
+  match ins.op with
+  | .mov z _ r | .cmov _ z _ r | .movx _ _ z _ r | .push z r
+  | .bitcnt _ z _ r | .imulr z _ r _ => some (src z r)
+  | .bin _ z d r | .xchg z d r => some (src z d ++ src z r)
+  | .un _ z d | .shift _ z d _ | .cmpxchg z d _ => some (src z d)
+  | .jmp (.indirect r) | .call (.indirect r) => some (src .q r)
+  | .ret => some (X86.Mem.span .q (a.regs.get .rsp))
+  | .pop z (.reg ..) => some (X86.Mem.span z (a.regs.get .rsp))
+  | .endbr64 | .nop .. | .lea .. | .jcc .. | .jmp (.rel _) | .call (.rel _)
+  | .setcc .. | .cext .. | .bit _ _ (.reg ..) _ => some []
+  | _ => none
+
+def writeBack (m : Map) (s : State p) (i : CpuId) :
+    List (Val × BitVec 8) → Option PhysicalMemory
+  | [] => some s.memory
+  | (v, b) :: rest => do
+    let pa ← translate m s i v
+    guard (!m.text pa)
+    let ram ← writeBack m s i rest
+    return fun x => bif Nat.beq x.toNat pa.toNat then UInt8.ofBitVec b else ram x
+
+def scalar (m : Map) (s : State p) (i : CpuId) (ins : _root_.X86.Instr) :
+    Option (State p) := do
+  let addrs ← reads (cpu s i) ins
+  let bytes ← addrs.mapM fun v => do
+    let pa ← translate m s i v
+    return (v, (s.memory pa).toBitVec)
+  let a := _root_.X86.step ins { cpu s i with mem := ⟨bytes⟩ }
+  guard (!a.stopped)
+  let ws ← appended ⟨bytes⟩ a.mem
+  let ram ← writeBack m s i ws
+  let c := s.cpus i
+  let arch := Arch.X86.retire c.arch { a with mem := {} }
+  -- Share the immutable text across stores, including stores on the other stack.
+  let mem := if ws.isEmpty then s.memory else fun x => if m.text x then m.image x else ram x
+  return { replaceCpu s i { c with arch } with memory := mem }
+
+/-- Successful, interrupt-free execution. The cache may always discard
+a fill. No accepted scalar operation modifies the floating point status. -/
+def next (m : Map) (i : CpuId) (s : State p) (n : Nat) : Option (Label × State p) := do
+  let c := s.cpus i
+  let a : Arch.X86.State := c.arch
+  guard (!a.isa.stopped)
+  let bytes ← fetch m s i n
+  let done := fun (b : Arch.X86.State) (l : Label) => (l, replaceCpu s i { c with arch := b })
+  match bytes with
+  | [0x0f, 0x05] =>
+    guard (a.mode == .user && (a.read .efer)[0])
+    return done (Arch.X86.syscall a) (.vis (.syscallEnter i (a.isa.regs.get .rax).toNat))
+  | [0x48, 0x0f, 0x07] =>
+    guard (a.mode == .kernel && (a.read .efer)[0] && _root_.X86.canonical (a.isa.regs.get .rcx))
+    return done (Arch.X86.sysret a) (.vis (.syscallReturn i))
+  | [0x0f, 0x01, 0xf8] =>
+    guard (a.mode == .kernel)
+    let b := Arch.X86.swapgs a
+    return done (Arch.X86.retire b (b.isa.advance 3)) .tau
+  | [0xfa] | [0xfb] =>
+    guard (a.mode == .kernel)
+    let b := if bytes == [0xfa] then Arch.X86.cli a else Arch.X86.sti a
+    return done { b with isa := b.isa.advance 1 } .tau
+  | [0x9b] =>
+    guard (!m.fpPending && !((a.cr .cr0)[1] && (a.cr .cr0)[3]))
+    return done (Arch.X86.retire a (a.isa.advance 1)) .tau
+  | _ =>
+    let some (.user ins) := Binary.decode bytes | none
+    return (.tau, ← scalar m s i ins)
+
+def machine (p : Platform) (m : Map) (i : CpuId) : MachineSemantics (LinkedBlock.platform p) :=
+  ⟨fun s l t => ∃ n, next m i s n = some (l, t)⟩
+
+/-- Only instruction lengths are proposed. RIP, bytes, mode, addresses,
+registers, labels and successors are computed from the running machine. -/
+def run (m : Map) (i : CpuId) : List Nat → State p → Option (Trace × State p)
+  | [], s => some ([], s)
+  | n :: ns, s => do
+    let (l, t) ← next m i s n
+    let (ls, u) ← run m i ns t
+    return (l :: ls, u)
+
+theorem sound {m : Map} {i : CpuId} {ns : List Nat} {s t : State p} {ls : Trace}
+    (h : run m i ns s = some (ls, t)) : Steps (machine p m i) s ls t := by
+  induction ns generalizing s ls with
+  | nil => cases h; exact .refl _
+  | cons n ns ih =>
+    cases first : next m i s n with
+    | none => simp [run, first] at h
+    | some pair =>
+      obtain ⟨l, u⟩ := pair
+      cases rest : run m i ns u with
+      | none => simp [run, first, rest] at h
+      | some pair =>
+        obtain ⟨tail, z⟩ := pair
+        simp [run, first, rest] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact .step ⟨n, first⟩ (ih rest)
+
+end Solver.EndToEnd.UserSegment.Physical

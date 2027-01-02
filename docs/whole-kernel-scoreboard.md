@@ -707,9 +707,10 @@ input. Only the new certificates were checked in this replay.
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
-extends the returning-call exclusion to five template shapes: a `mov` from
+extends the returning-call exclusion to seven template shapes: a `mov` from
 `%fs` or `%gs` memory, the bit-counting instructions between substituted
-operands, `pause`, BT between substituted operands, and `ud2`.
+operands, `pause`, `cmp` and `cmov` between substituted operands, BT between
+substituted operands, and `ud2`. A template may sequence several of these.
 [ReadTemplate.frame](../solver/Solver/Isa/ReadTemplate.lean) proves that every
 encoding of these shapes preserves x86 memory. That each template return in an
 implementation executes one of those encodings is the residual
@@ -724,7 +725,8 @@ BT and `ud2` add found 61, all accepted by the kernel; they are not among the
 397. Most other functions with a BT template also hold `llvm.assume` markers,
 which the search does not yet admit. The sweep reports all of them as
 `read_only.read_templates`. Templates that store, lock a read-modify-write,
-access a port or hold more than one instruction remain rejected.
+access a port, or mix a recognized instruction with an unrecognized one
+remain rejected.
 
 ### Write exclusion and access order across returning calls
 

@@ -9,7 +9,8 @@ A segment-relative first operand is a memory operand. No `mov` has two of
 those, and the bit-counting group only writes a register, so every encoding of
 a recognized template has a register destination. A `cmp` writes only flags
 and a `cmov` writes only its register destination, so both preserve memory
-whatever their source operands are. -/
+whatever their source operands are. BT writes only flags, whatever its
+operands are, and `ud2` faults. -/
 namespace Solver.Isa.ReadTemplate
 
 inductive Kind where
@@ -18,6 +19,8 @@ inductive Kind where
   | relax
   | cmp
   | cmov
+  | test
+  | trap
   deriving Repr, DecidableEq
 
 /-- Split at blanks and commas. Neither occurs inside an LLVM placeholder. -/
@@ -54,6 +57,8 @@ def scanMnemonics : List String :=
 
 def cmpMnemonics : List String := ["cmp", "cmpb", "cmpw", "cmpl", "cmpq"]
 
+def testMnemonics : List String := ["bt", "btw", "btl", "btq"]
+
 /-- The condition a `cmov` mnemonic names, from the condition table. -/
 def cmovCond (op : List Char) : Option X86.Cc :=
   (X86.Cc.all.flatMap fun c => c.suffixes.map fun s => (("cmov" ++ s).toList, c))
@@ -62,13 +67,15 @@ def cmovCond (op : List Char) : Option X86.Cc :=
 /-- Recognize one instruction's words. -/
 def singleKind (ws : List (List Char)) : Option Kind :=
   match ws with
-  | [op] => if op == "pause".toList then some .relax else none
+  | [op] => if op == "pause".toList then some .relax
+            else if op == "ud2".toList then some .trap else none
   | [op, src, dst] =>
     if !placeholder dst then none
     else if loadMnemonics.any (·.toList == op) && segmentOperand src then some .load
     else if scanMnemonics.any (·.toList == op) && placeholder src then some .scan
     else if cmpMnemonics.any (·.toList == op) && placeholder src then some .cmp
     else if (cmovCond op).isSome && placeholder src then some .cmov
+    else if testMnemonics.any (·.toList == op) && placeholder src then some .test
     else none
   | _ => none
 
@@ -85,6 +92,8 @@ def Encodes : Kind → X86.Instr → Prop
   | .relax, i => ∃ len, i = ⟨.hintop .pause, len⟩
   | .cmp, i => ∃ sz dst src len, i = ⟨.bin .cmp sz dst src, len⟩
   | .cmov, i => ∃ c sz dst src len, i = ⟨.cmov c sz dst src, len⟩
+  | .test, i => ∃ sz dst off len, i = ⟨.bit .bt sz dst off, len⟩
+  | .trap, i => ∃ len, i = ⟨.ud2, len⟩
 
 /-- The instruction sequences a recognized template may assemble to. -/
 def EncodesList : List Kind → List X86.Instr → Prop
@@ -99,6 +108,8 @@ def witness : Kind → X86.Instr
   | .relax => ⟨.hintop .pause, 0⟩
   | .cmp => ⟨.bin .cmp .q (.reg .rax) (.reg .rax), 0⟩
   | .cmov => ⟨.cmov .e .q .rax (.reg .rax), 0⟩
+  | .test => ⟨.bit .bt .q (.reg .rax) (.reg .rax), 0⟩
+  | .trap => ⟨.ud2, 0⟩
 
 theorem witness_encodes (k : Kind) : Encodes k (witness k) := by
   cases k
@@ -107,6 +118,8 @@ theorem witness_encodes (k : Kind) : Encodes k (witness k) := by
   · exact ⟨_, rfl⟩
   · exact ⟨_, _, _, _, rfl⟩
   · exact ⟨_, _, _, _, _, rfl⟩
+  · exact ⟨_, _, _, _, rfl⟩
+  · exact ⟨_, rfl⟩
 
 theorem EncodesList_witness (ks : List Kind) : EncodesList ks (ks.map witness) := by
   induction ks with
@@ -118,6 +131,55 @@ private theorem scanned (rev : Bool) (sz : X86.Size) (r : X86.GPR) (a next : Bit
   unfold X86.bitScanStep X86.Cpu.undefBit
   dsimp only
   split <;> rfl
+
+/-- `BT` never writes memory: the memory-base/register-offset arm faults or
+only reads one byte, and every other arm ends in `setRip` after flag and
+oracle draws. Kept apart from `frame` so the operand-shape case analysis
+has its own heartbeat budget. -/
+private theorem bit_test_mem {sz : X86.Size} {dst off : X86.Operand} {len : Nat}
+    (s : X86.Cpu) : (X86.step ⟨.bit .bt sz dst off, len⟩ s).mem = s.mem := by
+  have halted : ∀ (t : X86.Cpu) e, (t.halt e).mem = t.mem := by
+    intro t e; unfold X86.Cpu.halt; cases t.ms <;> rfl
+  simp only [X86.step, X86.Cpu.stopped]
+  split
+  · rfl
+  · split
+    · exact halted _ _
+    · -- The match on `.bit` reduces only after the operand shapes are
+      -- known. The memory-base/register-offset arm is the only one with
+      -- a conditional fault; the rest end in `setRip` after flag and
+      -- oracle draws, whose `mem` frame lemmas close them without
+      -- unfolding the address computation.
+      cases dst with
+      | reg r h8 =>
+          cases off <;> dsimp only <;>
+            simp only [X86.Cpu.undefBit_mem, X86.Cpu.setFlags_mem, X86.Cpu.setRip_mem]
+      | imm _ =>
+          cases off <;> dsimp only <;>
+            simp only [X86.Cpu.undefBit_mem, X86.Cpu.setFlags_mem, X86.Cpu.setRip_mem]
+      | mem ea =>
+          cases off with
+          | reg r h8 =>
+              dsimp only
+              split
+              · exact halted _ _
+              · simp only [X86.Cpu.undefBit_mem, X86.Cpu.setFlags_mem, X86.Cpu.setRip_mem]
+          | _ =>
+              dsimp only <;>
+                simp only [X86.Cpu.undefBit_mem, X86.Cpu.setFlags_mem, X86.Cpu.setRip_mem]
+
+/-- `UD2` only faults, which preserves memory. -/
+private theorem ud2_mem {len : Nat} (s : X86.Cpu) :
+    (X86.step ⟨.ud2, len⟩ s).mem = s.mem := by
+  unfold X86.step
+  by_cases hstop : s.stopped
+  · simp only [hstop, ite_true]
+  · simp only [hstop]
+    by_cases hlock : X86.Op.lockIllegal (.ud2 : X86.Op)
+    · simp only [hlock, ite_true]
+      unfold X86.Cpu.halt; cases s.ms <;> rfl
+    · simp only [hlock, Bool.false_eq_true, ite_false]
+      unfold X86.Cpu.halt; cases s.ms <;> rfl
 
 /-- Every encoding preserves x86 memory from every CPU state, faults included. -/
 theorem frame {k : Kind} {i : X86.Instr} (encoded : Encodes k i) (s : X86.Cpu) :
@@ -182,5 +244,7 @@ theorem frame {k : Kind} {i : X86.Instr} (encoded : Encodes k i) (s : X86.Cpu) :
         exact halted _ _
       · simp only [hlock, Bool.false_eq_true, ite_false]
         rw [X86.Cpu.setRip_mem, X86.Cpu.setReg_mem]
+  | test => obtain ⟨_, _, _, _, rfl⟩ := encoded; exact bit_test_mem s
+  | trap => obtain ⟨_, rfl⟩ := encoded; exact ud2_mem s
 
 end Solver.Isa.ReadTemplate

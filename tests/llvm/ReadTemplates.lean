@@ -23,6 +23,16 @@ theorem load_scan_excludes :
     ReadOnly.VerifiedTemplates (calls "movq %gs:$1, $0; tzcnt $2, $1") :=
   ReadOnly.verifiedTemplates (by decide +kernel)
 
+theorem test_excludes : ReadOnly.VerifiedTemplates (calls " btq  $2,$1") :=
+  ReadOnly.verifiedTemplates (by decide +kernel)
+
+theorem trap_excludes : ReadOnly.VerifiedTemplates (calls " ud2 ") :=
+  ReadOnly.verifiedTemplates (by decide +kernel)
+
+theorem test_trap_excludes :
+    ReadOnly.VerifiedTemplates (calls "btq $2, $1; ud2") :=
+  ReadOnly.verifiedTemplates (by decide +kernel)
+
 example : ReadTemplate.kind "movl %gs:$1, $0" = some [.load] := by decide +kernel
 example : ReadTemplate.kind "bsrq $1,${0:q}" = some [.scan] := by decide +kernel
 example : ReadTemplate.kind "pause" = some [.relax] := by decide +kernel
@@ -31,6 +41,10 @@ example : ReadTemplate.kind "cmove $1, $0" = some [.cmov] := by decide +kernel
 example : ReadTemplate.kind "cmpq $2, $1; cmove $3, $0" = some [.cmp, .cmov] := by decide +kernel
 example : ReadTemplate.kind "cmp $2, $1; cmovne $3, $0; pause" = some [.cmp, .cmov, .relax] := by decide +kernel
 example : ReadTemplate.kind "movq %gs:$1, $0; tzcnt $2, $1" = some [.load, .scan] := by decide +kernel
+example : ReadTemplate.kind " btq  $2,$1" = some [.test] := by decide +kernel
+example : ReadTemplate.kind " ud2 " = some [.trap] := by decide +kernel
+example : ReadTemplate.kind "btq $2, $1; ud2" = some [.test, .trap] := by decide +kernel
+example : ReadTemplate.kind "bt $2, $1; cmpq $3, $0" = some [.test, .cmp] := by decide +kernel
 
 /- Stores, read-modify-writes, extra instructions and immediates are rejected. -/
 example : ReadTemplate.kind "movq $1, %gs:$0" = none := by decide +kernel
@@ -50,6 +64,12 @@ example : ReadTemplate.kind "cmpl $1, $0;; cmove $1, $0" = none := by decide +ke
 example : ReadTemplate.kind "; cmpl $1, $0" = none := by decide +kernel
 example : ReadTemplate.kind "cmpl $1, $0;" = none := by decide +kernel
 example : ReadTemplate.kind "" = none := by decide +kernel
+example : ReadTemplate.kind " btsq  $1,$0" = none := by decide +kernel
+example : ReadTemplate.kind "lock  btrq  $1,$0" = none := by decide +kernel
+example : ReadTemplate.kind "btq $$1, $0" = none := by decide +kernel
+example : ReadTemplate.kind "btq $1, %gs:$0" = none := by decide +kernel
+example : ReadTemplate.kind "ud2; incq $0" = none := by decide +kernel
+example : ReadTemplate.kind "pause; ud2; btq $1, $0" = some [.relax, .trap, .test] := by decide +kernel
 
 /- The checker without templates still rejects the same function. -/
 example : ReadOnly.checkReturning (calls "movq %gs:$1, $0") = false := by decide +kernel

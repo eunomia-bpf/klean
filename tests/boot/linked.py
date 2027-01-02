@@ -101,6 +101,43 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_round_trips(work):
+    source, elf, out = work / "trips.S", work / "trips", work / "round-trips"
+    leaves = {
+        "good": "lea 1(%rdi),%rax; ret",
+        # Both run straight to RET and are refused by the Lean predicate.
+        "smash": "movq $0,(%rsp); ret",
+        "shift_stack": "add $8,%rsp; ret",
+    }
+    calls = "".join(f"call {name}; mov $1,%eax; " for name in leaves)
+    source.write_text(".text\n" + "".join(
+        f".globl {name}\n.type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in [("_start", calls + "ret"), *leaves.items()]))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    result = json.loads(subprocess.check_output(
+        [SOLVE, "linked", elf, "--round-trips", "--work-dir", out], cwd=ROOT, text=True))
+    report = result["round_trips"]
+    assert report["tiers"] == dict(Extracted=3, LocallyCertified=1,
+                                   ConditionallyMachineVerified=1, ClosedForProperty=1), report
+    assert report["missed"]["rejected"] == 2, report
+    row, = map(json.loads, (out / "round-trips.jsonl").read_text().splitlines())
+    assert row["target_symbols"] == ["good"] and row["resume"] == "b801000000", row
+
+    proof = (out / "RoundTrips.lean").read_text()
+    resume = str(list(bytes.fromhex(row["resume"])))
+    body = str([list(bytes.fromhex("488d4701")), [0xc3]])
+    assert resume in proof and body in proof
+    for old, new in (
+            # Another continuation, and a callee that overwrites the saved word.
+            (resume, str(list(bytes.fromhex("b802000000")))),
+            (body, str([list(bytes.fromhex("48c7042400000000")), [0xc3]]))):
+        bad = work / "WrongRoundTrip.lean"
+        bad.write_text(proof.replace(old, new, 1))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def check_jumps(work, out, summary):
     def rows(name):
         return list(map(json.loads, (out / name).read_text().splitlines()))
@@ -287,6 +324,7 @@ def main():
         check_continuations(work)
         check_addresses(work)
         check_range_bounds(work)
+        check_round_trips(work)
         check_halt_windows(work)
         elf = work / "image"
         source = work / "ranges.S"

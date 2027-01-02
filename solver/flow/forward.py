@@ -92,9 +92,15 @@ def lifetime_marker(ins):
 
 
 def intrinsic(ins):
-    """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
+    """Propose only direct calls handled internally by the word evaluator.
+
+    Covers Klean.Llvm.scalarCall intrinsics, llvm.assume and lifetime
+    markers. A marker has no result, so it never enters store_definitions.
+    """
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
         return False
+    if lifetime_marker(ins):
+        return True
     # The emitter writes an assumption as a step which changes nothing.
     if ins.get("callee") == "llvm.assume":
         return True

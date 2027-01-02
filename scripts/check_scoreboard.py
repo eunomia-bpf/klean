@@ -32,12 +32,15 @@ For a canonical ledger (one located at ``docs/whole-kernel-scoreboard.md``
 in a tree with ``usecases/linux/SUBSYSTEM_REPORT.md``), it also
 requires exactly one recognized inductive SSA loop-bound provenance
 anchor, validates the companion report's supersession notice
-against the ledger's current inline-assembly totals, and requires
-the three consolidation declarations (opening, Provenance refresh,
-and the ``Current `origin/main` HEAD`` provenance row) to resolve
-to the same commit. A non-canonical layout is a fixture: the
-anchor, supersession, and consolidation checks do not apply to
-it, and that exemption is stated in the diagnostic-free path
+against the ledger's current inline-assembly totals, requires the
+three consolidation declarations (opening, Provenance refresh, and
+the ``Current `origin/main` HEAD`` provenance row) to resolve to the
+same commit, and cross-checks the report's
+``ConditionallyMachineVerified`` ``Current`` value against the
+ledger's canonical sequential-effects row. A non-canonical layout is
+a fixture: the anchor, supersession, companion-report, and
+consolidation checks do not apply to it, and that exemption is
+stated in the diagnostic-free path
 rather than silently disabling the checks.
 
 The loop-bound counts live on two separate series: the comparable
@@ -532,16 +535,63 @@ def check_loop_bound_anchor(text):
 
 
 def _inline_asm_current(text):
-    """(remaining PrivAsmTCB, closed) from the Canonical sequential effects row.
+    """(remaining PrivAsmTCB, closed, machine tier) from the canonical row.
 
-    Remaining = Extracted - LocallyCertified; closed = ClosedForProperty.
-    Returns None when the row is absent or unparseable.
+    Remaining = Extracted - LocallyCertified; closed = ClosedForProperty;
+    machine tier = ConditionallyMachineVerified. Returns None when the
+    row is absent or unparseable.
     """
     rows, _errors = check_rows(text)
     for row in rows:
         if INLINE_ASM_LABEL in row["label"]:
             return (str(row["Extracted"] - row["LocallyCertified"]),
-                    f'{row["ClosedForProperty"]:,}')
+                    f'{row["ClosedForProperty"]:,}',
+                    row["ConditionallyMachineVerified"])
+    return None
+
+
+def _report_current_machine_tier(report):
+    """Current ``ConditionallyMachineVerified`` value from the companion report.
+
+    Returns ``(value, lineno)`` when a table with a ``Current`` column
+    carries a ``ConditionallyMachineVerified`` row, ``None`` when the
+    report uses no such table (the cross-check does not apply), or a
+    line-specific diagnostic string when the table format is present
+    but the row is missing, ambiguous, or unparseable. Only the
+    ``Current`` column is read: historical columns legitimately hold
+    superseded totals.
+    """
+    lines = list(prose_lines(report))
+    for i, (lineno, line) in enumerate(lines):
+        if not line.startswith("|"):
+            continue
+        header = _cells(line)
+        if "Current" not in header:
+            continue
+        if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
+            return (f"line {lineno}: table with a `Current` column has no "
+                    "separator row")
+        current_idx = header.index("Current")
+        matches = []
+        j = i + 2
+        while j < len(lines) and lines[j][1].startswith("|"):
+            cells = _cells(lines[j][1])
+            if len(cells) == len(header) and \
+                    cells[0].strip() == "ConditionallyMachineVerified":
+                matches.append((lines[j][0], cells))
+            j += 1
+        if not matches:
+            return (f"line {lineno}: table with a `Current` column has no "
+                    "`ConditionallyMachineVerified` row")
+        if len(matches) > 1:
+            return (f"line {lineno}: {len(matches)} "
+                    "`ConditionallyMachineVerified` rows in the `Current` "
+                    "table: ambiguous current machine tier")
+        rno, cells = matches[0]
+        try:
+            return (parse_number(cells[current_idx]), rno)
+        except ValueError as exc:
+            return f"line {rno}: {exc}"
     return None
 
 
@@ -661,9 +711,12 @@ def check_consolidation_revision(path, text=None):
 
 
 def check_subsystem_consistency(path):
-    """Check SUBSYSTEM_REPORT.md's supersession notice against the ledger.
+    """Check SUBSYSTEM_REPORT.md against the ledger.
 
-    The companion report is a historical baseline: its 334
+    The report's ``ConditionallyMachineVerified`` ``Current`` value,
+    when the report carries a ``Current``-column table, must match
+    the ledger's canonical sequential-effects machine tier.
+    Separately, the companion report is a historical baseline: its 334
     ``PrivAsmTCB`` / 10,732 closed totals are superseded by the
     ledger's current inline-assembly row. When the report still
     presents the historical totals, its prose must (a) name the
@@ -685,15 +738,23 @@ def check_subsystem_consistency(path):
         report = report_path.read_text(encoding="utf-8")
     except OSError:
         return [f"{report_path}: unreadable canonical companion report"]
-    if HISTORICAL_INLINE_ASM_CLOSED not in report:
-        return []  # historical totals already retired
     current = _inline_asm_current(text)
     if current is None:
         return [f"{path}: no parseable `{INLINE_ASM_LABEL}` row to derive "
                 "current inline-assembly totals from"]
-    remaining, closed = current
-    prose = _prose_text(report)
+    remaining, closed, machine_tier = current
     errors = []
+    tier = _report_current_machine_tier(report)
+    if isinstance(tier, str):
+        errors.append(f"{report_path}: {tier}")
+    elif tier is not None and tier[0] != machine_tier:
+        errors.append(
+            f"{report_path} line {tier[1]}: `ConditionallyMachineVerified` "
+            f"Current value {tier[0]:,} contradicts the ledger's "
+            f"`{INLINE_ASM_LABEL}` row machine tier {machine_tier:,}")
+    if HISTORICAL_INLINE_ASM_CLOSED not in report:
+        return errors  # historical totals already retired
+    prose = _prose_text(report)
     if str(HISTORICAL_PRIV_ASM_TCB) not in prose:
         errors.append(f"{report_path}: presents the historical {HISTORICAL_INLINE_ASM_CLOSED} "
                       "closed total without naming the historical "

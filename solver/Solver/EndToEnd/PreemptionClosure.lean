@@ -94,6 +94,13 @@ theorem Closed.balance {s u : LinkedBlock.State p} {f : Fn} {b : Resource.Block}
   obtain ⟨_, _, _, _, returned⟩ := (cert addr (counter i addr s) 0 rfl).owned u reach
   exact (returned (by simp [observe, done])).2
 
+/-- At return the full readout is restored, including any packed flags. -/
+theorem Closed.balanceMask {s u : LinkedBlock.State p} {f : Fn} {b : Resource.Block}
+    (cert : Closed g i s f b) (reach : Reachable (machine p i g true) s u)
+    (done : code u i = []) (addr : Val) (mask : Nat) :
+    counter i addr u &&& mask = counter i addr s &&& mask := by
+  rw [cert.balance reach done addr]
+
 /-- The counter guarantee starts at the loaded entry and can also be
 re-established after arbitrary graph-preserving interference. -/
 def Receipt (file : File) (table slot pc n : Nat) (xs : LinkedBlock.Block)

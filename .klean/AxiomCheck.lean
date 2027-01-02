@@ -1,3 +1,4 @@
+import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
@@ -493,6 +494,11 @@ run_meta do
     ``Solver.Isa.LockedAtomic.realizable,
     ``Solver.Isa.LockedAtomic.step_mem,
     ``Solver.Isa.LockedAtomic.receipt,
+    ``Solver.Isa.LockedAtomic.Update.effect,
+    ``Solver.Isa.ScalarTemplate.Part.checked,
+    ``Solver.Isa.ScalarTemplate.checked,
+    ``Solver.Isa.ScalarTemplate.compare_checked,
+    ``Solver.Isa.ScalarTemplate.compare_finishes,
     ``Solver.Isa.ReadTemplate.frame,
     ``Solver.Isa.ReadTemplate.witness_encodes,
     ``Solver.Isa.ReadTemplate.EncodesList_witness,
@@ -511,6 +517,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedMask.locked_order,
     ``Solver.EndToEnd.LinkedMask.replay,
     ``Solver.EndToEnd.LinkedMask.replayAll,
+    ``Solver.EndToEnd.LinkedAtomic.replay,
+    ``Solver.EndToEnd.LinkedAtomic.replayAll,
     ``Solver.EndToEnd.LinkedBarrier.replay,
     ``Solver.EndToEnd.LinkedBarrier.replayAll,
     ``Solver.EndToEnd.LinkedReadTemplate.Allocation.encodes,
@@ -1771,6 +1779,7 @@ run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
+    ``Solver.Resource.acquire_high,
     ``Solver.Resource.andMask_preserves,
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
@@ -1821,6 +1830,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.rise,
     ``Solver.EndToEnd.LinkedCounter.Fast.fall_word,
     ``Solver.EndToEnd.LinkedCounter.Fast.run_path,
+    ``Solver.EndToEnd.PreemptionClosure.Closed.balanceMask,
+    ``Solver.EndToEnd.LinkedCounter.Fast.restoreMask,
     ``Solver.EndToEnd.LinkedCounter.Fast.closed,
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterTransfer.moves,

@@ -47,3 +47,50 @@ example : decode read32.code.bytes ≠ some (.user { read32 with family := .mov 
   decide +kernel
 example : decode [0x65, 0x8b, 0x0d, 0xf0, 0xff, 0xff, 0xff] ≠ some (.user read32.op) := by
   decide +kernel
+
+open Solver.EndToEnd.LinkedAtomic (parseLock)
+
+private def xaddSite : EnvSpec.Asm.Site :=
+  ⟨"entry", 0, some "%1", false, [], "x86_64-unknown-linux-gnu", .x86LockXadd,
+    "lock xaddl $0, $1", ["sideeffect"],
+    "=r,=*m,0,*m,~{memory},~{cc},~{dirflag},~{fpsr},~{flags}",
+    ["memory", "cc", "dirflag", "fpsr", "flags"], "i32",
+    ["ptr elementtype(i32) %p", "i32 1", "ptr elementtype(i32) %p"]⟩
+
+private def matchesLock (bytes : List UInt8) (site : EnvSpec.Asm.Site) : Bool :=
+  let b : Solver.EndToEnd.LinkedAtomic.Binding :=
+    ⟨[⟨"unit.c", "f", site⟩], binding.fn, ⟨4096, bytes⟩⟩
+  (parseLock bytes).any b.matches
+
+private def xadd : List UInt8 := [0xf0, 0x0f, 0xc1, 0x43, 0x28]
+
+example : matchesLock xadd xaddSite = true := by decide +kernel
+example : matchesLock [0xf0, 0x48, 0x0f, 0xc1, 0x43, 0x28] xaddSite = false := by decide +kernel
+example : matchesLock [0xf0, 0x0f, 0xb1, 0x43, 0x28] xaddSite = false := by decide +kernel
+example : matchesLock xadd { xaddSite with
+    operands := ["ptr elementtype(i32) %p", "i32 1", "ptr elementtype(i32) %q"] } = false := by
+  decide +kernel
+example : (parseLock xadd.tail).isNone := by decide +kernel
+example : (parseLock (xadd ++ [0x90])).isNone := by decide +kernel
+example : (parseLock [0xf0, 0x0f, 0xc1, 0xc3]).isNone := by decide +kernel
+-- XADD must not overwrite an address register before the store.
+example : matchesLock [0xf0, 0x0f, 0xc1, 0x00] xaddSite = false := by decide +kernel
+example : matchesLock [0xf0, 0x0f, 0xc1, 0x04, 0x43] xaddSite = false := by decide +kernel
+
+private def lockedOp (bs : List UInt8) : Option X86.Instr :=
+  (parseLock bs).map (·.instr bs.length)
+
+example : lockedOp [0xf0, 0x4c, 0x0f, 0xb1, 0x0b] =
+    some ⟨.cmpxchg .q (.mem { base := some .rbx, lock := true }) .r9, 5⟩ := by decide +kernel
+example : lockedOp [0xf0, 0x48, 0x0f, 0xb1, 0x0b] ≠
+    some ⟨.cmpxchg .q (.mem { base := some .rbx, lock := true }) .r9, 5⟩ := by decide +kernel
+example : lockedOp [0xf0, 0xff, 0x03] =
+    some ⟨.un .inc .d (.mem { base := some .rbx, lock := true }), 3⟩ := by decide +kernel
+example : lockedOp [0xf0, 0x48, 0xff, 0x4b, 0x08] =
+    some ⟨.un .dec .q (.mem { base := some .rbx, disp := 8, lock := true }), 5⟩ := by decide +kernel
+example : lockedOp [0xf0, 0x48, 0x0f, 0xba, 0x2b, 63] =
+    some ⟨.bit .bts .q (.mem { base := some .rbx, lock := true }) (.imm 63), 6⟩ := by decide +kernel
+example : lockedOp [0xf0, 0x48, 0x0f, 0xba, 0x33, 0] =
+    some ⟨.bit .btr .q (.mem { base := some .rbx, lock := true }) (.imm 0), 6⟩ := by decide +kernel
+example : (parseLock [0xf0, 0x48, 0x0f, 0xba, 0x2b, 64]).isNone := by decide +kernel
+example : (parseLock [0xf0, 0x48, 0x0f, 0xba, 0x23, 1]).isNone := by decide +kernel

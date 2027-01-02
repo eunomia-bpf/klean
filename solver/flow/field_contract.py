@@ -279,3 +279,87 @@ def verify(ir, image, module_ir, module_object, table, member, caller):
         addition, extension = module_proof(module_object, image, rows, compact, plans, keys, table, info)
         scc.check_module(out, "Addition", addition)
     return ledger, extension
+
+
+def runtime_modules(rows, bodies, labels, ledger):
+    """Replay the same phi families as installed_modules, retaining every arm."""
+    groups = defaultdict(list)
+    for i, row in enumerate(rows):
+        for k, site in enumerate(row["sites"]):
+            if a := site.get("installation"):
+                groups[a["writer"], a["phi"], a["field"]].append((i, k, site))
+    header = ("import Solver.CallGraph.FieldContract\n" + HEADER +
+              "open Solver.EndToEnd\nnamespace SlotReplay\n")
+    proofs = []
+    checks = ["import InstallProof", header]
+    for number, ((writer, phi, offset), uses) in enumerate(groups.items()):
+        site = uses[0][2]
+        fp = site.get("footprint")
+        if not fp or any(u["installation"] != site["installation"] or
+                         u["initial"] != site["initial"] for _, _, u in uses):
+            raise ValueError("incomplete installation family")
+        record, field = labels[rows[writer]["name"], phi, offset]
+        family = f"family{number}"
+        fid, ws, cert = f"field{number}", f"writers{number}", f"cert{number}"
+        arms, writers, costs = [], [], []
+        for j, rel in zip(site["initial"], site["installation"]["records"], strict=True):
+            ranks, bound = scc.rank_blocks(bodies[j][1], [], {})
+            arms.append(dict(callee=rows[j]["name"], pc=hex(rel["function"][2]),
+                             linked_offset=rel["file_offset"], own_steps=bound))
+            writers.append(f'⟨.store, {rel["file_offset"]}, some {fid}, 8, some {j}⟩')
+            costs.append(f"  · exact ⟨_, {forward.pairs(ranks)}, {bound}, rfl, "
+                         "StepBound.verifiedReturning (by decide +kernel), by decide +kernel⟩")
+        limit = max(x["own_steps"] for x in arms)
+        args = f"{fid} graph installed obj linked {family} footprint{number} {limit} {ws}"
+        checks += [f'def {fid} : FieldId := ⟨{json.dumps(record)}, {offset}⟩',
+                   f'def {ws} : List (Write Nat) := [{", ".join(writers)}]',
+                   f'theorem {cert} : Runtime.Checked {args} := by',
+                   f'  refine ⟨stored{number}, rfl, rfl, effects{number}, ?_, ?_⟩',
+                   '  · intro e he',
+                   f'    simp only [{family}, List.mem_cons, List.not_mem_nil, or_false] at he',
+                   '    rcases he with ' + ' | '.join(['rfl'] * len(arms)) + ' <;> decide +kernel',
+                   '  intro e he',
+                   f'  simp only [{family}, List.mem_cons, List.not_mem_nil, or_false] at he',
+                   '  rcases he with ' + ' | '.join(['rfl'] * len(arms)), *costs]
+        checks += [f"run_meta unless Klean.constantOk (← Lean.getEnv) ``{cert} do",
+                   '  throwError "unexpected store proof dependencies"']
+        sites = []
+        for i, k, use in uses:
+            key = f"dispatch{i}_{k}"
+            proofs.append(f"private theorem {key} : Runtime.Closed {args} ⟨{i}, {k}⟩ :=\n"
+                          f"  {cert}.close (by decide +kernel)\n"
+                          f"run_meta unless Klean.constantOk (← Lean.getEnv) ``{key} do\n"
+                          '  throwError "unexpected proof dependencies"')
+            sites.append(dict(caller=rows[i]["name"], ordinal=k, proof=key,
+                              id=f'{rows[i]["implementation"]}:{use["block"]}:{use["index"]}'))
+        ledger.append(dict(record=record, field=field, byte_offset=offset,
+                           installer=rows[writer]["name"], phi=phi, alternatives=arms,
+                           step_bound=limit, read_only=False, write_footprint=fp["globals"],
+                           opaque_assembly=fp["templates"], sites=sites))
+    yield "RuntimeStores", "\n".join(checks) + "\nend SlotReplay\n"
+    for start in range(0, len(proofs), 32):
+        yield f"RuntimeUses{start}", ("import RuntimeStores\n" + header +
+                                      "\n".join(proofs[start:start+32]) + "\nend SlotReplay\n")
+
+
+def verify_runtime(ir, image, labels):
+    """Return site evidence only after checking the extracted graph, images and proofs."""
+    units = {p.relative_to(ir).as_posix(): p.read_text() for p in sorted(ir.rglob("*.ll"))}
+    elf = image.with_suffix(".o"), image
+    rows, _, bodies, _ = scc.snapshot_inputs(units, elf)
+    indices = set()
+    for i, row in enumerate(rows):
+        for site in row["sites"]:
+            if a := site.get("installation"):
+                indices.update((i, a["writer"], *site["footprint"]["bodies"]))
+    ledger = []
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        scc.check_module(out, "GraphProof", scc.render(rows))
+        definitions = [f"namespace Input{i}\n{bodies[i][0]}\nend Input{i}" for i in sorted(indices)]
+        scc.check_module(out, "Inputs", "import GraphProof\nopen Klean.Llvm\n" + "\n".join(definitions))
+        scc.check_module(out, *next(replay.linked_proofs(rows, elf, "Inputs")))
+        scc.check_module(out, *next(scc.installed_modules(rows, "Inputs")))
+        for module, code in runtime_modules(rows, bodies, labels, ledger):
+            scc.check_module(out, module, code)
+    return ledger

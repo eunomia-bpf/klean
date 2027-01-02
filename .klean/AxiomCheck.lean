@@ -132,6 +132,7 @@ import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
 import Solver.Certificate.CounterSchedule
+import Solver.Resource.CounterSchedule
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -1793,6 +1794,14 @@ run_meta do
     ``Solver.CallGraph.Field.SSA.Bound.binding,
     ``Solver.CallGraph.Field.SSA.importExtension,
     ``Solver.CallGraph.Field.SSA.siteSafe,
+    ``Solver.CallGraph.Field.WorldInv.peer,
+    ``Solver.CallGraph.Field.Runtime.read_local,
+    ``Solver.CallGraph.Field.Runtime.read_install,
+    ``Solver.CallGraph.Field.Runtime.Checked.extension,
+    ``Solver.CallGraph.Field.Runtime.Checked.publish,
+    ``Solver.CallGraph.Field.Runtime.Checked.binding,
+    ``Solver.CallGraph.Field.Runtime.Checked.safe,
+    ``Solver.CallGraph.Field.Runtime.Checked.close,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,
@@ -1988,6 +1997,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterSchedule.interleaved,
     ``Solver.Certificate.CounterSchedule.replay,
+    ``Solver.Certificate.CounterSchedule.peer_write,
+    ``Solver.Certificate.CounterSchedule.PeerStep.dispatch,
+    ``Solver.Certificate.CounterSchedule.peer_changes_memory,
+    ``Solver.Certificate.CounterSchedule.Runs.embed,
+    ``Solver.Certificate.CounterSchedule.InterleavedRuns.agree,
+    ``Solver.Certificate.CounterSchedule.peer_interleaved,
+    ``Solver.Certificate.CounterSchedule.legacy_interleaved,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,

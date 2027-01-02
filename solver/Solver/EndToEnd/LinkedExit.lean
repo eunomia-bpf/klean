@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Taken conditional edges in one loaded ELF64 image. The claim ends at
 the first complete instruction fetch at the destination. -/

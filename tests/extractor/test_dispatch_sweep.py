@@ -451,7 +451,7 @@ out:
         self.assertEqual(proposal(result.replace("store i8 %x", "store i8 %y"))[2], {})
         ssa.check(cases)
         # A dishonest proposal cannot remove the read obligation.
-        code = "import Solver.EndToEnd.DefinedStores\nopen Klean.Llvm Solver.EndToEnd.DefinedStores\n"
+        code = "import Solver.Flow.DefinedStores\nopen Klean.Llvm Solver.EndToEnd.DefinedStores\n"
         for i, (_, source, _) in enumerate(cases[1:3]):
             code += (f"namespace Bad{i}\n{source}end Bad{i}\n"
                      f'theorem cert_{i} : check Bad{i}.fn_copy ⟨["x"], false⟩ = false '

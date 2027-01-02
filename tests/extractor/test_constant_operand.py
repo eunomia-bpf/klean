@@ -49,8 +49,10 @@ EXPECT = """#guard (runEntryValue fn_address 2 [5]).isNone
 class ConstantOperandTest(unittest.TestCase):
     def test_operands(self):
         for spelling in ("ptrtoint (ptr @g to i64", "getelementptr inbounds (i8",
-                         "<i8 1, i8 2>", "0x10"):
+                         "<i8 1, i8 2>"):
             self.assertEqual(K.lean_val(spelling), K.UNSUPPORTED, spelling)
+        self.assertEqual(K.lean_val("0x10"), K.UNSIZED)
+        self.assertFalse(forward.known(set(), "0x10"))
         self.assertEqual(K.lean_val("undef"), "Val.undef")
         self.assertEqual(K.lean_val("metadata !7"), "Val.undef")
         self.assertFalse(forward.known(set(), "ptrtoint (ptr @g to i64"))

@@ -71,6 +71,20 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             console.client_path(whole, {pc: main[pc] for pc in (0x102, 0x103)})
 
+    def test_status_path(self):
+        listing = ("  100:\te8 00 00 00 00\tcall 300 <full_write>\n"
+                   "  105:\t4c 39 f8\tcmp %r15,%rax\n"
+                   "  108:\t74 05\tje 10f <entry+0xf>\n"
+                   "  10a:\te8 00 00 00 00\tcall 400 <report>\n"
+                   "  10f:\t31 ed\txor %ebp,%ebp\n"
+                   "  111:\te8 00 00 00 00\tcall 500 <free@plt>\n")
+        with patch.object(console, "run") as run:
+            run.return_value.stdout = listing
+            app = console.instructions("client")
+        self.assertEqual([pc for pc, _ in console.status_path(app)], [0x105, 0x108, 0x10f])
+        with self.assertRaisesRegex(ValueError, "no status comparison"):
+            console.status_path({pc: app[pc] for pc in (0x100, 0x105)})
+
     def test_handler_frame(self):
         names = (["endbr64", "swapgs", "mov", "mov", "push", "push", "xor", "call", "test", "je",
                   "pop", "pop", "mov", "mov", "push", "push", "pop", "pop"])
@@ -162,7 +176,15 @@ class ConsoleTest(unittest.TestCase):
         returns = [i for i, (_, raw) in enumerate(body["leave"]) if raw == [0xc3]]
         landing = body["leave"][returns[-2] - 1][0]
         # name, input, virtual address, old bytes, new bytes, observed payload, diagnostic
+        status = evidence["status_cuts"]
+        compared = r"StatusChecked statusCuts\s+is false"
         cases = [
+            # The comparison after the write wrapper returns: its branch, its
+            # operand and the condition which sets the status.
+            ("status branch", 0, at(status, "740c"), "740c", "750c", payload, compared),
+            ("status operand", 0, at(status, "4d39fe"), "4d39fe", "4939de", payload, compared),
+            ("status condition", 0, at(status, "400f95c5"), "400f95c5", "400f94c5",
+             payload, compared),
             ("payload byte", None, None, "", "", b"j" + payload[1:], r"invocation\.payload ="),
             # The byte count is stored beside the saved result slot.
             ("service count", 2, at(body["leave"], "48894350"), "48894350", "48894348",
@@ -224,7 +246,8 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(resumed[0], evidence["output"]["resume"])
         self.assertTrue(resumed[1] and transfer[1])
         self.assertEqual(report["continuation"]["middle"], "conditional")
-        self.assertEqual(report["continuation"]["status"], "conditional")
+        self.assertEqual(report["continuation"]["status"], "kernel checked")
+        self.assertEqual(len(evidence["status_cuts"]), 7)
         handler = evidence["handler"]
         self.assertEqual(report["handler"], dict(saved=len(handler["pushes"]),
                                                 restored=len(handler["pops"]) + 2,

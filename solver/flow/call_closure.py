@@ -129,12 +129,22 @@ def definitions(text):
                          local=bool(LOCAL.search(head)), calls=graph.call_info(fn, attrs))
 
 
+def total_ranges(ins):
+    """Accept an intrinsic result range only when every result satisfies it:
+    a bit count of width `w` lies in `[0, w + 1)`."""
+    count = re.fullmatch(r"llvm\.(?:ctlz|cttz|ctpop)\.i([1-9]\d*)", ins.get("callee") or "")
+    return all(count and found and found[0] == count[1] and found[1] == "0"
+               and int(found[2]) > int(count[1]) for found in ins.get("call_ranges", []))
+
+
 def screen(row, resolve):
     """Return the reason a definition cannot be offered, or its call sites.
     `resolve` maps a callee name to the identity and row of its definition."""
     fn, abi = row["fn"], row["abi"]
     if row["replaceable"]:
         return "replaceable-definition", None
+    if "ret_promises" in fn:
+        return "result-promise", None
     if abi is None or not all(word(t) or (i == 0 and t == "void")
                               for i, (t, _) in enumerate(abi[1:])):
         return "unsupported-signature", None
@@ -148,6 +158,8 @@ def screen(row, resolve):
         return "indirect-call", None
     if len(calls) != len(row["calls"]):
         return "call-shape", None
+    if any("ret_promises" in ins or not total_ranges(ins) for ins in calls):
+        return "result-promise", None
     sites = []
     for ins, (operand, signature, _) in zip(calls, row["calls"]):
         # The semantics evaluates these itself. There is no callee to bind.

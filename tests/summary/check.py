@@ -371,6 +371,29 @@ entry:
         checks.append(f"runEntry fn_{name} 3 [] = {expected}")
         if name == "true_arm":
             assert rp.propose(fn, {}, {}).post == rp.Span(7, 7)
+    # An allocation has no modeled integer address. Truncating its packed
+    # word would make two live objects compare equal.
+    for name, params, body, expected in [
+        ("two_objects", "", """  %a = alloca i8
+  %b = alloca i8
+  %x = ptrtoint ptr %a to i64
+  %y = ptrtoint ptr %b to i64
+  %c = icmp eq i64 %x, %y
+  %v = zext i1 %c to i64""", [("", "none")]),
+        ("global_address", "", "  %v = ptrtoint ptr @g to i64", [("", "none")]),
+        ("flat_address", "ptr %p", """  %x = ptrtoint ptr %p to i32
+  %v = zext i32 %x to i64""", [("4294967301", "some 5")]),
+    ]:
+        fn, = rp.extract.iter_functions(f"""target datalayout = "e-p:64:64"
+@g = global i8 0
+define i64 @{name}({params}) {{
+entry:
+{body}
+  ret i64 %v
+}}
+""")
+        cases.append(rp.declaration(fn))
+        checks.extend(f"runEntry fn_{name} 8 [{args}] = {result}" for args, result in expected)
     for i, prop in enumerate(checks):
         cases.append(f"theorem cert_{i} : {prop} := by decide +kernel\n")
     rp.cache.run_lean("".join(cases), len(checks), rp.cache.MEMORY_MIB)

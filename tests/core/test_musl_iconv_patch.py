@@ -58,7 +58,7 @@ class PatchFile(unittest.TestCase):
         idx = [i for i, line in enumerate(self.lines)
                if line.startswith(" ") and line.strip() == "*out += k;"]
         self.assertEqual(len(idx), 1)
-        self.assertEqual(self.lines[idx[0] + 1], "+" + "\t\t\t" + NEW_STEP_GUARD)
+        self.assertEqual(self.lines[idx[0] - 1], "+" + "\t\t\t" + NEW_STEP_GUARD)
 
     def test_patch_dry_run_against_fixture(self):
         import tempfile

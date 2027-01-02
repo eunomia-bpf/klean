@@ -12,8 +12,8 @@
 @@ -539,6 +539,7 @@
  				memcpy(*out, tmp, k);
  			} else k = wctomb_utf8(*out, c);
- 			*out += k;
 +			if (k>4) goto ilseq;
+ 			*out += k;
  			*outb -= k;
  			break;
  		case US_ASCII:

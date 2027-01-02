@@ -175,7 +175,7 @@ def verify(musl_src_dir, keep=False):
         if post_lines.count(NEW_STEP_GUARD) != 1:
             fail("post-fix step guard must appear exactly once")
         out_add_idx = [i for i, line in enumerate(post_lines) if line.strip() == "*out += k;"]
-        if len(out_add_idx) != 1 or post_lines[out_add_idx[0] + 1].strip() != NEW_STEP_GUARD:
+        if len(out_add_idx) != 1 or post_lines[out_add_idx[0] - 1].strip() != NEW_STEP_GUARD:
             fail("step guard must immediately precede the *out += k; update")
 
         pre_ir = compile_ir(musl, pre_src, os.path.join(pre, "iconv.ll"), os.path.join(pre, "obj"))

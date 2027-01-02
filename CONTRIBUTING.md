@@ -20,18 +20,15 @@ Check open PRs first to avoid duplicating in-flight work, then browse ready
 work with `gh issue list --state open --label status:ready`. Link your PR to
 the issue with `Fixes #N` (closes it on merge) or `Refs #N` (related only).
 
-## Contribution License (Inbound = Outbound Apache-2.0)
+## Contribution License (Inbound = Outbound MIT License)
 
-Leancc is licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
+Leancc is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
-Per Section 5 of the Apache License 2.0, **unless you explicitly state
-otherwise, any Contribution intentionally submitted for inclusion in this
-repository by you shall be under the terms and conditions of the Apache
-License, Version 2.0, without any additional terms or conditions.** No separate
-Contributor License Agreement (CLA) is required.
+Any contribution submitted to this repository is licensed under the MIT
+License. No separate Contributor License Agreement (CLA) is required.
 
 By submitting a pull request, you confirm that:
-1. You have the right to submit the work under the Apache License 2.0; and
+1. You have the right to submit the work under the MIT License; and
 2. Any third-party code included in your contribution complies with the
    Third-Party License Policy below and carries complete upstream copyright and
    SPDX license headers.
@@ -41,13 +38,17 @@ By submitting a pull request, you confirm that:
 We encourage reusing high-quality open-source Lean 4 proof foundations instead
 of reinventing settled theory.
 
-| License | Direct Vendoring (`solver/Solver/ThirdParty/`) | External Lake Dependency |
+| License | Direct Vendoring (`solver/Solver/ThirdParty/`) | External Pinned Lake Dependency (`lakefile.toml` / `.lake/packages/`) |
 |---|---|---|
-| **Apache-2.0** | Allowed | Allowed |
 | **MIT** | Allowed | Allowed |
 | **BSD-2-Clause / BSD-3-Clause / ISC** | Allowed | Allowed |
-| **LGPL-2.1-or-later** | Not allowed (do not copy into `solver/`) | Allowed only as a separate pinned Lake dependency documented in `NOTICE` & `THIRD_PARTY_NOTICES.md` |
+| **Apache-2.0** | Not allowed | Allowed (e.g., `LNSym`, `Iris-Lean`, `eDieSeL`) |
+| **LGPL-2.1-or-later** | Not allowed (do not copy into `solver/`) | Allowed only as a clearly documented separate pinned Lake dependency (e.g., `proofcert`), with full provenance in `NOTICE` & `THIRD_PARTY_NOTICES.md` |
 | **GPL / AGPL / Non-Commercial** | Not allowed | Not allowed |
+
+Direct vendoring is limited to MIT-compatible licenses (MIT, BSD-2-Clause,
+BSD-3-Clause, ISC) that are zero-Mathlib, `v4.35.0`-clean, and standard
+axioms only.
 
 When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
 - Preserve the upstream copyright line and `SPDX-License-Identifier` header at

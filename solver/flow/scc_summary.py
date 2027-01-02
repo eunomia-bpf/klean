@@ -1471,14 +1471,14 @@ def render(rows):
     def call(site):
         if not site["targets"]:
             flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
-            return ".unknown " + " ".join(flags)
+            return ".unknown " + f'{site["block"]} {site["index"]} ' + " ".join(flags)
         if not site["indirect"]:
-            return f'singletonSite {site["abi"]} {site["targets"][0]}'
+            return f'singletonSite {site["block"]} {site["index"]} {site["abi"]} {site["targets"][0]}'
         if "callback_inputs" in site:
             name = f"callback{len(callbacks)}"
             callbacks.append(object_frame.render(site, name))
-            return f'.known {site["abi"]} {name}'
-        return (f'.known {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
+            return f'.known {site["block"]} {site["index"]} {site["abi"]} {name}'
+        return (f'.known {site["block"]} {site["index"]} {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
                 f'{site["targets"]}⟩')
 
     def body(row):
@@ -1517,7 +1517,7 @@ import Solver.AxiomGate
 open Solver.CallGraph
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
-def singletonSite (abi j : Nat) : Site := .known abi ⟨[j], [], [j]⟩
+def singletonSite (block index abi j : Nat) : Site := .known block index abi ⟨[j], [], [j]⟩
 """, *callbacks, *parts, f"def graph : Graph := {graph}", *proofs,
         f"theorem graphOK : check graph = true := {proof}",
         "theorem replay : Verified graph := verified graphOK", """
@@ -1799,7 +1799,7 @@ def receiver_module(rows, inputs):
                          f'0x{row["implementation"]} {field} = true := by decide +kernel')
             lines.append(f'theorem selected{key} : column{key}.Bound graph targets reads obj linked ∧ '
                          f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]} ∧ '
-                         f'readsField {name} r.sites.length {k} {field} false = true) ∧ '
+                         f'readsField {name} r.sites {k} {field} false = true) ∧ '
                          f'∀ e ∈ column{key}.entries, e.offset = {field} := '
                          f'Column.selected bound{key} field{key}')
     if len(lines) > 6:

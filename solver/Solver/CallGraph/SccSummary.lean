@@ -62,8 +62,11 @@ inductive Effect where
   deriving DecidableEq, Repr
 
 inductive Site where
-  | known (abi : Nat) (table : Table)
-  | unknown (mayWrite mayChangeResource : Bool)
+  /-- `block` and `index` locate the statement in the caller's body, in
+  extraction order. Receipts number call statements by this position, so
+  a site cannot be paired with a different instruction than its own. -/
+  | known (block index abi : Nat) (table : Table)
+  | unknown (block index : Nat) (mayWrite mayChangeResource : Bool)
 
 def Site.fallback (write resource : Bool) : List Effect :=
   [.result] ++ (if write then [.write] else []) ++ (if resource then [.resource] else [])
@@ -106,8 +109,8 @@ theorem Graph.member {g : Graph} {i : Nat} {r : Row} (found : g.lookup i = some 
 def covers (xs ys : List Effect) : Bool := xs.all fun e => decide (e ∈ ys)
 
 def checkSite (g : Graph) (r : Row) : Site → Bool
-  | .unknown w c => covers (Site.fallback w c) r.effects
-  | .known abi t => t.check && t.targets.all fun j =>
+  | .unknown _ _ w c => covers (Site.fallback w c) r.effects
+  | .known _ _ abi t => t.check && t.targets.all fun j =>
     match g.lookup j with
     | none => false
     | some b => (b.abi == abi && decide (b.rank ≤ r.rank)) && covers b.effects r.effects
@@ -127,15 +130,15 @@ structure Observations where
   external : Row → Bool → Bool → Effect → Prop
 
 def ExternalsBound (g : Graph) (obs : Observations) : Prop :=
-  ∀ r ∈ g.toList, ∀ w c, Site.unknown w c ∈ r.sites →
+  ∀ r ∈ g.toList, ∀ w c, Site.unknown _ _ w c ∈ r.sites →
     ∀ e, obs.external r w c e → e ∈ Site.fallback w c
 
 /-- A finite call prefix ending at an observable effect. The local projection
 overapproximates all control paths and can include any number of prior returns. -/
 inductive Emits (g : Graph) (obs : Observations) : Row → Nat → Effect → Prop where
   | here {r e} : e ∈ r.direct → Emits g obs r 0 e
-  | external {r w c e} : Site.unknown w c ∈ r.sites → obs.external r w c e → Emits g obs r 0 e
-  | call {r abi t j b n e} : Site.known abi t ∈ r.sites → obs.hit r t j →
+  | external {r w c e} : Site.unknown _ _ w c ∈ r.sites → obs.external r w c e → Emits g obs r 0 e
+  | call {r abi t j b n e} : Site.known _ _ abi t ∈ r.sites → obs.hit r t j →
       g.lookup j = some b → Emits g obs b n e → Emits g obs r (n + 1) e
 
 variable {g : Graph}
@@ -146,7 +149,7 @@ private theorem covered {xs ys : List Effect} (h : covers xs ys = true) :
 
 theorem sound (ok : check g = true) {obs : Observations}
     (external : ExternalsBound g obs)
-    (targets : ∀ r ∈ g.toList, ∀ abi t, Site.known abi t ∈ r.sites → t.check = true →
+    (targets : ∀ r ∈ g.toList, ∀ abi t, Site.known _ _ abi t ∈ r.sites → t.check = true →
       ∀ j, obs.hit r t j → j ∈ t.targets) :
     ∀ r n, r ∈ g.toList → ∀ e, Emits g obs r n e → e ∈ r.effects := by
   apply bottomUp Row.rank
@@ -180,7 +183,7 @@ def frame {R : Type} (read : MachineState P → R) (value : R) : Contract P wher
 Each table can have its own selector, memory projection and ownership token. -/
 def TablesBound (g : Graph) (M : MachineSemantics P) (init : MachineState P)
     (obs : Observations) : Prop :=
-  ∀ r ∈ g.toList, ∀ abi t, Site.known abi t ∈ r.sites →
+  ∀ r ∈ g.toList, ∀ abi t, Site.known _ _ abi t ∈ r.sites →
     ∃ read owns, ∃ actual : MachineState P → Option Nat, Binding M init t read owns ∧
       (∀ s j, Reachable M init s → actual s = some j →
         ∃ i, i < t.initial.length ∧ read s i = j) ∧

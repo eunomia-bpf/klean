@@ -36,8 +36,8 @@ def choices (img : Image) (i : Nat) (a : Call) : List Nat :=
   ((img.lookup i).map fun b => b.targets a).getD []
 
 def matchesSite (js : List Nat) : Site → Bool
-  | .unknown .. => false
-  | .known _ t => t.updates.isEmpty && t.initial == js
+  | .unknown _ _ .. => false
+  | .known _ _ _ t => t.updates.isEmpty && t.initial == js
 
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
@@ -97,7 +97,7 @@ theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
   obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp existsSite
   cases s with
   | unknown => contradiction
-  | known abi t =>
+  | known _ _ abi t =>
     have same := beq_iff_eq.mp (Bool.and_eq_true_iff.mp eq).2
     have calls := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp graph r (Graph.member row))).2
     obtain ⟨table, edges⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp calls _ mem)

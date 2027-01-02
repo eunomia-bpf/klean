@@ -181,6 +181,15 @@ def tree(leaves):
     return f"(.fork {leaves[mid][0]} {tree(leaves[:mid])} {tree(leaves[mid:])})"
 
 
+def site_positions(fn):
+    """First (block, index) of each direct call in the parsed function."""
+    out = {}
+    for b, (_, insns) in enumerate(fn["blocks"]):
+        for i, ins in enumerate(insns):
+            if ins.get("op") == "call" and ins.get("callee") and ins["callee"] not in out:
+                out[ins["callee"]] = (b, i)
+    return out
+
 def render(index, keys, functions, targets, templates=False):
     """One image and summary graph for the bodies named by `keys`."""
     keys = sorted(keys)
@@ -192,8 +201,9 @@ def render(index, keys, functions, targets, templates=False):
         implementation = int(row["ir_hash"], 16)
         imports = ", ".join(f"({json.dumps('@' + name)}, [{number[t]}])"
                             for name, t in sorted(targets[key].items()))
-        sites = ", ".join(f".known 0 ⟨[{number[t]}], [], [{number[t]}]⟩"
-                          for _, t in sorted(targets[key].items()))
+        pos = site_positions(row["plan_input"])
+        sites = ", ".join(f".known {pos[name][0]} {pos[name][1]} 0 ⟨[{number[t]}], [], [{number[t]}]⟩"
+                          for name, t in sorted(targets[key].items()))
         code.append(f"namespace {space}\n{row['definition']}\nend {space}\n")
         bodies.append((i, f"⟨{implementation}, {space}.fn_{row['symbol']}, [{imports}]⟩"))
         rows.append((i, f"⟨{implementation}, 0, 0, [.result], [{sites}], [.result]⟩"))
@@ -248,7 +258,9 @@ def render_bounds(index, keys, functions, targets, plans, height):
         implementation = int(row["ir_hash"], 16)
         calls = sorted(targets[key].items())
         imports = ", ".join(f"({json.dumps('@' + name)}, [{number[t]}])" for name, t in calls)
-        sites = ", ".join(f".known 0 ⟨[{number[t]}], [], [{number[t]}]⟩" for _, t in calls)
+        pos = site_positions(row["plan_input"])
+        sites = ", ".join(f".known {pos[name][0]} {pos[name][1]} 0 ⟨[{number[t]}], [], [{number[t]}]⟩"
+                          for name, t in calls)
         ranks, limit = plans[key]
         ranks = ", ".join(f"({json.dumps(label)}, {n})" for label, n in ranks)
         code.append(f"namespace {space}\n{row['definition']}\nend {space}\n")

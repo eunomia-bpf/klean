@@ -460,6 +460,11 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
+    if key == GOTOS:
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
+                f'[{ranks}] {plan["limit"]} :=\n'
+                "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
     if key in (LOOPS, RETURNING_LOOPS):
         return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
@@ -517,8 +522,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS, RETURNING_LOOPS]}
-    fn = call_fields(fn)
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS, RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
@@ -573,7 +577,13 @@ def replay(work, build, pack, lock, inventory, units):
     for row, key in (("returning_calls", "returning_step_bounds"), ("returning_loops", RETURNING_LOOPS)):
         result["step_bounds"][row]["inline_assembly"] = tiers(
             inventory["functions_extracted"], {c: assembly[key, c] for c in ("checked", "closed")})
-    fn = call_fields(fn)
+    result["step_bounds"]["asm_goto"] = dict(
+        property="upper bound on own steps, functions with asm goto; each return and "
+                 "branch counts once, callee and assembly instructions excluded",
+        theorem="Solver.EndToEnd.StepBound.VerifiedBranching",
+        machine="Solver.EndToEnd.StepBound.branching",
+        tiers=tiers(inventory["functions_extracted"], totals[GOTOS]),
+        receipts_sha256=sha256(paths[GOTOS].read_bytes()).hexdigest())
     result["read_only"]["read_templates"] = dict(
         property="no RAM or MMIO writes by own steps and recognized read templates; "
                  "callee writes excluded",

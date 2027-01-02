@@ -208,6 +208,7 @@ jobs:
           python3 tests/extractor/test_negative_conversions.py
           python3 tests/extractor/test_negative_void.py
           python3 tests/extractor/test_negative_select.py
+          python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
           python3 tests/extractor/test_negative_ptrtoint.py
           python3 tests/extractor/test_negative_gep_index.py

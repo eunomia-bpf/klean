@@ -287,17 +287,17 @@ private theorem result {i : Instr} {n : String}
     · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
       obtain ⟨_, _, _, _, rfl⟩ := step
       exact bind _
-  case alloca elem count =>
+  case alloca elem count bits =>
     cases count with
     | none =>
-      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
-        Option.some.injEq] at step
-      subst t
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at step
+      obtain ⟨_, _, rfl⟩ := step
       exact bind _
     | some c =>
       simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
         Option.some.injEq] at step
-      obtain ⟨_, _, rfl⟩ := step
+      obtain ⟨_, _, _, _, rfl⟩ := step
       exact bind _
   case trunc fw tw a fl =>
     obtain ⟨x, hx⟩ := value h ok.2 fw

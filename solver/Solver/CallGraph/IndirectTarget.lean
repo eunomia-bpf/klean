@@ -23,7 +23,7 @@ structure LinkedSlot where
   implementation : Nat
 
 def Table.matches (t : Table) (slots : List LinkedSlot) (read : Nat → Option Nat) : Bool :=
-  slots.map LinkedSlot.implementation == t.initial &&
+  !slots.isEmpty && slots.map LinkedSlot.implementation == t.initial &&
     slots.all fun s => read s.offset == some s.pc
 
 theorem Table.boundSlot {t : Table} {slots : List LinkedSlot} {read : Nat → Option Nat}
@@ -31,7 +31,8 @@ theorem Table.boundSlot {t : Table} {slots : List LinkedSlot} {read : Nat → Op
     (i : Nat) (s : LinkedSlot) (hit : slots[i]? = some s) :
     read s.offset = some s.pc ∧ t.initial[i]? = some s.implementation ∧
       s.implementation ∈ t.targets := by
-  obtain ⟨ordered, values⟩ := Bool.and_eq_true_iff.mp matched
+  obtain ⟨both, values⟩ := Bool.and_eq_true_iff.mp matched
+  have ordered := (Bool.and_eq_true_iff.mp both).2
   have slot : t.initial[i]? = some s.implementation := by
     rw [← beq_iff_eq.mp ordered, List.getElem?_map, hit]
     rfl

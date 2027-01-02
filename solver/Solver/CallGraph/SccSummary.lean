@@ -229,6 +229,8 @@ inductive Measure where
   | unsigned
   | distance (last : Nat)
   | isNull
+  | nonNull
+  | fieldGap
   deriving BEq
 
 structure Spec where
@@ -268,15 +270,50 @@ private def rhs (f : Fn) (v : Val) : Option Instr := do
   let .reg r := v | none
   f.blocks.findSome? fun b => (b.body.find? (·.result == some r)).map Stmt.body
 
+-- A one-bit measure on two pointer fields of the same argument. On the
+-- unequal arm the caller copies the second field into the first, then
+-- immediately re-enters on the same base. As with a counted phi, this is
+-- a projection of sequential execution: the two fields must be stable
+-- between the reads, the reset, and the child entry reads.
+private def fieldPair (f : Fn) (s : Spec) : Option (Val × Val × Val × String) := do
+  let (base, .ptr) ← f.params[s.arg]? | none
+  let some b := f.blocks.head? | none
+  guard (b.label == "entry")
+  let .cbr cond equal different := b.term | none
+  guard (equal != different && different != "entry")
+  let .icmp .eq .ptr left right ← rhs f cond | none
+  let .load .ptr dst _ ← rhs f left | none
+  let .load .ptr src _ ← rhs f right | none
+  let offset := fun v => do
+    let .gep (.i 8) (.reg x) [⟨.i 64, .int 64 k⟩] ← rhs f v | none
+    guard (x == base && 0 ≤ k && k < 2^63)
+    return k
+  let i ← offset dst
+  let j ← offset src
+  guard (i + 8 ≤ j || j + 8 ≤ i)
+  for st in b.body do
+    match st.body with
+    | .call .. | .extram .. => none
+    | .store _ ptr _ _ =>
+      let .alloca .. ← rhs f ptr | none
+    | _ => pure ()
+  return (cond, dst, right, different)
+
 -- Match the branch and the actual argument against the same typed parameter.
 private def guardArm (f : Fn) (s : Spec) (v : Val) : Option Bool := do
   let (x, ty) ← f.params[s.arg]?
+  if s.measure == .fieldGap then
+    let (cond, _, _, _) ← fieldPair f s
+    guard (v == cond)
+    return false
   let .icmp p t (.reg y) k ← rhs f v | none
   guard (x == y)
   match s.measure, ty, t, p, k with
   | .unsigned, .i w, .int u, .eq, .int _ 0 => guard (w == u); return false
   | .unsigned, .i w, .int u, .ne, .int _ 0 => guard (w == u); return true
   | .unsigned, .i w, .int u, .ugt, .int _ a => guard (w == u && a ≥ 0); return true
+  | .unsigned, .i w, .int u, .slt, .int _ 1 => guard (w == u && 1 < w); return false
+  | .nonNull, .ptr, .ptr, .eq, .null => return false
   | .distance d, .i w, .int u, .sgt, .int _ a =>
     guard (w == u && a == d && d + 1 < 2 ^ (w - 1)); return false
   | .isNull, .ptr, .ptr, .eq, .null => return true
@@ -284,6 +321,10 @@ private def guardArm (f : Fn) (s : Spec) (v : Val) : Option Bool := do
 
 private def update (f : Fn) (s : Spec) (a : Val) : Option Update := do
   let (x, ty) ← f.params[s.arg]?
+  if let .null := a then
+    let .ptr := ty | none
+    guard (s.measure == .nonNull)
+    return .clear
   if let .glob _ := a then
     let .ptr := ty | none
     guard (s.measure == .isNull)
@@ -304,37 +345,63 @@ private def counted (f : Fn) (l : Loop) : Bool := Option.isSome do
   let h ← f.blocks.find? (·.label == l.header)
   let b ← f.blocks.find? (·.label == l.latch)
   let .cbr v exit dst := b.term | none
-  guard (dst == l.header && exit != dst && l.header != "entry")
-  let .icmp .eq (.int w) (.reg inc) (.int _ n) ← rhs f v | none
-  guard (n == l.count && 0 < l.count && l.count < 2 ^ w)
+  guard (exit != dst && l.header != "entry")
+  let .icmp pred (.int w) (.reg inc) bound ← rhs f v | none
+  match pred, bound with
+  | .eq, .int _ n =>
+    guard (dst == l.header && n == l.count && 0 < l.count && l.count < 2 ^ w)
+  | .ult, _ =>
+    -- Even a changing unsigned limit is at most 2^w - 1. From zero the
+    -- increment cannot wrap before that value fails the strict test.
+    guard (exit == l.header && 0 < w && w ≤ 64 && l.count + 1 == 2 ^ w)
+  | _, _ => none
   let .binop .add _ u (.reg idx) (.int _ 1) ← rhs f (.reg inc) | none
   let .phi (.i t) pairs ← rhs f (.reg idx) | none
   guard (w == u && w == t && h.body.any (·.result == some idx) &&
     b.body.any (·.result == some inc) && pairs.length == 2 &&
     pairs.contains (.reg inc, l.latch) &&
-    pairs.any (fun (a, pred) => a == .int w 0 && pred != l.latch))
+    pairs.any (fun (a, pred) => (a == .int w 0 || a == .int 64 0) && pred != l.latch))
   return ()
 
 def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
   guard (f.blocks.any (·.label == "entry"))
   if let some l := loop then guard (counted f l)
+  let reset ← if s.measure == .fieldGap then (fieldPair f s).map some else some none
   let nodes ← f.blocks.mapM fun b => do
     let mut call := none
+    let mut prev := none
     for st in b.body do
       if let .call c := st.body then
         let .fn name := c.callee | none
         if name == f.name then
           guard call.isNone
-          call := some (← update f s (← c.args[s.arg]?))
+          let arg ← c.args[s.arg]?
+          if let some (_, dst, val, target) := reset then
+            let (base, _) ← f.params[s.arg]?
+            let some (.store .ptr ptr v _) := prev | none
+            guard (b.label == target && arg == .reg base && ptr == dst && v == val)
+            call := some .clear
+          else
+            call := some (← update f s arg)
+      if let some (_, dst, val, target) := reset then
+        if b.label == target && call.isNone then
+          match st.body with
+          | .call .. | .extram .. => none
+          | .store .ptr ptr v _ => guard (ptr == dst && v == val)
+          | .store .. => none
+          | _ => pure ()
+      prev := some st.body
     let edges ← match b.term with
       | .br dst => pure [Arc.mk dst false false]
       | .cbr v yes no =>
         let arm := guardArm f s v
-        pure [⟨yes, arm == some true, false⟩,
-          ⟨no, arm == some false, loop.any (·.latch == b.label)⟩]
+        let back := fun dst => loop.any fun l => l.latch == b.label && l.header == dst
+        pure [⟨yes, arm == some true, back yes⟩, ⟨no, arm == some false, back no⟩]
       | .switch _ d cases => pure ((d :: cases.map Case.target).map (⟨·, false, false⟩))
       | .ret _ | .unreachable => pure []
       | _ => none
+    if let some (_, _, _, target) := reset then
+      guard (b.label == "entry" || edges.all (·.dst != target))
     return Node.mk b.label call edges
   return ⟨nodes, (loop.map (·.count - 1)).getD 0⟩
 

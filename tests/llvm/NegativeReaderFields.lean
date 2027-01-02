@@ -85,6 +85,23 @@ private def fieldCallFn : Fn :=
   ⟨"call", [("p", .ptr)], .void, [
     ⟨"entry", [⟨none, .call ⟨.fn "external", [], none, false⟩⟩], .ret none⟩], false⟩
 
+/-- A lone GEP followed by a literal return: no later load or store can
+mask removal of the GEP membership or sign guard. -/
+private def fieldGepOnly (delta : Int) : Fn :=
+  ⟨"gep", [("p", .ptr)], .i 16, [
+    ⟨"entry", [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 delta⟩]⟩],
+      .ret (some (.int 16 5))⟩], false⟩
+
+/-- A lone store followed by a literal return: no later load can mask
+removal of the store write-membership guard. -/
+private def fieldStoreTo (dstName : String) : Fn :=
+  ⟨"store", [("p", .ptr)], .i 16, [
+    ⟨"entry", [
+      ⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 2⟩]⟩,
+      ⟨some "out", .gep (.i 8) (.reg "q") [⟨.i 64, .int 64 2⟩]⟩,
+      ⟨none, .store (.i 16) (.reg dstName) (.int 16 5) 1⟩],
+      .ret (some (.int 16 5))⟩], false⟩
+
 /-! ## `Layout.valid`: every declared cell must name a root, and writes
 must be separated from every declared cell. Adjacent (touching) cells
 are disjoint and stay valid. -/
@@ -120,6 +137,12 @@ example : Reader.Fields.checkEntry (⟨[], [], [], []⟩ : Reader.Fields.Layout)
 input-only cells, loads of unwritten cells, dangling edges, undefined
 returns and calls outside the scalar closure. -/
 
+example : Reader.Fields.check [] fieldLayout (fieldGepOnly 3) = false := by decide +kernel
+example : Reader.Fields.check [] ({ fieldLayout with offsets := [src.toLocation, dst.toLocation, ⟨fieldRoot, 3⟩] } : Reader.Fields.Layout) (fieldGepOnly 3) = true := by decide +kernel
+example : Reader.Fields.check [] ({ fieldLayout with offsets := [⟨fieldRoot, 0⟩, src.toLocation, dst.toLocation] } : Reader.Fields.Layout) (fieldGepOnly 0) = true := by decide +kernel
+example : Reader.Fields.check [] ({ fieldLayout with offsets := [⟨fieldRoot, 0⟩, src.toLocation, dst.toLocation] } : Reader.Fields.Layout) (fieldGepOnly (-1)) = false := by decide +kernel
+example : Reader.Fields.check [] fieldLayout (fieldStoreTo "out") = true := by decide +kernel
+example : Reader.Fields.check [] fieldLayout (fieldStoreTo "q") = false := by decide +kernel
 example : Reader.Fields.check [] fieldLayout fieldGood = true := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldUpdateGep 3) = false := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldUpdateGep (-1)) = false := by decide +kernel

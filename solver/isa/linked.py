@@ -415,6 +415,27 @@ def receipt_report(proof, ledger, rows, total, **details):
                 tiers=closed_tiers(total, len(rows)), **details)
 
 
+def replay_addresses(elf, work):
+    elf, work = elf.resolve(), work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    raw = elf.read_bytes()
+    ranges = inventory(elf)
+    insns = {}
+    with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[0].endswith(":"):
+                insns[int(cols[0][:-1], 16)] = bytes.fromhex(cols[1])
+        if proc.wait():
+            raise ValueError("disassembly failed")
+    report = dict(elf_sha256=sha256(raw).hexdigest(),
+                  addresses=pointers.replay_addresses(elf, raw, work, ranges, insns))
+    if elf.read_bytes() != raw:
+        raise ValueError("ELF changed during address replay")
+    (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
 def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
@@ -751,6 +772,9 @@ if __name__ == "__main__":
                       help="replay writes at direct call continuations")
     mode.add_argument("--saves", action="store_true", help="replay entry saves through stack allocation")
     mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode.add_argument("--addresses", action="store_true",
+                      help="only replay function addresses moved into registers")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+    print(json.dumps(replay_addresses(args.elf, args.work_dir) if args.addresses else
+                     replay(args.elf, args.work_dir, ports_only=args.ports,
                             saves_only=args.saves, continuations=args.continuation_writes)))

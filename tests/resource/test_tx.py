@@ -134,7 +134,7 @@ UNITS = {
             + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
                        '  store i64 0, ptr @"__preempt_count copy"\n'),
     # Only a value read earlier in the same invocation restores the counter.
-    "e.ll": write_back("restores") + straight("restoring", call("restores"), call("unlock"))
+    "f.ll": write_back("restores") + straight("restoring", call("restores"), call("unlock"))
             + write_back("argument", source="%v")
             + write_back("elsewhere", source="%g",
                          before="  %g = load i64, ptr @stash\n")
@@ -144,7 +144,7 @@ UNITS = {
             + write_back("later", after="  call void @lock(i1 true, i64 0)\n")
             + write_back("unchecked", done="%c, label %out, label %retry"),
     # An exchange may write a constant next to the flag bits.
-    "f.ll": reset("to_two", "%other") + reset("to_zero", "%flags")
+    "g.ll": reset("to_two", "%other") + reset("to_zero", "%flags")
             + straight("after_reset", call("to_two"), DEC)
             + straight("too_far", call("to_zero"), DEC)
             + reset("kept", "%other", before=INC)
@@ -152,6 +152,23 @@ UNITS = {
             # The failure edge writes nothing.
             + reset("one_try", "%other", done="%ok, label %out, label %quit\nquit:\n  ret void\n"
                     "dead:\n  br i1 %c, label %out, label %retry"),
+    # The same flag guards the acquisition and the release.
+    "e.ll": define("guarded", "  br i1 %c, label %take, label %mid\ntake:\n" + INC
+                   + "  br label %mid\nmid:\n  br i1 %c, label %drop, label %out\ndrop:\n"
+                   + DEC + "  br label %out\nout:\n  ret void\n")
+            + straight("usesguarded", call("guarded"))
+            # A new value of the flag says nothing about the old one.
+            + define("refreshed", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  %g = freeze i1 %f\n"
+                     + "  br i1 %g, label %drop, label %out\ndrop:\n" + DEC
+                     + "  br label %out\nout:\n  ret void\n")
+            # Inside a loop the flag is defined again before each use.
+            + define("looped", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  br i1 %f, label %drop, label %latch\ndrop:\n"
+                     + DEC + "  br label %latch\nlatch:\n  br i1 %c, label %head, label %out\n"
+                     + "out:\n  ret void\n"),
 }
 
 
@@ -220,9 +237,9 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["stats"]["replayed"])
         found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]
-                 if f["unit"] != "f.ll"}
+                 if f["unit"] != "g.ll"}
         fixed = {f["name"]: (f["req"], f["peak"], f["deltas"], f["consts"])
-                 for f in report["functions"] if f["unit"] == "f.ll"}
+                 for f in report["functions"] if f["unit"] == "g.ll"}
         self.assertEqual(fixed, {
             "to_two": (0, 2, [], [2]), "to_zero": (0, 0, [], [0]),
             "after_reset": (0, 2, [], [1]), "kept": (0, 2, [], [2]),
@@ -233,22 +250,26 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            "twice": (0, 1, [0, 1]), "guarded": (0, 1, [0]), "usesguarded": (0, 1, [0]),
+            "refreshed": (1, 1, [-1, 0, 1]), "looped": (0, 1, [0]),
+            "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "handler_fn": (0, 1, [0]), "nonhandler_fn": (0, 1, [1]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
             "via_asm": (0, 0, [0]), "namesake": (0, 0, [0]),
             # The unit kept by `lock` is gone again.
             "restores": (0, 1, [0]), "restoring": (1, 1, [-1]), "on_failure": (0, 1, [0, 1])})
+        self.assertEqual(sorted(f["name"] for f in report["functions"] if f["split"]),
+                         ["guarded", "looped"])
         self.assertEqual(
             {f["name"]: (f["req"], f["deltas"]) for f in report["net_only"]},
             {"deeper": (0, [0]), "over": (0, [0])})
         # Handler-eligible: entry requirement 0 and no nonzero net change.
-        # nested, weighted, again, reads, other, handler_fn, restores, and both either
-        # summaries qualify; lock and nonhandler_fn do not. Among the
-        # qualifying, those resting on assumed callees are restores, the via_* and
-        # namesake functions.
-        self.assertEqual(report["stats"]["interrupt_handlers"], 12)
-        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 7)
+        # nested, guarded, usesguarded, looped, weighted, again, reads, other,
+        # handler_fn, restores, and both either summaries qualify; lock, refreshed
+        # and nonhandler_fn do not. Among the qualifying, those resting on assumed
+        # callees are restores, the via_* and namesake functions.
+        self.assertEqual(report["stats"]["interrupt_handlers"], 15)
+        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 10)
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 20, "callee without summary": 3, "unbounded height": 2,
             "no fixed point": 1, "release below a constant": 1})
@@ -264,8 +285,8 @@ class ResourceTest(unittest.TestCase):
                         "rmw", "segment", "shifted", "spelled", "stores", "swaps")],
             # Constant writes that stay rejected.
             *[{"unit": u, "name": n, "reason": "unmodeled counter update", "affected": 0}
-              for u, n in (("e.ll", "argument"), ("e.ll", "elsewhere"), ("e.ll", "keeps_flags"),
-                           ("e.ll", "later"), ("e.ll", "unchecked"), ("f.ll", "unknown"))]])
+              for u, n in (("f.ll", "argument"), ("f.ll", "elsewhere"), ("f.ll", "keeps_flags"),
+                           ("f.ll", "later"), ("f.ll", "unchecked"), ("g.ll", "unknown"))]])
         # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
         by_name = {f["name"]: f for f in report["functions"]}
         self.assertEqual(by_name["via_indirect"]["assumptions"], ["indirect"])
@@ -283,8 +304,8 @@ class ResourceTest(unittest.TestCase):
         listed = self.listed_handlers()
         keys = {f["key"]: f["name"] for f in report["functions"]}
         self.assertEqual({keys[k] for k in listed if k in keys},
-                         {"nested", "weighted", "again", "reads", "other", "namesake",
-                          "handler_fn",
+                         {"nested", "guarded", "usesguarded", "looped", "weighted", "again",
+                          "reads", "other", "namesake", "handler_fn",
                           "via_indirect", "via_undefined", "via_asm", "either", "restores"})
         # Lean rejects a list which names a function with a net change.
         lock = next(k for k, name in keys.items() if name == "lock")

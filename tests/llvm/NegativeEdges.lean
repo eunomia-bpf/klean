@@ -98,3 +98,116 @@ private def stepTwo : Fn :=
       ⟨"done", [], .ret (some (.reg "i"))⟩] }
 example : runEntry stepTwo 10 [3] = some 4 := by decide
 example : runEntry stepTwo 10 [2] = some 2 := by decide
+
+-- A loop whose body divides by zero never returns: the poison/division-UB
+-- step is rejected, so the tampered body cannot masquerade as a counter.
+private def divByZero : Fn :=
+  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+      ⟨"entry", [], .br "head"⟩,
+      ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
+                ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
+      ⟨"body", [⟨some "next", .binop .udiv {} 32 (.reg "i") (.int 32 0)⟩], .br "head"⟩,
+      ⟨"done", [], .ret (some (.reg "i"))⟩] }
+example : runEntry divByZero 10 [3] = none := by decide
+example : runEntry divByZero 10 [0] = some 0 := by decide
+
+-- A loop body returning the counter unchanged never advances, so the run
+-- exhausts its fuel instead of returning the bound.
+private def stuck : Fn :=
+  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+      ⟨"entry", [], .br "head"⟩,
+      ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
+                ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
+      ⟨"body", [⟨some "next", .binop .add {} 32 (.reg "i") (.int 32 0)⟩], .br "head"⟩,
+      ⟨"done", [], .ret (some (.reg "i"))⟩] }
+example : runEntry stuck 6 [3] = none := by decide
+example : runEntry stuck 6 [0] = some 0 := by decide
+
+-- An `undef` loop step takes the zero witness, so the counter never
+-- advances and the loop is rejected by fuel, exactly like the stuck loop.
+private def undefStep : Fn :=
+  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+      ⟨"entry", [], .br "head"⟩,
+      ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
+                ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
+      ⟨"body", [⟨some "next", .binop .add {} 32 (.reg "i") .undef⟩], .br "head"⟩,
+      ⟨"done", [], .ret (some (.reg "i"))⟩] }
+example : runEntry undefStep 6 [3] = none := by decide
+example : runEntry undefStep 6 [0] = some 0 := by decide
+
+-- A `undef` returned value takes the zero witness, not the bound.
+private def undefReturn : Fn :=
+  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+      ⟨"entry", [], .br "head"⟩,
+      ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
+                ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
+      ⟨"body", [⟨some "next", .binop .add {} 32 (.reg "i") (.int 32 1)⟩], .br "head"⟩,
+      ⟨"done", [], .ret (some .undef)⟩] }
+example : runEntry undefReturn 10 [3] = some 0 := by decide
+example : runEntry undefReturn 10 [0] = some 0 := by decide
+
+-- A step of two overshoots a bound of 3 and returns 4, but the same body
+-- with a bound of 2 is exact, so the overshoot is attributable to the step.
+private def twoStep : Fn :=
+  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+      ⟨"entry", [], .br "head"⟩,
+      ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
+                ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
+      ⟨"body", [⟨some "next", .binop .add {} 32 (.reg "i") (.int 32 2)⟩], .br "head"⟩,
+      ⟨"done", [], .ret (some (.reg "i"))⟩] }
+example : runEntry twoStep 10 [3] = some 4 := by decide
+example : runEntry twoStep 10 [2] = some 2 := by decide
+
+-- `finish` rejects a poison branch condition and a poison `switch` selector
+-- (no successor), while an `undef` condition takes the false successor.
+#guard (finish { empty with regs := [("c", .poison)] } .void (.cbr (.reg "c") "a" "b")).isNone
+#guard (match finish { empty with regs := [("c", .word 0)] } .void (.cbr (.reg "c") "a" "b") with
+  | some (.jump "b") => true | _ => false)
+#guard (finish empty (.i 32) (.switch .poison "d" [⟨1, "one"⟩])).isNone
+#guard (match finish empty (.i 32) (.switch .undef "d" [⟨1, "one"⟩]) with
+  | some (.jump "d") => true | _ => false)
+
+-- A `checked` pair with a poison operand reports poison in both fields, and
+-- an unbound operand rejects the whole instruction.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 .poison (.int 8 1)) with
+  | some st => (match applyInstr st (some "a") (.extractvalue (.reg "p") 0) with
+      | some st' => st'.get "a" == some .poison | none => false)
+  | none => false)
+#guard (match applyInstr empty (some "p") (.checked .add true 8 .poison (.int 8 1)) with
+  | some st => (match applyInstr st (some "b") (.extractvalue (.reg "p") 1) with
+      | some st' => st'.get "b" == some .poison | none => false)
+  | none => false)
+#guard (applyInstr empty (some "p") (.checked .add true 8 (.reg "missing") (.int 8 1))).isNone
+
+-- A poison division by zero is immediate UB (`none`), not poison, and a
+-- poisoned divisor of `urem`/`srem` is UB too.
+example : evalBinary .udiv {} 32 .poison (.word 0) = none := by decide
+example : evalBinary .sdiv {} 32 .poison (.word 0) = none := by decide
+example : evalBinary .urem {} 32 (.word 4) .poison = none := by decide
+example : evalBinary .srem {} 32 .poison (.word 3) = some .poison := by decide
+
+-- A poisoned operand of a flagged `shl` defers to poison, and a `nsw` shift
+-- whose result drops the sign bit is poison.
+example : evalBinary .shl { nuw := true } 8 .poison (.word 1) = some .poison := by decide
+example : evalBinary .shl { nsw := true } 8 (.word 64) (.word 1) = some .poison := by decide
+
+-- A width-0 `binop` and `icmp` fall back to 32 bits rather than rejecting,
+-- so a tampered width-0 instruction is still checked at the default width.
+#guard (match applyInstr empty (some "r") (.binop .add {} 0 (.int 0 40) (.int 0 2)) with
+  | some st => st.get "r" == some (.word 42) | none => false)
+#guard (match applyInstr empty (some "c") (.icmp .ult 0 (.int 0 1) (.int 0 2)) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+#guard (applyInstr empty (some "r") (.binop .add {} 0 (.reg "missing") (.int 0 2))).isNone
+
+-- A `select` on an `undef` condition takes the else arm, and a `select` on
+-- a poison condition binds poison even when both arms are defined.
+#guard (match applyInstr empty (some "v") (.select .undef (.i 32) (.int 32 1) (.int 32 2)) with
+  | some st => st.get "v" == some (.word 2) | none => false)
+#guard (match applyInstr empty (some "v") (.select .poison (.i 32) (.int 32 1) (.int 32 2)) with
+  | some st => st.get "v" == some .poison | none => false)
+
+-- `va_end` is not a `va_list` writer, so it falls through to the void-call
+-- path and leaves the register unchanged, unlike `va_start`/`va_copy`.
+#guard (match applyInstr { empty with regs := [("x", .word 5)] } (some "v")
+    (.call ⟨.fn "llvm.va_end.p0", [(.int 32 0)], none, false⟩) with
+  | some st => st.get "x" == some (.word 5) | none => false)

@@ -228,7 +228,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c =>
         have ext : scalarCall c = none := by
-          cases h : scalarCall c <;> simp_all only [Option.isSome_some, not_true_eq_false]
+          cases h : scalarCall c <;> simp_all [Effect.localCall]
         have reply (t : Rt) (same : ∀ m, name ≠ some m → t.get m = r.get m) :=
           tail t ⟨same, fun h => (outside h).elim⟩ (by
             have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
@@ -285,7 +285,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → Effect.localCall c = true)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
@@ -296,7 +296,7 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → Effect.localCall c = true)
     (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →

@@ -60,6 +60,12 @@ private theorem FrameAt.bindResult (fr : FrameAt p m ptr r) (fresh : p.fresh nam
       simpa [hg, Rt.bindResult, get_set, Ne.symm fresh] using eq
     · simpa [hg, Rt.bindResult, Rt.set] using eq
 
+private theorem FrameAt.havoc (fr : FrameAt p m ptr r) (fresh : p.fresh name = true) :
+    FrameAt p m ptr (r.havoc name) := by
+  have hb := fr.bindResult fresh (Scalar.ofChoice (r.choices r.cursor))
+  unfold Rt.havoc
+  exact ⟨hb.mem, hb.privateBlock, hb.baseValue⟩
+
 private def pureOp : Instr → Bool
   | .store .. | .alloca .. => false
   -- A lifetime marker forgets a block, which may be the one the frame holds.
@@ -85,13 +91,21 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
     intro u hu
     simp only [applyInstr, Option.bind_eq_bind] at hu
     obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp hu
-    have hmem : u.mem = r.mem := Rt.insertPair_mem ht
-    have hregs : u.regs = r.regs := Rt.insertPair_regs ht
-    have hpriv : u.privateBlocks = r.privateBlocks := Rt.insertPair_privateBlocks ht
-    have haddr : u.globalAddr = r.globalAddr := Rt.insertPair_globalAddr ht
-    refine ⟨hmem ▸ fr.mem, ?_, ?_⟩
-    · rw [hpriv]; exact fr.privateBlock
-    · simp only [Rt.get, hregs, haddr]; exact fr.baseValue
+    cases found : r.insertPair src x idx name with
+    | some u =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      have hmem : u.mem = r.mem := Rt.insertPair_mem found
+      have hregs : u.regs = r.regs := Rt.insertPair_regs found
+      have hpriv : u.privateBlocks = r.privateBlocks := Rt.insertPair_privateBlocks found
+      have haddr : u.globalAddr = r.globalAddr := Rt.insertPair_globalAddr found
+      refine ⟨hmem ▸ fr.mem, ?_, ?_⟩
+      · rw [hpriv]; exact fr.privateBlock
+      · simp only [Rt.get, hregs, haddr]; exact fr.baseValue
+    | none =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      exact fr.havoc fresh
   all_goals
     first
       | contradiction

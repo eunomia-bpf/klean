@@ -1038,15 +1038,19 @@ def parse_one_insn(text, triple="", *, abi=None):
         # Replay does not model `indirectbr`, so it stays unsupported; the
         # address and destination list still enter the fingerprint, or two
         # functions jumping to different blocks hash alike.
-        m = re.fullmatch(rf"indirectbr\s+ptr(?:\s+addrspace\(\d+\))?\s+(\S+)\s*,\s*\[(.*)\]", s)
-        if not m:
+        # The address may be a constant expression or a quoted name, both
+        # of which contain spaces and commas.
+        parts = split_top(s[len(kw):])
+        address = re.fullmatch(r"\s*ptr(?:\s+addrspace\(\d+\))?\s+(\S.*?)\s*", parts[0])
+        listed = len(parts) == 2 and re.fullmatch(r"\s*\[(.*)\]\s*", parts[1])
+        if not address or not listed:
             return {"result": result, "op": "extram", "raw": s[:200]}
         targets = []
-        for item in split_top(m.group(2)):
+        for item in split_top(listed[1]):
             if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
                 return {"result": result, "op": "extram", "raw": s[:200]}
             targets.append(item.strip()[len("label "):])
-        return {"result": result, "op": "extram", "addr": m.group(1),
+        return {"result": result, "op": "extram", "addr": address[1],
                 "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.
@@ -1259,8 +1263,10 @@ def parse_one_insn(text, triple="", *, abi=None):
                             parts[1])
                         if not value:
                             return {"result": result, "op": "extram", "raw": s[:200]}
+                        # Read the validated scalar token itself so a tab after
+                        # the member type does not split a quoted name.
                         return {"result": result, "op": kw, "ty": ty,
-                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "v": field[1], "insert": flow_operand(value[1], abi, member),
                                 "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
@@ -1280,6 +1286,23 @@ def parse_one_insn(text, triple="", *, abi=None):
     return {"result": result, "op": "extram", "raw": s[:200]}
 
 
+def bounded_decimal(text, limit):
+    """A decimal value below `limit`, or `None` when it is not one.
+
+    Leading zeros carry no magnitude, so strip them before any numeric
+    conversion: an overlong zero-padded spelling stays readable without
+    raising on Python's digit-conversion limit, and only a value with
+    more significant digits than the limit needs converting. The limit
+    itself is checked by digit count, so an out-of-domain spelling is
+    rejected without converting it.
+    """
+    digits = text.lstrip("0") or "0"
+    if len(digits) > len(str(limit - 1)):
+        return None
+    value = int(digits)
+    return value if value < limit else None
+
+
 def aggregate_operands(s, kw):
     """Read the operands and first index of an aggregate member operation.
 
@@ -1292,13 +1315,17 @@ def aggregate_operands(s, kw):
     # not be silently dropped, leaving a shorter path than the source.
     if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
         return None
+    # LLVM indexes are 32-bit: an out-of-domain index is unsupported,
+    # and a zero-padded one must not trip the digit-conversion limit.
+    if (member := bounded_decimal(parts[count - 1], 1 << 32)) is None:
+        return None
     values = []
     for part in parts[:count - 1]:
         _, end = read_ty(part, 0)
         values.append(part[end:].strip())
     if not all(values):
         return None
-    return {"members": values, "member": int(parts[count - 1])}
+    return {"members": values, "member": member}
 
 
 def strip_comment(s):
@@ -2776,7 +2803,25 @@ def lean_val(x, bits=64):
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         # LLVM decimal literals are base ten even with a leading zero.
-        return f"(Val.int {bits} ({int(mnum.group(1), 10)}))"
+        # Strip leading zeros before conversion so a zero-padded
+        # literal does not trip Python's digit-conversion limit. A
+        # literal with more significant digits than the conversion
+        # limit folds digit by digit modulo this width's word
+        # instead of aborting extraction: `evalScalar` masks a
+        # `Val.int` with `mask bits`, so folding at any other width
+        # would drop bits the semantics keeps.
+        token = mnum.group(1)
+        sign = "-" if token.startswith("-") else ""
+        digits = token.lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 4300:
+            modulus = 1 << bits
+            value = 0
+            for digit in digits:
+                value = (value * 10 + int(digit)) % modulus
+            if sign:
+                value = (-value) % modulus
+            return f"(Val.int {bits} ({value}))"
+        return f"(Val.int {bits} ({int(sign + digits, 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"
@@ -2834,11 +2879,17 @@ def lean_arg(value, ty):
     return lean_val(value, bits)
 
 
+def asm_return(site):
+    """The return type of an inline-assembly call. It is `void` exactly when
+    the call has no output, whether or not a result name is written."""
+    return strip_attrs(site["signature"])
+
+
 def lean_asm_call(ins):
     site = ins["site"]
     args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
-    ty = strip_attrs(site["signature"])
+    ty = asm_return(site)
     if ty.startswith("{") and ty.endswith("}"):
         ret = "some (Ty.agg " + lean_list(lean_ty(t) for t in split_top(ty[1:-1])) + ")"
     else:

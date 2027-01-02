@@ -30,7 +30,7 @@ foundation, umbrella, target-pack, and test directories around them.
 | `c/` | C harnesses and verbatim-logic extracts used by proofs and falsification scripts (for example `ring.c`, `posix.c`, `kernel/`). | C harnesses |
 | `examples/` | Runnable examples and CI fixtures: `ring/`, `multi/`, `flow/`, `asm/`, `ci/`, `downstream/`. | Examples |
 | `tests/` | Test suites: Lean files elaborated by `scripts/run_lean_tests.py` and Python checkers under topic directories (`extractor/`, `llvm/`, `flow/`, `binary/`, `callgraph/`, …). | Tests |
-| `docs/` | This guide, plus the [`whole-kernel-scoreboard.md`](whole-kernel-scoreboard.md) coverage ledger and [`ssa-counter-return.md`](ssa-counter-return.md) case study. | Documentation |
+| `docs/` | This guide, the [`whole-kernel-scoreboard.md`](whole-kernel-scoreboard.md) coverage ledger, the [`ssa-counter-return.md`](ssa-counter-return.md) case study, and the machine-readable ledgers indexed in §7. | Documentation |
 | `scripts/` | Repository guards and runners: `check_generic_only.py` (generic-only and no-generated-dumps guard), `run_lean_tests.py`, `check_conformance.py`. | Tooling |
 | `.klean/` | Audit gate for the repository's own proof bundle: `AxiomCheck.lean`, `Specs.lean`, `Proofs.lean`, `manifest.json`. Every registered theorem must depend only on `{propext, Classical.choice, Quot.sound}`. | Audit gate |
 | `.github/` | CI workflows (`ci.yml`, `pick-runner.yml`). | CI |
@@ -185,7 +185,46 @@ python3 scripts/run_lean_tests.py
 CI additionally runs `python3 -m unittest tests.scripts.test_check_generic_only`
 and the topic Python checkers under `tests/`; see `.github/workflows/ci.yml`.
 
-## 6. Where a change belongs
+## 6. SSA-first verification and the thin binary bridge
+
+Core algorithmic verification runs primarily on architecture-independent
+LLVM SSA IR — `MustReach`, `FrameContract`, `HeapInvariant` / `ListRep` /
+`TreeRep`, `ModuleCert`, `FieldContract`, `CounterSchedule`, and
+`PatchEquiv` — so data-structure, control-flow, and contract reasoning stays
+generic across targets and ISAs. The linked-binary layer is a thin, generic
+TCB-compression bridge only: `Translation`, `CutpointTV.Universal.transfer`,
+and residual inline-assembly discharge carry SSA-level obligations across the
+SSA-to-binary boundary instead of duplicating program analysis in machine
+code (DECISIONS.md, ADR-014). Only unbounded `∀` proofs checked by the Lean 4
+kernel count as completion; heuristic search, SMT/CHC proposers, and bounded
+or fixed-input concrete replays are untrusted speedups or concrete witnesses
+only. Integration is upstream-first — the `llvm-19-dev` C++ IR API,
+`pyelftools`, `capstone`, `z3-solver` as an untrusted proposer, `x86lean`,
+`LNSym`, `Iris-Lean`, and `eDieSeL` — and regular expressions are prohibited
+for parsing LLVM IR, C, ELF, assembly, DWARF, or Lean source in `extractor/`
+and `solver/`, enforced by the anti-regex ratchet in
+`scripts/check_generic_only.py` (ADR-015). Unmodified loadable kernel modules
+are certified by `ModuleCert`; confirmed upstream bug fixes live as verified
+patches under `patches/`.
+
+## 7. Machine-readable ledgers
+
+Committed, machine-readable verification ledgers under `docs/` (regenerate
+them from the solvers; do not hand-edit):
+
+| Ledger | Records |
+| --- | --- |
+| [`cutpoint-tv-ledger.json`](cutpoint-tv-ledger.json) | Cutpoint translation-validation (`CutpointTV`) certificates for extracted LLVM function bodies. |
+| [`field-contract-ledger.json`](field-contract-ledger.json) | Field-level dispatch contracts: receiver slots, SSA call ordinals, and memory/label frames. |
+| [`indirect-scc-ledger.json`](indirect-scc-ledger.json) | Indirect-call target and strongly-connected-component closure for linked artifacts. |
+| [`lkm-module-cert-ledger.json`](lkm-module-cert-ledger.json) | `ModuleCert` records for unmodified loadable kernel modules. |
+| [`runtime-callback-closure-ledger.json`](runtime-callback-closure-ledger.json) | Runtime callback closure: installed callbacks resolved to distinct callees. |
+| [`cross-layer-unbounded-ledger.json`](cross-layer-unbounded-ledger.json) | Cross-layer unbounded results linking write cutpoints to installed instruction fragments. |
+| [`tv-identity-ledger.json`](tv-identity-ledger.json) | Translation-validation identity keys (entry PCs, ELF symbol table and index, membership bits). |
+| [`whole-kernel-scoreboard.md`](whole-kernel-scoreboard.md) | Property-relative coverage ledger: `Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty` counts per property. |
+| [`consolidation-loc-audit.md`](consolidation-loc-audit.md) | Consolidation audit: comparable source-line counts for merged checkers and module ceilings. |
+
+## 8. Where a change belongs
 
 | Change | Belongs in |
 | --- | --- |

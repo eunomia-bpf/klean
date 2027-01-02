@@ -59,8 +59,12 @@ gets no summary. Calls which a pack rule covers name no object and are not
 checked here.
 
 An add of a sign-extended i32 difference K - argument may be specialized
-at a direct call with a literal i32. These graph nodes are not additional
-functions. The unspecialized definition still has no summary.
+at a direct call with a literal i32, also when wrappers forward their own i32
+parameter unchanged. A difference which is poison under its `nuw`/`nsw` flags
+and arguments restricted by `range` are not specialized. Each definition has at
+most `INSTANCES` copies; further calls keep the unspecialized definition. These
+graph nodes are not additional functions. The unspecialized definition still
+has no summary.
 
 Where a component of the call graph has no bounded height, or a summary has an
 entry requirement or several net changes, blocks are copied per outcome of the
@@ -93,6 +97,11 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFIX = {"acq": "acq", "rel": "rel", "req": "need"}
 # Operations `extract.asm_selector` can name on a declared global.
 ASM_OPS = ("Inc", "Dec", "Add", "Sub", "Xadd", "Cmpxchg", "And", "Or", "Read")
+# Access width of each counter mnemonic which has a faithful projection.
+COUNTER_WIDTHS = {op + suffix: width for op in ("inc", "dec", "add", "sub", "xadd")
+                  for suffix, width in (("l", 32), ("q", 64))}
+# Specialized copies allowed per definition.
+INSTANCES = 16
 # A height which is a constant. A plain integer is a net change since entry.
 Fixed = namedtuple("Fixed", "value")
 
@@ -229,18 +238,31 @@ def counter_field(width, flags):
 def site_field(site, name, flags):
     """`counter_field` at the narrowest access this instruction makes to `name`."""
     # The mnemonic gives the access width; the memory operand must agree.
-    text = extract.asm_text(site).strip().lower()
-    suffix = re.match(r"(?:inc|dec|add|sub|xadd)([lq])\s", text)
-    if not suffix:
+    words = extract.asm_text(site).strip().lower().split(maxsplit=1)
+    width = COUNTER_WIDTHS.get(words[0]) if len(words) == 2 else None
+    if width is None:
         return None
-    width = {"l": 32, "q": 64}[suffix[1]]
-    types = {m[1] for o in site["operands"] if names_global(o, name)
-             and (m := re.search(r"elementtype\(i(\d+)\)", o))}
-    return counter_field(width, flags) if types == {str(width)} else None
+    types = {o.partition("elementtype(")[2].partition(")")[0]
+             for o in site["operands"] if names_global(o, name) and "elementtype(" in o}
+    return counter_field(width, flags) if types == {f"i{width}"} else None
+
+
+def internal_globals(text):
+    """The globals this unit defines with internal or private linkage."""
+    found = set()
+    for line in text.splitlines():
+        if not line.startswith("@"):
+            continue
+        # A quoted name may contain " = ", and escapes any quote inside it.
+        end = line.find('"', 2) + 1 if line.startswith('@"') else line.find(" ")
+        words = line[end:].split(maxsplit=2)
+        if end > 0 and words[:1] == ["="] and words[1:2] in (["internal"], ["private"]):
+            found.add(extract.global_name(line[1:end]))
+    return found
 
 
 def parameter_add(site, selector, fn, defs, bound):
-    """Recognize addq(sext(K - parameter)) for literal direct calls only."""
+    """Recognize addq(sext(K - parameter)): its index, K and wrap flags."""
     if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "add"
             or extract.asm_text(site).strip() != "addq $1, %gs:$0"
             or site["constraints"].split(",")[:3] != ["=*m", "re", "*m"]):
@@ -258,7 +280,42 @@ def parameter_add(site, selector, fn, defs, bound):
         return None
     index = fn["pnames"].index(sub["rhs"])
     if fn["ptypes"][index] == "i32":
-        return index, int(sub["lhs"])
+        return index, int(sub["lhs"]), sub["flags"]["nuw"], sub["flags"]["nsw"]
+
+
+def signed32(value):
+    return (value + 2**31) % 2**32 - 2**31
+
+
+def parameter_delta(k, argument, nuw, nsw):
+    """The value of `sub i32 k, argument`, or None if the flags make it poison."""
+    difference = signed32(k) - signed32(argument)
+    if nsw and signed32(difference) != difference or nuw and k % 2**32 < argument % 2**32:
+        return None
+    return signed32(difference)
+
+
+def ranged_parameters(fn):
+    """Formals whose `range` attribute makes some argument values poison."""
+    match = extract.DEF_RE.match(fn["header"])
+    if not match:
+        return set(range(len(fn["pnames"]))) if "range(" in fn["header"] else set()
+    return {j for j, param in enumerate(extract.split_top(match[3])) if "range(" in param}
+
+
+def call_arguments(ins, fn):
+    """The i32 arguments known from the caller: literals and its own formals."""
+    formals = {name: k for k, (ty, name) in enumerate(zip(fn["ptypes"], fn["pnames"]))
+               if ty == "i32" and name}
+    found = []
+    for j, (ty, value) in enumerate(zip(ins["arg_tys"], ins["args"])):
+        if ty != "i32":
+            continue
+        if re.fullmatch(r"-?\d+", str(value)):
+            found.append((j, ("literal", signed32(int(value)))))
+        elif value in formals:
+            found.append((j, ("formal", formals[value])))
+    return tuple(found)
 
 
 def constant(text, value):
@@ -449,8 +506,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
     masks = flag_masks(rules) if masks is None else masks
     text = path.read_text()
     # An internal global of the same name in another unit is another object.
-    internal = {extract.global_name(symbol) for symbol in re.findall(
-        rf"^@({extract.SYMBOL}) = (?:internal|private)\b", text, re.MULTILINE)}
+    internal = internal_globals(text)
     private_words = set(re.findall(r"^@([a-zA-Z_.$][\w.$]*) = (?:internal|private) global ptr ",
                                    text, re.MULTILINE)) - bound
     for fn in extract.iter_functions(text):
@@ -501,6 +557,10 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             for i, (action, _, _, _) in ids:
                 observe(next(x for x in fn["blocks"][src][1] if id(x) == i)["site"]["operands"],
                         [action])
+        # A `range` on a call argument can make a known value poison.
+        restricted = set(re.findall(rf"@({extract.SYMBOL})\(.*\brange\(", "\n".join(fn["body"])))
+        restricted = {extract.symbol_identity(n) for n in restricted}
+        row["ranged"] = ranged_parameters(fn)
         blocks = []
         for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
@@ -594,10 +654,9 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         row["assumptions"].add("assembly")
                         row["open"] = True
                 else:
-                    inputs = zip(ins["arg_tys"], ins["args"])
-                    literals = tuple((j, int(v)) for j, (ty, v) in enumerate(inputs)
-                                     if ty == "i32" and re.fullmatch(r"-?\d+", str(v)))
-                    acts.append(("call", (ins["callee"], literals)))
+                    known = () if extract.symbol_identity(ins["callee"]) in restricted \
+                        else call_arguments(ins, fn)
+                    acts.append(("call", (ins["callee"], known)))
             if row["reason"]:
                 break
             blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
@@ -615,8 +674,12 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         blocks[src]["arms"] = [(new if j == dest else j, c) for j, c in blocks[src]["arms"]]
                         added.update(defs=[], test=None, arms=[(dest, None)])
                     blocks.append(added)
-            if any(kind == "parameter" for b in blocks for kind, _ in b["acts"]):
-                row["template"] = blocks
+            adds = any(kind == "parameter" for b in blocks for kind, _ in b["acts"])
+            if adds or any(source == "formal" for b in blocks for kind, value in b["acts"]
+                           if kind == "call" for _, (source, _) in value[1]):
+                # Keep the actions as scanned: `resolve` rewrites the calls.
+                row["template"] = [dict(b) for b in blocks]
+            if adds:
                 row["reason"] = "unmodeled counter update"
             else:
                 row["blocks"] = blocks
@@ -748,33 +811,64 @@ def resolve(rows, aliases=None):
                 found.update(resolve_alias(u, alias_id) or [])
         return sorted(found)
 
-    instances = {}
+    # The formals whose values a copy of each definition depends on: those its
+    # own additions use and those it forwards to a definition which needs them.
+    templates = [i for i, row in enumerate(rows) if row.get("template")]
+    needed = defaultdict(set)
+    for i in templates:
+        needed[i] |= {value[0] for b in rows[i]["template"]
+                      for kind, value in b["acts"] if kind == "parameter"}
+    changed = True
+    while changed:
+        changed = False
+        for i in templates:
+            for b in rows[i]["template"]:
+                for kind, value in b["acts"]:
+                    if kind != "call":
+                        continue
+                    callee, known = value
+                    found = resolve_call(rows[i]["unit"], callee)
+                    if len(found) != 1 or (extract.symbol_identity(rows[found[0]]["name"])
+                                           != extract.symbol_identity(callee)):
+                        continue
+                    forwarded = {k for j, (source, k) in known
+                                 if source == "formal" and j in needed.get(found[0], ())}
+                    if not forwarded <= needed[i]:
+                        needed[i] |= forwarded
+                        changed = True
 
-    def specialize(j, literals):
-        # Keep the original definition blocked. Each instance is a separate
+    instances, copies = {}, Counter()
+
+    def specialize(j, values):
+        # Keep the original definition unchanged. Each instance is a separate
         # checked graph node, never a summary for arbitrary arguments.
-        template = rows[j].get("template")
-        if not template:
+        wanted = sorted(needed.get(j, ()))
+        if not wanted or any(k not in values or k in rows[j]["ranged"] for k in wanted):
             return j
-        if (j, literals) in instances:
-            return instances[j, literals]
-        values = dict(literals)
-        blocks = []
-        for b in template:
+        key = j, tuple((k, values[k]) for k in wanted)
+        if key in instances:
+            return instances[key]
+        if copies[j] >= INSTANCES:
+            return j
+        blocks, adds = [], False
+        for b in rows[j]["template"]:
             acts = []
             for kind, value in b["acts"]:
                 if kind == "parameter":
-                    index, k = value
-                    if index not in values:
+                    index, k, nuw, nsw = value
+                    delta = parameter_delta(k, values[index], nuw, nsw)
+                    if delta is None:
                         return j
-                    delta = (k - values[index] + 2**31) % 2**32 - 2**31
-                    kind, value = ("acq" if delta >= 0 else "rel"), abs(delta)
+                    kind, value, adds = ("acq" if delta >= 0 else "rel"), abs(delta), True
                 acts.append((kind, value))
             blocks.append(dict(b, acts=acts))
-        instances[j, literals] = len(rows)
+        copies[j] += 1
+        instances[key] = len(rows)
+        assumptions = rows[j]["assumptions"] | ({"counter-no-wrap"} if adds else set())
         rows.append(dict(rows[j], unit="*", origin=rows[j]["unit"], blocks=blocks,
-                         reason=None, assumptions=rows[j]["assumptions"] | {"counter-no-wrap"}))
-        return instances[j, literals]
+                         reason=None, assumptions=assumptions, open=bool(assumptions),
+                         bindings=dict(key[1])))
+        return instances[key]
 
     graph, choices = {}, {}
     for i, row in enumerate(rows):
@@ -787,7 +881,10 @@ def resolve(rows, aliases=None):
                 if kind != "call":
                     acts.append((kind, callee))
                     continue
-                callee, literals = callee
+                callee, known = callee
+                bound = row.get("bindings", {})
+                values = {k: v if source == "literal" else bound[v]
+                          for k, (source, v) in known if source == "literal" or v in bound}
                 found = resolve_call(row.get("origin", row["unit"]), callee)
                 if not found:
                     row["assumptions"].add("undefined")
@@ -795,7 +892,7 @@ def resolve(rows, aliases=None):
                     continue
                 j = found[0]
                 if len(found) == 1 and extract.symbol_identity(rows[j]["name"]) == extract.symbol_identity(callee):
-                    j = specialize(j, literals)
+                    j = specialize(j, values)
                 if len(found) > 1:
                     # Which definition is linked is unknown. Allow each of them.
                     identity = extract.symbol_identity(callee)

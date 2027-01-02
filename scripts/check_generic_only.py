@@ -321,6 +321,82 @@ for banned in ("usecases/linux/packs/pvscsi.toml", "usecases/linux/scripts/drive
     if (ROOT / banned).exists():
         ERRORS.append(f"prohibited single-driver hack artifact: {banned}")
 
+# Zero-regex policy (DECISIONS.md, ADR-014): regular expressions must not
+# parse LLVM IR, C, ELF, assembly, DWARF, or Lean source under extractor/ or
+# solver/. Use upstream parsers instead: the libLLVM C++ API, pyelftools,
+# capstone, and structured JSON/AST inputs. The baseline below is the exact
+# per-file count of re.* call sites in the 27 pre-existing legacy files;
+# new files may not import `re` at all, and legacy files may only move
+# toward zero. Any increase is a hard failure.
+_REGEX_CALL_RE = re.compile(
+    r"\bre\.(?:compile|match|search|findall|finditer|sub|split|fullmatch)\b")
+_REGEX_IMPORT_RE = re.compile(
+    r"^\s*(?:import\s+re\b|from\s+re\s+import\b)", re.MULTILINE)
+# Baseline: exact `re.*` call-site counts measured on origin/main.
+_REGEX_BASELINE = {
+    "extractor/llvm/extract.py": 188,
+    "extractor/llvm/verify_bridge.py": 2,
+    "solver/Solver/CallGraph/replay.py": 7,
+    "solver/flow/barrier.py": 2,
+    "solver/flow/buffer.py": 4,
+    "solver/flow/call_closure.py": 9,
+    "solver/flow/cross_layer_unbounded.py": 7,
+    "solver/flow/forward.py": 5,
+    "solver/flow/indirect_targets.py": 17,
+    "solver/flow/initialize.py": 3,
+    "solver/flow/linked_counter.py": 7,
+    "solver/flow/module_cert.py": 14,
+    "solver/flow/object_frame.py": 9,
+    "solver/flow/protocol.py": 2,
+    "solver/flow/reduced_product.py": 5,
+    "solver/flow/resource_tx.py": 20,
+    "solver/flow/scc_summary.py": 16,
+    "solver/flow/summary.py": 9,
+    "solver/isa/cutpoint_tv.py": 5,
+    "solver/isa/discharge.py": 99,
+    "solver/isa/elf_projection.py": 1,
+    "solver/isa/linked.py": 2,
+    "solver/isa/linked_array.py": 2,
+    "solver/isa/templates.py": 35,
+    "solver/isa/tv.py": 19,
+    "solver/isa/user_copy.py": 1,
+    "solver/llvm/equiv.py": 5,
+}
+
+
+def check_no_new_regex():
+    """Fail on any `import re` in a new extractor/ or solver/ Python file,
+    and on any legacy file whose re.* call-site count exceeds its baseline.
+    """
+    for top in ("extractor", "solver"):
+        base = ROOT / top
+        if not base.exists():
+            continue
+        for py_file in sorted(base.rglob("*.py")):
+            rel = py_file.relative_to(ROOT).as_posix()
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            if rel not in _REGEX_BASELINE and _REGEX_IMPORT_RE.search(text):
+                ERRORS.append(
+                    f"prohibited regular-expression import in new file {rel}: "
+                    "regular-expression parsing of LLVM IR, C, ELF, assembly, "
+                    "or DWARF is prohibited; use upstream parsers "
+                    "(libLLVM C++ API, pyelftools, capstone, structured "
+                    "JSON/ASTs) instead")
+            if rel in _REGEX_BASELINE:
+                count = len(_REGEX_CALL_RE.findall(text))
+                if count > _REGEX_BASELINE[rel]:
+                    ERRORS.append(
+                        f"regular-expression ratchet violation in {rel}: "
+                        f"{count} re.* call sites exceed the recorded baseline "
+                        f"of {_REGEX_BASELINE[rel]}; regular-expression "
+                        "parsing of LLVM IR, C, ELF, assembly, or DWARF is "
+                        "prohibited; use upstream parsers (libLLVM C++ API, "
+                        "pyelftools, capstone, structured JSON/ASTs) and "
+                        "ratchet legacy files down to 0")
+
+
+check_no_new_regex()
+
 if ERRORS:
     print("check_generic_only FAILED:", file=sys.stderr)
     for err in ERRORS:

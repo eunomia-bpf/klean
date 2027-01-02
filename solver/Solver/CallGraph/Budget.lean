@@ -341,7 +341,7 @@ reachable non-scalar call, every symbolic choice can actually enter its
 implementation, with arbitrary arguments and a saved continuation. -/
 def Dispatch (code : Code) (c : CpuId) (s : State p d) : Prop :=
   ∀ (f : Frame) name a rest, (s.cpus c).control = .running f →
-    f.block.body = ⟨name, .call a⟩ :: rest → localCall a = false →
+    f.block.body = ⟨name, .call a⟩ :: rest → localCall a = false → memCall a = none →
     let js := ReadOnly.choices code.image (s.cpus c).arch.2.current a
     js ≠ [] ∧ ∀ j ∈ js, ∃ b, code.lookup j = some b ∧ b.limit ≤ reserve code js ∧
       ∀ args rt after, ∃ x, enter b.fn args rt = some x ∧
@@ -350,7 +350,7 @@ def Dispatch (code : Code) (c : CpuId) (s : State p d) : Prop :=
 
 private theorem dispatch (ok : checkPart g code code = true)
     (h : holdsAt g code c s) : Dispatch code c s := by
-  intro f name a rest pc call ext js
+  intro f name a rest pc call ext ordinary js
   have cur := h.1
   rw [pc] at cur
   obtain ⟨b, r, found, _, _, _, here⟩ := cur
@@ -364,7 +364,7 @@ private theorem dispatch (ok : checkPart g code code = true)
   refine ⟨dest, lookup, reserve_le target lookup, fun args rt after => ?_⟩
   obtain ⟨x, _, entry, _⟩ := start ok lookup lookup args rt
   exact ⟨x, entry, .invoke (b := dest.toBody) after pc call ext target
-    (by simp [Code.lookup_image, lookup]) entry⟩
+    (by simp [Code.lookup_image, lookup]) entry ordinary⟩
 
 def contract (code : Code) (p : Platform) (d : DeviceSpec) (bind : Hardware.Binding)
     (c : CpuId) (limit : Nat) : Contract (DMA.platform (platform (stacked p)) d) where

@@ -1,5 +1,6 @@
 import Solver.Llvm.Effect
 import Solver.Llvm.Private
+import Solver.Flow.Dispatch
 
 /-! Private array updates whose length, indices and stored values are inputs. -/
 open Klean.Llvm
@@ -110,5 +111,35 @@ instead of resuming with the destination unwritten. -/
 example (resolve : Resolve) :
     ∃ reply, next resolve (at_ (copy "a" "s")) = .vis (.call "llvm.memcpy.p0.p0.i64") reply
       ∧ reply .unit = .faulted "unsupported memory intrinsic response" := ⟨_, rfl, rfl⟩
+
+section
+open Solver.Core Solver.Machine Solver.EndToEnd.Dispatch
+
+/-- The returning machine gives a shared-to-private copy no return, so it cannot
+pass the call with the destination unwritten. A normal void callee returns. -/
+example {p : Platform} {d : DeviceSpec}
+    (c : CpuId) (s t : Hardware.System p d)
+    (pc : (s.cpus c).control = .running (at_ (copy "a" "s"))) (l : Label) :
+    ¬ CallReturn c s l t := by
+  intro h
+  cases h with
+  | resume u f name a rest rt here body external keeps ordinary =>
+    rw [pc] at here
+    cases here
+    obtain ⟨st, -⟩ := List.cons.inj body
+    cases st
+    exact absurd ordinary (by decide)
+
+private def callee : Call := ⟨.fn "callee", [], none, false⟩
+
+example {p : Platform} {d : DeviceSpec}
+    {b : Hardware.Binding} (c : CpuId)
+    (s : Hardware.System p d)
+    (pc : (s.cpus c).control = .running (at_ callee)) :
+    ∃ u, (answering p d b c).step s .tau u :=
+  answering_returns (name := none) (a := callee) (rest := [])
+    pc rfl rfl rfl
+
+end
 
 end Intrinsics

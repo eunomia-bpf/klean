@@ -138,7 +138,8 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
       (external : localCall a = false)
       (target : j ∈ choices img (s.cpus c).arch.2.current a)
-      (found : img.lookup j = some b) (entry : enter b.fn args rt = some x) :
+      (found : img.lookup j = some b) (entry : enter b.fn args rt = some x)
+      (ordinary : memCall a = none) :
       Transfer img c s .tau (switch s c ⟨j, ((s.cpus c).arch.2.current, resume f rest after) ::
         (s.cpus c).arch.2.saved⟩ x)
   | pop {s : State p d} {v i x tail} (pc : (s.cpus c).control = .halted v)
@@ -148,7 +149,8 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
       (external : localCall a = false)
-      (missing : choices img (s.cpus c).arch.2.current a = []) :
+      (missing : choices img (s.cpus c).arch.2.current a = [])
+      (ordinary : memCall a = none) :
       Transfer img c s l t
 
 def machine (img : Image) (p : Platform) (d : DeviceSpec) (bind : Hardware.Binding) (c : CpuId) :

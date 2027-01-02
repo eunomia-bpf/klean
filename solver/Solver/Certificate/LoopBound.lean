@@ -151,7 +151,7 @@ result register of the caller may change. -/
 private def Resumes (P : Control → Prop) (f : Frame) : Prop :=
   ∀ name a rest (t : Rt), f.block.body = ⟨name, .call a⟩ :: rest →
     Effect.localCall a = false → (∀ m, name ≠ some m → t.get m = f.rt.get m) →
-    Effect.privateMem f.rt a = false →
+    memCall a = none →
     P (Effect.resume f rest t)
 
 /-- Universal over resolutions, effect replies and call returns, including
@@ -171,8 +171,8 @@ theorem Within.mono {n m : Nat} {u : Control} (h : Within n u) (le : n ≤ m) :
     | zero => omega
     | succ m =>
       cases u <;> try trivial
-      refine ⟨fun resolve => ?_, fun name a rest t body external keeps unowned =>
-        ih (h.2 name a rest t body external keeps unowned) (by omega)⟩
+      refine ⟨fun resolve => ?_, fun name a rest t body external keeps ordinary =>
+        ih (h.2 name a rest t body external keeps ordinary) (by omega)⟩
       have step := h.1 resolve
       cases out : next resolve _ <;> rw [out] at step
       · exact ih step (by omega)
@@ -246,13 +246,13 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       ih ht test (fun u trace => go u (.cons step trace))
     have back (name : Option String) (c : Call) (eq : st = ⟨name, .call c⟩)
         (external : Effect.localCall c = false)
-        (unowned : Effect.privateMem r c = false) (t : Rt)
+        (ordinary : memCall c = none) (t : Rt)
         (keeps : ∀ m, name ≠ some m → t.get m = r.get m) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) := by
       subst eq
       have move : Transfer ⟨name, .call c⟩ r t :=
         ⟨trivial, keeps, fun inside => by
-          simp [internal, external, unowned] at inside⟩
+          simp [internal, privateMem, external, ordinary] at inside⟩
       have none : scalarCall c = none := by
         cases h : scalarCall c <;> simp_all [Effect.localCall]
       have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
@@ -261,10 +261,10 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       rw [eq]
       refine ⟨Reduced.update (st := ⟨name, .call c⟩) (t := t) h keeps (fun _ _ => ?_), trivial⟩
       simp [Reduced.inferValue, Reduced.scalarValue, none, Reduced.satisfies]
-    refine ⟨fun resolve => ?_, fun name c rest' t body external keeps unowned => ?_⟩
+    refine ⟨fun resolve => ?_, fun name c rest' t body external keeps ordinary => ?_⟩
     case refine_2 =>
       obtain ⟨rfl, rfl⟩ := List.cons.inj body
-      exact back name c rfl external unowned t keeps
+      exact back name c rfl external ordinary t keeps
     simp only [next, List.length_cons, ← Nat.add_assoc]
     split
     · rename_i inside
@@ -279,18 +279,19 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       case call c =>
         have ext : scalarCall c = none := by
           cases h : scalarCall c <;> simp_all [Effect.localCall]
-        have reply := back name c rfl (Bool.eq_false_iff.mpr fun h => outside (by simp [h]))
-          (Bool.eq_false_iff.mpr fun h => outside (by simp [h]))
-        have bind (v : Scalar) := reply (r.bindResult name v) (by
-          intro m ne
-          cases name with
-          | none => rfl
-          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
         dsimp only
         split
         · split
           · intro res
             cases res <;> exact stopped ..
+          rename_i absent
+          have reply := back name c rfl (Bool.eq_false_iff.mpr fun h => outside (by simp [h]))
+            (Option.not_isSome_iff_eq_none.mp absent)
+          have bind (v : Scalar) := reply (r.bindResult name v) (by
+            intro m ne
+            cases name with
+            | none => rfl
+            | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
           intro res
           cases res <;> cases c.ret <;> first | exact bind _ | exact reply r (fun _ _ => rfl) | exact stopped ..
         · exact fun _ => stopped ..
@@ -479,13 +480,13 @@ theorem decrease (run : SSA.selected bind c s l t) (h : Within n (s.cpus c).cont
 theorem decreaseReturn (run : Dispatch.CallReturn c s l t) (h : Within n (s.cpus c).control) :
     ∃ m < n, Within m (t.cpus c).control := by
   cases run with
-  | resume u f name a rest rt pc body external keeps unowned =>
+  | resume u f name a rest rt pc body external keeps ordinary =>
     rw [pc] at h
     cases n with
     | zero => contradiction
     | succ n =>
       refine ⟨n, Nat.lt_succ_self _, ?_⟩
-      simpa only [setControl, ↓reduceIte] using h.2 name a rest rt body external keeps unowned
+      simpa only [setControl, ↓reduceIte] using h.2 name a rest rt body external keeps ordinary
 
 private theorem budget {R : System p d × Nat → Label → System p d × Nat → Prop}
     {ran : System p d → Label → System p d → Prop}

@@ -835,7 +835,8 @@ and may return any value. It cannot rebind the SSA registers of its caller. -/
 
 /-- The selected CPU resumes after a call. `u` is the unconstrained state left
 by the callee, and `t` agrees with the caller away from the result register.
-A private memory intrinsic runs locally and has no callee to return from. -/
+A memory intrinsic has no callee to return from: a private one runs locally and
+a shared one stops. -/
 inductive CallReturn (c : CpuId) :
     Hardware.System p d → Label → Hardware.System p d → Prop where
   | resume (s u : Hardware.System p d) (f : Frame) (name : Option String) (a : Call)
@@ -844,7 +845,7 @@ inductive CallReturn (c : CpuId) :
       (body : f.block.body = ⟨name, .call a⟩ :: rest)
       (external : localCall a = false)
       (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m)
-      (unowned : privateMem f.rt a = false) :
+      (ordinary : memCall a = none) :
       CallReturn c s .tau (setControl u c (Effect.resume f rest t))
 
 def returning (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :
@@ -1007,10 +1008,10 @@ theorem answering_answers (init : Hardware.System p d) :
 theorem answering_returns {s : Hardware.System p d} {f : Frame} {name : Option String}
     {a : Call} {rest : List Stmt} (pc : (s.cpus c).control = .running f)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
-    (external : localCall a = false) (unowned : privateMem f.rt a = false) :
+    (external : localCall a = false) (ordinary : memCall a = none) :
     ∃ u, (answering p d b c).step s .tau u := by
   refine ⟨setControl s c (Effect.resume f rest (f.rt.bindResult name (.word 0))),
-    .inr (.resume s s f name a rest _ pc body external ?_ unowned), ?_⟩
+    .inr (.resume s s f name a rest _ pc body external ?_ ordinary), ?_⟩
   · intro m ne
     cases name with
     | none => rfl

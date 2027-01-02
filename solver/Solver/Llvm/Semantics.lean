@@ -951,7 +951,8 @@ def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let [dst, src, len, volatile] := args | none
   let d ← evalVal r 64 dst
   let n ← evalVal r w len
-  let _ ← evalVal r 1 volatile
+  let v ← evalVal r 1 volatile
+  guard (v == some 0)
   match op with
   | .set =>
     let v ← evalScalar r 8 src

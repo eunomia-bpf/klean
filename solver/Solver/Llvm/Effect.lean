@@ -43,10 +43,10 @@ def localCall (c : Call) : Bool := (scalarCall c).isSome || (lifetimeMarker c).i
 byte semantics keeps each range inside the block of its pointer. -/
 def privateMem (r : Rt) (c : Call) : Bool :=
   match memCall c, c.args with
-  | some n, [dst, src, _, _] =>
+  | some n, [dst, src, _, volatile] =>
     match MemIntrinsic.parse n with
-    | some (.set, _) => privatePtr r dst
-    | some (_, _) => privatePtr r dst && privatePtr r src
+    | some (.set, _) => privatePtr r dst && evalVal r 1 volatile == some 0
+    | some (_, _) => privatePtr r dst && privatePtr r src && evalVal r 1 volatile == some 0
     | none => false
   | _, _ => false
 
@@ -113,7 +113,14 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
         | _, _ => fault "invalid store"
       | .call c =>
         match c.callee with
-        | .fn n => .vis (.call n) (reply c.ret)
+        | .fn n =>
+          if (memCall c).isSome then
+            -- A response carries no copied bytes, so resuming with the
+            -- original state would report success without writing.
+            .vis (.call n) (fun
+              | .faulted why => .faulted why
+              | _ => .faulted "unsupported memory intrinsic response")
+          else .vis (.call n) (reply c.ret)
         | _ => fault "unsupported call target"
       | _ => fault "invalid effect"
 

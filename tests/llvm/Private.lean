@@ -84,6 +84,9 @@ private def copy (dst src : String) : Call :=
 #guard !internal owner (.call (fill "s" 4))
 #guard !internal owner (.call (copy "s" "a"))
 #guard !internal owner (.call (copy "a" "s"))
+private def fillVol (dst : String) (n : Int) : Call :=
+  ⟨.fn "llvm.memset.p0.i64", [.reg dst, .int 8 7, .int 64 n, .int 1 1], none, false⟩
+#guard !internal owner (.call (fillVol "a" 4))
 
 /-- A fill followed by a copy runs locally, with no response from outside. -/
 example : (runInternal owner [⟨none, .call (fill "a" 4)⟩, ⟨none, .call (copy "b" "a")⟩]).map
@@ -103,3 +106,9 @@ example (resolve : Resolve) :
   ⟨_, rfl⟩
 
 end Intrinsics
+
+/-- A shared-to-private copy stays external, and its unit reply faults
+instead of resuming with the destination unwritten. -/
+example (resolve : Resolve) :
+    ∃ reply, next resolve (at_ (copy "a" "s")) = .vis (.call "llvm.memcpy.p0.p0.i64") reply
+      ∧ reply .unit = .faulted "unsupported memory intrinsic response" := ⟨_, rfl, rfl⟩

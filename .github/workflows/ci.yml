@@ -26,6 +26,8 @@ jobs:
           fetch-depth: 0
       - name: Scoreboard provenance check (full git history)
         run: python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger
+      - name: Scoreboard checker unit tests
+        run: python3 -m unittest tests.extractor.test_check_scoreboard
 
   build:
     if: github.event.action != 'closed'

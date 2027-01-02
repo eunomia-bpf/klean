@@ -103,6 +103,10 @@ class LkmCertificate(unittest.TestCase):
         self.assertIn("Tactic `decide` proved that the proposition", output)
         self.assertIn("is false", output)
 
+    def test_reject_non_entry_point(self):
+        g = mc.Graph(self.projection("snapshot"))
+        self.reject(g, "(image false).pc (movePC start (1 : Fin points)) = code.entry")
+
     def test_reject_sleeping_module(self):
         self.reject(mc.Graph(self.projection("snapshot-sleep")))
 

@@ -614,11 +614,17 @@ def movePC (s : S) (p : PC) : S := { s with memorySys := p }
 
 def depth (p : PC) := ((row p).held.filter fun k => restricted.contains k.2).length
 
+-- Only the root has a code address, the init symbol. Graph points are effect
+-- prefixes, so no other point claims one. Callback routes leave the same root.
+def pointPC (s : S) : Nat := if (show PC from s.memorySys).val = 0 then code.entry else 0
+
 def image (closed : Bool) : ModuleImage (machine closed) where
   name := moduleName
   binary := code
   init := start
   loaded := Solver.Machine.Image.load_loaded (img := code) (by decide +kernel) _
+  pc := pointPC
+  atEntry := rfl
   effects _ _ _ _ step := step.2
   size := points
   point s := s.memorySys
@@ -687,6 +693,8 @@ structure Binding (M : MachineSemantics P) (closed : Bool) where
   init : MachineState P
   point : MachineState P → PC
   entry : point init = 0
+  pc : MachineState P → Nat
+  atEntry : pc init = code.entry
   loaded : Solver.Machine.Image.Loaded code init.memory
   effects : ∀ s l t, Reachable M init s → M.step s l t → Footprint s l t
   covers : ∀ s l t, Reachable M init s → M.step s l t → (l, point t) ∈ edges closed (point s)
@@ -697,6 +705,8 @@ def attach (b : Binding M closed) : ModuleImage M where
   binary := code
   init := b.init
   loaded := b.loaded
+  pc := b.pc
+  atEntry := b.atEntry
   effects := b.effects
   size := points
   point := b.point
@@ -745,7 +755,7 @@ theorem linked (b : Binding M true) {base : List (ModuleImage M)} (old : SafeWor
   exact (impossible (congrArg Prod.fst eq)).elim
 
 def concrete : Binding (machine true) true :=
-  ⟨start, fun s => s.memorySys, rfl, (image true).loaded,
+  ⟨start, fun s => s.memorySys, rfl, pointPC, (image true).atEntry, (image true).loaded,
     (image true).effects, (image true).covers, (image true).live⟩
 
 theorem projectedLink {base : List (ModuleImage (machine true))} (old : SafeWorld base)

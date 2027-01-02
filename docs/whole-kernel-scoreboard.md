@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `da60be51`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `6f8286e1`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -81,7 +81,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `da60be51`.
+This refresh consolidates `origin/main` at revision `6f8286e1`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh, except for
@@ -103,7 +103,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
 | [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
 | [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
-| Current `origin/main` HEAD | `da60be51` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
+| Current `origin/main` HEAD | `6f8286e1` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -449,8 +449,8 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `da60be51` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head da60be51`. The
+at `6f8286e1` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 6f8286e1`. The
 19 EndToEnd and 23 Linked module counts exceed the 18/22
 consolidation ceilings enforced by
 `python3 scripts/check_consolidation_loc.py`, which therefore exits
@@ -458,7 +458,7 @@ nonzero at this revision; the measurement above is printed before
 that ceiling check. The one module added past the ceiling is the
 CALL round-trip host from `7ddec28d` (#2153).
 
-| Scope at `da60be51` | Files | Physical lines | Delta | Reduction |
+| Scope at `6f8286e1` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
 | Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |

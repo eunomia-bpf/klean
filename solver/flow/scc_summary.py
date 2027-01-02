@@ -1417,6 +1417,37 @@ def linked_main(ap, args):
     print(json.dumps(stats))
 
 
+def slot_targets(rows, definitions):
+    """Graph indices whose definitions bind relocation names. A column with a
+    target lacking an emitted definition loses its relocation receipt."""
+    targets = set()
+    for row in rows:
+        for site in row["sites"]:
+            if "relocations" not in site:
+                continue
+            if any(j not in definitions for j in site["initial"]):
+                del site["relocations"]
+            else:
+                targets.update(site["initial"])
+    return sorted(targets)
+
+
+def render_targets(rows):
+    """The extracted definitions every relocation column selects by graph index."""
+    indices = sorted({j for row in rows for site in row["sites"] if "relocations" in site
+                      for j in site["initial"]})
+
+    def tree(lo, hi):
+        if hi - lo == 1:
+            i = indices[lo]
+            name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
+            return f'(.leaf {i} ⟨0x{rows[i]["implementation"]}, {name}, []⟩)'
+        mid = (lo + hi) // 2
+        return f"(.fork {indices[mid]} {tree(lo, mid)}\n{tree(mid, hi)})"
+
+    return f"def targets : Solver.CallGraph.ReadOnly.Image := {tree(0, len(indices))}"
+
+
 def render_relocations(rows, paths):
     """One kernel-checked receipt per (caller, call-site ordinal) column."""
     obj, image = paths
@@ -1429,6 +1460,8 @@ def render_relocations(rows, paths):
              for i, row in enumerate(rows) for ordinal, site in enumerate(row["sites"])
              if site.get("relocations")]
     lines.append(f'def reads : List Read := [{", ".join(reads)}]')
+    if reads:
+        lines.append(render_targets(rows))
     count = 0
     for i, row in enumerate(rows):
         for ordinal, site in enumerate(row["sites"]):
@@ -1443,7 +1476,7 @@ def render_relocations(rows, paths):
                                f', {r["ph"]}, {r["file_offset"]}⟩')
             key = f'{i}_{ordinal}'
             lines.append(f'def column{key} : Column := ⟨{i}, {ordinal}, [{", ".join(entries)}]⟩')
-            lines.append(f'theorem bound{key} : column{key}.Bound graph reads obj linked :=\n'
+            lines.append(f'theorem bound{key} : column{key}.Bound graph targets reads obj linked :=\n'
                          f'  Column.bound (by decide +kernel)')
             count += 1
     lines.append("end SlotReplay")
@@ -1561,6 +1594,8 @@ def main():
             ranked = {c["members"][0]: candidates[c["members"][0]] for c in components
                       if c["recursive"] and len(c["members"]) == 1 and c["members"][0] in candidates}
             chosen = set(indices) | plans.keys() | ranked.keys()
+            if args.slot_elf:
+                chosen |= set(slot_targets(rows, definitions))
             header = render(rows)
             proofs = [render_property(rows, indices, uses), render_property(rows, sorted(plans), bounded_uses, plans),
                       render_ranked(rows, ranked)]

@@ -682,17 +682,60 @@ def parse_alloca(body):
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
-    """Expand named elements inside arrays and records, leaving cycles unresolved."""
+    """Expand named elements inside arrays and records, leaving cycles unresolved.
+
+    Iterative so a deep named-type chain does not hit the recursion limit.
+    `active` is the chain of named types currently being expanded; a name
+    already on the chain is left unresolved, as before.
+    """
     if not isinstance(ty, str) or "%" not in ty:
         return ty
-    if ty in types and ty not in active:
-        return resolve_alloca_ty(types[ty], types, active | {ty})
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-        return f"[{m[1]} x {resolve_alloca_ty(m[2], types, active)}]"
-    if ty.startswith("{") and ty.endswith("}"):
-        fields = (resolve_alloca_ty(f.strip(), types, active) for f in split_top(ty[1:-1]))
-        return "{ " + ", ".join(fields) + " }"
-    return ty
+    # Stack of actions, evaluated last-in-first-out; each action appends
+    # exactly one result. Rebuild actions sit below their child actions
+    # so they run once every child result is on the stack.
+    stack = [("eval", ty, active)]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            results.append(f"[{action[1]} x {results.pop()}]")
+        elif action[0] == "record":
+            fields = [results.pop() for _ in range(action[1])][::-1]
+            results.append("{ " + ", ".join(fields) + " }")
+        else:
+            _, payload, act = action
+            if payload in types and payload not in act:
+                stack.append(("eval", types[payload], act | {payload}))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2], act))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1])
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip(), act))
+            else:
+                results.append(payload)
+    return results[0]
+
+
+def has_nested_name(ty, types, nested=False, active=frozenset()):
+    """Whether an array or record reaches another named type."""
+    stack = [(ty, nested, active)]
+    while stack:
+        payload, inner, act = stack.pop()
+        if payload in types:
+            if inner or payload not in act:
+                if inner:
+                    return True
+                stack.append((types[payload], False, act | {payload}))
+            continue
+        if m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+            stack.append((m[2], True, act))
+        elif payload.startswith("{") and payload.endswith("}"):
+            for f in split_top(payload[1:-1]):
+                stack.append((f.strip(), True, act))
+    return False
 
 
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
@@ -1983,7 +2026,10 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
-                        ins["ty"] = resolve_alloca_ty(ins["ty"], module_types)
+                        source = ins["ty"]
+                        ins["ty"] = resolve_alloca_ty(source, module_types)
+                        if not alloca_extent_agrees(source, ins["ty"], module_types, abi):
+                            ins["unsupported_alloca_layout"] = True
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
@@ -2078,7 +2124,8 @@ def canon_insn(ins):
         return (f"{ins['result']} = alloca {ins.get('ty')}"
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
-                + (f", align {ins['align']}" if ins.get("align") else ""))
+                + (f", align {ins['align']}" if ins.get("align") else "")
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -2170,20 +2217,56 @@ def lean_alloca_ty(x):
     allocation. Vectors and float spellings fall back to `Ty.ptr` in
     `lean_ty` for loads/stores, but an allocation of them must not silently
     become one pointer element.
+
+    Iterative: the resolved form of a deep named-type chain is a deeply
+    nested string, and the recursive form overflowed the stack on it.
     """
     if not isinstance(x, str) or not x:
         return None
-    x = x.strip()
-    if x == "ptr" or re.fullmatch(r"i[1-9]\d*", x):
-        return lean_ty(x)
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", x, re.S):
-        inner = lean_alloca_ty(m[2])
-        return f"(Ty.arr {int(m[1])} {inner})" if inner else None
-    if x.startswith("{") and x.endswith("}"):
-        fields = split_top(x[1:-1]) if x[1:-1].strip() else []
-        parts = [lean_alloca_ty(f) for f in fields]
-        return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
-    return None
+    stack = [("eval", x.strip())]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            inner = results.pop()
+            results.append(f"(Ty.arr {int(action[1])} {inner})" if inner else None)
+        elif action[0] == "record":
+            parts = [results.pop() for _ in range(action[1])][::-1]
+            results.append(f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None)
+        else:
+            payload = action[1]
+            if payload == "ptr" or re.fullmatch(r"i[1-9]\d*", payload):
+                results.append(lean_ty(payload))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload, re.S):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2]))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1]) if payload[1:-1].strip() else []
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip()))
+            else:
+                results.append(None)
+    return results[0]
+
+
+# The fixed layout of `Solver.Llvm.allocSize`, written as an LLVM data layout.
+MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
+
+
+def alloca_extent_agrees(source, resolved, types, abi):
+    """Whether the model gives an allocation element the module's stride.
+
+    Without a usable module layout there is no source stride to compare, so
+    named types nested in an array or record stay unresolved.
+    """
+    if lean_alloca_ty(resolved) is None:
+        return True  # Already unresolved at emission.
+    if not abi.available:
+        return not has_nested_name(source, types)
+    actual = abi.layout(resolved)
+    modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
+    return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])
 
 
 # LLVM names cannot spell this register, so reading it has no result.
@@ -2454,7 +2537,7 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None:
+        if elem is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'

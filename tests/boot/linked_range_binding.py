@@ -49,6 +49,8 @@ def main():
         report = json.loads(result)["range_bound"]
         assert report["tiers"] == dict(Extracted=2, LocallyCertified=2,
                                        ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert report["internal_jump_proposals"] == 2, report
+        assert report["unit"] == "distinct nonempty STT_FUNC range", report
         rows = [json.loads(line) for line in
                 (out / "range-bounds.jsonl").read_text().splitlines()]
         by_name = {row["symbols"][0]: row for row in rows}

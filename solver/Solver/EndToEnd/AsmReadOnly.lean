@@ -1,4 +1,4 @@
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.ReadOnly
 import Solver.Isa.ReadTemplate
 
 /-! Write exclusion across inline assembly that only reads.

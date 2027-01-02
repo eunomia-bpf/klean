@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Semantic
+import Solver.Core.Semantic
 import Solver.Isa.X86
 
 /-! Long-mode system instruction interface for a live ring-zero CPU.

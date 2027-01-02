@@ -17,7 +17,7 @@ def baseline(files):
     # implementation and theorem from the checkout being measured together.
     search = getattr(dispatch, "exit_facts", None) or dispatch.entry_facts
     pending = []
-    header = "import Solver.EndToEnd.Dispatch\nopen Klean.Llvm Solver.EndToEnd\n"
+    header = "import Solver.Flow.Dispatch\nopen Klean.Llvm Solver.EndToEnd\n"
 
     def flush():
         if pending:

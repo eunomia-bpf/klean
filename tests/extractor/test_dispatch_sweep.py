@@ -387,5 +387,95 @@ attributes #0 = {{ nounwind }}
         self.assertIsNotNone(self.proposal("leaf", returns_twice=True))
 
 
+    def test_only_demanded_loads_and_arbitrary_returns(self):
+        fn, = llvm.parse_ll("""
+define void @sliced(ptr %p, ptr %q) {
+entry:
+  %dead = load i8, ptr %q
+  %live = load i8, ptr %p
+  call void asm sideeffect "", "~{memory}"()
+  br label %test
+test:
+  %c = icmp eq i8 %live, 0
+  br i1 %c, label %bad, label %out
+bad:
+  unreachable
+out:
+  ret void
+}
+""")
+        batch = [dispatch.candidate("unit.c", fn, False)]
+        row = batch[0][1]
+        self.assertEqual(row["required_loads"], ["live"])
+        self.assertTrue(row["returning"])
+        self.assertIsNone(dispatch.candidate("unit.c", fn, True))
+        code = dispatch.certificates(batch)
+        code += ('theorem cert_1 : check Dispatch0.fn_sliced [("test", ["live"])] '
+                 'true (slice := some ["dead"]) = false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, 2, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_guarded_payload_and_clobbers(self):
+        import ssa
+        template = """
+define void @copy(ptr %p, ptr %q, i1 %flag) {
+entry:
+  %x = load i8, ptr %p
+  %c = icmp eq i8 %x, 0
+  br i1 %c, label %out, label %write
+write:
+  store i8 %x, ptr %q
+  br label %out
+out:
+  ret void
+}
+"""
+        def parse(text):
+            fn, = llvm.parse_ll(text)
+            return fn
+
+        def proposal(text):
+            fn = parse(text)
+            return dict(name="copy"), declaration(fn), {
+                k: v for k, v in (ssa.plans(fn) | ssa.returning_plans(fn)).items()
+                if k.endswith("defined_stores")}
+
+        early = template.replace("  %c =", "  store i8 %x, ptr %q\n  %c =")
+        wrong = template.replace("br i1 %c", "br i1 %flag")
+        call = template.replace("write:\n", "write:\n  call void @other()\n")
+        cases = [proposal(text) for text in (template, early, wrong, call)]
+        self.assertEqual([r[2]["defined_stores"]["residual"] for r in cases[:3]],
+                         [[], ["softwareContract"], ["softwareContract"]])
+        self.assertIn("returning_defined_stores", cases[-1][2])
+        self.assertEqual(proposal(call.replace("br i1 %c", "br i1 %flag"))[2], {})
+        result = call.replace("call void @other()", "%y = call i8 @other()")
+        self.assertEqual(proposal(result.replace("store i8 %x", "store i8 %y"))[2], {})
+        ssa.check(cases)
+        # A dishonest proposal cannot remove the read obligation.
+        code = "import Solver.Flow.DefinedStores\nopen Klean.Llvm Solver.EndToEnd.DefinedStores\n"
+        for i, (_, source, _) in enumerate(cases[1:3]):
+            code += (f"namespace Bad{i}\n{source}end Bad{i}\n"
+                     f'theorem cert_{i} : check Bad{i}.fn_copy ⟨["x"], false⟩ = false '
+                     ':= by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, 2, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_private_spelling_and_shared_store_do_not_prove_stability(self):
+        for ptr, setup in (("%p", ""), ("%slot", "  %slot = alloca i8\n"), ("@g", "")):
+            fn, = llvm.parse_ll(f"""
+@g = global i8 1
+define void @reload(ptr %p) {{
+entry:
+{setup}  store i8 0, ptr {ptr}
+  %x = load i8, ptr {ptr}
+  %c = icmp eq i8 %x, 0
+  br i1 %c, label %exit, label %exit
+exit:
+  ret void
+}}
+""")
+            _, row = dispatch.candidate("unit.c", fn, False)
+            self.assertEqual(row["required_loads"], ["x"])
+            self.assertEqual(row["residual"], ["softwareContract"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
-import Solver.EndToEnd.StepBound
-import Solver.EndToEnd.Dispatch
-import Solver.EndToEnd.DefinedStores
-import Solver.EndToEnd.AccessOrder
+import Solver.Flow.StepBound
+import Solver.Flow.Dispatch
+import Solver.Flow.DefinedStores
+import Solver.Flow.AccessOrder
 
 namespace Solver.Core.View
 variable {P : Platform} {M : MachineSemantics P}

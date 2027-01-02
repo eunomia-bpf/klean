@@ -9,6 +9,23 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def unique_pairs(rows, addresses, sources):
+    """One named SSA definition and one entry address, with no competing alias."""
+    for row in rows:
+        names = [name for name in row["symbols"] if name in sources]
+        if len(names) != 1:
+            continue
+        name, = names
+        if len(addresses[name]) == len(sources[name]) == 1:
+            yield row, name, sources[name][0]
+
+
+def emit_definition(fn, extract):
+    stream = StringIO()
+    extract.emit_lean_fn(stream, fn)
+    return stream.getvalue().partition("\ndef asmSites_")[0]
+
+
 def proposal(fn, value, extract, addresses, bias):
     """Select an unambiguous entry statement. Lean checks its position and input."""
     number = value["value"]
@@ -51,15 +68,10 @@ def pair(report, addresses, sources):
     from summary import extract
 
     def candidates():
-        for row in report["entries"]:
+        for row, name, (unit, fn) in unique_pairs(report["entries"], addresses, sources):
             value = row.get("boundary")
             if not value:
                 continue
-            names = [name for name in row["symbols"] if name in sources]
-            if len(names) != 1 or len(addresses[names[0]]) != 1 or len(sources[names[0]]) != 1:
-                continue
-            name, = names
-            (unit, fn), = sources[name]
             site = proposal(fn, value, extract, addresses, report["load_bias"])
             if site is None:
                 continue
@@ -76,9 +88,9 @@ def pair(report, addresses, sources):
                 index = 0 if slot is None else slot
                 if site["operands"][index:index + 1] != [f"i64 {value['value']}"]:
                     continue
-            stream = StringIO()
-            extract.emit_lean_fn(stream, fn)
-            definition = stream.getvalue().partition("\ndef asmSites_")[0]
+            definition = emit_definition(fn, extract)
+            if extract.UNSUPPORTED in definition:
+                continue
             kind = "Number" if slot is not None else kinds[value["kind"]]
             yield row, unit, name, definition, site, kind, slot
 

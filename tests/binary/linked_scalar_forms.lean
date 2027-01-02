@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 
 /-! Register multiply, immediate rotate and multi-byte NOP in linked ranges.
 Memory destinations of the rotate stay outside the write-free fragment. -/

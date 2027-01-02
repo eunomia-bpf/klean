@@ -177,11 +177,21 @@ def lastTest (a : Reduced.State) (g : Option Reduced.Test) : List Stmt → Optio
   | [] => g
   | st :: rest => lastTest (advance a st) (Reduced.testOf a st) rest
 
-theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+/-- Successful scalar steps retain the actual evaluator equation. Memory
+responses are arbitrary and can change only the destination register. -/
+structure Transfer (st : Stmt) (r t : Rt) : Prop where
+  frame : ∀ m, st.result ≠ some m → t.get m = r.get m
+  scalar : internal r st.body = true → applyInstr r st.result st.body = some t
+
+inductive Run : Rt → List Stmt → Rt → Prop where
+  | nil (r) : Run r [] r
+  | cons {r t u st rest} : Transfer st r t → Run t rest u → Run r (st :: rest) u
+
+theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
     (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
-    (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
+    (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
@@ -198,18 +208,21 @@ theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     · rename_i dest run
       split
       · exact fun _ => stopped ..
-      · exact go r h.1 hg dest run _ (by assumption)
+      · exact go r (.nil _) h.1 hg dest run _ (by assumption)
   | cons st rest ih =>
-    have tail (t : Rt) (ht : Valid t (advance a st))
+    have tail (t : Rt) (step : Transfer st r t) (ht : Valid t (advance a st))
         (test : Reduced.Implies t (Reduced.testOf a st)) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
-      ih ht test (fun s mem => localCalls s (List.mem_cons_of_mem st mem)) go
+      ih ht test (fun s mem => localCalls s (List.mem_cons_of_mem st mem))
+        (fun u trace => go u (.cons step trace))
     intro resolve
     simp only [next, List.length_cons, ← Nat.add_assoc]
     split
     · rename_i inside
       split
-      · exact tail _ (advance_sound h inside (by assumption)) (Reduced.test_sound h (by assumption))
+      · rename_i run
+        exact tail _ ⟨Reduced.frame inside run, fun _ => run⟩
+          (advance_sound h inside run) (Reduced.test_sound h run)
       · exact fun _ => stopped ..
     · rename_i outside
       have calls := localCalls st List.mem_cons_self
@@ -217,22 +230,26 @@ theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c => exact (outside (calls c rfl)).elim
       case load ty ptr al =>
+        have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
+          refine ⟨?_, fun h => (outside h).elim⟩
+          intro m ne
+          cases name with
+          | none => rfl
+          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
         have loaded (v : Scalar) : Valid (r.bindResult name v) (advance a ⟨name, .load ty ptr al⟩) := by
           have eq : advance a ⟨name, .load ty ptr al⟩ = Reduced.advance a ⟨name, .load ty ptr al⟩ := by
             cases name <;> rfl
           rw [eq]
           refine ⟨Reduced.update (st := ⟨name, .load ty ptr al⟩) (t := r.bindResult name v)
-            h ?_ (fun _ _ => trivial), trivial⟩
-          intro m ne
-          cases name with
-          | none => rfl
-          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
+            h (read v).frame (fun _ _ => trivial), trivial⟩
         dsimp only
         split
         · intro res
-          cases res <;> first | exact tail _ (loaded _) trivial | exact stopped ..
+          cases res <;> first | exact tail _ (read _) (loaded _) trivial | exact stopped ..
         · exact fun _ => stopped ..
       case store ty ptr v al =>
+        have write : Transfer ⟨name, .store ty ptr v al⟩ r r :=
+          ⟨fun _ _ => rfl, fun h => (outside h).elim⟩
         have stored : Valid r (advance a ⟨name, .store ty ptr v al⟩) := by
           have eq : advance a ⟨name, .store ty ptr v al⟩ = Reduced.advance a ⟨name, .store ty ptr v al⟩ := by
             cases name <;> rfl
@@ -242,10 +259,21 @@ theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         dsimp only
         split
         · intro res
-          cases res <;> first | exact tail r stored trivial | exact stopped ..
+          cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · intro res
-          cases res <;> first | exact tail r stored trivial | exact stopped ..
+          cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · exact fun _ => stopped ..
+
+theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+    {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
+    (h : Valid r a) (hg : Reduced.Implies r g)
+    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
+      ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
+      fn.blocks.find? (·.label == l) = some b →
+        Within n (.running ⟨fn, b, t.arrive p⟩)) :
+    Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
+  exact block_run h hg localCalls (fun t _ => go t)
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
   ∀ b, fn.blocks.find? (·.label == v.label) = some b →

@@ -1,7 +1,8 @@
-"""Replay unique inline segment loads at instruction entry in a linked ELF."""
+"""Replay inline segment loads and updates at instruction entry in a linked ELF."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
+from itertools import groupby
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "solver/isa"))
+import discharge
 import linked
 import linked_array
 import translated
@@ -19,7 +21,7 @@ from extract import lean_site
 
 
 def candidates(work):
-    """Exclude duplicate definitions, including those with no inline sites."""
+    """Group by machine operands within one unambiguous source definition."""
     extract = json.loads((work / "extract.json").read_text())
     units = defaultdict(list)
     for key in extract["function_hashes"]:
@@ -31,68 +33,99 @@ def candidates(work):
             site, row = json.loads(line), json.loads(mapped)
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
                 raise ValueError("assembly identity mismatch")
-            if site["text"].strip():
-                groups[site["function"]].append((site, row))
-    for name, group in groups.items():
-        if len(group) != 1:
+            name = site["function"]
+            family = discharge.segment_family(site)
+            if family and units[name] == [site["source"]] and instructions.direct(site, row):
+                groups[name, family].append((site, row["site_sha256"]))
+    for key, group in groups.items():
+        # Reject inconsistent extraction and mixed contracts. Block order
+        # and SSA numbering have no relationship to linked address order.
+        sites = [s for s, _ in group]
+        if len({(s["block"], s["index"]) for s in sites}) != len(group):
             continue
-        site, row = group[0]
-        match = re.fullmatch(r"movq %(fs|gs):\$\{1:a\}, \$0", site["text"])
-        if (not match or units[name] != [site["source"]] or not site["triple"].startswith("x86_64-")
-                or site["kind"] != "unknown" or site["callbr"] or site["successors"] or not site["result"]
-                or site["signature"] != "i64" or site["flags"] or len(site["operands"]) != 1
-                or site["constraints"] != "=r,i,~{dirflag},~{fpsr},~{flags}"):
+        results = [s["result"] for s in sites if s["result"]]
+        if len(set(results)) != len(results):
             continue
-        obj = re.fullmatch(r"ptr nonnull @([a-zA-Z_.$][\w.$]*)", site["operands"][0])
-        if obj and instructions.direct(site, row):
-            yield name, (site, row["site_sha256"], match[1], obj[1])
+        if all(s == dict(sites[0], block=s["block"], index=s["index"], result=s["result"])
+               for s in sites):
+            yield key, group
 
 
-def loads(path):
-    """Disassembly proposes addresses and destinations. Lean rechecks both."""
+def registers():
+    for names in ("al ax eax rax", "bl bx ebx rbx", "cl cx ecx rcx", "dl dx edx rdx",
+                  "sil si esi rsi", "dil di edi rdi", "bpl bp ebp rbp"):
+        for suffix, name in zip("bwlq", names.split()):
+            yield name, (suffix, names.split()[-1])
+    for i in range(8, 16):
+        for suffix, extension in zip("bwlq", ("b", "w", "d", "")):
+            yield f"r{i}{extension}", (suffix, f"r{i}")
+
+
+def instructions_by_operand(path):
+    """Disassembly proposes allocations. Lean reconstructs the full instruction."""
+    regs = dict(registers())
     hits = defaultdict(list)
+    pattern = re.compile(r"(mov|inc[wlq]|dec[wlq])\s+%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?(?:,%(\w+))?")
     with subprocess.Popen(["objdump", "-dw", path], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             parts = line.split("\t")
             if len(parts) < 3 or not parts[0].endswith(":"):
                 continue
-            match = re.fullmatch(r"mov\s+%(fs|gs):0x([0-9a-f]+),%(r[a-z0-9]+)", parts[2].strip())
-            if match:
-                hits[match[1], int(match[2], 16)].append(
-                    (int(parts[0][:-1], 16), list(bytes.fromhex(parts[1])), match[3]))
+            match = pattern.fullmatch(parts[2].partition("#")[0].strip())
+            if not match:
+                continue
+            op, seg, disp, relative, dst = match.groups()
+            if op == "mov":
+                if dst not in regs:
+                    continue
+                suffix, dst = regs[dst]
+            else:
+                op, suffix = op[:-1], op[-1]
+            pc, raw = int(parts[0][:-1], 16), list(bytes.fromhex(parts[1]))
+            addr = (int(disp, 16) + (pc + len(raw) if relative else 0)) % (1 << 64)
+            hits[op, suffix, seg, addr].append((pc, raw, dst, bool(relative)))
         if proc.wait():
             raise ValueError("disassembly failed")
     return hits
 
 
 def proposals(elf, selected):
-    ranges = defaultdict(list)
-    for span, names in linked.inventory(elf.path).items():
-        for name in names & selected.keys():
-            ranges[name].append(span)
-    wanted = {name: 2 for name, spans in ranges.items() if len(spans) == 1}
-    wanted.update({selected[name][3]: 1 for name in wanted})
-    symbols = linked_array.symbols(elf, wanted)
-    hits = loads(elf.path)
-    for name, (site, key, seg, operand) in selected.items():
-        if name not in symbols:
+    wanted = {name: 2 for name, _ in selected}
+    wanted.update({family.symbol: 1 for _, family in selected})
+    symbols = linked_array.symbols(elf, wanted, strict=False)
+    hits = instructions_by_operand(elf.path)
+    for (name, family), group in selected.items():
+        fn, obj = symbols.get(name), symbols.get(family.symbol)
+        bits = discharge.SIZES[family.suffix]
+        if not fn or not obj or obj["size"] * 8 != bits:
             continue
-        fn, obj = symbols[name], symbols[operand]
         start = fn["addr"]
-        matches = [(pc, raw, reg) for pc, raw, reg in hits[seg, obj["addr"]]
+        pool = hits[family.op, family.suffix, family.segment, obj["addr"]]
+        matches = [(pc, raw, dst, rel) for pc, raw, dst, rel in pool
                    if start <= pc and pc + len(raw) <= start + fn["size"]]
-        if len(matches) == 1 and obj["size"] == 8:
-            pc, raw, reg = matches[0]
-            yield dict(site_sha256=key, pc=pc, function=fn, operand=obj, segment=seg,
-                       register=reg, bytes=raw), site
+        if len(matches) != len(group) or len({m[0] for m in matches}) != len(matches):
+            continue
+        if "${1:a}" in group[0][0]["text"] and any(m[3] for m in matches):
+            continue
+        # Zip only chooses a receipt ordering. Each theorem covers all keys.
+        keys = [s for s, _ in group]
+        for (pc, raw, dst, rel), (site, digest) in zip(matches, group, strict=True):
+            yield dict(site_sha256=digest, pc=pc, function=fn, operand=obj, segment=family.segment,
+                       instruction=family.op, width=bits, register=dst, relative=rel, bytes=raw,
+                       multiplicity=len(keys), block=site["block"], index=site["index"]), keys
 
 
-def literal(row, site):
+def key_literal(site):
     fields = lean_site({k: v for k, v in site.items() if k not in ("source", "function")})
-    key = f"⟨{json.dumps(site['source'])}, {json.dumps(site['function'])}, {fields}⟩"
-    return (f"⟨{key}, {linked_array.literal(row['function'])}, {linked_array.literal(row['operand'])}, "
-            f"{json.dumps(row['operand']['name'])}, .{row['segment']}, .{row['register']}, "
-            f"⟨{row['pc']}, {row['bytes']}⟩⟩")
+    return f"⟨{json.dumps(site['source'])}, {json.dumps(site['function'])}, {fields}⟩"
+
+
+def literal(row, keys):
+    family = ".mov ." + row["register"] if row["instruction"] == "mov" else "." + row["instruction"]
+    size = {8: "b", 16: "w", 32: "d", 64: "q"}[row["width"]]
+    return (f"⟨{keys}, {linked_array.literal(row['function'])}, {linked_array.literal(row['operand'])}, "
+            f"{json.dumps(row['operand']['name'])}, .{row['segment']}, .{size}, {family}, "
+            f"{str(row['relative']).lower()}, ⟨{row['pc']}, {row['bytes']}⟩⟩")
 
 
 def replay(work, binary):
@@ -113,19 +146,34 @@ def replay(work, binary):
         print("import ElfData\nimport Solver.EndToEnd.LinkedInline\nimport Solver.AxiomGate",
               "open Solver.EndToEnd.LinkedInline", "set_option maxHeartbeats 4000000",
               "set_option maxRecDepth 8192", sep="\n", file=out)
-        for row, site in proposed:
-            pc = row["pc"]
-            j = translated.executable(segments, pc, len(row["bytes"]))
-            if j is None or counts[pc] != 1:
+        batches = defaultdict(list)
+        for sites, group in groupby(proposed, key=lambda pair: pair[1]):
+            items = list(group)
+            mapped = [(row, translated.executable(segments, row["pc"], len(row["bytes"])))
+                      for row, _ in items]
+            if any(j is None or counts[row["pc"]] != 1 for row, j in mapped):
                 continue
-            name = f"load{len(rows)}"
-            print(f"def {name} : Load := {literal(row, site)}",
-                  f"theorem {name}Ok : Closed binary ⟨{header[0]}, virt⟩ {name} :=",
-                  f"  replay virtParsed virt{j}Valid virt{j}Mem (by decide +kernel)",
-                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}Ok do "
-                  'throwError "inline audit failed"', sep="\n", file=out)
-            rows.append(dict(row, theorem=name + "Ok"))
-            closed.add(json.dumps(site, sort_keys=True))
+            name = f"sites{len(rows)}"
+            print(f"def {name} : List EnvSpec.Asm.Key := [",
+                  ",\n".join(map(key_literal, sites)), "]", sep="\n", file=out)
+            for (row, j), site in zip(mapped, sites, strict=True):
+                slot = len(rows)
+                print(f"def binding{slot} : Binding := {literal(row, name)}", file=out)
+                batches[j].append(slot)
+                rows.append(row)
+                closed.add(json.dumps(site, sort_keys=True))
+        for j, slots in batches.items():
+            for offset in range(0, len(slots), 32):
+                batch = slots[offset:offset+32]
+                name = f"batch{batch[0]}"
+                members = ", ".join(f"binding{i}" for i in batch)
+                print(f"def {name} : List Binding := [{members}]",
+                      f"theorem {name}Ok : ∀ x ∈ {name}, Closed binary ⟨{header[0]}, virt⟩ x :=",
+                      f"  replayAll virtParsed virt{j}Valid virt{j}Mem (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}Ok do "
+                      'throwError "inline audit failed"', sep="\n", file=out)
+                for i in batch:
+                    rows[i].update(theorem=name + "Ok", binding=f"binding{i}")
     translated.check_proof(work, proof)
     if len(closed) != len(rows) or binary.read_bytes() != elf.data:
         raise ValueError("duplicate site or changed executable")

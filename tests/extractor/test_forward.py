@@ -550,6 +550,43 @@ exit:
                     body.replace("%next, %body", "%cur, %body")):
             self.assertIsNone(plan(bad))
 
+    def test_narrow_index_width_earns_no_receipt(self):
+        # A 32-bit index drops the high half of 2**32: the end equals the start.
+        source = """target datalayout = "{}"
+define void @run(ptr %p) {{
+entry:
+  %end = getelementptr i8, ptr %p, i64 4294967296
+  br label %head
+head:
+  %cur = phi ptr [ %p, %entry ], [ %next, %body ]
+  %done = icmp eq ptr %cur, %end
+  br i1 %done, label %exit, label %body
+body:
+  %next = getelementptr i8, ptr %cur, i64 1
+  br label %head
+exit:
+  ret void
+}}
+"""
+        wide, narrow = "e-p:64:64:64:64", "e-p:64:64:64:32"
+
+        def receipts(layout):
+            with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temp:
+                work = Path(temp)
+                (work / "ir").mkdir()
+                (work / "ir/input.ll").write_text(source.format(layout))
+                return [row["plans"] for _, row in forward.candidates(
+                    work, None, {"total": 0, "cyclic": 0}, step_only=True)]
+
+        # Both orders: one module's layout must not reach the next.
+        for layouts in ((wide, narrow, wide), (narrow, wide, narrow)):
+            for layout in layouts:
+                plans = receipts(layout)
+                if layout == narrow:
+                    self.assertEqual(plans, [])
+                else:
+                    self.assertEqual(plans[0]["StepBound"]["ranking"], "pointer-distance")
+
     def test_diamond_and_preupdate_guard(self):
         body = DIAMOND
 

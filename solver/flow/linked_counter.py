@@ -147,6 +147,43 @@ def assign(facts, cond, value):
     return facts | {(cond, value)}
 
 
+def components(blocks, defs):
+    """Strongly connected block indices, so only revisitable blocks are keyed."""
+    index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    edges = {}
+    for i, (_, body) in enumerate(blocks):
+        term = body[-1]
+        edges[i] = {index[t] for t in
+                    [term[k] for k in ("target", "t", "f", "default") if k in term]
+                    + [l for _, l in term.get("cases", [])] if t in index}
+    result, stack, low, number, counter = [], [], {}, {}, [0]
+
+    def visit(node):
+        number[node] = low[node] = counter[0]
+        counter[0] += 1
+        stack.append(node)
+        for dst in edges[node]:
+            if dst not in number:
+                visit(dst)
+                low[node] = min(low[node], low[dst])
+            elif dst in stack:
+                low[node] = min(low[node], number[dst])
+        if low[node] == number[node]:
+            part = set()
+            while True:
+                item = stack.pop()
+                part.add(item)
+                if item == node:
+                    break
+            for item in part:
+                result.append((item, frozenset(part)))
+
+    for node in range(len(blocks)):
+        if node not in number:
+            visit(node)
+    return dict(result)
+
+
 def reachable_keys(blocks, defs):
     """Normalized branch conditions testable from each block index."""
     keys, succs = {}, {}
@@ -157,13 +194,13 @@ def reachable_keys(blocks, defs):
                     [term[k] for k in ("target", "t", "f", "default") if k in term]
                     + [l for _, l in term.get("cases", [])]}
     index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    arcs = {i: {index[s] for s in succs[i] if s in index} for i in succs}
     live = {i: set(ks) for i, ks in keys.items()}
     changed = True
     while changed:
         changed = False
         for i in live:
-            grown = live[i] | {k for s in succs[i] if s in index and index[s] in live
-                               for k in live[index[s]]}
+            grown = live[i] | {k for d in arcs[i] for k in live[d]}
             if grown != live[i]:
                 live[i], changed = grown, True
     return live
@@ -182,6 +219,7 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
     live = reachable_keys(blocks, defs)
+    part = components(blocks, defs)
     queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
     dequeued = 0
@@ -189,7 +227,8 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
         b, pos, path, split, writes, copies, facts = queue.popleft()
         dequeued += 1
         facts = frozenset((c, v) for c, v in facts if c in live[b])
-        state = b, pos, writes, copies, split is not None, facts
+        visited = frozenset(i for i in path if i in part[b])
+        state = b, pos, writes, copies, split is not None, facts, visited
         if state in seen or b in path:
             continue
         seen.add(state)

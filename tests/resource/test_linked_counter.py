@@ -230,6 +230,39 @@ class CounterTest(unittest.TestCase):
                 self.assertEqual(dequeued - previous, 16)
             previous = dequeued
 
+    def test_cyclic_join_keeps_cycle_exclusions(self):
+        body = IR[:IR.index("define")] + IR[IR.index("define"):IR.index("!0 =")].replace(
+            "void @invoke_pair()", "void @invoke_pair(i1 %p, i32 %n)").replace(
+            "entry:", """entry:
+  %c = xor i1 %p, false
+  br i1 %c, label %l, label %rblock
+l:
+  switch i32 %n, label %pair [ i32 1, label %x ]
+rblock:
+  switch i32 %n, label %x [ i32 1, label %x ]
+x:
+  br i1 %p, label %y, label %y
+y:
+  br i1 %p, label %l, label %l
+pair:""") + IR[IR.index("!0 ="):]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pair.ll").write_text(body)
+            (root / "pair.toml").write_text(
+                (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                    "__preempt_count", "depth"))
+            _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                root, linked_counter.summary.load_pack(root / "pair.toml"))
+        view = boolean_branches(fn)
+        # Two prefixes join at %x; the one already visiting %l cannot take
+        # the back edge, and must not suppress the fresh alternative.
+        self.assertEqual(linked_counter.route(view, row, obj, key,
+                                             ["jne"] * 5 + ["inc", "dec"], 0),
+                         ([0, 2, 3, 4, 1, 5], [7]))
+        # Without the fresh selection, a revisited block is still refused.
+        self.assertIsNone(linked_counter.route(view, row, obj, key,
+                                              ["jne"] * 4 + ["inc", "dec"], 0))
+
     def test_switch_and_unknown_effects(self):
         text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
             "entry:", "entry:\n  switch i32 %n, label %take [ i32 3, label %done\n"

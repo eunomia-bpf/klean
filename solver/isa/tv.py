@@ -1,8 +1,8 @@
 """Check scalar SSA returns against complete named ELF64 functions at link addresses.
 
 Run after building Solver.Certificate.Translation. Supply the same build's
-unmodified linked image and extracted .ll directory. Constant proofs quantify
-over entry CPUs. Other receipts name individual ABI inputs, never an input domain.
+unmodified linked image and extracted .ll directory. Universal proofs cover arbitrary
+entry CPUs. Only the fallback receipts name individual ABI inputs.
 """
 import argparse
 from collections import defaultdict
@@ -26,11 +26,24 @@ from extract_asm_regions import Elf
 from summary import extract
 
 
+def prevailing(definitions):
+    """Resolve one external definition over weak defaults, never by return value."""
+    strong = [(unit, fn) for unit, fn in definitions if not fn["header"].startswith("define weak ")]
+    if len(strong) == 1 and re.match(r"define (dso_local|i[0-9]+|ptr|zeroext|signext|noundef) ",
+                                     strong[0][1]["header"]):
+        return strong
+    return definitions
+
+
 def candidates(elf, ir, loads):
     rows, addresses, sources = [], defaultdict(set), defaultdict(list)
+    global_names = set()
     for (pc, size), symbols in sorted(elf.functions.items()):
         names = {name.decode(): (table, slot) for name, table, slot in sorted(symbols)}
-        for name in names:
+        for name, (table, slot) in names.items():
+            # ELF64 st_info binding. A local or weak symbol cannot resolve a tie.
+            if elf.data[elf.sections[table][4] + 24 * slot + 4] >> 4 == 1:
+                global_names.add(name)
             addresses[name].add((pc, size))
         rows.append(dict(pc=pc, size=size, symbols=names))
     for unit, path in cache.inputs(ir, None):
@@ -38,9 +51,13 @@ def candidates(elf, ir, loads):
             if fn["name"] in addresses:
                 sources[fn["name"]].append((unit, fn))
 
+    for name in global_names:
+        if len(sources.get(name, ())) > 1:
+            sources[name] = prevailing(sources[name])
+
     base, widths = elf_projection.boundaries(elf.path)
     for row, name, (unit, fn) in linked_value.unique_pairs(rows, addresses, sources):
-        if not re.fullmatch(r"i(1|8|16|32|64)", fn["ret"]):
+        if not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue
         if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):
             continue
@@ -64,7 +81,10 @@ def candidates(elf, ir, loads):
         body = linked_value.emit_definition(fn, extract)
         if extract.UNSUPPORTED in body:
             continue
+        literal = (ops == ["ret"] and
+                   re.fullmatch(r"-?[0-9]+|null|true|false", str(fn["blocks"][0][1][0].get("v"))) is not None)
         yield dict(name=name, unit=unit, pc=pc, size=size, segment=segment, table=table,
+                   literal=literal,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
                    fuel=max(len(ops), len(chunks)), body=body)
 
@@ -83,11 +103,17 @@ def sample (pc seed : Nat) : X86.Cpu :=
 """
 
 
-def lean(source, work, **env):
-    proc = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+def lean(source, work, *, search=False):
+    proc = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true",
+                           "-M3200", "--stdin", *(["--json"] if search else [])],
                           input=source, text=True, cwd=ROOT, capture_output=True,
                           env=dict(os.environ, LEAN_NUM_THREADS="1", LEAN_PATH=os.pathsep.join(
-                              filter(None, (str(work), os.getenv("LEAN_PATH")))), **env))
+                              filter(None, (str(work), os.getenv("LEAN_PATH"))))))
+    if search:
+        failures = {msg["pos"]["line"] for msg in map(json.loads, proc.stdout.splitlines())
+                    if msg["severity"] == "error"}
+        if not proc.returncode or failures:
+            return failures
     if proc.returncode:
         raise RuntimeError(proc.stdout + proc.stderr)
     return proc.stdout
@@ -102,6 +128,23 @@ def arguments(i, row):
     return f"Input{i}.fn_{extract.lean_symbol(row['name'])} {row['pc']} Input{i}.code"
 
 
+def symbolic(rows, graphs, work):
+    """Try open-term proofs. A successful search must still pass file-bound replay."""
+    for batch in cache.shards(sorted(graphs), 6):
+        code = PRELUDE + "set_option maxHeartbeats 300000\n"
+        lines = {}
+        for i in batch:
+            row = rows[i]
+            code += declarations(i, row)
+            lines[code.count("\n") + 1] = i
+            code += (f"example : Symbolic.Check {arguments(i, row)} {row['fuel']} "
+                     f"{graphs[i]} := by tv_symbolic\n")
+        failed = lean(code, work, search=True)
+        if failed - lines.keys():
+            raise RuntimeError(f"unexpected elaboration errors on lines {sorted(failed)}")
+        yield from (i for line, i in lines.items() if line not in failed)
+
+
 def propose(batch, work):
     """Use the executable checker to search. Only the later kernel proofs count."""
     code = [PRELUDE]
@@ -114,14 +157,27 @@ def propose(batch, work):
     if returns {fn} v then
       IO.println s!"tv [{i},null,[],{{v}}]"
       return
+  if let some g := Solver.Binary.lift (Solver.Binary.layout {pc} {chunks}) then
+    IO.println ("graph {i} " ++ (reprStr g).replace "\\n" " ")
   for seed in [0, 1, 18446744073709551615] do
     if let some (ns, v) := checkInput {args} {row['fuel']} (sample {pc} seed) then
       IO.println s!"tv [{i},{{seed}},{{ns}},{{v}}]"
 """)
+    inputs, graphs = defaultdict(list), {}
     for line in lean("".join(code), work).splitlines():
+        if line.startswith("graph "):
+            _, i, graph = line.split(" ", 2)
+            # The kernel checks the complete graph against the actual bytes.
+            graphs[int(i)] = graph.replace("ripWf := _", "ripWf := by decide")
         if line.startswith("tv "):
             i, seed, widths, value = json.loads(line[3:])
-            yield batch[i], seed, widths, value
+            inputs[i].append((batch[i], seed, widths, value))
+    universal = set(symbolic(batch, graphs, work))
+    for i, row in enumerate(batch):
+        if i in universal:
+            yield dict(row, graph=graphs[i]), None, None, None
+        else:
+            yield from inputs[i]
 
 
 def replay(batch, work):
@@ -134,6 +190,12 @@ def replay(batch, work):
   install (tab := {row['table']}) (slot := {row['slot']}) virtParsed virt{seg}Valid virt{seg}Mem
     (by decide +kernel) (by decide +kernel) (by decide +kernel)
 """)
+        if "graph" in row:
+            code.append(f"""theorem cert_{i} : Symbolic.Universal binary {args} :=
+  Symbolic.sound (fuel := {row['fuel']}) (g := {row['graph']}) bytes_{i}
+    (by decide +kernel) (by tv_symbolic)
+""")
+            continue
         if seed is None:
             prop, rule = f"Constant binary {args} {value}", "constant"
         else:
@@ -143,9 +205,16 @@ def replay(batch, work):
         code.append(f"theorem cert_{i} : {prop} := {rule} bytes_{i} (by decide +kernel)\n")
     lean("".join(code) + cache.AUDIT.format(len(batch)), work)
     for row, seed, widths, value in batch:
-        receipt = {k: v for k, v in row.items() if k != "body"}
-        yield dict(receipt, seed=seed, widths=widths, value=value,
-                   theorem="Solver.Certificate.Translation." + ("constant" if seed is None else "closed"))
+        receipt = {k: v for k, v in row.items() if k not in ("body", "graph")}
+        if "graph" in row:
+            kind = "universal_constant" if row["literal"] else "universal_symbolic"
+            rule = "Symbolic.sound"
+        elif seed is None:
+            kind, rule = "universal_constant", "constant"
+        else:
+            kind, rule = "specific_input", "closed"
+        yield dict(receipt, seed=seed, widths=widths, value=value, kind=kind,
+                   theorem="Solver.Certificate.Translation." + rule)
 
 
 def validate(path, ir, work):
@@ -163,11 +232,18 @@ def validate(path, ir, work):
 
 
 def report(receipts):
-    all_inputs = {r["pc"] for r in receipts if r["seed"] is None}
-    samples = {r["pc"] for r in receipts if r["seed"] is not None}
-    return dict(functions=len(all_inputs | samples), constant_returns=len(all_inputs),
-                sampled_only=len(samples - all_inputs), receipts=len(receipts),
-                multi_block=len({r["pc"] for r in receipts if r["blocks"] > 1}))
+    """Count distinct PCs. Only universal contracts enter contract_transferred."""
+    by_kind = defaultdict(set)
+    for row in receipts:
+        by_kind[row["kind"]].add(row["pc"])
+    constants = by_kind["universal_constant"]
+    symbolic = by_kind["universal_symbolic"] - constants
+    universal = constants | symbolic
+    specific = by_kind["specific_input"] - universal
+    return dict(universal_constant=len(constants), universal_symbolic=len(symbolic),
+                universal_total=len(universal), contract_transferred=len(universal),
+                specific_input=len(specific), total_functions=len(universal | specific),
+                receipts=len(receipts), multi_block=len({r["pc"] for r in receipts if r["blocks"] > 1}))
 
 
 def main():

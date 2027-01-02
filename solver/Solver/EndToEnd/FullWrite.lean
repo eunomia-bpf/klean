@@ -1,4 +1,5 @@
 import Solver.EndToEnd.PolledRoundtrip
+import Solver.EndToEnd.UserSegment
 
 /-! Full synchronous output. A complete poll schedule must account for every
 requested byte. A successful replay of a shorter prefix alone is insufficient. -/
@@ -8,8 +9,8 @@ open Solver.Machine.PolledOutput Solver.EndToEnd.WritePath
 open TranslatedBlock (tlb Maps)
 open LinkedBlock (cpu code)
 
-/-- The application payload fixes the descriptor, request length and bytes
-in the translated user view at the trap. -/
+/-- Evidence at the trap, derived by execution from the import arguments.
+The translated source read fixes the request length. -/
 structure Call (space : Privilege.Space) (entries : Tlb) (ram : PhysicalMemory)
     (b : Arch.X86.State) (number fd : X86.Val) (payload : List UInt8) : Prop where
   syscall : b.isa.regs.get .rax = number
@@ -173,13 +174,23 @@ def Context.w (x : Context p c) (b : Arch.X86.State) : LinkedBlock.State p :=
   { replaceCpu x.s x.i { x.s.cpus x.i with arch := a, control := [] } with
     memory := (x.copied b).ram }
 
-/-- Dynamic facts still needed after checking the image and layout. -/
-def Ready (x : Context p c) (stub : Binary.Chunks) (b : Arch.X86.State) : Prop :=
-  x.arch.mode = .user ∧ x.arch.isa.stopped = false ∧ (x.arch.read .efer)[0] = true ∧
-  SyscallEntry.BoundText x.space (tlb x.s x.i) x.s.memory (Binary.layout x.arch.isa.rip.toNat stub) ∧
-  x.arch.read .lstar = BitVec.ofNat 64 x.layout.entry ∧
-  code x.s x.i = [[0xf3, 0x0f, 0x1e, 0xfa]] ∧ tlb x.s x.i = (fun _ => none) ∧
-  x.device.bus x.d = [] ∧
+/-- Initialize the architectural inputs of this replay once, before the
+first user step. No registers are changed at either library boundary. -/
+def launch (s : LinkedBlock.State p) (i : CpuId) (l : Layout) (ram : PhysicalMemory)
+    (store : X86.Mem) : LinkedBlock.State p :=
+  let a := (s.cpus i).arch
+  let arch := { a with mode := .user, isa := { a.isa with mem := store }
+                       msrFile := fun
+                         | .lstar => BitVec.ofNat 64 l.entry
+                         | .efer => a.read .efer ||| 1
+                         | r => a.msrFile r }
+  let c := { s.cpus i with arch, control := [[0xf3, 0x0f, 0x1e, 0xfa]], tlb := fun _ => none }
+  { replaceCpu s i c with memory := ram }
+
+/-- The copy determines the byte count, not the register at SYSRET.
+The landing and return sites do not execute the intervening handler:
+it must restore the saved frame and put that count in the result register. -/
+def Ready (x : Context p c) (b : Arch.X86.State) : Prop :=
   (∀ r, r ≠ X86.GPR.rax → x.regs.get r = (Arch.X86.syscall b).isa.regs.get r) ∧
   x.regs.get .rax = BitVec.ofNat 64 (x.copied b).done
 
@@ -187,14 +198,31 @@ def Ready (x : Context p c) (stub : Binary.Chunks) (b : Arch.X86.State) : Prop :
 privileged code outside the terminal-block fragment. -/
 theorem enter {stub : Binary.Chunks} {ms : List Binary.Stub.Move} (x : Context p c)
     (decoded : Binary.summarize x.arch.isa.rip.toNat stub = some (.entry ms))
-    (ready : Ready x stub (Binary.Stub.shuffle ms x.arch))
+    {seed : LinkedBlock.State p} {ram : PhysicalMemory} {store : X86.Mem}
+    {cuts : List Binary.Slice} {tr : Trace}
+    (run : Steps (UserSegment.machine p x.space x.i cuts)
+      (launch seed x.i x.layout ram store) tr x.s)
+    (live : x.arch.isa.stopped = false)
+    (installed : SyscallEntry.BoundText x.space (fun _ => none) ram
+      (Binary.layout x.arch.isa.rip.toNat stub))
     (target : _root_.X86.canonical (BitVec.ofNat 64 x.layout.entry) = true)
     (mapped : Maps x.space.kernel (fun _ => none) (BitVec.ofNat 64 x.layout.entry).toNat
       (x.layout.phys x.layout.entry) 4)
     (text : x.layout.Text x.s.memory) :
     Entered x.space x.s x.i x.arch stub ms x.m x.layout.dst ∧
     _root_.X86.canonical (x.arch.read .lstar) = true := by
-  obtain ⟨_, live, sce, bound, pc, control, cold, _⟩ := ready
+  obtain ⟨_, memory, cache, _, enabled⟩ := UserSegment.replay run
+  obtain ⟨targetPC, blockCode⟩ := UserSegment.handler run
+  have sce : (x.arch.read .efer)[0] = true :=
+    enabled.trans (by simp [launch, replaceCpu, Arch.X86.State.read])
+  have pc : x.arch.read .lstar = BitVec.ofNat 64 x.layout.entry :=
+    targetPC.trans (by simp [launch, replaceCpu, Arch.X86.State.read])
+  have control : code x.s x.i = [[0xf3, 0x0f, 0x1e, 0xfa]] :=
+    blockCode.trans (by simp [launch, code, replaceCpu])
+  have cold : tlb x.s x.i = (fun _ => none) :=
+    cache.trans (by funext a; simp [launch, tlb, replaceCpu])
+  have bound : SyscallEntry.BoundText x.space (tlb x.s x.i) x.s.memory
+      (Binary.layout x.arch.isa.rip.toNat stub) := by rw [memory, cold]; exact installed
   have lifted := (Binary.summarize_sound decoded).2
   rw [BitVec.ofNat_toNat] at lifted
   have path := Binary.Stub.enters (g := Binary.chain x.arch.isa.rip (Binary.Stub.entry ms))
@@ -232,6 +260,12 @@ theorem enter {stub : Binary.Chunks} {ms : List Binary.Stub.Move} (x : Context p
     exact Steps.single step
   · exact TranslatedBlock.code_put ..
 
+/-- Complete older writes to this bank before issuing synchronous requests.
+The initial queue may be nonempty. Its effects precede the new payload. -/
+def drained (c : Config) (z : DMA.State p c.bank.spec) (d : DeviceId) : DMA.State p c.bank.spec :=
+  { z with devices := DMA.update z.devices d (Bus.drain c.bank.spec (z.devices d) (z.bus d))
+           bus := DMA.update z.bus d [] }
+
 def Completed (x : Context p c) (stub : Binary.Chunks) (ms : List Binary.Stub.Move)
     (number fd : X86.Val) (payload samples : List UInt8) (u : LinkedBlock.State p) : Prop :=
   let b := Binary.Stub.shuffle ms x.arch
@@ -248,8 +282,9 @@ def Completed (x : Context p c) (stub : Binary.Chunks) (ms : List Binary.Stub.Mo
     path.length = 2 * payload.length) ∧
   (∃ used, PolledCopy.replay c i x.d x.layout.dst r tr = some used) ∧
   observe c i x.d tr = payload ∧
-  (∃ f, Steps (DMA.machine p c.bank.spec) z tr f ∧ f.bus x.d = [] ∧ f.memory = w.memory ∧
-    f.devices x.d = payload.foldl (applyByte c) (z.devices x.d)) ∧
+  (∃ f, Steps (DMA.machine p c.bank.spec) z
+      (List.replicate (z.bus x.d).length .tau ++ tr) f ∧ f.bus x.d = [] ∧ f.memory = w.memory ∧
+    f.devices x.d = payload.foldl (applyByte c) ((drained c z x.d).devices x.d)) ∧
   (SyscallEntry.returnMachine p x.space x.cfg i).step w (.vis (.syscallReturn i)) u ∧
   u.memory = r.ram ∧ (u.cpus i).arch.mode = .user ∧ (cpu u i).rip = b.isa.rip + 2 ∧
   ((cpu u i).regs.get .rax).toNat = payload.length ∧
@@ -285,22 +320,68 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
     {number fd : X86.Val} {payload samples : List UInt8} (x : Context p c)
     (valid : c.valid = true) (enough : payload.length ≤ samples.countP c.ready)
     (decoded : Binary.summarize x.arch.isa.rip.toNat stub = some (.entry ms))
-    (copy : UserCopy.Verified site x.s.memory)
-    (call : Call x.space (tlb x.s x.i) x.s.memory (Binary.Stub.shuffle ms x.arch) number fd payload)
+    {seed wrapper : LinkedBlock.State p} {image : PhysicalMemory} {store : X86.Mem}
+    {cuts route : List Binary.Slice} {tr : Trace}
+    (left : Steps (UserSegment.machine p x.space x.i cuts)
+      (launch seed x.i x.layout image store) tr wrapper)
+    (follow : UserSegment.follow x.i route wrapper = some x.s)
+    (copy : UserCopy.Verified site image)
+    (routeText : SyscallEntry.BoundText x.space (fun _ => none) image route)
+    (installed : SyscallEntry.BoundText x.space (fun _ => none) image
+      (Binary.layout x.arch.isa.rip.toNat stub))
+    (descriptor : (cpu wrapper x.i).regs.get .rdi = fd)
+    (source : buffer x.space (tlb wrapper x.i) wrapper.memory (wrapper.cpus x.i).arch = some payload)
+    (transfer : ∀ (a : _root_.X86.Cpu) (z : Arch.X86.State), a.regs.get .rdi = fd →
+      (a.regs.get .rdx).toNat = payload.length →
+      route.foldl UserSegment.project { a with rip := 0 } = { z.isa with rip := 0 } →
+      z.isa.stopped = false ∧ SyscallEntry.args (Binary.Stub.shuffle ms z) =
+        (number, fd, a.regs.get .rsi, a.regs.get .rdx))
     (canonical : _root_.X86.canonical ((Binary.Stub.shuffle ms x.arch).isa.rip + 2) = true)
-    (text : x.layout.Text x.s.memory)
+    (text : x.layout.Text image)
     (layout : x.layout.Valid site payload.length ((Binary.Stub.shuffle ms x.arch).isa.rip + 2))
-    (ready : Ready x stub (Binary.Stub.shuffle ms x.arch)) :
+    (ready : Ready x (Binary.Stub.shuffle ms x.arch)) :
+    Steps (UserSegment.machine p x.space x.i (cuts ++ route))
+      (launch seed x.i x.layout image store) (tr ++ List.replicate route.length .tau) x.s ∧
     ∃ u, Completed x stub ms number fd payload samples u := by
   let b := Binary.Stub.shuffle ms x.arch
   let dst := x.layout.dst
   let r := x.copied b
   let w := x.w b
+  obtain ⟨_, ramW, cacheW, _⟩ := UserSegment.replay left
+  have initial : tlb (launch seed x.i x.layout image store) x.i = (fun _ => none) := by
+    funext a; simp [launch, tlb, replaceCpu]
+  have boundW : SyscallEntry.BoundText x.space (tlb wrapper x.i) wrapper.memory route := by
+    rw [cacheW, initial, ramW]
+    exact routeText
+  obtain ⟨right, effect⟩ := UserSegment.follow_sound (cuts := cuts ++ route)
+    follow boundW (fun _ h => List.mem_append_right _ h)
+  have run := (UserSegment.append_cuts route left).trans right
+  refine ⟨run, ?_⟩
+  obtain ⟨_, memory, cache, mode, enabled⟩ := UserSegment.replay run
+  change x.s.memory = image at memory
+  rw [← memory] at copy text
+  have user : x.arch.mode = .user := mode.trans (by simp [launch, replaceCpu])
+  have sce : (x.arch.read .efer)[0] = true :=
+    enabled.trans (by simp [launch, replaceCpu, Arch.X86.State.read])
+  have cold := cache.trans initial
+  have n : ((cpu wrapper x.i).regs.get .rdx).toNat = payload.length := by
+    have read := source
+    unfold buffer prefixBytes at read
+    simpa [count, cpu] using (read_range read).1
+  obtain ⟨live, args⟩ := transfer (cpu wrapper x.i) x.arch descriptor n effect
+  simp only [SyscallEntry.args, Prod.mk.injEq] at args
+  obtain ⟨num, desc, addr, size⟩ := args
+  obtain ⟨_, ram, same, _⟩ := UserSegment.replay right
+  have call : Call x.space (tlb x.s x.i) x.s.memory b number fd payload := by
+    refine ⟨num, desc, ?_⟩
+    unfold b buffer prefixBytes count
+    rw [addr, size, ram, same]
+    exact source
   obtain ⟨len, srcMapped⟩ := call.readable
   rw [← len] at layout
   obtain ⟨limit, _, _, target, mapped, leave, back, fit, mappedDst, owned, distinct, codeSafe, table, retSafe⟩ := layout
-  obtain ⟨entered, entryPC⟩ := enter x decoded ready target mapped text
-  obtain ⟨user, live, sce, _, _, _, cold, empty, frame, result⟩ := ready
+  obtain ⟨entered, entryPC⟩ := enter x decoded run live installed target mapped text
+  obtain ⟨frame, result⟩ := ready
   have sep : Separate x.space (tlb x.s x.i) x.layout.priv := by
     rw [cold]; exact x.layout.separate
   have bounds : CopyBounds x.layout.priv b dst :=
@@ -317,9 +398,11 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
     erw [CopyOut.buffered_prefix ok alias, length, src]
     exact replay
   have observed : observe c x.i x.d tr = payload := complete c x.i x.d samples payload enough
+  have flush := DMA.flush_queue (x.z b) x.d
+  have empty : (drained c (x.z b) x.d).bus x.d = [] := by simp [drained, DMA.update]
   obtain ⟨_, _, ⟨path, physical, steps⟩, _, rest, _, _, f, dma, drained, ram, bank, returns⟩ :=
     PolledReturn.execute x.m x.i copy sep bounds codeSafe table c x.d valid dst tr used
-      alias accepted (x.z b) rfl empty
+      alias accepted (drained c (x.z b) x.d) rfl empty
   have saved : Saved b (w.cpus x.i).arch := by
     simp only [w, Context.w, replaceCpu, ↓reduceIte]; exact frame
   have amount : (cpu w x.i).regs.get .rax = BitVec.ofNat 64 (observe c x.i x.d tr).length := by
@@ -349,7 +432,7 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
   rw [observed] at bank countEq
   refine ⟨u, user, entryPC, entered, call, fault, size,
     ⟨path, physical, steps.trans (congrArg (2 * ·) size)⟩, ⟨used, accepted⟩, observed,
-    ⟨f, dma, drained, ram, bank⟩, ret, ?_, mode, resumed, countEq, unchanged sep bounds _, ?_⟩
+    ⟨f, flush.trans dma, drained, ram, bank⟩, ret, ?_, mode, resumed, countEq, unchanged sep bounds _, ?_⟩
   · obtain ⟨_, _, _, _, _, rfl⟩ := ret
     rfl
   · rw [returned_buffer ret saved mapping]

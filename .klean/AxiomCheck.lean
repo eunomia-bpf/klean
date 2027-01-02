@@ -47,7 +47,7 @@ import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
-import Solver.EndToEnd.LinkedWritesBound
+import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
 import Solver.EndToEnd.Instruction
@@ -77,6 +77,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
 import Solver.Llvm.Private
+import Solver.Llvm.Lifetime
 import Solver.Llvm.LoopRefinement
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
@@ -119,7 +120,7 @@ import Solver.Isa.FaultUpdate
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -295,9 +296,23 @@ run_meta do
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.EndToEnd.UserSegment.append_cuts,
+    ``Solver.EndToEnd.UserSegment.follow_sound,
+    ``Solver.EndToEnd.UserSegment.return_live,
+    ``Solver.EndToEnd.UserSegment.run_eq,
+    ``Solver.EndToEnd.UserSegment.run_sound,
+    ``Solver.EndToEnd.UserSegment.run_append,
+    ``Solver.EndToEnd.UserSegment.Lands.result,
+    ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.FullWrite.enter,
+    ``Solver.EndToEnd.FullWrite.execute,
+    ``Solver.EndToEnd.LinkedWrite.bindCuts,
+    ``Solver.EndToEnd.LinkedWrite.bindText,
+    ``Solver.EndToEnd.LinkedWrite.linked,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.closed,
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.Binary.LinkedCfg.retire_iff,
     ``Solver.Binary.LinkedCfg.Rule.simulation,
@@ -479,6 +494,9 @@ run_meta do
     ``Klean.Llvm.Mem.hasPoison_storeLE_same,
     ``Klean.Llvm.Mem.hasPoison_storeLE_apart,
     ``Klean.Llvm.Mem.alloc_wf,
+    ``Klean.Llvm.Mem.forget_wf,
+    ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
     ``Klean.Llvm.Mem.alloc_marked,
@@ -1221,6 +1239,8 @@ run_meta do
     ``Solver.Certificate.LinkedLeaf.decode_exact,
     ``Solver.Certificate.LinkedLeaf.issue_exact,
     ``Klean.Llvm.Reduced.edge_sound,
+    ``Solver.Certificate.LoopBound.block_effects,
+    ``Solver.Certificate.LoopBound.caller_of_within,
     ``Solver.Certificate.LoopBound.constant_sound,
     ``Solver.Certificate.LoopBound.Within.mono,
     ``Solver.Certificate.LoopBound.stopped,
@@ -1228,6 +1248,13 @@ run_meta do
     ``Solver.Certificate.LoopBound.verified_of_within,
     ``Klean.Llvm.Reduced.frame,
     ``Solver.Certificate.LoopBound.block_run,
+    ``Solver.Certificate.InductiveBound.Linear.window_sound,
+    ``Solver.Certificate.InductiveBound.Linear.projects_sound,
+    ``Solver.Certificate.InductiveBound.Linear.pointerStep_sound,
+    ``Solver.Certificate.InductiveBound.Linear.maximum,
+    ``Solver.Certificate.InductiveBound.Linear.lexPays_sound,
+    ``Solver.Certificate.InductiveBound.Linear.tableWithin,
+    ``Solver.Certificate.InductiveBound.Linear.responding_sound,
     ``Solver.Certificate.InductiveBound.Linear.peak,
     ``Solver.Certificate.InductiveBound.Linear.atStep,
     ``Solver.Certificate.InductiveBound.Linear.kept_sound,
@@ -1619,7 +1646,16 @@ run_meta do
     ``Solver.Resource.Shared.stateInterp_update,
     ``Solver.Resource.Shared.view_valid_iff,
     ``Solver.Resource.Shared.adequate,
+    ``Solver.EndToEnd.LinkedCounter.Fast.frame,
+    ``Solver.EndToEnd.LinkedCounter.Fast.safe_word,
+    ``Solver.EndToEnd.LinkedCounter.Fast.unit_step,
+    ``Solver.EndToEnd.LinkedCounter.Fast.rise,
+    ``Solver.EndToEnd.LinkedCounter.Fast.fall_word,
+    ``Solver.EndToEnd.LinkedCounter.Fast.run_path,
+    ``Solver.EndToEnd.LinkedCounter.Fast.closed,
+    ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterTransfer.moves,
+    ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,
     ``Solver.Certificate.CounterTransfer.connects_walk,
     ``Solver.Certificate.CounterTransfer.routed]
@@ -1684,3 +1720,34 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} linked call statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Klean.Llvm.finish_callbr]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} assembly branch statement)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.Certificate.Translation.Symbolic.truncNat,
+    ``Solver.Certificate.Translation.Symbolic.zeroTest,
+    ``Solver.Certificate.Translation.Symbolic.lowSub,
+    ``Solver.Certificate.Translation.Symbolic.signBit,
+    ``Solver.Certificate.Translation.Symbolic.extend,
+    ``Solver.Certificate.Translation.Symbolic.signedWidth,
+    ``Solver.Certificate.Translation.Symbolic.lowSigned,
+    ``Solver.Certificate.Translation.Symbolic.signExtension,
+    ``Solver.Certificate.Translation.Symbolic.subOffset,
+    ``Solver.Certificate.Translation.Symbolic.maskBound,
+    ``Solver.Certificate.Translation.Symbolic.xorOnes,
+    ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
+    ``Solver.Certificate.Translation.Symbolic.offsetBV,
+    ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.Symbolic.sound,
+    ``Solver.Certificate.Translation.transfer_return_contract,
+    ``Solver.Certificate.Translation.transfer_readonly,
+    ``Solver.Certificate.Translation.transfer_step_bound]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} symbolic translation statements)"

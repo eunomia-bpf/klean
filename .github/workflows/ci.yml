@@ -163,6 +163,7 @@ jobs:
           python3 tests/extractor/test_read_templates.py
           lake env lean -DwarningAsError=true tests/llvm/ReadTemplates.lean
           python3 tests/extractor/test_barrier_admission.py
+          python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_access_type.py
       - name: Grace period checks
@@ -193,6 +194,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
+          lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

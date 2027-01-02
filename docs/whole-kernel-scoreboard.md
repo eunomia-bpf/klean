@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
+| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `c7e99b45` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -643,6 +644,43 @@ property in a fresh output directory, run
 
 The SHA-256 of `continuation-writes.jsonl` is
 `48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
+
+### Direct CALL round trips through scalar leaves
+
+Of 48,056 direct CALL addresses (opcode `E8`) proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**2,455** closed, reaching 492 distinct callees. Of these, 767 sites reach 162
+callees that contain a branch or jump. The proposed callee instructions total
+23,988 summed over sites, at most 168 per site.
+
+[LinkedRoundTrip.replay](../solver/Solver/EndToEnd/LinkedRoundTrip.lean)
+binds the computed target to a sized ELF64 function symbol and reads the
+call, the callee instructions and the resumed window from one executable
+segment. The callee is register-only scalar code that leaves RSP alone.
+Conditional branches and direct jumps must lead to a checked instruction at a
+higher address inside the symbol, so loops are refused. From any live state at
+the site, the sequential linked machine has a run of CALL, callee path and RET,
+at most one step longer than the symbol size in bytes, and every run of the
+same length ends in the same state. It ends at the address after the CALL with
+RSP restored, the pushed word still in its slot, CALL's push as the only data
+write and a decodable instruction at the resumed address. The resumed
+instruction is not executed. The result does not establish that the site is
+reachable, that loads in the callee do not fault, or anything under
+interrupts or other processors, and it does not constrain the values the
+callee computes.
+
+Of the other sites, 43,085 have a callee that the proposer cannot keep inside
+this fragment, 279 have no single executable segment for both ends, 70 have no
+unique sized entry and 2,167 proposals fail the Lean predicate. To replay only
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --round-trips --work-dir "$WORK/round-trips"
+```
+
+The SHA-256 of `round-trips.jsonl` is
+`7fb127549637b9eaec74e7399720c3e3d60f3646400bcfc4c36de6886fe13c25`.
 
 ### Write exclusion through external conditional transfers
 

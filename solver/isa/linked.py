@@ -274,7 +274,10 @@ def replay_ports(elf, work, candidates, gates):
 
 
 def continuation_writes(elf, work, ranges, listing, raw):
-    """Count direct CALL sites once, even where function symbols overlap."""
+    """Count direct CALL sites once, even where function symbols overlap.
+
+    Returns the receipts for continuations ending in RET or a direct JMP, and
+    those for straight code ending just before a CALL or conditional branch."""
     insns, _, jumps, _, calls, stops = listing
     sites = sorted(calls)
     owners = {}
@@ -288,72 +291,105 @@ def continuation_writes(elf, work, ranges, listing, raw):
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
     missed, proposals = Counter(), {}
+    open_missed, open_proposals = Counter(), {}
     spans = work / "continuation-spans.txt"
     with spans.open("w") as out:
         for site in sites:
             if site not in owners:
                 missed["outside_sized_function"] += 1
+                open_missed["outside_sized_function"] += 1
                 continue
             # Pick a containing symbol with the most room for the continuation.
             key = max(owners[site], key=sum)
             parts = [insns[site]]
             addr = site + len(parts[0])
-            terminal = False
+            terminal = before = False
             while (part := insns.get(addr)) and addr + len(part) <= sum(key):
                 parts.append(part)
                 if addr in stops:
                     terminal = part == b"\xc3" or addr in jumps
+                    # Lean accepts only a CALL or Jcc as the excluded instruction.
+                    before = not terminal and len(parts) > 2
                     break
                 addr += len(part)
             if not terminal:
                 missed["no_straight_exit"] += 1
+            if not before:
+                open_missed["no_straight_code_before_transfer"] += 1
+            if not terminal and not before:
                 continue
+            kind, found, lost = (("resume", proposals, missed) if terminal else
+                                 ("before", open_proposals, open_missed))
             size = sum(map(len, parts))
             text = pointers.locate(loads, site, size)
             if not text or not text[2] & 1 or key not in symbols:
-                missed["unbound"] += 1
+                lost["unbound"] += 1
                 continue
             if raw[text[1]:text[1]+size] != b"".join(parts):
                 raise ValueError("call site disagrees with executable load bytes")
-            proposals[site] = key, parts, text
-            print("resume", site, *map(len, parts), file=out)
+            found[site] = key, parts, text
+            print(kind, site, *map(len, parts), file=out)
 
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
-    proof = work / "ContinuationWrites.lean"
-    rows = []
-    with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedWrites", "import Solver.AxiomGate",
-              "open Solver.Machine.Image Solver.Binary.Artifact",
-              "open Solver.EndToEnd.LinkedWrites", "noncomputable section",
-              "set_option maxHeartbeats 0", "set_option maxRecDepth 8192", *header,
-              sep="\n", file=out)
-        for line in result.splitlines():
-            site, (stores, chunks) = json.loads(line)
-            key, parts, (segment, off, _) = proposals.pop(site)
-            if parts != list(map(bytes, chunks)):
-                raise ValueError("inconsistent call continuation proposal")
-            entry, extent = key
-            pc = site + len(parts[0])
-            table, slot = symbols[key]
-            name = f"resume{len(rows)}"
-            body = f"⟨{table}, {slot}, {pc}, {chunks[1:]}, {stores}, {extent}⟩"
-            row = f"⟨{entry}, {site}, {chunks[0]}, {body}⟩"
-            checked_theorem(out, name, f"Continuation.Receipt binary image {row}",
-                            f"Continuation.replay parsed ok{segment} mem{segment} (by decide +kernel)")
-            rows.append(dict(site=hex(site), pc=hex(pc), entry=hex(entry), extent=extent,
-                             table=table, symbol=slot, symbols=sorted(ranges[key]), offset=off,
-                             call=parts[0].hex(), bytes=b"".join(parts[1:]).hex(),
-                             widths=list(map(len, parts[1:])), stores=stores, steps=len(parts)-1,
-                             theorem=name, residual=[]))
+    checked = dict(resume=[], before=[])
+    for line in result.splitlines():
+        site, (stores, chunks) = json.loads(line)
+        kind = "resume" if site in proposals else "before"
+        found = proposals if kind == "resume" else open_proposals
+        key, parts, text = found.pop(site)
+        if parts != list(map(bytes, chunks)):
+            raise ValueError("inconsistent call continuation proposal")
+        checked[kind].append((site, key, parts, text, stores, chunks))
     missed["no_checked_store_plan"] = len(proposals)
-    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
-                   cwd=ROOT, check=True)
-    return receipt_report(
-        proof, work / "continuation-writes.jsonl", rows, len(sites),
-        property="Saved return PC and data write footprints from live resumption "
-                 "through RET or direct JMP", unit="distinct direct CALL site",
-        ranges=len({(r["entry"], r["extent"]) for r in rows}), missed=missed)
+    open_missed["no_checked_store_plan"] = len(open_proposals)
+
+    def emit(kind, filename, ledger, **details):
+        proof = work / filename
+        rows = []
+        with proof.open("w") as out:
+            print("import Solver.EndToEnd.LinkedWrites", "import Solver.AxiomGate",
+                  "open Solver.Machine.Image Solver.Binary.Artifact",
+                  "open Solver.EndToEnd.LinkedWrites", "noncomputable section",
+                  "set_option maxHeartbeats 0", "set_option maxRecDepth 8192", *header,
+                  sep="\n", file=out)
+            for site, key, parts, (segment, off, _), stores, chunks in checked[kind]:
+                entry, extent = key
+                pc = site + len(parts[0])
+                table, slot = symbols[key]
+                name = f"{kind}{len(rows)}"
+                end = len(parts) - (kind == "before")
+                body = f"⟨{table}, {slot}, {pc}, {chunks[1:end]}, {stores}, {extent}⟩"
+                row = f"⟨{entry}, {site}, {chunks[0]}, {body}⟩"
+                if kind == "resume":
+                    claim = f"Continuation.Receipt binary image {row}"
+                    checker = "Continuation.replay"
+                else:
+                    claim = f"Continuation.BeforeReceipt binary image {row} {chunks[-1]}"
+                    checker = "Continuation.replayBefore"
+                checked_theorem(out, name, claim,
+                                f"{checker} parsed ok{segment} mem{segment} (by decide +kernel)")
+                row = dict(site=hex(site), pc=hex(pc), entry=hex(entry), extent=extent,
+                           table=table, symbol=slot, symbols=sorted(ranges[key]), offset=off,
+                           call=parts[0].hex(), bytes=b"".join(parts[1:end]).hex(),
+                           widths=list(map(len, parts[1:end])), stores=stores, steps=end-1,
+                           theorem=name, residual=[])
+                if kind == "before":
+                    row["next"] = parts[-1].hex()
+                rows.append(row)
+        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                       cwd=ROOT, check=True)
+        return receipt_report(proof, work / ledger, rows, len(sites),
+                              unit="distinct direct CALL site",
+                              ranges=len({(r["entry"], r["extent"]) for r in rows}), **details)
+
+    return (emit("resume", "ContinuationWrites.lean", "continuation-writes.jsonl",
+                 property="Saved return PC and data write footprints from live resumption "
+                          "through RET or direct JMP", missed=missed),
+            emit("before", "ContinuationBlocks.lean", "continuation-blocks.jsonl",
+                 property="Saved return PC and data write footprints from live resumption "
+                          "up to, not including, the next CALL or conditional branch",
+                 missed=open_missed))
 
 
 def replay_allocated(elf, work, ranges, insns, raw):
@@ -487,8 +523,9 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
     original = sha256(raw).hexdigest()
     ranges = {} if ports_only else inventory(elf)
     if continuations:
-        resumed = continuation_writes(elf, work, ranges, disassemble(elf), raw)
-        report = dict(elf_sha256=original, continuation_writes=resumed)
+        resumed, stopped = continuation_writes(elf, work, ranges, disassemble(elf), raw)
+        report = dict(elf_sha256=original, continuation_writes=resumed,
+                      continuation_blocks=stopped)
         if elf.read_bytes() != raw:
             raise ValueError("ELF changed during continuation replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -501,7 +538,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
     listing = disassemble(elf)
-    resumed = None if ports_only else continuation_writes(elf, work, ranges, listing, raw)
+    resumed, stopped = ((None, None) if ports_only
+                        else continuation_writes(elf, work, ranges, listing, raw))
     proposals, whole, ports, gates, edges, sources, landings, jumps = propose(
         elf, ranges, spans, listing=listing)
     del listing
@@ -625,6 +663,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
         translated=instruction_fetch, writes=write_report, interleaved=interleaved,
         range_bound=range_report, conditional_targets=conditional, conditional_write_exclusion=external,
         continuation_writes=resumed,
+        continuation_blocks=stopped,
         internal_jumps=internal, jump_branches=forks,
         property="Sequential memory preservation through first return or direct jump",
         unit="distinct nonempty STT_FUNC range", exits=counts,

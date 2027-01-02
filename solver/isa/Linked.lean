@@ -71,17 +71,24 @@ def main (args : List String) : IO Unit := do
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
     let resume := fields.head? == some "resume"
-    let args := if whole || source || landing || resume then fields.tail else fields
+    let before := fields.head? == some "before"
+    let args := if whole || source || landing || resume || before then fields.tail else fields
     let some (pc :: widths) := args.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
-      if resume then
-        let call :: body := xs.map (List.map UInt8.ofBitVec) | continue
+      if resume || before then
+        let call :: rest := xs.map (List.map UInt8.ofBitVec) | continue
+        -- The last window of a `before` span is not executed.
+        let body := if before then rest.dropLast else rest
+        if before && !(rest.getLast?.any Solver.EndToEnd.LinkedWrites.Continuation.transfers) then
+          continue
         let next := pc + call.length
         let some d := Solver.EndToEnd.LinkedWrites.Continuation.displacement call | continue
         let rip := BitVec.ofNat 64 next
         unless X86.canonical rip && X86.canonical (rip + d) do continue
-        let some plan := Solver.EndToEnd.LinkedWrites.propose next body | continue
+        let some plan := (Solver.Binary.lift (Solver.Binary.layout next body)).bind
+            (if before then Solver.EndToEnd.LinkedWrites.block
+             else Solver.EndToEnd.LinkedWrites.plan) | continue
         IO.println (Lean.toJson (pc, Solver.EndToEnd.LinkedWrites.widths plan,
           xs.map (List.map BitVec.toNat))).compress
         continue

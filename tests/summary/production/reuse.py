@@ -118,7 +118,7 @@ def check_unit(path, name):
     rejected.append("ssa.steps")
     negative += " := by decide +kernel\n"
     check(negative, 1, 4096)
-    return dict(unit="linux/" + unit, name=name, ir_hash=digest, inferences=len(computed),
+    return dict(unit="linux/" + unit, name=name, ir_hash=digest, function=fn, inferences=len(computed),
                 sameProduct=True, sameCutMap=True, identicalSelectorStoreEncoding=True,
                 invariant=sha256(encoded.encode()).hexdigest(), cuts=table,
                 consumers=list(consumers), sweep=summary, step=step, replay=replays,
@@ -127,9 +127,110 @@ def check_unit(path, name):
                               steps="singleton interval bands and edge credits"))
 
 
+# For acyclic bodies, spend the exact longest remaining path at each cut.
+# Use the same entry arity as dispatch and store verification.
+BRANCHES = {
+    "busybox/libbb_printable.c.ll": "visible",
+    "linux/arch_x86_boot_compressed_misc.c.ll": "xz_dec_bcj_reset",
+    "linux/arch_x86_mm_pat_memtype.c.ll": "memtype_reserve",
+    "linux/drivers_tty_tty_buffer.c.ll": "tty_buffer_set_limit",
+    "linux/fs_open.c.ll": "build_open_how",
+    "linux/kernel_bpf_bpf_iter.c.ll": "bpf_iter_num_new",
+    "linux/kernel_range.c.ll": "add_range",
+    "linux/kernel_time_timer.c.ll": "calc_wheel_index",
+    "musl/src_thread_pthread_attr_setstack.c.ll": "pthread_attr_setstack",
+}
+
+
+def priced(product):
+    cuts = product.cuts
+    ids = {edge: i for i, edge in enumerate(sorted(cuts))}
+    graph = {l: rp.successors(body[-1]) for l, body in product.blocks.items()}
+    assert not ssa.forward.cycles(graph)
+    costs = {}
+
+    def cost(label):
+        if label not in costs:
+            costs[label] = len(product.blocks[label]) + max(map(cost, graph[label]), default=0)
+        return costs[label]
+
+    rows = []
+    for pred, label in ids:
+        links = [ids.get((label, target), 0) for target in graph[label]]
+        yes, no = (links + [0, 0])[:2]
+        cut = rp.cutpoint(pred, label, cuts[pred, label])
+        rows.append(f"⟨{cut}, {cost(label)}, {yes}, {no}, none⟩")
+    return dict(limit=cost("entry"), rows="#[" + ", ".join(rows) + "]",
+                ranking="acyclic", points=len(ids), entry="matching arity")
+
+
+def project(fn, unit):
+    # Count actual fixed-point calls, including any inside the projections.
+    with patch.object(rp, "infer", wraps=rp.infer) as calls:
+        product = rp.ReducedProduct(fn)
+        _, selectors = dispatch.candidate(unit, fn, False, product)
+        cuts = product.cuts
+        stores = rp.store_plan(fn, product)
+        step = ssa.loop_step_plan(fn, product) if ssa.forward.cyclic(fn) else priced(product)
+        assert calls.call_count == 1 and product.cuts is cuts
+        assert selectors["cuts"] is stores["cuts"] is product.encoded
+        if step["ranking"] == "ascending":
+            assert product.step_cuts is cuts
+        for edge, env in cuts.items():
+            assert rp.cutpoint(*edge, env) in step["rows"]
+        return calls.call_count, cuts, step
+
+
+def branch(unit, fn):
+    name = fn["name"]
+    count, cuts, step = project(fn, unit)
+    assert step["ranking"] == "acyclic"
+    encoded = rp.certificate(cuts)
+    f = "fn_" + rp.extract.lean_symbol(name)
+    ns = "Solver.Certificate.InductiveBound"
+    source = ssa.forward.HEADER + rp.declaration(fn)
+    positive = (source + ssa.forward.statement(0, f, "Dispatch", dict(cuts=encoded))
+                + rp.store_theorem(1, f, dict(cuts=encoded))
+                + f"theorem cert_2 : ∀ x, Dispatch.entry {f} x → "
+                  f"Solver.Certificate.LoopBound.Within {step['limit']} x := "
+                  f"{ns}.atArity (rows := {step['rows']}) (by decide +kernel)\n")
+    rp.cache.run_lean(positive, 3, 4096)
+    # Prefer a finite range to a defined but otherwise unrestricted word.
+    choices = [(span.hi is None, edge, key) for edge, env in cuts.items() if edge[0]
+               for key, span in env.items() if span.hi != span.lo]
+    _, edge, key = min(choices)
+    env = cuts[edge]
+    lo = env[key].lo
+    altered = {**env, key: rp.Span(lo, lo)}
+    before, after = (rp.cutpoint(*edge, values) for values in (env, altered))
+    invalid = rp.certificate({**cuts, edge: altered})
+    rows = step["rows"].replace(before, after)
+    assert encoded != invalid and rows != step["rows"]
+    negative = (source + "open Klean.Llvm.Reduced\n"
+                + f"theorem cert_0 : check {f} {invalid} = false ∧ "
+                  f"checkPlan {f} (storePlan {invalid}) = false ∧ "
+                  f"{ns}.checkAtArity {f} {rows} {step['limit']} = false := by decide +kernel\n")
+    rp.cache.run_lean(negative, 1, 4096)
+    consumers = ["dispatch.selectors", "ssa.stores", "ssa.steps"]
+    return dict(unit=unit, name=name, ir_hash=sha1(rp.extract.canon_fn(fn).encode()).hexdigest()[:16],
+                function=fn, inferences=count, sameProduct=True, sameCutMap=True,
+                identicalSelectorStoreEncoding=True, consumers=consumers, step=step,
+                cuts=[dict(pred=p, label=l, cut=rp.cutpoint(p, l, env),
+                           intervals={k: vars(v) for k, v in sorted(env.items())})
+                      for (p, l), env in sorted(cuts.items())],
+                invariant=sha256(encoded.encode()).hexdigest(),
+                replay=[dict(lean=positive, certificates=3, result="passed")],
+                mutation=dict(cut=after, rejected=consumers, lean=negative, replay="passed"))
+
+
 if __name__ == "__main__":
     rows = []
     for unit, name in UNITS.items():
         print(name, flush=True)
         rows.append(check_unit(Path(sys.argv[1]) / "linux" / unit, name))
+    for unit, name in BRANCHES.items():
+        print(name, flush=True)
+        text = (Path(sys.argv[1]) / unit).read_text()
+        fn = next(fn for fn in rp.extract.iter_functions(text) if fn["name"] == name)
+        rows.append(branch(unit, fn))
     (HERE / "reuse.json").write_text(json.dumps(rows, indent=2) + "\n")

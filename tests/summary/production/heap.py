@@ -23,6 +23,9 @@ CASES = {
     "strcpy": ([Y, X], Y, 5),
     "stpcpy": ([Y, X], Y+2, 5),
     "strcat": ([Y, X], Y, 6),
+    "memcmp": ([X, 3 << 64, 5], 0, 16),
+    "strncat": ([Y, X, 5], Y, 16),
+    "memchr_inv": ([X+1, 66, 5], X+2, 12),
     "strcmp": ([X, 3 << 64], 0, 9),
     "strncmp": ([X, 3 << 64, 5], 0, 9),
 }
@@ -51,41 +54,75 @@ theorem cert_1 : layout 0 = true ∧ layout 88 = false ∧
 """
 
 
-def proof(name, args, result, fuel):
+def proof(unit, name, args, result, fuel):
     if name == "strchrnul":
         return GENERAL, 2
     call = f"runLocalFrame fn_{name} {fuel} (entryState fn_{name} {args} (state b))"
-    if name in ("strcpy", "stpcpy", "strcat"):
+    if name in ("strcpy", "stpcpy", "strcat", "strncat"):
         goal = f"some (Scalar.word {result}, [65,66,0,0,0,0,0,0])"
         project = "(fun p => (p.2, p.1.rt.mem.bytesOf 2))"
     else:
         goal = f"some (Scalar.word {result})"
         project = "Prod.snd"
-    return f"""
+    mutation = 66 if name == "memchr_inv" else 88
+    concrete = f"""
 def observed (b : UInt8) := ({call}).map {project}
 theorem cert_0 : layout 0 = true ∧ observed 0 = {goal} ∧
-    layout 88 = false ∧ observed 88 ≠ {goal} := by decide +kernel
-""", 1
+    layout {mutation} = false ∧ observed {mutation} ≠ {goal} := by decide +kernel
+"""
+    if unit == UNIT and name in ("strchr", "strrchr"):
+        return ((HERE / "Scan.lean.in").read_text() + "\n"
+                + (HERE / (name + ".lean.in")).read_text()
+                + concrete.replace("cert_0", "cert_1")), 2
+    return concrete, 1
+
+
+def linked(ir, unit, name, n):
+    fn = next(v for v in rp.extract.iter_functions((ir / unit).read_text()) if v["name"] == name)
+    body = rp.declaration(fn)
+    assert forward.cyclic(fn) and not rp.extract.unresolved(body) and not rp.extract.has_extram(body)
+    code = forward.HEADER + "open Klean.Llvm.Effect\n" + body + (HERE / "Cells.lean.in").read_text()
+    code += f"""
+open Cells Solver.Certificate.LoopBound.Direct
+theorem cert_0 : chain (before 0) ∧ ¬ chain (before 8) ∧
+    result fn_{name} {n} 0 = some (16, after) ∧ result fn_{name} {n} 8 = none := by decide +kernel
+
+theorem cert_1 : ∃ x, start fn_{name} = some x ∧
+    run {n} x (before 0) = some (.halted (.word 16), after) ∧ Steps x {n} (.halted (.word 16)) :=
+  reversed cert_0.2.2.1
+
+theorem cert_2 (h : Heap) (inv : chain h) : ∃ x g, start fn_{name} = some x ∧
+    run {n} x h = some (.halted (.word 16), g) ∧ Steps x {n} (.halted (.word 16)) ∧ Covers after g :=
+  framed cert_0.2.2.1 inv
+"""
+    print(name, flush=True)
+    rp.cache.run_lean(code, 3, 4096)
+    return dict(unit=unit, name=name, general=True, theoremCount=3, instructions=n,
+                args=[8], expected=16, traversal="mutable pointer chain", lean=code,
+                ssa_sha256=sha256(body.encode()).hexdigest(), replay="passed",
+                mutation=dict(address=16, before=0, after=8), mutationRejected=True)
 
 
 def run(ir):
-    source = (ir / UNIT).read_text()
-    functions = {fn["name"]: fn for fn in rp.extract.iter_functions(source)}
     receipts = []
-    for name, (args, result, fuel) in CASES.items():
-        fn = functions[name]
+    cases = [(UNIT, name, case) for name, case in CASES.items()]
+    cases.append(("linux/arch_x86_boot_compressed_string.c.ll", "strchr", ([X, 0], X+2, 8)))
+    for unit, name, (args, result, fuel) in cases:
+        fn = next(v for v in rp.extract.iter_functions((ir / unit).read_text()) if v["name"] == name)
         assert forward.cyclic(fn)
         body = rp.declaration(fn)
         assert not rp.extract.unresolved(body) and not rp.extract.has_extram(body)
-        checks, count = proof(name, args, result, fuel)
+        checks, count = proof(unit, name, args, result, fuel)
         code = forward.HEADER + PRELUDE + body + checks
         print(name, flush=True)
         rp.cache.run_lean(code, count, 4096)
-        receipts.append(dict(unit=UNIT, name=name, args=args, expected=result, blockBudget=fuel,
-                             theoremCount=count, general=name == "strchrnul",
+        receipts.append(dict(unit=unit, name=name, args=args, expected=result, blockBudget=fuel,
+                             theoremCount=count, general=count == 2,
                              ssa_sha256=sha256(body.encode()).hexdigest(), lean=code,
-                             mutation=dict(block=1, offset=2, before=0, after=88),
+                             mutation=dict(block=1, offset=2, before=0, after=66 if name == "memchr_inv" else 88),
                              replay="passed", mutationRejected=True))
+    receipts.append(linked(ir, "linux/lib_llist.c.ll", "llist_reverse_order", 22))
+    receipts.append(linked(ir, "busybox/libbb_llist.c.ll", "llist_rev", 27))
     # Preserve the two earlier exit-only claims at their original granularity.
     for unit in (UNIT, "linux/arch_x86_boot_compressed_string.c.ll"):
         functions = rp.extract.iter_functions((ir / unit).read_text())

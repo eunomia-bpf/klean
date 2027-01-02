@@ -47,8 +47,8 @@ private theorem executes {x y : Control} {v : UInt64} {n : Nat}
 
 def base : Rt := { mem := Mem.empty }
 
-/- A site witness starts at a real call instruction in a cyclic component.
-Registers at that cut are supplied, not inferred to be reachable from entry. -/
+/- A site witness supplies registers at a call instruction. The separate
+entry proof reconstructs a reachable frame by executing the caller. -/
 def site (caller : Fn) (label symbol : String) (seed : Nat) : Option Frame := do
   let block ← caller.blocks.find? (·.label == label)
   let tail := block.body.dropWhile fun st => match st.body with
@@ -144,4 +144,101 @@ private theorem fromEntry {caller leaf : Fn} {inputs load n label args v m w dst
       split at cut <;> simp [failure] at cut
       subst f
       exact ⟨x, rfl, prepend (executes run) path⟩
+
+/-- Evaluate the actual operands of the call at this cut. The effect
+request alone supplies only a symbol. Check arity before zipping. -/
+def arguments (leaf : Fn) (f : Frame) : Option (List Word) := do
+  let some ⟨_, .call c⟩ := f.block.body.head? | none
+  guard (c.args.length == leaf.params.length)
+  (c.args.zip leaf.params).mapM fun (v, _, ty) => evalVal f.rt ty.bits v
+
+def bindings (leaf : Fn) (args : List Word) (x : Control) : Bool :=
+  match x with
+  | .running frame => args.length == leaf.params.length &&
+      (leaf.params.zip args).all fun ((name, _), value) =>
+        decide (frame.rt.get name = some (.word value))
+  | _ => false
+
+def matchesAt (leaf : Fn) (cut : Option Frame) (args : List Word) :=
+  match cut, enter leaf args base with
+  | some f, some x => arguments leaf f == some args && bindings leaf args x
+  | _, _ => false
+
+def Matched (leaf : Fn) (cut : Option Frame) (args : List Word) :=
+  ∃ f x, cut = some f ∧ arguments leaf f = some args ∧
+    enter leaf args base = some x ∧ bindings leaf args x = true
+
+private theorem matched {leaf cut args} (ok : matchesAt leaf cut args = true) :
+    Matched leaf cut args := by
+  unfold matchesAt at ok
+  split at ok <;> try contradiction
+  simp only [Bool.and_eq_true, beq_iff_eq] at ok
+  exact ⟨_, _, rfl, ok.1, by assumption, ok.2⟩
+
+def finishes (leaf : Fn) (cut : Option Frame) (args : List Nat) (v : UInt64)
+    (m w rest answer : Nat) : Bool :=
+  match cut, enter leaf args base with
+  | some f, some x =>
+    match next addr f, execute v m x with
+    | .vis (.call name) k, some (.halted (.word ret)) =>
+      match k (response w) with
+      | .running r =>
+        match execute v rest (.running r) with
+        | some (.halted (.word result)) => name == leaf.name && ret == w && result == answer
+        | _ => false
+      | _ => false
+    | _, _ => false
+  | _, _ => false
+
+private theorem localPrefix {leaf : Fn} {x y n} (path : Steps x n y) : Prefix leaf x n := by
+  simpa using prepend (leaf := leaf) path (.stop _)
+
+/-- The same frames witness the parameter transfer, callee return and
+caller halt. The global prefix budget is applied to that very path. -/
+def Completed (caller leaf : Fn) (inputs : List Nat) (load : UInt64) (n : Nat)
+    (label : String) (args : List Nat) (v : UInt64) (m w rest answer limit : Nat) :=
+  ∃ start f k x r,
+    enter caller inputs base = some start ∧ execute load n start = some (.running f) ∧ Steps start n (.running f) ∧
+    f.block.label = label ∧ next addr f = .vis (.call leaf.name) k ∧
+    arguments leaf f = some args ∧ enter leaf args base = some x ∧
+    bindings leaf args x = true ∧ execute v m x = some (.halted (.word w)) ∧
+    Steps x m (.halted (.word w)) ∧ k (response w) = .running r ∧
+    Steps (.running r) rest (.halted (.word answer)) ∧
+    Prefix leaf start (n+(m+2+rest)) ∧ n+(m+2+rest) ≤ limit
+
+private theorem completed {caller leaf : Fn} {inputs load n label args v m w rest answer limit}
+    (budget : Verified caller leaf limit)
+    (link : Matched leaf (reached caller inputs load n label) args)
+    (ok : finishes leaf (reached caller inputs load n label) args v m w rest answer = true) :
+    Completed caller leaf inputs load n label args v m w rest answer limit := by
+  obtain ⟨f, x, cut, actual, enterEq, bound⟩ := link
+  simp only [finishes, cut, enterEq] at ok
+  split at ok <;> try contradiction
+  rename_i name k ret nextEq run
+  split at ok <;> try contradiction
+  rename_i r reply
+  split at ok <;> try contradiction
+  rename_i result tail
+  simp only [Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := ok
+  have callee := executes run
+  have suffix := executes tail
+  have popped : Prefix leaf (.running f) (m+2+rest) := by
+    refine Prefix.pop addr nextEq enterEq callee (res := response ret) (Or.inr rfl) ?_
+    rw [reply]
+    exact localPrefix suffix
+  obtain ⟨start, init, global⟩ := budget.2.2.2 inputs base
+  unfold reached at cut
+  rw [init] at cut
+  cases path : execute load n start with
+  | none => simp [path] at cut
+  | some y =>
+    cases y <;> simp [path, guard] at cut
+    rename_i g
+    split at cut <;> simp [failure] at cut
+    subst f
+    have trace := prepend (executes path) popped
+    exact ⟨start, g, k, x, r, init, path, executes path, by assumption, nextEq, actual, enterEq,
+      bound, run, callee, reply, suffix, trace, global _ trace⟩
+
 end Sample

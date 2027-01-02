@@ -306,6 +306,36 @@ theorem rows_sound (all : rows.all (checkRow fn rows) = true) (mem : d ∈ rows)
         · exact ascending_sound found smaller ok blk found r (restrict_sound h get l u)
         · exact bands_sound found smaller ok (restrict_sound h get l u) get
 
+/-- Use the same entry facts as selector and store replay. The arity
+premise is explicit and this does not count as an all-arguments bound. -/
+def checkAtArity (fn : Fn) (rows : Table) (limit : Nat) :=
+  Cutpoint.internalBody fn && rows.all (checkRow fn rows) &&
+    edge rows limit 0 "" "entry" (fn.params.map fun p => (p.1, none))
+
+theorem atArity {limit : Nat} (ok : checkAtArity fn rows limit = true) :
+    ∀ x, Dispatch.entry fn x → Within limit x := by
+  simp only [checkAtArity, Bool.and_eq_true] at ok
+  obtain ⟨⟨_, all⟩, start⟩ := ok
+  rintro x ⟨args, rt, len, run⟩
+  simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  obtain ⟨b, found, rfl⟩ := run
+  apply edge_sound (fn := fn) (fun _ mem _ => rows_sound all mem)
+    start b found (entryState fn args rt)
+  intro m
+  simp only [lookup, entryState, Rt.get]
+  clear start all found
+  generalize fn.params = ps at *
+  induction ps generalizing args with
+  | nil => trivial
+  | cons p ps ih =>
+    cases args with
+    | nil => simp at len
+    | cons x args =>
+      by_cases eq : p.1 = m
+      · simp [eq, satisfies, fit]
+      · simpa [eq] using ih args (by simpa using len)
+
 /-- The step contract quantifies over *all* argument lists. Seed the
 first parameter only when an empty list faults on the first instruction. -/
 def strictFirst : Instr → Bool
@@ -2165,15 +2195,50 @@ private theorem loaded_sound (run : Run r xs t) (ok : loaded dst xs = true) :
       exact move.loaded dst ptr align x (by cases st; simp_all only [beq_iff_eq]) get
     · exact ih later
 
+/-- A successful pointer conversion constrains its concrete input, even
+if the integer result is dead. Poison is deliberately left unconstrained. -/
+def casts (key : String) : List Stmt → Bool
+  | [] => false
+  | st :: rest =>
+    (match st.body with
+    | .ptrtoint _ (.reg src) => src == key && st.result != some key && kept key rest
+    | _ => false) || casts key rest
+
+private theorem castZero {r t : Rt} {key : String} {st : Stmt} {bits : Nat}
+    (move : Transfer st r t) (body : st.body = .ptrtoint bits (.reg key)) :
+    Narrow r key := by
+  intro x get
+  have op := move.scalar (by rw [body]; rfl)
+  by_cases lt : x < 2 ^ 64
+  · exact Nat.div_eq_of_lt lt
+  · simp [body, applyInstr, evalScalar, get, evalPtrtoint, lt] at op
+
+private theorem casts_sound (run : Run r xs t) (ok : casts dst xs = true) :
+    Narrow t dst := by
+  induction run with
+  | nil => contradiction
+  | @cons r a t st rest move tail ih =>
+    rw [casts, Bool.or_eq_true] at ok
+    rcases ok with first | later
+    · split at first <;> try contradiction
+      rename_i bits src body
+      simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at first
+      obtain ⟨⟨rfl, ne⟩, keep⟩ := first
+      intro x get
+      rw [kept_sound tail keep, move.frame _ ne] at get
+      exact castZero move body x get
+    · exact ih later
+
 def narrow (p : String) (keys : List String) (xs : List Stmt) (key : String) :=
-  loaded key xs || keys.any fun k => copies p k key xs
+  loaded key xs || casts key xs || keys.any fun k => copies p k key xs
 
 private theorem narrow_sound {facts : Facts} (run : Run (r.arrive d.pred) xs t)
     (bound : HoldsAt facts d r) (ok : narrow d.pred (lookup facts d).1 xs dst = true) :
     Narrow t dst := by
   simp only [narrow, Bool.or_eq_true, List.any_eq_true] at ok
-  rcases ok with load | ⟨k, mem, cp⟩
+  rcases ok with (load | cast) | ⟨k, mem, cp⟩
   · exact loaded_sound run load
+  · exact casts_sound run cast
   intro x get
   exact bound k mem x ((copies_sound run cp).symm.trans get)
 
@@ -2199,7 +2264,8 @@ def blocked (facts : Facts) (d : Point) (xs : List Stmt) (s : Signal) :=
     match xs[i]? with
     | some ⟨some _, .gep elem (.reg ptr) [⟨_, .int _ n⟩]⟩ =>
       decide (n * (allocSize elem : Int) % 18446744073709551616 ≠ 0) &&
-        narrow d.pred (lookup facts d).1 (xs.take i) ptr &&
+        (narrow d.pred (lookup facts d).1 (xs.take i) ptr ||
+          (kept ptr (xs.drop i) && casts ptr (xs.drop i))) &&
         (needs s (xs.drop i)).contains ptr
     | _ => false
 
@@ -2213,7 +2279,12 @@ private theorem blocked_sound {facts : Facts} {s : Signal} (run : Run (r.arrive 
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem] at ok
   obtain ⟨a, b, pre, step, post⟩ := atStep run hit
   obtain ⟨x, get⟩ := needs_sound (step.suffix post hit) seen ok.2
-  have zero := narrow_sound pre bound ok.1.2 _ get
+  have zero : blockOf x = 0 := by
+    rcases Bool.or_eq_true_iff.mp ok.1.2 with prior | later
+    · exact narrow_sound pre bound prior _ get
+    obtain ⟨keep, cast⟩ := Bool.and_eq_true_iff.mp later
+    have suffix := step.suffix post hit
+    exact casts_sound suffix cast _ ((kept_sound suffix keep).trans get)
   obtain ⟨q, addr, _⟩ := gepStep (y := mask ty.bits n) (step.scalar rfl) get rfl
   exact ok.1.1 (fixed addr zero)
 
@@ -2317,6 +2388,11 @@ theorem returning {facts : Facts} {limit : Nat}
     LoopBound.VerifiedReturning fn limit := by
   obtain ⟨_, entry, within⟩ := within table
   exact LoopBound.verifiedReturning_of_within inside entry within
+
+theorem directEntry {facts : Facts} {limit : Nat}
+    (ok : check fn a facts limit = true) : LoopBound.Direct.Entry fn limit := by
+  obtain ⟨_, hit, init⟩ := within ok
+  exact fun args rt => ⟨_, by simp [enter, hit], init args rt⟩
 
 end Offset
 
@@ -2646,6 +2722,28 @@ private theorem advanceByte {src dst : String} {q y : Word} {steps : List GepSte
     indices, Option.bind_eq_bind, Option.bind_some]
   have good : ([Scalar.word y].contains .poison) = false := rfl
   simp [good, show (Scalar.word x == Scalar.poison) = false from rfl, Scalar.concrete, step, Rt.bindResult]
+
+/-- Replay a concrete private read and expose its exact normalized byte. -/
+theorem loadAt {src dst : String} (get : r.get src = some (.word x))
+    (h : byte r.mem r.privateBlocks x = some v) :
+    internal r (.load (.i 8) (.reg src) 0) = true ∧
+    applyInstr r (some dst) (.load (.i 8) (.reg src) 0) = some (r.set dst (.word v)) ∧
+    maskU 8 v = v := by
+  obtain ⟨priv, ⟨a, read, clean, rfl⟩, _⟩ := readByte h
+  change r.mem.loadLE (blockOf x) (ofsOf x) (typeSize (.i 8)) = some a at read
+  change r.mem.hasPoison (blockOf x) (ofsOf x) (typeSize (.i 8)) = false at clean
+  refine ⟨?_, ?_, by simp [maskU]⟩
+  · simp only [internal, privatePtr, evalVal, evalScalar, get, Option.bind_some, Scalar.concrete]
+    exact priv
+  · simp only [applyInstr, evalVal, evalScalar, get, Scalar.concrete, Option.bind_eq_bind,
+      Option.bind_some, read, clean, Bool.false_eq_true, ↓reduceIte]
+    rfl
+
+theorem incrementAt {src dst : String} (get : r.get src = some (.word x))
+    (h : byte r.mem r.privateBlocks x = some v) :
+    applyInstr r (some dst) (.gep (.i 8) (.reg src) [⟨.i 64, .int 64 1⟩]) =
+      some (r.set dst (.word (successor x))) :=
+  advanceByte (y := mask 64 1) get rfl ((readByte h).2.2 r)
 
 private theorem iteration
     (lookup : fn.blocks.find? (·.label == w.head) = some w.block)

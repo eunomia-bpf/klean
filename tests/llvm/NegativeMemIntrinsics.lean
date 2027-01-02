@@ -23,7 +23,7 @@ private def state (m : Mem) (b1 b2 : Nat) : Rt :=
   { mem := m
     regs := [("p", .word (ptrOf b1 0)), ("p1", .word (ptrOf b1 1)),
       ("q", .word (ptrOf b2 0)), ("q1", .word (ptrOf b2 1)),
-      ("bad", .poison)] }
+      ("bad", .poison), ("far", .word 999)] }
 
 private def run (i : Instr) : Option Rt := do
   let (m, b1, b2) ← two
@@ -65,8 +65,8 @@ private def move4 (dst src len vol : Val) : Instr :=
 -- a poison destination rejects, while a defined-but-unallocated source
 -- (word 999, no block) is harmless at length zero.
 #guard ran (set4 (.reg "bad") (.int 8 65) (.int 32 0) (.int 1 0)) = false
-#guard ran (copy4 (.reg "q") (.int 64 999) (.int 32 0) (.int 1 0)) = true
-#guard after (copy4 (.reg "q") (.int 64 999) (.int 32 0) (.int 1 0)) 2 =
+#guard ran (copy4 (.reg "q") (.reg "far") (.int 32 0) (.int 1 0)) = true
+#guard after (copy4 (.reg "q") (.reg "far") (.int 32 0) (.int 1 0)) 2 =
   some [none, none, none, none]
 -- The source is read before the zero-length shortcut in `memcpy`, so a
 -- poison source rejects even when nothing would be copied.
@@ -107,3 +107,14 @@ private def move4 (dst src len vol : Val) : Instr :=
 #guard ran (copy4 (.reg "p") (.reg "p1") (.int 32 1) (.int 1 0)) = true
 #guard after (move4 (.reg "p1") (.reg "p") (.int 32 2) (.int 1 0)) 1 =
   some [some 1, some 1, some 2, some 4]
+
+-- Literal operands must have the overload's types: a length of another width,
+-- a non-`i1` volatile flag, a non-`i8` fill value and an integer in a pointer
+-- slot reject, also at length zero.
+#guard ran (set4 (.reg "p") (.int 8 65) (.int 64 2) (.int 1 0)) = false
+#guard ran (set4 (.reg "p") (.int 8 65) (.int 32 2) (.int 8 0)) = false
+#guard ran (set4 (.reg "p") (.int 32 65) (.int 32 2) (.int 1 0)) = false
+#guard ran (set4 (.int 64 0) (.int 8 65) (.int 32 0) (.int 1 0)) = false
+#guard ran (copy4 (.reg "q") (.int 64 0) (.int 32 0) (.int 1 0)) = false
+#guard ran (move4 (.reg "q") (.reg "p") (.int 64 2) (.int 1 0)) = false
+#guard ran (copy4 (.reg "q") (.reg "p") (.int 32 2) (.int 1 0)) = true

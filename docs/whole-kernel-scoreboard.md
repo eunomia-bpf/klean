@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `52020ea4`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `5f942f10`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -80,10 +80,14 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `52020ea4`.
+This refresh consolidates `origin/main` at revision `5f942f10`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
-audit. The proof replays were not rerun for this refresh.
+audit. The proof replays were not rerun for this refresh, except for
+the `5afc1c0b` (`#2071`) peer-interference replay recorded in
+[Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes).
+The `5f942f10` (`#2069`) replay is recorded in
+[Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans).
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
@@ -96,7 +100,9 @@ audit. The proof replays were not rerun for this refresh.
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
-| Current `origin/main` HEAD | `52020ea4` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
+| [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
+| Current `origin/main` HEAD | `5f942f10` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -317,6 +323,80 @@ execution, assembly and device effects. The two frames are projections.
 Static resolution leaves runtime receiver, reaching-store and interference
 obligations open. Separate proofs cover six enclosing callers for each property.
 
+#### Installed callback slots under peer writes
+
+`5afc1c0b` (#2071) lifts counter schedules from `Runs` to
+`InterleavedRuns`, in which peer steps change memory only outside a
+protected frame while the owning CPU steps keep fetching from that
+frame. `peer_interleaved` preserves the counter schedule and frame
+agreement for arbitrary schedules, and `legacy_interleaved` recovers
+the plain `Runs` conclusion by embedding. `PeerStep.dispatch` keeps a
+checked field invariant and the loaded slot value across a peer write
+disjoint from the slot.
+
+The [runtime callback closure ledger](../docs/runtime-callback-closure-ledger.json)
+at `5afc1c0b` records **245** `Field.Runtime.Closed` installation sites
+over **12 distinct callees** and **2 fields** of `uart_port`:
+`serial_out` at byte offset 32 (159 sites, 6 alternatives, step bound
+12) and `serial_in` at byte offset 24 (86 sites, 6 alternatives, step
+bound 12). The site set matches, exactly, the ELF-installation subset of
+the [indirect SCC ledger](../docs/indirect-scc-ledger.json). Each
+alternative names its linked PC and the file offset of the installer
+immediate. These are universal prefix bounds for the selected
+returning SSA invocation after a checked non-null installation: a
+resumed call counts as one own step, and callee execution, assembly,
+device activity and peer steps are excluded, so no termination claim
+follows. Transitive ordinary SSA stores are confined to the named
+globals; assembly templates remain separate opaque events. The
+ledger's residual obligations — binding the extracted type, offset,
+receiver, ABI, code and SSA to execution, and accounting for all
+physical writers, aliases, remapping and torn writes — remain open,
+and no caller-wide step bound, resource balance, boot reachability or
+binary refinement claim is made. In particular, the `Closed steps`
+and `Closed read-only` columns in the binding table above stay **0**
+for installations: the closure here is conditional on a checked
+installation, not an unconditional `ClosedForProperty` result.
+
+The [peer-interference replay](../tests/resource/test_peer_interference.py)
+at `5afc1c0b` passes **9/9**: six kernel-checked witnesses depend only
+on `propext`, `Classical.choice` and `Quot.sound`, and seven
+mutations are rejected by the Lean kernel (counter offset, partial
+frame, shared byte, entry cost, missing installation, slot clobber
+and SSA bound). The live cross-check against extracted IR and the
+linked image runs only when `KLEAN_IR` and `VMLINUX` are set.
+
+#### Ranked total correctness for portable musl string scans
+
+`5f942f10` (#2069) adds `Solver.Core.MustReach`, an inductive
+all-paths termination relation: a state succeeds either at a goal
+state or when every successor does, with no fairness, fuel or
+preferred-path premise. `CutpointSim.total` lifts per-cutpoint
+`BlockSpec` obligations to `MustReach` by well-founded induction on
+the cutpoint rank, and `CutpointCert.check_sound` lifts a Boolean
+certificate check over a rule library to the same conclusion. Both
+are universal over arbitrary start states and goals under their
+stated premises.
+
+The [bench](../tests/core/MustReachBench.lean) re-emits the two
+portable musl function terms afresh from the repository extractor
+and proves, for arbitrary `buf`, `len`, `base` and `flat64`:
+`strlen_total` reaches `Returned len` with the caller frame
+preserved, and `strchrnul_total` reaches the first match
+(`Returned (base + i)`), under `LoadedInput` (a zero byte at `len`
+and no zero before it) and `Fits`. The zero-needle case runs the
+length scan and adds the base; the other case searches for the
+first byte equal to the low byte of the needle. No termination
+claim covers inputs outside those premises. The three checked
+theorems (`loaded`, `strlen_total`, `strchrnul_total`) depend only
+on `propext`, `Classical.choice` and `Quot.sound`.
+
+The [replay](../tests/core/test_must_reach.py) passes **8/8**:
+one universal axiom check and seven kernel rejections — removing the
+NUL premise, increasing the scan rank, reversing a guard,
+clobbering the caller frame, returning `n + 1`, reporting the last
+match instead of the first, and dropping the progress premise of
+`MustReach.of_step`.
+
 #### Four-layer BusyBox replays
 
 #1554, #1797 and #1620 establish **concrete fixed-input linked executions**.
@@ -368,19 +448,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `52020ea4` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 52020ea4`.
+at `5f942f10` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 5f942f10`.
 
-| Scope at `52020ea4` | Files | Physical lines | Delta | Reduction |
+| Scope at `5f942f10` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,514 | +3,585 | −36.106355% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,068 | +2,911 | −35.68714% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,523 | +3,594 | −36.196999% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
-| Solver Lean | 417 → 279 | 94,199 → 91,583 | −2,616 | 2.777100% |
+| Solver Lean | 417 → 294 | 94,199 → 94,164 | −35 | 0.037155% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 279 | 70,651 → 91,583 | +20,932 | −29.627323% |
+| Solver Lean excluding eDieSeL | 295 → 294 | 70,651 → 94,164 | +23,513 | −33.280491% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

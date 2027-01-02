@@ -606,6 +606,17 @@ install:
                     self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
             check(proof)
+            # A graph-only site would shift the ordinal of the actual load.
+            call, = re.findall(r"\.candidate \d+ ⟨\[0, 1\], \[\], \[0, 1\]⟩ \w+ \w+", proof)
+            check(proof.replace(call, f"{call}, {call}"), "Use.check")
+
+            # No static relocation column is needed for an installation.
+            import field_contract
+            (Path(tmp) / "a.ll").write_text(ir)
+            field, = field_contract.verify_runtime(
+                Path(tmp), image, {("install", "v", 8): ("Table", "callback")})
+            self.assertEqual([e["callee"] for e in field["alternatives"]], ["left", "right"])
+            self.assertEqual([s["ordinal"] for s in field["sites"]], [0])
             # Both choices must be in the checked import closure.
             self.assertIn("Footprint.Spec := ⟨[0, 1], [], []⟩", proof)
             check(proof.replace("Footprint.Spec := ⟨[0, 1]", "Footprint.Spec := ⟨[0]"), "Footprint.check")

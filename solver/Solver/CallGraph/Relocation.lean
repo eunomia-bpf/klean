@@ -461,8 +461,11 @@ private def blockSites (b : Block) : List (Option Call) :=
 -- imported call site in extraction order: ordinary calls, `invoke` and
 -- non-assembly `callbr`. Local instructions and inline assembly are skipped.
 -- Only an ordinary indirect call can satisfy the field-read receipt.
-def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
+def readsField (f : Fn) (index field : Nat) (passesBase := true)
+    (siteCount : Option Nat := none) : Bool := Option.isSome do
   let sites := f.blocks.flatMap blockSites
+  -- The graph row and the extracted body must number the same call slots.
+  guard (siteCount.all (· == sites.length))
   let entry ← sites[index]?
   let c ← entry
   let .indirect (.reg reg) := c.callee | none
@@ -493,7 +496,8 @@ structure Use where
 
 def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : Bool :=
   (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
-    r.implementation == b.implementation && readsField b.fn u.ordinal a.field &&
+    r.implementation == b.implementation &&
+    readsField b.fn u.ordinal a.field true (some r.sites.length) &&
     (r.sites[u.ordinal]?).any fun site =>
       checkSite g r site && exactCandidate (a.entries.map Entry.implementation) site
 

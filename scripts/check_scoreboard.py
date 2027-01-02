@@ -882,6 +882,7 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
     if table_pin != pin:
         return [f"{path}: #1015 audit table is measured at `{table_pin}` "
                 f"but the consolidation revision is `{pin}`"]
+    recognized = {label for label, _key, _has_reduction in AUDIT_SCOPES}
     by_label = {}
     for row in rows:
         by_label.setdefault(row[1], []).append(row)
@@ -896,6 +897,14 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
             errors.append(f"{path}: #1015 audit table has {len(found)} "
                           f"{label!r} rows (lines {lines}): each scope "
                           "must appear exactly once")
+    for row in rows:
+        # The missing-separator pseudo-row is reported by the
+        # parse-error loop below, not as an unrecognized scope.
+        if row[1] != "header" and row[1] not in recognized:
+            errors.append(f"{path} line {row[0]}: #1015 audit table has "
+                          f"unrecognized scope {row[1]!r}: the table must "
+                          "contain exactly the scopes declared in "
+                          "AUDIT_SCOPES, once each")
     if errors:
         return errors
     for _rno, _label, files, lines_pair, delta, reduction in rows:

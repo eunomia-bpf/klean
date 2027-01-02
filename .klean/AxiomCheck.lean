@@ -2,14 +2,24 @@ import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
+import Solver.Certificate.CutpointTV
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Core.ByteEffects
+import Solver.Core.Separation
+import Solver.Core.CallerContracts
+import Solver.Resource.ContextTyping
+import Solver.Resource.Capabilities
 import Solver.Core.Submachine
 import Solver.Resource
 import Solver.CallGraph
+import Solver.CallGraph.ABIProjection
+import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
+import Solver.Core.MustReach
+import Solver.Certificate.FrameContract
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedFlow
 import Solver.Certificate.LinkedFrame
@@ -125,6 +135,7 @@ import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
 import Solver.Certificate.CounterSchedule
+import Solver.Resource.CounterSchedule
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -141,11 +152,16 @@ import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.CallGraph.Relocation
+import Solver.CallGraph.FieldContract
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
 import Solver.Binary.Resume
 import Solver.Certificate.FlowOwnership
+import Solver.Resource.DerivedContext
+import Solver.Binary.NativeCells
+import Solver.Resource.ConcurrentPublication
+import Solver.Certificate.ModuleCert
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
 open Lean
@@ -164,7 +180,41 @@ run_meta do
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Resource.DerivedContext.derived_contexts_cover_calls,
+    ``Solver.Resource.DerivedContext.recursive_calls_preserve_context,
+    ``Solver.Resource.DerivedResources.release_owned,
+    ``Solver.Resource.DerivedResources.reached_state,
+    ``Solver.Resource.DerivedResources.blocking_union_permissions,
+    ``Solver.Binary.NativeCells.address_aligned,
+    ``Solver.Binary.NativeCells.address_bounded,
+    ``Solver.Binary.NativeCells.address_injective,
+    ``Solver.Binary.NativeCells.span_iff,
+    ``Solver.Binary.NativeCells.read_pack,
+    ``Solver.Binary.NativeCells.typed_bytes,
+    ``Solver.Resource.ConcurrentPublication.field_owned,
+    ``Solver.Resource.ConcurrentPublication.protected_cell_step,
+    ``Solver.Resource.ConcurrentPublication.preservation,
+    ``Solver.Resource.ConcurrentPublication.history,
+    ``Solver.Resource.ConcurrentPublication.owned_update,
+    ``Solver.Certificate.ModuleImage.write_cell,
+    ``Solver.Certificate.ModuleSafe.changed_owned,
+    ``Solver.Certificate.ModuleSafe.release_held,
+    ``Solver.Certificate.ModuleCert.check_sound,
+    ``Solver.Certificate.ModuleCert.callback_safe,
+    ``Solver.Certificate.module_link_safe,
+    ``Solver.Certificate.SafeWorld.call_safe,
+    ``Solver.Certificate.WorldExtension.induction,
+    ``Solver.Certificate.replay_sound,
+    ``Solver.Certificate.counterexample_sound,
+    ``Solver.Certificate.ModuleSafe.excludes,
+    ``Solver.Certificate.diagnose_violation_iff,
     ``Solver.Core.CpuRule.interleaveSim,
+    ``Solver.Certificate.CheckedImage.preserve,
+    ``Solver.Certificate.heap_invariant_reachable,
+    ``Solver.Certificate.heap_invariant_machine,
+    ``Solver.Certificate.list_walk_total,
+    ``Solver.Certificate.worklist_total,
+    ``Solver.Certificate.tree_dfs_total,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
     ``Solver.Machine.Arch.X86.Halt.shadowed_run,
@@ -484,6 +534,13 @@ run_meta do
     ``Solver.Core.View.sound_reachable,
     ``Solver.Core.View.sound_certificate,
     ``Solver.Core.View.frameLift_sound,
+    ``Solver.Core.MustReach.of_step,
+    ``Solver.Core.MustReach.bind,
+    ``Solver.Core.MustReach.mono,
+    ``Solver.Core.CutpointSim.total,
+    ``Solver.Certificate.FrameContract.preserve,
+    ``Solver.Certificate.syscall_compose,
+    ``Solver.Certificate.CutpointCert.check_sound,
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,
@@ -545,6 +602,44 @@ run_meta do
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.ByteEffects.span_linear,
+    ``Solver.Core.ByteEffects.write_congr_at,
+    ``Solver.Core.ByteEffects.write_at,
+    ``Solver.Core.ByteEffects.write_frame,
+    ``Solver.Core.ByteEffects.WritesWithin.mono,
+    ``Solver.Core.ByteEffects.write_visible_frame,
+    ``Solver.Core.ByteEffects.WritesWithin.seq,
+    ``Solver.Core.ByteEffects.protected_history,
+    ``Solver.Core.Separation.disjoint_symm,
+    ``Solver.Core.Separation.disjoint_spans,
+    ``Solver.Core.Separation.disjoint_union,
+    ``Solver.Core.Separation.frame_preserve,
+    ``Solver.Core.Separation.disjoint_read,
+    ``Solver.Core.Separation.local_noninterference,
+    ``Solver.Core.Separation.writes_commute,
+    ``Solver.Core.CallerContracts.call_rule,
+    ``Solver.Core.CallerContracts.Ensures.preserve,
+    ``Solver.Core.CallerContracts.Implements.seq,
+    ``Solver.Core.CallerContracts.of_contract,
+    ``Solver.Resource.ContextTyping.Kind.join_le,
+    ``Solver.Resource.ContextTyping.Kind.le_meet,
+    ``Solver.Resource.ContextTyping.sleeping_requires_task,
+    ``Solver.Resource.ContextTyping.interrupt_no_sleep,
+    ``Solver.Resource.ContextTyping.masked_no_sleep,
+    ``Solver.Resource.ContextTyping.atomic_no_sleep,
+    ``Solver.Resource.ContextTyping.preempt_disabled_no_sleep,
+    ``Solver.Resource.ContextTyping.sleep_nested,
+    ``Solver.Resource.ContextTyping.acquire_no_sleep,
+    ``Solver.Resource.ContextTyping.checked_sleepable,
+    ``Solver.Resource.ContextTyping.resource_step_preserves,
+    ``Solver.Resource.ContextTyping.resource_composition,
+    ``Solver.Resource.Capabilities.Permitted.mono,
+    ``Solver.Resource.Capabilities.Permitted.nested,
+    ``Solver.Resource.Capabilities.Permitted.non_sleeping,
+    ``Solver.Resource.Capabilities.missing_capability,
+    ``Solver.Resource.Capabilities.capability_actual_step,
+    ``Solver.Resource.Capabilities.capability_preservation,
+    ``Solver.Resource.Capabilities.capability_execution,
     ``Solver.Core.ContractSatisfied.weaken,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
@@ -882,6 +977,26 @@ run_meta do
     ``Solver.Certificate.LinkedValue.issue_of_fetch,
     ``Solver.Certificate.LinkedValue.unique,
     ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.CutpointTV.stable_read,
+    ``Solver.Certificate.CutpointTV.Path.trans,
+    ``Solver.Certificate.CutpointTV.sound,
+    ``Solver.Certificate.CutpointTV.walk_sound,
+    ``Solver.Certificate.CutpointTV.scaled,
+    ``Solver.Certificate.CutpointTV.next_eq,
+    ``Solver.Certificate.CutpointTV.read_sound,
+    ``Solver.Certificate.CutpointTV.sameRegs_eq,
+    ``Solver.Certificate.CutpointTV.frame_trans,
+    ``Solver.Certificate.CutpointTV.round_checked,
+    ``Solver.Certificate.CutpointTV.align,
+    ``Solver.Certificate.CutpointTV.Path.forward_sim,
+    ``Solver.Certificate.CutpointTV.frame_map,
+    ``Solver.Certificate.CutpointTV.mergedByte,
+    ``Solver.Certificate.CutpointTV.decTwo,
+    ``Solver.Certificate.CutpointTV.incDec,
+    ``Solver.Certificate.CutpointTV.incTwo,
+    ``Solver.Certificate.CutpointTV.fourAdd,
+    ``Solver.Certificate.CutpointTV.oneAdd,
+    ``Solver.Certificate.CutpointTV.validate,
     ``Solver.Certificate.Translation.SSA.deterministic,
     ``Solver.Certificate.Translation.SSA.valid,
     ``Solver.Certificate.Translation.SSA.advance_sound,
@@ -1699,6 +1814,25 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Field.Satisfies.mono,
+    ``Solver.CallGraph.Field.WorldExtension.preserve,
+    ``Solver.CallGraph.Field.WorldInv.produced,
+    ``Solver.CallGraph.Field.writer_coverage,
+    ``Solver.CallGraph.Field.WorldExtension.dispatch,
+    ``Solver.CallGraph.Field.SSA.verified,
+    ``Solver.CallGraph.Field.SSA.disjoint,
+    ``Solver.CallGraph.Field.SSA.bound,
+    ``Solver.CallGraph.Field.SSA.Bound.binding,
+    ``Solver.CallGraph.Field.SSA.importExtension,
+    ``Solver.CallGraph.Field.SSA.siteSafe,
+    ``Solver.CallGraph.Field.WorldInv.peer,
+    ``Solver.CallGraph.Field.Runtime.read_local,
+    ``Solver.CallGraph.Field.Runtime.read_install,
+    ``Solver.CallGraph.Field.Runtime.Checked.extension,
+    ``Solver.CallGraph.Field.Runtime.Checked.publish,
+    ``Solver.CallGraph.Field.Runtime.Checked.binding,
+    ``Solver.CallGraph.Field.Runtime.Checked.safe,
+    ``Solver.CallGraph.Field.Runtime.Checked.close,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,
@@ -1770,6 +1904,8 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.CallGraph.typed_call_frame,
+    ``Solver.CallGraph.nested_call_compose,
     ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,
@@ -1892,6 +2028,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterSchedule.interleaved,
     ``Solver.Certificate.CounterSchedule.replay,
+    ``Solver.Certificate.CounterSchedule.peer_write,
+    ``Solver.Certificate.CounterSchedule.PeerStep.dispatch,
+    ``Solver.Certificate.CounterSchedule.peer_changes_memory,
+    ``Solver.Certificate.CounterSchedule.Runs.embed,
+    ``Solver.Certificate.CounterSchedule.InterleavedRuns.agree,
+    ``Solver.Certificate.CounterSchedule.peer_interleaved,
+    ``Solver.Certificate.CounterSchedule.legacy_interleaved,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,

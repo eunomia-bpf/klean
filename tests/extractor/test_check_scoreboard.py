@@ -875,6 +875,35 @@ class ConsolidationAudit(unittest.TestCase):
         self.assertTrue(any("exactly once" in e and "Solver Lean" in e
                             for e in errors), errors)
 
+    def test_unrecognized_ninth_scope_fails_naming_label_and_line(self):
+        # A syntactically valid extra row (the issue's example)
+        # must not bypass measurement: the table holds exactly
+        # the AUDIT_SCOPES labels, once each.
+        rows = self.BASE_ROWS + [
+            ("New shared checker savings", "22 → 1",
+             "11,059 → 2,000", "−9,059", "81.915182%")]
+        errors = self.audit(rows=rows)
+        self.assertTrue(any("unrecognized" in e
+                            and "New shared checker savings" in e
+                            and "line " in e for e in errors), errors)
+        self.assertTrue(any("exactly" in e for e in errors), errors)
+
+    def test_unrecognized_scope_rejected_end_to_end(self):
+        # The same ninth row through check_scoreboard(...,
+        # require_ledger=True) on a canonical-layout fixture.
+        # Reuse the consolidation fixture: its write() layout is
+        # docs/ beside usecases/linux/, and check_scoreboard
+        # measures the audit table through check_consolidation_audit.
+        rows = self.BASE_ROWS + [
+            ("New shared checker savings", "22 → 1",
+             "11,059 → 2,000", "−9,059", "81.915182%")]
+        self.write(self.pin, rows=rows)
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"], report)
+        self.assertTrue(any("unrecognized" in e
+                            and "New shared checker savings" in e
+                            for e in report["errors"]), report["errors"])
+
     def test_edsl_annotation_must_be_kept(self):
         rows = [r if r[0] != "Vendored eDieSeL" else
                 ("Vendored eDieSeL", r[1], r[2], r[3], "100%")

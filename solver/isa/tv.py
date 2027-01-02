@@ -332,7 +332,7 @@ def body_candidates(elf, ir, loads, population=None):
         if extra is None:
             continue
         body = linked_value.emit_definition(fn, extract)
-        if extract.UNSUPPORTED in body:
+        if extract.open_operand(body):
             continue
         globals_used = set(re.findall(r'Val.glob "([^"]+)"', body))
         obj = objects.get(next(iter(globals_used))) if len(globals_used) == 1 else None

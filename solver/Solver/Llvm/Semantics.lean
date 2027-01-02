@@ -255,6 +255,9 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
   | .int _ v => some (.word (mask bits v))
   | .poison => some .poison
   | .glob name => some (.word (r.globalAddr name))
+  -- Same refusal as `evalPtrtoint`: a tagged address has no integer value.
+  | .globAddr name =>
+      if r.globalAddr name < 2 ^ 64 then some (.word (r.globalAddr name)) else none
   | .null | .undef | .unit => some (.word 0)
 
 /-- Only for uses that require a concrete word, including control and addresses. -/
@@ -835,6 +838,13 @@ result rather than a truncated offset. -/
 def evalPtrtoint (tw : Bits) : Scalar → Option Scalar
   | .poison => some .poison
   | .word x => if x < 2 ^ 64 then some (.word (maskU tw x)) else none
+
+/-- The constant operand reads exactly what the `ptrtoint` instruction
+computes from the same global. -/
+theorem evalScalar_globAddr (r : Rt) (bits : Nat) (name : String) :
+    evalScalar r bits (.globAddr name) = evalPtrtoint 64 (.word (r.globalAddr name)) := by
+  by_cases small : r.globalAddr name < 2 ^ 64 <;>
+    simp [evalScalar, evalPtrtoint, maskU, Nat.mod_eq_of_lt, small]
 
 theorem ptrtoint_tagged (tw : Bits) {b : Nat} (ofs : Nat) (tagged : b ≠ 0) :
     evalPtrtoint tw (.word (ptrOf b ofs)) = none := by

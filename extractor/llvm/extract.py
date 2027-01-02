@@ -2606,6 +2606,9 @@ def lean_val(x, bits=64):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"(Val.glob {json.dumps(x[1:])})"
+    # Operand splitting may drop the closing parenthesis.
+    if mconst := re.fullmatch(rf"ptrtoint \(ptr @({SYMBOL}) to i64\)?", x):
+        return f"(Val.globAddr {json.dumps(mconst[1])})"
     if x in ("null", "zeroinitializer"):
         return "Val.null"
     if x == "undef":
@@ -2799,6 +2802,15 @@ ESCAPED_QUOTE = re.compile(r'\\"')
 def _outside_strings(text):
     """`text` with every string literal blanked, keeping offsets."""
     return STRING_LITERAL.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def open_operand(definition):
+    """True when a body holds an operand that only the step sweep admits.
+
+    Consumers whose checkers do not cover constant global addresses yet
+    refuse them together with unsupported operands.
+    """
+    return UNSUPPORTED in definition or "(Val.globAddr " in definition
 
 
 def has_extram(definition):

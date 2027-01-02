@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedBlock
+import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.SerialTrace
 
 open Solver.EndToEnd.LinkedBlock X86

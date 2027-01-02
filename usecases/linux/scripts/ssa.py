@@ -604,7 +604,7 @@ def candidates(work, build, pack, inventory, selectors=None):
                 and not (GOTOS in proposed and resumable(i))
                 for _, _, i in extract.instructions(fn))):
             raise ValueError("unexpected assembly in SSA replay: " + key)
-        if "Instr.extram " in definition:
+        if extract.has_extram(definition):
             continue
         if extract.unresolved(definition):
             for key in STEP_BOUNDS:

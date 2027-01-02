@@ -13,9 +13,10 @@ namespace Klean.Llvm
 /-- A marker changes nothing but the contents of the block it names. -/
 theorem applyInstr_lifetime {r t : Rt} {name : Option String} {c : Call} {ptr : Val}
     (marker : lifetimeMarker c = some ptr) (scalar : scalarCall c = none)
+    (mem : memCall c = none)
     (h : applyInstr r name (.call c) = some t) :
     ∃ p, evalVal r 64 ptr = some p ∧ t = { r with mem := r.mem.forget (blockOf p) } := by
-  simp only [applyInstr, scalar] at h
+  simp only [applyInstr, scalar, mem] at h
   split at h
   · simp only [marker, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at h

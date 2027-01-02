@@ -547,8 +547,8 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
       | split
     all_goals first
       | exact Or.inl rfl
-      | exact Or.inr ⟨_, rfl⟩
       | exact Or.inl (bound _ _)
+      | exact Or.inr ⟨_, rfl⟩
 
 /-- A block body preserves the same invariant, whatever its length. -/
 theorem runBlock_wf {r t : Rt} {blk term} (wf : r.mem.Wf) (h : runBlock r blk = some (t, term)) :

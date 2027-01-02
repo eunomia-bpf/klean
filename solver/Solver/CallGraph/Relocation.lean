@@ -182,7 +182,7 @@ theorem Entry.uniqueOf {e : Entry} {n : Nat}
 /-- The record relocates `offset` bytes into the named object with the
 absolute address of the named function. A section symbol plus addend is
 accepted because the sum is compared in the function's own section. -/
-def Entry.relocates (obj : File) (e : Entry) : Bool := Option.isSome do
+private def Entry.relocatesAt (obj : File) (codeSlot : Bool) (e : Entry) : Bool := Option.isSome do
   guard (obj.field 16 2 == some 1 && obj.field 18 2 == some 62)
   let relas ← sectionAt obj e.rela 4
   let data ← obj.field (relas.header+44) 4
@@ -192,28 +192,28 @@ def Entry.relocates (obj : File) (e : Entry) : Bool := Option.isSome do
   let syms ← sectionAt obj link 2
   let rel ← entryAt obj relas e.index
   guard (obj.field rel 8 == some (e.inputTable.value + e.offset) &&
-    e.offset + 8 ≤ e.inputTable.size)
+    e.offset + (if codeSlot then 4 else 8) ≤ e.inputTable.size)
   let info ← obj.field (rel+8) 8
-  -- R_X86_64_64 against a defined, nonzero symbol entry.
-  guard (info % 2^32 == 1 && info / 2^32 != 0)
+  -- R_X86_64_64 or R_X86_64_32S against a defined, nonzero symbol entry.
+  guard (info % 2^32 == (if codeSlot then 11 else 1) && info / 2^32 != 0)
   let addend ← obj.field (rel+16) 8
   guard (addend < 2^63)
   let sym ← entryAt obj syms (info / 2^32)
   let code ← obj.field (sym+6) 2
   let value ← obj.field (sym+8) 8
-  guard (value + addend == e.inputCode.value)
+  guard (value + addend == e.inputCode.value && (!codeSlot || code == data))
   let table ← entryAt obj syms e.inputTable.slot
   guard (obj.field (table+6) 2 == some data)
   let fn ← entryAt obj syms e.inputCode.slot
   guard (obj.field (fn+6) 2 == some code)
   guard (obj.symbol e.inputTable.table e.inputTable.slot e.inputTable.value
-    e.inputTable.size false (some e.tableName))
+    e.inputTable.size codeSlot (some e.tableName))
   guard (obj.symbol e.inputCode.table e.inputCode.slot e.inputCode.value
     e.inputCode.size true (some e.name))
   return ()
 
 /-- The same column position is file-backed by the indexed PT_LOAD header. -/
-def Entry.placed (linked : File) (e : Entry) : Bool := Option.isSome do
+private def Entry.placedAt (linked : File) (codeSlot : Bool) (e : Entry) : Bool := Option.isSome do
   guard ((linked.field 16 2 == some 2 || linked.field 16 2 == some 3) &&
     linked.field 18 2 == some 62)
   let phoff ← linked.field 32 8
@@ -226,13 +226,17 @@ def Entry.placed (linked : File) (e : Entry) : Bool := Option.isSome do
   let base ← linked.field (h+16) 8
   let len ← linked.field (h+32) 8
   let slot := e.linkedTable.value + e.offset
-  guard (e.offset + 8 ≤ e.linkedTable.size && base ≤ slot && slot + 8 ≤ base + len &&
+  let width := if codeSlot then 4 else 8
+  guard (e.offset + width ≤ e.linkedTable.size && base ≤ slot && slot + width ≤ base + len &&
     off + len ≤ linked.size && e.fileOffset == off + (slot - base))
   guard (linked.symbol e.linkedTable.table e.linkedTable.slot e.linkedTable.value
-    e.linkedTable.size false (some e.tableName))
+    e.linkedTable.size codeSlot (some e.tableName))
   guard (linked.symbol e.linkedCode.table e.linkedCode.slot e.linkedCode.value
     e.linkedCode.size true (some e.name))
   return ()
+
+def Entry.relocates (obj : File) (e : Entry) := e.relocatesAt obj false
+def Entry.placed (linked : File) (e : Entry) := e.placedAt linked false
 
 def Entry.check (obj linked : File) (e : Entry) : Bool :=
   e.relocates obj && e.unique obj && e.placed linked &&
@@ -268,10 +272,15 @@ def Column.reads (rs : List Read) (c : Column) : Bool :=
   let key := fun r : Read => r.caller == c.caller && r.ordinal == c.ordinal
   (rs.filter key).length == 1 && (rs.find? key).any fun r => r.slots == c.slots
 
+-- No extra implementation may enter a relocation-backed target set.
+def exactSite (js : List Nat) : Site → Bool
+  | .unknown .. => false
+  | .known _ t => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
+
 def Column.agrees (g : Graph) (rs : List Read) (c : Column) : Bool :=
   c.reads rs && !c.entries.isEmpty &&
     (g.lookup c.caller).any fun row => row.sites[c.ordinal]?.any fun site =>
-      ReadOnly.matchesSite c.implementations site && checkSite g row site
+      exactSite c.implementations site && checkSite g row site
 
 def Column.check (g : Graph) (targets : ReadOnly.Image) (rs : List Read) (obj linked : File)
     (c : Column) : Bool :=
@@ -289,7 +298,7 @@ def Column.Bound (g : Graph) (targets : ReadOnly.Image) (rs : List Read) (obj li
     (c : Column) : Prop :=
   (∃ r ∈ rs, r.caller = c.caller ∧ r.ordinal = c.ordinal ∧ r.slots = c.slots) ∧
   (∃ row site, g.lookup c.caller = some row ∧ row.sites[c.ordinal]? = some site ∧
-    ReadOnly.matchesSite c.implementations site = true ∧ checkSite g row site = true) ∧
+    exactSite c.implementations site = true ∧ checkSite g row site = true) ∧
   ∀ (i : Nat) (e : Entry), c.entries[i]? = some e →
     e.relocates obj = true ∧ e.unique obj = true ∧ e.placed linked = true ∧
     linked.field e.fileOffset 8 = some e.linkedCode.value ∧
@@ -323,5 +332,140 @@ theorem Column.bound {g : Graph} {targets : ReadOnly.Image} {rs : List Read}
     simp only [Bool.and_eq_true, beq_iff_eq] at same
     exact ⟨one.1.1.1, one.1.1.2, one.1.2, one.2, by simp [implementations, List.getElem?_map, hit],
       row, b, found, selected, same.1, same.2⟩
+
+/-! A second kind of binding uses the signed immediates of a code
+symbol, not the initial contents of a data symbol. Every incoming phi
+alternative must have a matching relocation and a matching sign-extended
+linked value in that installer. The reaching store remains explicit:
+other initializers, writes and intervening interference are not excluded. -/
+open Klean.Llvm
+
+def Entry.immediate (obj linked : File) (e : Entry) : Bool :=
+  e.relocatesAt obj true && e.placedAt linked true &&
+    e.inputCode.value + e.linkedTable.value == e.linkedCode.value + e.inputTable.value &&
+    (linked.field e.fileOffset 4).any fun v =>
+      (if v < 2^31 then v else v + (2^64 - 2^32)) == e.linkedCode.value
+
+private def definition (f : Fn) (r : String) : Option Instr := do
+  let [s] := (f.blocks.flatMap Block.body).filter (·.result == some r) | none
+  return s.body
+
+private def parameterField (f : Fn) (addr : Val) (offset : Nat) : Option Val := do
+  let .reg r := addr | none
+  let .gep (.i 8) (.reg base) [⟨.i 64, .int 64 k⟩] ← definition f r | none
+  guard (f.params.any fun (r, ty) => match ty with | .ptr => r == base | _ => false)
+  guard (k == offset && offset < 2^63)
+  return .reg base
+
+structure Installation where
+  writer : Nat
+  phi : String
+  field : Nat
+  entries : List Entry
+
+def Installation.stores (a : Installation) (f : Fn) : Bool := Option.isSome do
+  let .phi .ptr pairs ← definition f a.phi | none
+  let names ← pairs.mapM fun (v, _) => do
+    let .glob n := v | none
+    return n.toUTF8.data.toList
+  guard (!names.isEmpty && names == a.entries.map Entry.name)
+  guard (a.entries.all (fun e => e.tableName == f.name.toUTF8.data.toList))
+  guard (f.blocks.any fun b => b.body.any fun s =>
+    match s.body with
+    | .store .ptr dst (.reg r) _ => r == a.phi && (parameterField f dst a.field).isSome
+    | _ => false)
+  return ()
+
+def Installation.check (g : Graph) (img : ReadOnly.Image) (obj linked : File)
+    (a : Installation) : Bool :=
+  ((g.lookup a.writer).any fun r => (img.lookup a.writer).any fun b =>
+    r.implementation == b.implementation && a.stores b.fn) &&
+  a.entries.all fun e => e.named g img && e.immediate obj linked
+
+def Installation.Bound (g : Graph) (img : ReadOnly.Image) (obj linked : File)
+    (a : Installation) : Prop :=
+  (∃ r b, g.lookup a.writer = some r ∧ img.lookup a.writer = some b ∧
+    r.implementation = b.implementation ∧ a.stores b.fn = true) ∧
+  ∀ e ∈ a.entries, e.named g img = true ∧ e.immediate obj linked = true
+
+theorem Installation.bound {g img obj linked a}
+    (ok : Installation.check g img obj linked a = true) : a.Bound g img obj linked := by
+  simp only [check, Bool.and_eq_true, Option.any_eq_true, beq_iff_eq, List.all_eq_true] at ok
+  obtain ⟨⟨r, hr, b, hb, eq, store⟩, all⟩ := ok
+  exact ⟨⟨r, b, hr, hb, eq, store⟩, all⟩
+
+-- Re-read the indirect instruction at the graph ordinal, counting direct
+-- imports but excluding local instructions and inline assembly.
+def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
+  let calls := (f.blocks.flatMap Block.body).filterMap fun s =>
+    match s.body with
+    | .call c => match c.callee with
+      | .asm .. => none
+      | _ => if Effect.localCall c then none else some c
+    | _ => none
+  let c ← calls[index]?
+  let .indirect (.reg reg) := c.callee | none
+  let .load .ptr addr _ ← definition f reg | none
+  let base ← parameterField f addr field
+  guard (c.args.head? == some base)
+  return ()
+
+structure Use where
+  caller : Nat
+  ordinal : Nat
+
+def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : Bool :=
+  (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
+    r.implementation == b.implementation && readsField b.fn u.ordinal a.field &&
+    (r.sites[u.ordinal]?).any fun site =>
+      checkSite g r site && exactSite (a.entries.map Entry.implementation) site
+
+def Use.Bound (g : Graph) (img : ReadOnly.Image) (obj linked : File)
+    (a : Installation) (u : Use) : Prop :=
+  a.Bound g img obj linked ∧ u.check g img a = true ∧
+  ∀ e ∈ a.entries, e.named g img = true ∧ e.immediate obj linked = true ∧
+    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known abi t) ∧
+      e.implementation ∈ t.targets
+
+theorem Use.bound {g img obj linked a u}
+    (installed : Installation.Bound g img obj linked a) (ok : Use.check g img a u = true) :
+    u.Bound g img obj linked a := by
+  refine ⟨installed, ok, fun e mem => ⟨(installed.2 e mem).1, (installed.2 e mem).2, ?_⟩⟩
+  simp only [check, Option.any_eq_true, Bool.and_eq_true] at ok
+  obtain ⟨r, hr, _, _, _, site, hs, good, exactMatch⟩ := ok
+  cases site with
+  | unknown => simp [exactSite] at exactMatch
+  | known abi t =>
+    refine ⟨r, abi, t, hr, hs, ?_⟩
+    have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp
+      (Bool.and_eq_true_iff.mp good).1).2
+    have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp
+      (Bool.and_eq_true_iff.mp exactMatch).1).2
+    exact of_decide_eq_true (all _ (List.mem_append_left _ (eq.symm ▸ List.mem_map_of_mem mem)))
+
+/-- Exact coverage in both directions, including repeated phi alternatives.
+This transfers an all-target property without treating one good arm as a
+proof for the other implementations. -/
+theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj linked a u) :
+    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known abi t) ∧
+      ∀ j, j ∈ t.targets ↔ ∃ e ∈ a.entries, e.implementation = j ∧
+        e.named g img = true ∧ e.immediate obj linked = true := by
+  have ok := binding.2.1
+  simp only [Use.check, Option.any_eq_true, Bool.and_eq_true] at ok
+  obtain ⟨r, hr, _, _, _, site, hs, good, same⟩ := ok
+  cases site with
+  | unknown => simp [exactSite] at same
+  | known abi t =>
+    refine ⟨r, abi, t, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
+    · have mem := List.all_eq_true.mp (Bool.and_eq_true_iff.mp same).2 j hit
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.contains_iff_mem.mp mem)
+      exact ⟨e, he, rfl, binding.1.2 e he⟩
+    · rintro ⟨e, he, rfl, _, _⟩
+      obtain ⟨_, _, row, _, _, hrow, hsite, ht⟩ := binding.2.2 e he
+      rw [hr] at hrow
+      cases Option.some.inj hrow
+      rw [hs] at hsite
+      cases Option.some.inj hsite
+      exact ht
 
 end Solver.CallGraph.Relocation

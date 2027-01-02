@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `50b18ede`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `5afc1c0b`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -80,10 +80,12 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `50b18ede`.
+This refresh consolidates `origin/main` at revision `5afc1c0b`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
-audit. The proof replays were not rerun for this refresh.
+audit. The proof replays were not rerun for this refresh, except for
+the `5afc1c0b` (`#2071`) peer-interference replay recorded in
+[Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes).
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
@@ -96,7 +98,8 @@ audit. The proof replays were not rerun for this refresh.
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
-| Current `origin/main` HEAD | `50b18ede` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
+| Current `origin/main` HEAD | `5afc1c0b` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -317,6 +320,48 @@ execution, assembly and device effects. The two frames are projections.
 Static resolution leaves runtime receiver, reaching-store and interference
 obligations open. Separate proofs cover six enclosing callers for each property.
 
+#### Installed callback slots under peer writes
+
+`5afc1c0b` (#2071) lifts counter schedules from `Runs` to
+`InterleavedRuns`, in which peer steps change memory only outside a
+protected frame while the owning CPU steps keep fetching from that
+frame. `peer_interleaved` preserves the counter schedule and frame
+agreement for arbitrary schedules, and `legacy_interleaved` recovers
+the plain `Runs` conclusion by embedding. `PeerStep.dispatch` keeps a
+checked field invariant and the loaded slot value across a peer write
+disjoint from the slot.
+
+The [runtime callback closure ledger](../docs/runtime-callback-closure-ledger.json)
+at `5afc1c0b` records **245** `Field.Runtime.Closed` installation sites
+over **12 distinct callees** and **2 fields** of `uart_port`:
+`serial_out` at byte offset 32 (159 sites, 6 alternatives, step bound
+12) and `serial_in` at byte offset 24 (86 sites, 6 alternatives, step
+bound 12). The site set matches, exactly, the ELF-installation subset of
+the [indirect SCC ledger](../docs/indirect-scc-ledger.json). Each
+alternative names its linked PC and the file offset of the installer
+immediate. These are universal prefix bounds for the selected
+returning SSA invocation after a checked non-null installation: a
+resumed call counts as one own step, and callee execution, assembly,
+device activity and peer steps are excluded, so no termination claim
+follows. Transitive ordinary SSA stores are confined to the named
+globals; assembly templates remain separate opaque events. The
+ledger's residual obligations — binding the extracted type, offset,
+receiver, ABI, code and SSA to execution, and accounting for all
+physical writers, aliases, remapping and torn writes — remain open,
+and no caller-wide step bound, resource balance, boot reachability or
+binary refinement claim is made. In particular, the `Closed steps`
+and `Closed read-only` columns in the binding table above stay **0**
+for installations: the closure here is conditional on a checked
+installation, not an unconditional `ClosedForProperty` result.
+
+The [peer-interference replay](../tests/resource/test_peer_interference.py)
+at `5afc1c0b` passes **9/9**: six kernel-checked witnesses depend only
+on `propext`, `Classical.choice` and `Quot.sound`, and seven
+mutations are rejected by the Lean kernel (counter offset, partial
+frame, shared byte, entry cost, missing installation, slot clobber
+and SSA bound). The live cross-check against extracted IR and the
+linked image runs only when `KLEAN_IR` and `VMLINUX` are set.
+
 #### Four-layer BusyBox replays
 
 #1554, #1797 and #1620 establish **concrete fixed-input linked executions**.
@@ -368,19 +413,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `50b18ede` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 50b18ede`.
+at `5afc1c0b` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 5afc1c0b`.
 
-| Scope at `50b18ede` | Files | Physical lines | Delta | Reduction |
+| Scope at `5afc1c0b` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,068 | +2,911 | −35.68714% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,523 | +3,594 | −36.196999% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
-| Solver Lean | 417 → 291 | 94,199 → 93,619 | −580 | 0.615718% |
+| Solver Lean | 417 → 292 | 94,199 → 94,020 | −179 | 0.190023% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 291 | 70,651 → 93,619 | +22,968 | −32.509094% |
+| Solver Lean excluding eDieSeL | 295 → 292 | 70,651 → 94,020 | +23,369 | −33.076673% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

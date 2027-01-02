@@ -35,6 +35,19 @@ class AllocaTypeTest(unittest.TestCase):
         # A bare `alloca` keeps the single-element default.
         self.assertIn("Instr.alloca (Ty.i 64) none", emit("%p = alloca i64"))
 
+    def test_count_keeps_its_declared_width(self):
+        for count, want in (("i8 -1", "(some (Val.int 8 (-1))) 8"),
+                            ("i8 255", "(some (Val.int 8 255)) 8"),
+                            ("i32 4", "(some (Val.int 32 4)) 32"),
+                            ("i64 -1", "(some (Val.int 64 (-1)))"),
+                            ("i8 %n", '(some (Val.reg "n")) 8'),
+                            ("i128 %n", '(some (Val.reg "n")) 128')):
+            with self.subTest(count):
+                self.assertIn(f"Instr.alloca (Ty.i 8) {want}",
+                              emit(f"%p = alloca i8, {count}"))
+        # A count type that is not an integer has no modelled width.
+        self.assertNotIn("Instr.alloca", emit("%p = alloca i8, <2 x i8> %n"))
+
     def test_array_and_aggregate_types(self):
         self.assertIn("Instr.alloca (Ty.arr 64 (Ty.i 8)) none",
                       emit("%p = alloca [64 x i8], align 8"))

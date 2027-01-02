@@ -1066,10 +1066,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
-  | .alloca elem count =>
+  | .alloca elem count bits =>
       let n ← match count with
-        | some c => evalVal r 64 c
+        | some c => (evalVal r bits c).map (maskU bits)
         | none => some 1
+      -- A block offset has 64 bits: a larger extent has no pointer encoding.
+      guard (allocSize elem * n < 2 ^ 64)
       let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>

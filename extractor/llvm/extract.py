@@ -2774,22 +2774,22 @@ def emit_insn(ins, entry_slot=None):
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
-            # A count is an integer operand; a pointer-typed (or otherwise
-            # non-integer) count has no word to read, so refuse rather
-            # than emit a register of an unchecked type.
+            width = re.fullmatch(r"i([1-9]\d*)", ins.get("count_ty", "i64"))
+            bits = int(width[1]) if width else None
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
-                c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
+            elif bits and re.fullmatch(r"-?\d+", count):
+                n = int(count)
+                c = f"(some (Val.int {bits} {n if n >= 0 else f'({n})'}))"
+            elif bits and re.fullmatch(rf"%{SYMBOL}", count):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'
                 c = None
             if c is not None:
                 body = f"Instr.alloca {elem} {c}"
+                if count is not None and bits != 64:
+                    body += f" {bits}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"

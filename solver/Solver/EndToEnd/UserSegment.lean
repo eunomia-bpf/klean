@@ -1,9 +1,11 @@
 import Solver.EndToEnd.SyscallEntry
 import Solver.Binary.Save
+import Solver.Machine.Memory
 
 /-! Between traps, fetch user instructions through the executing CPU's
-effective translations. As in the stub machine, data operands use the
-ISA's virtual store. Its writes are not writes to physical RAM. -/
+effective translations. Loads read the ISA's virtual store. Every byte a
+step adds to that store is also written to physical RAM through the user
+view, and a store into a write-protected frame has no successor. -/
 namespace Solver.EndToEnd.UserSegment
 open Solver.Core Solver.Machine Solver.Machine.Privilege
 open TranslatedBlock (tlb)
@@ -27,25 +29,170 @@ theorem read_written (m : X86.Mem) (a v : X86.Val) :
   rcases range with h | h | h | h | h | h | h | h <;>
     simp (disch := omega) [decide_eq_true, decide_eq_false] <;> congr 1 <;> omega
 
-def machine (p : Platform) (space : Space) (i : CpuId) (cuts : List Binary.Slice) :
-    MachineSemantics (LinkedBlock.platform p) where
+/-- The physical byte a user store at `a` reaches. -/
+def phys (space : Privilege.Space) (cache : Tlb) (a : X86.Val) : Option PhysAddr :=
+  (MMU.translate space.user (space.restrict cache) ⟨UInt64.ofBitVec a⟩).1
+
+/-- The entries which a step put in front of the old store log. A log which
+does not extend the old one is rejected. -/
+def appended (old new : X86.Mem) : Option (List (X86.Val × BitVec 8)) :=
+  if new.bytes.drop (new.bytes.length - old.bytes.length) = old.bytes then
+    some (new.bytes.take (new.bytes.length - old.bytes.length))
+  else none
+
+/-- Apply logged bytes, newest first in the list, through the user view. -/
+def commit (space : Privilege.Space) (cache : Tlb) (sealed : Region) :
+    List (X86.Val × BitVec 8) → PhysicalMemory → Option PhysicalMemory
+  | [], m => some m
+  | (a, v) :: ws, m =>
+    (commit space cache sealed ws m).bind fun n =>
+      match phys space cache a with
+      | some pa => if sealed pa then none else some (Memory.put n pa (UInt8.ofBitVec v))
+      | none => none
+
+def store (space : Privilege.Space) (cache : Tlb) (sealed : Region) (old new : X86.Mem)
+    (m : PhysicalMemory) : Option PhysicalMemory :=
+  (appended old new).bind (commit space cache sealed · m)
+
+theorem store_self (space : Privilege.Space) (cache : Tlb) (sealed : Region) (mem : X86.Mem)
+    (m : PhysicalMemory) : store space cache sealed mem mem m = some m := by
+  simp [store, appended, commit]
+
+theorem commit_sealed {space : Privilege.Space} {cache : Tlb} {sealed : Region}
+    {ws : List (X86.Val × BitVec 8)} {m n : PhysicalMemory}
+    (done : commit space cache sealed ws m = some n) {pa : PhysAddr} (kept : sealed pa = true) :
+    n pa = m pa := by
+  induction ws generalizing n with
+  | nil => cases done; rfl
+  | cons w ws ih =>
+    obtain ⟨a, v⟩ := w
+    rw [commit, Option.bind_eq_some_iff] at done
+    obtain ⟨k, rest, last⟩ := done
+    split at last <;> try contradiction
+    rename_i q _
+    split at last <;> try contradiction
+    rename_i free
+    cases last
+    have ne : pa ≠ q := by rintro rfl; exact free kept
+    rw [Memory.put, ite_eq_right ne]
+    exact ih rest
+
+theorem store_sealed {space : Privilege.Space} {cache : Tlb} {sealed : Region} {old new : X86.Mem}
+    {m n : PhysicalMemory} (done : store space cache sealed old new m = some n) {pa : PhysAddr}
+    (kept : sealed pa = true) : n pa = m pa := by
+  rw [store, Option.bind_eq_some_iff] at done
+  obtain ⟨_, _, done⟩ := done
+  exact commit_sealed done kept
+
+/-- RAM behind the user address `a` holds the byte of the virtual store. -/
+def Mirrors (space : Privilege.Space) (cache : Tlb) (m : PhysicalMemory) (mem : X86.Mem)
+    (a : X86.Val) : Prop :=
+  ∀ pa, phys space cache a = some pa → m pa = UInt8.ofBitVec (mem.read a)
+
+/-- No other user address reaches the frame byte of `a`. -/
+def Unaliased (space : Privilege.Space) (cache : Tlb) (a : X86.Val) : Prop :=
+  ∀ b pa, phys space cache a = some pa → phys space cache b = some pa → b = a
+
+theorem commit_mirrors {space : Privilege.Space} {cache : Tlb} {sealed : Region}
+    {ws : List (X86.Val × BitVec 8)} {m n : PhysicalMemory} {mem : X86.Mem} {a : X86.Val}
+    (done : commit space cache sealed ws m = some n) (alone : Unaliased space cache a)
+    (same : Mirrors space cache m mem a) :
+    Mirrors space cache n ⟨ws ++ mem.bytes⟩ a := by
+  induction ws generalizing n with
+  | nil => cases done; exact same
+  | cons w ws ih =>
+    obtain ⟨b, v⟩ := w
+    rw [commit, Option.bind_eq_some_iff] at done
+    obtain ⟨k, rest, last⟩ := done
+    split at last <;> try contradiction
+    rename_i q hit
+    split at last <;> try contradiction
+    cases last
+    intro pa at_
+    change Memory.put k q (UInt8.ofBitVec v) pa =
+      UInt8.ofBitVec ((X86.Mem.write ⟨ws ++ mem.bytes⟩ b v).read a)
+    by_cases eq : b = a
+    · subst b
+      cases hit.symm.trans at_
+      rw [Memory.put, ite_eq_left rfl, X86.Mem.read_write_same]
+    · have ne : pa ≠ q := by
+        rintro rfl
+        exact eq (alone b pa at_ hit)
+      rw [Memory.put, ite_eq_right ne, X86.Mem.read_write_ne _ _ _ _ (Ne.symm eq)]
+      exact ih rest pa at_
+
+theorem store_mirrors {space : Privilege.Space} {cache : Tlb} {sealed : Region} {old new : X86.Mem}
+    {m n : PhysicalMemory} {a : X86.Val} (done : store space cache sealed old new m = some n)
+    (alone : Unaliased space cache a) (same : Mirrors space cache m old a) :
+    Mirrors space cache n new a := by
+  rw [store, Option.bind_eq_some_iff] at done
+  obtain ⟨ws, added, done⟩ := done
+  unfold appended at added
+  split at added <;> try contradiction
+  rename_i suffix
+  cases added
+  have whole := List.take_append_drop (new.bytes.length - old.bytes.length) new.bytes
+  rw [suffix] at whole
+  have result := commit_mirrors done alone same
+  rwa [whole] at result
+
+/-- One retired user instruction together with its committed stores. -/
+def advance {p : Platform} (i : CpuId) (s : LinkedBlock.State p) (op : _root_.X86.Instr)
+    (ram : PhysicalMemory) : LinkedBlock.State p :=
+  { replaceCpu s i { s.cpus i with
+      arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) } with
+    memory := ram }
+
+def next {p : Platform} (space : Privilege.Space) (sealed : Region) (i : CpuId) (op : _root_.X86.Instr)
+    (s : LinkedBlock.State p) : Option (LinkedBlock.State p) :=
+  (store space (tlb s i) sealed (cpu s i).mem (_root_.X86.step op (cpu s i)).mem s.memory).map
+    (advance i s op)
+
+def machine (p : Platform) (space : Privilege.Space) (i : CpuId) (cuts : List Binary.Slice)
+    (sealed : Region := fun _ => false) : MachineSemantics (LinkedBlock.platform p) where
   step s l t := ∃ op : _root_.X86.Instr,
     SyscallEntry.select space (tlb s i) cuts s.memory (cpu s i).rip.toNat (.user op) ∧
-    (cpu s i).stopped = false ∧ l = .tau ∧
-    t = replaceCpu s i { s.cpus i with
-      arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) }
+    (cpu s i).stopped = false ∧ l = .tau ∧ next space sealed i op s = some t
 
-variable {p : Platform} {space : Space} {i : CpuId} {cuts : List Binary.Slice}
+variable {p : Platform} {space : Privilege.Space} {i : CpuId} {cuts : List Binary.Slice}
+
+variable {sealed : Region}
+
+theorem next_eq_some {s t : LinkedBlock.State p} {op : _root_.X86.Instr}
+    (h : next space sealed i op s = some t) :
+    ∃ ram, store space (tlb s i) sealed (cpu s i).mem (_root_.X86.step op (cpu s i)).mem
+      s.memory = some ram ∧ t = advance i s op ram := by
+  rw [next, Option.map_eq_some_iff] at h
+  obtain ⟨ram, done, eq⟩ := h
+  exact ⟨ram, done, eq.symm⟩
+
+theorem advance_cpu (s : LinkedBlock.State p) (op : _root_.X86.Instr) (ram : PhysicalMemory) :
+    cpu (advance i s op ram) i = _root_.X86.step op (cpu s i) := by
+  simp only [advance, cpu, replaceCpu, ↓reduceIte]
+  rfl
 
 def frame (i : CpuId) (s : LinkedBlock.State p) :=
-  (s.memory, tlb s i, (s.cpus i).arch.mode, ((s.cpus i).arch.read .efer)[0])
+  (tlb s i, (s.cpus i).arch.mode, ((s.cpus i).arch.read .efer)[0])
 
-theorem frame_step {s t : LinkedBlock.State p} {l : Label}
-    (step : (machine p space i cuts).step s l t) : frame i t = frame i s := by
-  obtain ⟨_, _, _, _, rfl⟩ := step
-  unfold frame tlb
+theorem advance_frame (s : LinkedBlock.State p) (op : _root_.X86.Instr) (ram : PhysicalMemory) :
+    frame i (advance i s op ram) = frame i s := by
+  unfold frame advance tlb
   simp only [replaceCpu, ↓reduceIte]
   rfl
+
+theorem frame_step {s t : LinkedBlock.State p} {l : Label}
+    (step : (machine p space i cuts sealed).step s l t) : frame i t = frame i s := by
+  obtain ⟨_, _, _, _, h⟩ := step
+  obtain ⟨_, _, rfl⟩ := next_eq_some h
+  exact advance_frame ..
+
+/-- A user step changes no write-protected byte. -/
+theorem sealed_step {s t : LinkedBlock.State p} {l : Label}
+    (step : (machine p space i cuts sealed).step s l t) {pa : PhysAddr}
+    (kept : sealed pa = true) : t.memory pa = s.memory pa := by
+  obtain ⟨_, _, _, _, h⟩ := step
+  obtain ⟨_, done, rfl⟩ := next_eq_some h
+  exact store_sealed done kept
 
 def contract (i : CpuId) (s : LinkedBlock.State p) : Contract (LinkedBlock.platform p) where
   pre t := frame i t = frame i s
@@ -54,12 +201,13 @@ def contract (i : CpuId) (s : LinkedBlock.State p) : Contract (LinkedBlock.platf
   guarantee a b := frame i b = frame i a
   traceSafe tr := ∀ l ∈ tr, l = .tau
 
-theorem verified (space : Space) (i : CpuId) (cuts : List Binary.Slice) (s : LinkedBlock.State p) :
-    ContractSatisfied (machine p space i cuts) s (contract i s) := by
+theorem verified (space : Privilege.Space) (i : CpuId) (cuts : List Binary.Slice) (sealed : Region)
+    (s : LinkedBlock.State p) :
+    ContractSatisfied (machine p space i cuts sealed) s (contract i s) := by
   refine ⟨rfl, fun _ _ _ _ h => frame_step h, ?_, ?_⟩
-  · exact View.frameLift_sound (M := machine p space i cuts) (frame (p := p) i) (fun _ _ _ => False)
-      (fun _ _ _ h => .inl (frame_step h)) (init := s) (Inv := fun f => f = frame i s)
-      rfl (fun _ _ _ _ h => h.elim)
+  · exact View.frameLift_sound (M := machine p space i cuts sealed) (frame (p := p) i)
+      (fun _ _ _ => False) (fun _ _ _ h => .inl (frame_step h)) (init := s)
+      (Inv := fun f => f = frame i s) rfl (fun _ _ _ _ h => h.elim)
   · intro tr t path
     change ∀ l ∈ tr, l = .tau
     induction path with
@@ -68,39 +216,49 @@ theorem verified (space : Space) (i : CpuId) (cuts : List Binary.Slice) (s : Lin
       obtain ⟨_, _, _, rfl, _⟩ := h
       simpa using ih
 
-/-- Forget the user-only restriction and replay with the starting TLB.
-No stack or register values are supplied by the simulation. -/
-def simulation (p : Platform) (space : Space) (i : CpuId) (cuts : List Binary.Slice) (cache : Tlb) :
-    ForwardSim (machine p space i cuts) (SyscallEntry.stubMachine p space cache cuts) some where
-  rel s t := s = t ∧ tlb s i = cache
-  sim := by
-    rintro s l t _ ⟨rfl, rfl⟩ h
-    have same := congrArg (fun f => f.2.1) (frame_step h)
-    obtain ⟨op, hit, live, rfl, rfl⟩ := h
-    exact ⟨_, Steps.single ⟨i, .user op, hit, ⟨live, by simp⟩, rfl, rfl⟩, rfl, same⟩
-
+/-- Translations, mode and SCE survive every user path, and so does every
+write-protected byte. -/
 theorem replay {s t : LinkedBlock.State p} {tr : Trace}
-    (path : Steps (machine p space i cuts) s tr t) :
-    Steps (SyscallEntry.stubMachine p space (tlb s i) cuts) s tr t ∧
-    t.memory = s.memory ∧ tlb t i = tlb s i ∧
-    (t.cpus i).arch.mode = (s.cpus i).arch.mode ∧
-    ((t.cpus i).arch.read .efer)[0] = ((s.cpus i).arch.read .efer)[0] := by
-  obtain ⟨_, run, rfl, _⟩ := Binary.replay_steps (simulation p space i cuts (tlb s i))
-    path (s₂ := s) ⟨rfl, rfl⟩
-  have kept : frame i t = frame i s := (verified space i cuts s).reachPost t ⟨tr, path⟩
-  exact ⟨run, by simpa only [frame, Prod.mk.injEq] using kept⟩
+    (path : Steps (machine p space i cuts sealed) s tr t) :
+    tlb t i = tlb s i ∧ (t.cpus i).arch.mode = (s.cpus i).arch.mode ∧
+    ((t.cpus i).arch.read .efer)[0] = ((s.cpus i).arch.read .efer)[0] ∧
+    ∀ pa, sealed pa = true → t.memory pa = s.memory pa := by
+  have kept : frame i t = frame i s := (verified space i cuts sealed s).reachPost t ⟨tr, path⟩
+  simp only [frame, Prod.mk.injEq] at kept
+  refine ⟨kept.1, kept.2.1, kept.2.2, fun pa h => ?_⟩
+  clear kept
+  induction path with
+  | refl => rfl
+  | step first _ ih => exact ih.trans (sealed_step first h)
+
+/-- Virtual to physical coherence is preserved by every fetched user path. -/
+theorem coherent_steps {s t : LinkedBlock.State p} {tr : Trace}
+    (path : Steps (machine p space i cuts sealed) s tr t) {a : X86.Val}
+    (alone : Unaliased space (tlb s i) a)
+    (same : Mirrors space (tlb s i) s.memory (cpu s i).mem a) :
+    Mirrors space (tlb t i) t.memory (cpu t i).mem a := by
+  induction path with
+  | refl => exact same
+  | step first _ ih =>
+    have cache : tlb _ i = tlb _ i := congrArg Prod.fst (frame_step first)
+    obtain ⟨op, _, _, _, h⟩ := first
+    obtain ⟨ram, done, rfl⟩ := next_eq_some h
+    refine ih (cache ▸ alone) ?_
+    rw [cache, advance_cpu]
+    exact store_mirrors done alone same
 
 /-- The user machine cannot program the syscall target or replace the
 proposed kernel instruction boundaries. -/
 theorem handler {s t : LinkedBlock.State p} {tr : Trace}
-    (path : Steps (machine p space i cuts) s tr t) :
+    (path : Steps (machine p space i cuts sealed) s tr t) :
     (t.cpus i).arch.read .lstar = (s.cpus i).arch.read .lstar ∧
     LinkedBlock.code t i = LinkedBlock.code s i := by
   induction path with
   | refl => exact ⟨rfl, rfl⟩
   | step first _ ih =>
-    obtain ⟨_, _, _, _, rfl⟩ := first
-    simp only [LinkedBlock.code, replaceCpu, ↓reduceIte] at ih ⊢
+    obtain ⟨_, _, _, _, h⟩ := first
+    obtain ⟨_, _, rfl⟩ := next_eq_some h
+    simp only [advance, LinkedBlock.code, replaceCpu, ↓reduceIte] at ih ⊢
     exact ih
 
 theorem return_cache {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
@@ -113,6 +271,26 @@ theorem return_cache {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
   funext v
   simp [tlb, replaceCpu]
 
+/-- Proposed cuts whose bytes sit in write-protected frames. -/
+def Frozen (keep : Region) (space : Privilege.Space) (cache : Tlb) (m : PhysicalMemory)
+    (xs : List Binary.Slice) : Prop :=
+  ∀ x ∈ xs, ∃ pa, TranslatedBlock.Maps space.user (space.restrict cache) x.pc pa x.bytes.length ∧
+    Image.fetch m pa x.bytes.length = x.bytes ∧
+    ∀ j < x.bytes.length, keep (pa + j).toUInt64 = true
+
+theorem Frozen.bound {keep : Region} {space : Privilege.Space} {cache : Tlb} {m : PhysicalMemory}
+    {xs : List Binary.Slice} (h : Frozen keep space cache m xs) :
+    SyscallEntry.BoundText space cache m xs := fun x hx =>
+  let ⟨pa, maps, bytes, _⟩ := h x hx
+  ⟨pa, maps, bytes⟩
+
+theorem Frozen.agree {keep : Region} {space : Privilege.Space} {cache : Tlb} {m n : PhysicalMemory}
+    {xs : List Binary.Slice} (h : Frozen keep space cache m xs)
+    (same : ∀ pa, keep pa = true → n pa = m pa) : Frozen keep space cache n xs := by
+  intro x hx
+  obtain ⟨pa, maps, bytes, kept⟩ := h x hx
+  exact ⟨pa, maps, (Image.fetch_congr fun j hj => same _ (kept j hj)).trans bytes, kept⟩
+
 /-- Construct the actual pre-trap path, including any virtual stack
 accesses. Each proposed move must be fetched again at its running PC. -/
 theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
@@ -120,11 +298,12 @@ theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
     (chain : Binary.chain a.isa.rip (Binary.Stub.entry ms) ⊆ g)
     {s : LinkedBlock.State p} (start : (s.cpus i).arch = a)
     (live : a.isa.stopped = false)
-    (bound : SyscallEntry.BoundText space (tlb s i) s.memory cuts) :
-    ∃ t, Steps (machine p space i cuts) s (List.replicate ms.length .tau) t ∧
-      (t.cpus i).arch = Binary.Stub.shuffle ms a := by
+    (bound : SyscallEntry.BoundText space (tlb s i) s.memory cuts)
+    (pure : ∀ m ∈ ms, ∀ ea, m.action ≠ .store ea) :
+    ∃ t, Steps (machine p space i cuts sealed) s (List.replicate ms.length .tau) t ∧
+      (t.cpus i).arch = Binary.Stub.shuffle ms a ∧ t.memory = s.memory := by
   induction ms generalizing a s with
-  | nil => exact ⟨s, .refl _, start⟩
+  | nil => exact ⟨s, .refl _, start, rfl⟩
   | cons m ms ih =>
     have hit : (a.isa.rip.toNat, m.insn) ∈ g :=
       chain (by simp [Binary.Stub.entry, Binary.chain])
@@ -133,12 +312,22 @@ theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
     obtain ⟨last, got⟩ := TranslatedBlock.read_mapped s.memory maps
     rw [bytes, pc] at got
     let u := replaceCpu s i { s.cpus i with arch := m.apply a }
-    have one : (machine p space i cuts).step s .tau u := by
+    have one : (machine p space i cuts sealed).step s .tau u := by
       have effect := m.correct i a live
       cases op : m.insn with
       | trap => simp [Binary.Stub.Move.insn] at op
       | user inst =>
         rw [op] at effect dec
+        have eq := congrArg Prod.snd effect
+        change Arch.X86.retire a (_root_.X86.step inst a.isa) = m.apply a at eq
+        have quiet : (m.apply a).isa.mem = a.isa.mem := by
+          have safe := pure m (.head _)
+          rcases m with ⟨sz, dst, src, len⟩
+          cases src with
+          | store ea => exact absurd rfl (safe ea)
+          | reg r => simp [Binary.Stub.Move.apply, Arch.X86.retire]
+          | imm v => simp [Binary.Stub.Move.apply, Arch.X86.retire]
+          | load ea => simp [Binary.Stub.Move.apply, Arch.X86.retire]
         refine ⟨inst, ?_, ?_, rfl, ?_⟩
         · unfold cpu
           rw [start]
@@ -146,17 +335,18 @@ theorem shuffle {g : Binary.Graph} (lifted : Binary.lift cuts = some g)
         · unfold cpu
           rw [start]
           exact live
-        · have eq := congrArg Prod.snd effect
-          change Arch.X86.retire a (_root_.X86.step inst a.isa) = m.apply a at eq
-          simp only [u, cpu, start, eq]
-    have cache := congrArg (fun f => f.2.1) (frame_step one)
+        · have same : (_root_.X86.step inst a.isa).mem = a.isa.mem :=
+            (congrArg (fun b => b.isa.mem) eq).trans quiet
+          simp only [next, cpu, start, same, store_self, Option.map_some, advance, eq, u]
+          rfl
+    have cache := congrArg Prod.fst (frame_step one)
     change tlb u i = tlb s i at cache
     obtain ⟨t, path, result⟩ := ih (a := m.apply a) (s := u)
       (by unfold Binary.Stub.Move.apply; cases m.action <;>
             exact fun _ h => chain (List.mem_cons_of_mem _ h))
       (by simp [u, replaceCpu]; rfl)
       (by unfold Binary.Stub.Move.apply; cases m.action <;> exact live)
-      (by rw [cache]; exact bound)
+      (by rw [cache]; exact bound) (fun x hx => pure x (.tail _ hx))
     rw [List.length_cons, List.replicate_succ]
     exact ⟨t, .step one path, result⟩
 
@@ -181,8 +371,8 @@ theorem returned {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
   exact ⟨rfl, ok.2.1⟩
 
 theorem append_cuts (more : List Binary.Slice) {s t : LinkedBlock.State p} {tr : Trace}
-    (run : Steps (machine p space i cuts) s tr t) :
-    Steps (machine p space i (cuts ++ more)) s tr t := by
+    (run : Steps (machine p space i cuts sealed) s tr t) :
+    Steps (machine p space i (cuts ++ more) sealed) s tr t := by
   induction run with
   | refl => exact .refl _
   | step h _ ih =>
@@ -190,31 +380,33 @@ theorem append_cuts (more : List Binary.Slice) {s t : LinkedBlock.State p} {tr :
     exact .step ⟨op, ⟨x, List.mem_append_left _ hx, fetch⟩, rest⟩ ih
 
 /-- Execute an ordered list of user cuts. Branches use the actual flags,
-stack and TLS. The next proposed PC must agree with the ISA result.
-There is no postcondition check on the last state. -/
-def follow (i : CpuId) : List Binary.Slice → LinkedBlock.State p → Option (LinkedBlock.State p)
+stack and TLS, and stores reach RAM. The next proposed PC must agree with the
+ISA result. There is no postcondition check on the last state. -/
+def follow (space : Privilege.Space) (sealed : Region) (i : CpuId) :
+    List Binary.Slice → LinkedBlock.State p → Option (LinkedBlock.State p)
   | [], s => some s
   | x :: xs, s =>
     if (cpu s i).rip.toNat = x.pc ∧ (cpu s i).stopped = false then
       match Binary.decode x.bytes with
-      | some (.user op) => follow i xs (replaceCpu s i { s.cpus i with
-          arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) })
+      | some (.user op) => (next space sealed i op s).bind (follow space sealed i xs)
       | _ => none
     else none
 
 theorem follow_append (xs ys : List Binary.Slice) (s : LinkedBlock.State p) :
-    follow i (xs ++ ys) s = (follow i xs s).bind (follow i ys) := by
+    follow space sealed i (xs ++ ys) s =
+      (follow space sealed i xs s).bind (follow space sealed i ys) := by
   induction xs generalizing s with
   | nil => rfl
   | cons x xs ih =>
     simp only [List.cons_append, follow]
     split <;> try rfl
     split <;> try rfl
-    apply ih
+    rw [Option.bind_assoc]
+    exact congrArg _ (funext ih)
 
 /-- A successful replay starts at its first proposed PC. -/
 theorem follow_head {x : Binary.Slice} {xs : List Binary.Slice} {s t : LinkedBlock.State p}
-    (path : follow i (x :: xs) s = some t) : (cpu s i).rip.toNat = x.pc := by
+    (path : follow space sealed i (x :: xs) s = some t) : (cpu s i).rip.toNat = x.pc := by
   rw [follow] at path
   split at path
   · rename_i ok; exact ok.1
@@ -297,10 +489,20 @@ private theorem project_step {x : Binary.Slice} {op : _root_.X86.Instr} {c : _ro
     · rfl
   · rfl
 
+/-- Replay just the ISA component, including the real branch targets and flags. -/
+def run : List Binary.Slice → _root_.X86.Cpu → Option _root_.X86.Cpu
+  | [], a => some a
+  | x :: xs, a =>
+    if a.rip.toNat = x.pc ∧ a.stopped = false then
+      match Binary.decode x.bytes with
+      | some (.user op) => run xs (_root_.X86.step op a)
+      | _ => none
+    else none
+
 theorem follow_sound {s t : LinkedBlock.State p} {xs : List Binary.Slice}
-    (path : follow i xs s = some t)
-    (bound : SyscallEntry.BoundText space (tlb s i) s.memory xs) (sub : xs ⊆ cuts) :
-    Steps (machine p space i cuts) s (List.replicate xs.length .tau) t ∧
+    (path : follow space sealed i xs s = some t)
+    (bound : Frozen sealed space (tlb s i) s.memory xs) (sub : xs ⊆ cuts) :
+    Steps (machine p space i cuts sealed) s (List.replicate xs.length .tau) t ∧
     xs.foldl project { cpu s i with rip := 0 } = { cpu t i with rip := 0 } := by
   induction xs generalizing s with
   | nil =>
@@ -313,52 +515,40 @@ theorem follow_sound {s t : LinkedBlock.State p} {xs : List Binary.Slice}
     rename_i ok
     split at path <;> try contradiction
     rename_i op dec
-    obtain ⟨pa, maps, bytes⟩ := bound x (.head _)
+    rw [Option.bind_eq_some_iff] at path
+    obtain ⟨u, stepped, path⟩ := path
+    obtain ⟨pa, maps, bytes⟩ := bound.bound x (.head _)
     obtain ⟨last, got⟩ := TranslatedBlock.read_mapped s.memory maps
     rw [bytes, ← ok.1] at got
-    let u := replaceCpu s i { s.cpus i with
-      arch := Arch.X86.retire (s.cpus i).arch (_root_.X86.step op (cpu s i)) }
-    have first : (machine p space i cuts).step s .tau u :=
-      ⟨op, ⟨x, sub (.head _), ok.1.symm, x.bytes, last, got, dec⟩, ok.2, rfl, rfl⟩
-    have cache : tlb u i = tlb s i := congrArg (fun f => f.2.1) (frame_step first)
+    have first : (machine p space i cuts sealed).step s .tau u :=
+      ⟨op, ⟨x, sub (.head _), ok.1.symm, x.bytes, last, got, dec⟩, ok.2, rfl, stepped⟩
+    have cache : tlb u i = tlb s i := congrArg Prod.fst (frame_step first)
+    have tail : Frozen sealed space (tlb s i) s.memory xs := fun y hy => bound y (.tail _ hy)
     obtain ⟨rest, result⟩ := ih (s := u) path
-      (by rw [cache]; exact fun y hy => bound y (.tail _ hy))
+      (by rw [cache]; exact tail.agree fun _ h => sealed_step first h)
       (fun _ h => sub (.tail _ h))
     rw [List.length_cons, List.replicate_succ, List.foldl_cons, project_step dec ok.1 ok.2]
     refine ⟨.step first rest, Eq.trans ?_ result⟩
-    simp only [u, cpu, replaceCpu, ↓reduceIte]
-    rfl
+    obtain ⟨_, _, rfl⟩ := next_eq_some stepped
+    rw [advance_cpu]
 
-/-- Replay just the ISA component, including the real branch targets and flags. -/
-def run : List Binary.Slice → _root_.X86.Cpu → Option _root_.X86.Cpu
-  | [], a => some a
-  | x :: xs, a =>
-    if a.rip.toNat = x.pc ∧ a.stopped = false then
-      match Binary.decode x.bytes with
-      | some (.user op) => run xs (_root_.X86.step op a)
-      | _ => none
-    else none
-
-theorem run_eq (xs : List Binary.Slice) (s : LinkedBlock.State p) :
-    run xs (cpu s i) = (follow i xs s).map (fun t => cpu t i) := by
+/-- A replay with RAM stores is also an ISA replay. -/
+theorem follow_run {s t : LinkedBlock.State p} {xs : List Binary.Slice}
+    (path : follow space sealed i xs s = some t) : run xs (cpu s i) = some (cpu t i) := by
   induction xs generalizing s with
-  | nil => rfl
+  | nil => cases path; rfl
   | cons x xs ih =>
-    rw [run, follow]
-    split <;> try rfl
-    split <;> try rfl
-    rw [← ih]
-    simp only [cpu, replaceCpu, ↓reduceIte]
-    rfl
-
-/-- Turn a register-level computation into fetched steps in the original state. -/
-theorem run_sound {xs : List Binary.Slice} {s : LinkedBlock.State p} {a : _root_.X86.Cpu}
-    (result : run xs (cpu s i) = some a)
-    (bound : SyscallEntry.BoundText space (tlb s i) s.memory xs) (sub : xs ⊆ cuts) :
-    ∃ t, Steps (machine p space i cuts) s (List.replicate xs.length .tau) t ∧ cpu t i = a := by
-  rw [run_eq, Option.map_eq_some_iff] at result
-  obtain ⟨t, path, eq⟩ := result
-  exact ⟨t, (follow_sound path bound sub).1, eq⟩
+    rw [follow] at path
+    split at path <;> try contradiction
+    rename_i ok
+    split at path <;> try contradiction
+    rename_i op dec
+    rw [Option.bind_eq_some_iff] at path
+    obtain ⟨u, stepped, path⟩ := path
+    obtain ⟨_, _, rfl⟩ := next_eq_some stepped
+    rw [run, ite_eq_left ok, dec]
+    have tail := ih path
+    rwa [advance_cpu] at tail
 
 theorem run_append (xs ys : List Binary.Slice) (a : _root_.X86.Cpu) :
     run (xs ++ ys) a = (run xs a).bind (run ys) := by
@@ -369,6 +559,43 @@ theorem run_append (xs ys : List Binary.Slice) (a : _root_.X86.Cpu) :
     split <;> try rfl
     split <;> try rfl
     apply ih
+
+/-- Bytes which executed user stores left in the virtual store are the bytes
+the kernel reads from RAM, given that RAM agreed with the store beforehand. -/
+theorem buffer_of_coherent {s t : LinkedBlock.State p} {tr : Trace}
+    (path : Steps (machine p space i cuts sealed) s tr t) {base : Nat} {payload : List UInt8}
+    (mapped : ∀ j < payload.length,
+      (phys space (tlb s i) (BitVec.ofNat 64 (base + j))).isSome = true)
+    (alone : ∀ j < payload.length, Unaliased space (tlb s i) (BitVec.ofNat 64 (base + j)))
+    (start : ∀ j < payload.length,
+      Mirrors space (tlb s i) s.memory (cpu s i).mem (BitVec.ofNat 64 (base + j)))
+    (written : ∀ j (h : j < payload.length),
+      UInt8.ofBitVec ((cpu t i).mem.read (BitVec.ofNat 64 (base + j))) = payload[j]) :
+    (List.range payload.length).mapM (fun j =>
+      userRead space (tlb t i) t.memory ⟨(base + j).toUInt64⟩) = some payload := by
+  have cache := (replay path).1
+  have read : ∀ j ∈ List.range payload.length,
+      userRead space (tlb t i) t.memory ⟨(base + j).toUInt64⟩ = payload[j]? := by
+    intro j hj
+    have lt := List.mem_range.mp hj
+    obtain ⟨pa, hit⟩ := Option.isSome_iff_exists.mp (mapped j lt)
+    have now := coherent_steps path (alone j lt) (start j lt) pa (cache.symm ▸ hit)
+    rw [written j lt] at now
+    rw [cache, List.getElem?_eq_getElem lt, ← now]
+    exact congrArg (Option.map t.memory) hit
+  have all : ∀ (f : Nat → Option UInt8) (ys : List UInt8) (k : Nat),
+      (∀ j < ys.length, f (k + j) = ys[j]?) → (List.range' k ys.length).mapM f = some ys := by
+    intro f ys
+    induction ys with
+    | nil => intros; rfl
+    | cons y ys ih =>
+      intro k h
+      have head : f k = some y := by simpa using h 0 (by simp)
+      have tail := ih (k + 1) fun j hj => by
+        simpa [Nat.add_assoc, Nat.add_comm 1] using h (j + 1) (by simpa using hj)
+      simp [List.range'_succ, head, tail]
+  rw [List.range_eq_range']
+  exact all _ payload 0 fun j hj => by simpa using read j (List.mem_range.mpr hj)
 
 /-- The final transfer reaches its destination for every running input.
 No stack contents or branch outcomes are supplied by the caller here. -/

@@ -192,7 +192,154 @@ def handler_literal(frame):
     return "⟨" + ", ".join(parts) + "⟩"
 
 
-def copy_site(kernel, work, count):
+TAKEN = dict(je=lambda a, b: a == b, jne=lambda a, b: a != b,
+             ja=lambda a, b: a > b, jae=lambda a, b: a >= b,
+             jg=lambda a, b: a > b, jle=lambda a, b: a <= b)
+
+
+def dispatcher(code_at, frame, number, service, exits):
+    """Propose the fast path through the handler body and the facts it needs
+    about kernel state. It is cut at the jump to `service` and at the call to
+    one of `exits`. Lean replays every slice and rejects a wrong proposal."""
+    pushes = [code_at(pc)[1][1] for pc, _ in frame["pushes"]]
+    last, raw = frame["pushes"][-1]
+    pc, setup = last + len(raw), []
+    while pc < frame["test"][0]:
+        raw, fields = code_at(pc)
+        setup.append((pc, list(raw)))
+        pc += len(raw)
+    if not setup or fields[0] != "call" or pc != frame["test"][0]:
+        raise ValueError("expected the handler body call before the test")
+
+    data, zero, below, pointers_ = [], [], [], {}
+    regs = dict(loads={}, frame=None, limit=None)
+    stack, compare = [pc], None
+
+    def add(entry):
+        if entry not in data:
+            data.append(entry)
+
+    def gs_address(fields):
+        if "(%rip)" in fields[1]:
+            return int(fields[fields.index("#") + 1], 16)
+        return int(re.search(r"%gs:(0x[0-9a-f]+)", fields[1])[1], 16)
+
+    def slot_register(offset):
+        """The caller register in the saved frame word at this byte offset."""
+        source = pushes[len(pushes) - 1 - offset // 8]
+        if not re.fullmatch("%r[a-z0-9]+", source):
+            raise ValueError("expected a register slot")
+        return source[1:]
+
+    def facts(fields):
+        op, args = fields[0], fields[1] if len(fields) > 1 else ""
+        if "%gs:" in args:
+            where = gs_address(fields)
+            add((f".gs {where}", None))
+            loaded = re.search(r",(%r(?:[0-9]+|[a-z]x))$", args)
+            if loaded:
+                pointers_[loaded[1]] = where
+        for offset, base in re.findall(r"(?<![:0-9a-fx])(0x[0-9a-f]+)?\((%r[a-z0-9]+)\)", args):
+            if base in pointers_:
+                add((f".via {pointers_[base]} {int(offset or '0', 16)}", 0))
+        if op == "mov" and regs["frame"] is None and args.startswith("%rdi,"):
+            regs["frame"] = args.split(",")[1]
+        frame_load = re.fullmatch(rf"(0x[0-9a-f]+)\({regs['frame']}\),(%[a-z0-9]+)", args)
+        if frame_load and op in ("mov", "movzwl"):
+            regs["loads"][frame_load[2]] = op, int(frame_load[1], 16)
+        mask = re.fullmatch(r"\$(0x[0-9a-f]+),(%e[a-z]+)", args)
+        if op == "test" and mask and regs["loads"].get(mask[2], ("",))[0] == "movzwl":
+            offset = regs["loads"][mask[2]][1]
+            zero.append((f".part (.reg .{slot_register(offset)}) {offset % 8} .w", int(mask[1], 16)))
+        if op == "movabs":
+            constant = re.fullmatch(r"\$(0x[0-9a-f]+),(%[a-z0-9]+)", args)
+            regs["limit"] = constant[2], int(constant[1], 16)
+        if op == "cmp" and regs["limit"]:
+            reg, bound = regs["limit"]
+            other = args.removeprefix(reg + ",")
+            if other != args and regs["loads"].get(other, ("",))[0] == "mov":
+                below.append((f".reg .{slot_register(regs['loads'][other][1])}", bound))
+
+    def walk(pc, stop):
+        nonlocal compare
+        cuts = []
+        while len(cuts) < 512:
+            raw, fields = code_at(pc)
+            op, args = fields[0], fields[1] if len(fields) > 1 else ""
+            cuts.append((pc, list(raw)))
+            facts(fields)
+            next_pc = pc + len(raw)
+            target = int(args, 16) if re.fullmatch("[0-9a-f]+", args) else None
+            if stop(op, target):
+                return cuts, target, next_pc
+            if op == "call" and target is not None:
+                stack.append(next_pc)
+                pc = target
+            elif op == "ret":
+                pc = stack.pop()
+            elif op == "jmp" and target is not None:
+                pc = target
+            elif op.startswith("j"):
+                if compare is not None:
+                    taken = TAKEN[op](number, compare)
+                elif op in ("je", "jne", "ja", "jae"):
+                    taken = op == "je"
+                else:
+                    raise ValueError(f"unexpected branch {op}")
+                pc = target if taken else next_pc
+            else:
+                tested = re.fullmatch(r"\$(0x[0-9a-f]+),%[er]si", args)
+                if op == "cmp" and tested:
+                    compare = int(tested[1], 16)
+                elif op == "test" and args == "%esi,%esi":
+                    compare = 0
+                elif op in ("cmp", "cmpw", "test", "xor", "and", "sbb", "add", "sub"):
+                    compare = None
+                pc = next_pc
+        raise ValueError("dispatcher path too long")
+
+    entry = int(code_at(setup[-1][0])[1][1], 16)
+    route_, target, _ = walk(entry, lambda op, dst: op == "jmp" and dst == service)
+    middle, prepare, after = walk(stack.pop(), lambda op, dst: op == "call" and dst in exits)
+    leave, _, _ = walk(after, lambda op, dst: op == "ret" and len(stack) == 1)
+    trampoline = code_at(frame["tail"][1][0])[1]
+    add((f".gs {gs_address(trampoline)}", None))
+    return dict(data=data, zero=zero, below=below, words=8 + len(pushes), setup=setup,
+                route=route_, middle=middle, leave=leave, service=target, prepare=prepare)
+
+
+def dispatch_literal(body):
+    data = ", ".join(f"({a}, {'none' if v is None else f'some {v}'})" for a, v in body["data"])
+    pairs = lambda rows: ", ".join(f"({t}, {v})" for t, v in rows)
+    parts = [f"⟨[{data}], [{pairs(body['zero'])}], [{pairs(body['below'])}], {body['words']}⟩",
+             *(f"[{slices(body[k])}]" for k in ("setup", "route", "middle", "leave")),
+             str(body["service"]), str(body["prepare"])]
+    return "⟨" + ",\n  ".join(parts) + "⟩"
+
+
+def lazy_code(image):
+    """Disassemble forward from each address as the walk first reaches it."""
+    cache = {}
+
+    def code_at(pc):
+        if pc not in cache:
+            for addr, row in instructions(image, None, (pc, pc + 0x2000)).items():
+                cache.setdefault(addr, row)
+        return cache[pc]
+
+    return code_at
+
+
+def symbol_addresses(image):
+    table = {}
+    for line in run("nm", "--defined-only", image, text=True, capture_output=True).stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 3:
+            table.setdefault(fields[2], set()).add(int(fields[0], 16))
+    return table
+
+
+def copy_site(kernel, work, count, number):
     elf = linked_array.Elf(kernel)
     header, loads, _ = translated.layout(elf.data)
     policy = tomllib.loads((PACKS / "user-copy.toml").read_text())["fixup"]
@@ -207,6 +354,10 @@ def copy_site(kernel, work, count):
     translated.compile_image(kernel, work, header, loads)
     listing = instructions(kernel, None, (layout["entry"], layout["leave"]))
     layout["handler"] = handler_frame(listing)
+    table = symbol_addresses(kernel)
+    service, = table["ksys_write"]
+    layout["dispatch"] = dispatcher(lazy_code(kernel), layout["handler"], number, service,
+                                    table["arch_exit_to_user_mode_prepare"])
     return dict(site, symbol=symbol), layout
 
 
@@ -262,6 +413,7 @@ theorem copied : UserCopy.Receipt binary copySite :=
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 def mapping : FullWrite.Layout := ⟨{params}⟩
 def handler : FullWrite.Handler := {handler_literal(layout["handler"])}
+def dispatch : FullWrite.Dispatch.Code := {dispatch_literal(layout["dispatch"])}
 def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
 def setupCuts : List Solver.Binary.Slice := [{slices(setup)}]
@@ -294,40 +446,52 @@ def witness : LinkedBlock.State platform where
   iommu := ()
   bus := ()
 
--- One kernel state which meets the remaining handler body obligation, so
--- the premise below is not empty. The body is not executed.
-def handlerData : X86.Mem :=
+-- The decoded body writes the count, with the saved frame, on the path to
+-- the exit work. This is checked for every count, without executing either
+-- called service.
+theorem framed : handler.Checked := by decide +kernel
+theorem dispatched : dispatch.Checked handler invocation.number := by decide +kernel
+
+-- One initial kernel state satisfies the quiet-state premises, so the
+-- handler premise below is not empty.
+def reached : LinkedBlock.State platform :=
+  (UserSegment.follow mapping.space (fun _ => false) 0 (setupCuts ++ wrapperCuts)
+    witness).getD witness
+def called : Solver.Machine.Arch.X86.State :=
+  Solver.Binary.Stub.shuffle (invocation.output.moves bias) (reached.cpus 0).arch
+def kernelData : X86.Mem :=
   (({{}} : X86.Cpu).mem.writeSize .q
     ((FullWrite.Handler.operand handler.load).addr {{}} (FullWrite.Handler.after handler.load))
     0x200000).writeSize .q
     ((FullWrite.Handler.operand handler.trampoline).addr {{}}
       (FullWrite.Handler.after handler.trampoline)) 0x300000
-def trapped : X86.Cpu := handler.start (witness.cpus 0).arch handlerData 0
-def copiedCount : X86.Val := BitVec.ofNat 64 invocation.payload.length
-def savedState : X86.Cpu := (UserSegment.run handler.save trapped).getD trapped
-def bodyState : X86.Cpu :=
-  {{ savedState with
-    rip := BitVec.ofNat 64 handler.test.pc
-    regs := (savedState.regs.set .rsp
-      (handler.top trapped - BitVec.ofNat 64 (8 * handler.words))).set .rax 1
-    mem := savedState.mem.writeSize .q
-      (handler.top trapped + UserSegment.slot handler.result) copiedCount }}
+def trapped : X86.Cpu := handler.start called kernelData 0
 
-theorem framed : handler.Checked := by decide +kernel
-
-theorem handlerFeasible :
-    handler.Stack trapped ∧ (UserSegment.run handler.save trapped).isSome ∧
-    handler.Body trapped savedState bodyState copiedCount ∧
-    (UserSegment.run handler.restore bodyState).isSome := by
-  refine ⟨?_, by decide +kernel,
-    ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
-      by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩,
-    by decide +kernel⟩
-  unfold FullWrite.Handler.Stack
-  decide +kernel
+theorem handledFeasible (x : FullWrite.Context platform device)
+    (copied : (x.copied called).done = invocation.payload.length) :
+    ∃ regs, FullWrite.Handled {{ x with regs := regs }} called handler dispatch := by
+  refine FullWrite.Handled.feasible (h := handler) (k := dispatch)
+    (number := invocation.number) x called framed dispatched (by decide +kernel) kernelData 0
+    (show handler.Stack trapped by unfold FullWrite.Handler.Stack; decide +kernel) ?_
+  rw [copied]
+  change dispatch.Quiet handler trapped (BitVec.ofNat 64 invocation.payload.length)
+  generalize hn : BitVec.ofNat 64 invocation.payload.length = n
+  have hn : n = {len(payload)} := hn.symm.trans (by decide +kernel)
+  subst n
+  refine ⟨⟨?_, by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩,
+    by decide +kernel, by decide +kernel⟩
+  intro d member v value
+  have all : dispatch.facts.data.all (fun d => match d.2 with
+      | some v => decide ((FullWrite.Dispatch.env handler trapped {len(payload)}).mem.readSize .q
+          ((FullWrite.Dispatch.env handler trapped {len(payload)}).loc d.1) = v)
+      | none => true) = true := by decide +kernel
+  have this := List.all_eq_true.mp all d member
+  rw [value] at this
+  exact of_decide_eq_true this
 
 theorem console :
-    ((UserSegment.follow 0 (setupCuts ++ wrapperCuts) witness).map fun s =>
+    ((UserSegment.follow mapping.space (fun _ => false) 0 (setupCuts ++ wrapperCuts)
+      witness).map fun s =>
       (LinkedBlock.cpu s 0).rip.toNat) = some (bias + invocation.output.pc) ∧
     invocation.payload = {list(payload)} ∧
     (invocation.output.resume bias).toNat = {output['resume']} ∧
@@ -336,7 +500,7 @@ theorem console :
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
       Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device
-      mapping setupCuts wrapperCuts payloadRegs returning handler := by
+      mapping setupCuts wrapperCuts payloadRegs returning handler dispatch := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -347,6 +511,8 @@ theorem console :
     (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_
     (by decide +kernel) ?_ Client.ok{code_seg} Client.mem{code_seg} ?_ ?_ ?_ framed ?_
     (FullWrite.Handler.loaded physParsed phys{k}Valid phys{k}Mem (by decide +kernel))
+    dispatched ?_
+    (FullWrite.Dispatch.Code.loaded physParsed phys{k}Valid phys{k}Mem (by decide +kernel))
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -358,7 +524,8 @@ theorem console :
       virt{k}Valid virt{k}Mem phys{k}Valid phys{k}Mem
       (by decide +kernel) (by decide +kernel) (by decide +kernel) before).1
   · unfold FullWrite.Layout.Valid TranslatedBlock.Maps
-    decide +kernel
+    repeat' apply And.intro
+    all_goals decide +kernel
   · unfold installedText installedCuts TranslatedBlock.Maps
     decide +kernel
   · unfold installedText installedCuts TranslatedBlock.Maps
@@ -403,7 +570,10 @@ theorem console :
     decide +kernel
   · unfold installedCuts TranslatedBlock.Maps
     decide +kernel
-  · refine ⟨by decide +kernel, ⟨_, rfl⟩, ?_⟩
+  · refine ⟨by decide +kernel, ⟨_, rfl, fun a => by
+      simp only [X86.step]
+      repeat' split
+      all_goals first | rfl | (unfold X86.Cpu.halt; split <;> rfl)⟩, ?_⟩
     intro a
     refine ⟨_, rfl, ?_⟩
     first
@@ -412,11 +582,13 @@ theorem console :
       exact ⟨rfl, rfl⟩
   · unfold FullWrite.Handler.Placed TranslatedBlock.Maps
     decide +kernel
+  · unfold FullWrite.Dispatch.Code.Placed TranslatedBlock.Maps
+    decide +kernel
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
                        output=output, finish=finish, setup_cuts=setup, wrapper_cuts=cuts,
-                       return_edges=edges, handler=layout["handler"],
+                       return_edges=edges, handler=layout["handler"], dispatcher=layout["dispatch"],
                        copy_site=site, layout=layout, ports=ports), names
 
 
@@ -427,7 +599,7 @@ def replay(image, libc, kernel, ir, work):
     payload, (write_ip, exit_ip) = capture(image, libc, work)
     output = fragment(libc, "__syscall_cp_asm", write_ip)
     finish = fragment(libc, "_Exit", exit_ip)
-    site, layout = copy_site(kernel, work, len(payload))
+    site, layout = copy_site(kernel, work, len(payload), 1)
     proof, evidence, entries = certificate(
         image, libc, ir, payload, output, finish, site, layout, port_config())
     path = work / "Console.lean"
@@ -451,14 +623,21 @@ def replay(image, libc, kernel, ir, work):
                                     middle="conditional", status="conditional"),
                   handler=dict(saved=len(evidence["handler"]["pushes"]),
                                restored=len(evidence["handler"]["pops"]) + 2,
-                               registers="kernel checked", body="conditional"),
+                               registers="kernel checked", body="kernel checked"),
+                  dispatcher=dict(instructions=sum(len(evidence["dispatcher"][k]) for k in
+                                                   ("setup", "route", "middle", "leave")),
+                                  result_slot="kernel checked", services="conditional",
+                                  quiet_state="conditional"),
                   residual=[
                       "Runtime dispatch and installation, application, client and library control "
                       "paths, initial payload and runtime branch choices",
-                      "Launch configuration and direct map, virtual/physical data coherence",
-                      "Handler body between the register save and restore, and GS exchanges; "
-                      "the body premise names an existential frame state and is equivalent "
-                      "to assuming the register file at SYSRETQ",
+                      "Launch configuration and direct map; application writes before the "
+                      "output fragment which fill the payload",
+                      "Calling-convention contracts for the write service and the user-mode "
+                      "exit preparation; quiet task words, clear trap flag and a canonical "
+                      "user return address; STI, CLI and GS exchanges",
+                      "The handler premise names existential kernel states and, given one "
+                      "quiet state, is equivalent to assuming the register file at SYSRETQ",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
                       "Intervening caller path, status comparison and process termination"])

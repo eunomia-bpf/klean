@@ -40,8 +40,8 @@ inline assembly inventories.
 | [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
-| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |

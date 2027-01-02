@@ -1,4 +1,4 @@
-import Solver.EndToEnd.CopyReplay
+import Solver.EndToEnd.CopyOut
 import Solver.Machine.Device.PostedPrefix
 
 /-! Replay a posted capture in two pieces, sharing the intermediate device

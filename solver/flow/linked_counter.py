@@ -531,8 +531,8 @@ def audit(i, fast):
       (``LinkedCounter.Fast.path, ``LinkedCounter.Fast.through_path),
       (``LinkedCounter.Fast.path, ``LinkedCounter.Fast.run_path),
       (``LinkedCounter.Fast.run_path, ``LinkedCounter.Fast.safe_word),
-      (``LinkedCounter.Fast.closed, ``CounterTransfer.routed),
-      (``CounterTransfer.routed, ``CounterTransfer.transfer),""" if fast else f"""
+      (``LinkedCounter.Fast.closed, ``CounterTransfer.Route.sound),
+      (``LinkedCounter.Fast.closed, ``CounterTransfer.transfer),""" if fast else f"""
       (``counter{i}, ``LinkedCounter.replay),
       (``counter{i}, ``LinkedCounter.closed),
       (``counter{i}, ``LinkedCounter.preempt),

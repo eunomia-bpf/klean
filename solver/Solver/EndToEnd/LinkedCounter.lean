@@ -970,8 +970,10 @@ theorem closed {img : Image} {slot : Val} {q : Plan} {cfg : Cfg} {inv : Inv} {r 
     exact ⟨deterministic nd other first, deterministic nd other (first.append second),
       deterministic nd other ((first.append second).append last)⟩
   refine ⟨by rw [branch]; exact flag, ?_⟩
-  apply routed checked ok
-  · simp [cpu, cut, live]
+  obtain ⟨walk, safe, done, cert, acts⟩ := Route.sound checked ok
+  refine ⟨walk, safe, done, ?_⟩
+  apply CounterTransfer.transfer cert acts
+  · simp [cpu, cut, live, Route.project]
   · rw [branch]; exact loc
   · rw [after]; exact exit
   · rw [peak, cpu, up, BitVec.toNat_add]

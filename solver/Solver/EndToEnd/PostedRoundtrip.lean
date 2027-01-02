@@ -1,5 +1,5 @@
 import Solver.EndToEnd.PostedBudget
-import Solver.EndToEnd.PolledReturn
+import Solver.EndToEnd.PolledRoundtrip
 
 /-! A translated user stub, the block at LSTAR, a faultable copy, posted
 output and a translated return. The handler must connect these sites,

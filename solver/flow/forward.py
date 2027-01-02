@@ -768,11 +768,13 @@ def pointer_bound(blocks):
         return None
     for init, op in enumerate(entry):
         if (op["op"] != "gep" or op["base"] != base or op["result"] != stop
-                or op.get("unsupported_index_width")):
+                or op.get("unsupported_index_width")
+                or op.get("unsupported_addrspace")):
             continue
         for step, inc in enumerate(body):
             if (inc["op"] == "gep" and inc["base"] == cur and inc["result"] == nxt
                     and not inc.get("unsupported_index_width")
+                    and not inc.get("unsupported_addrspace")
                     and inc["elem"] == "i8" and len(inc["steps"]) == 1
                     and inc["steps"][0][1] == "1"):
                 args = (head, latch, exits, base[1:], stop[1:], cur[1:], nxt[1:], init, step)

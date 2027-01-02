@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `fd5a8393`. Two connected BusyBox
+This scoreboard is consolidated at `c32d1e23`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The twenty commits after `e9e15772` are negative-soundness tests for
+The twenty-five commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -29,8 +29,16 @@ which reads zero-padded LLVM decimal literals in base ten, a
 negative-soundness test for malformed `ret`, `unreachable` and
 result-named branch terminators (`411bf92a`, #1791), and
 `fd5a8393` (#1919), which respects AArch64 statement boundaries
-in inline-assembly site classification, without moving a count
-cited here. The other commits move no count cited here.
+in inline-assembly site classification, the #1933 validation of
+the relocation subtotal against the pinned snapshot, a
+negative-soundness test for cast flags (`a6a0cbb4`, #1905), the
+sweep-snapshot guard (`cb684e5b`, #1927), a negative-soundness
+test for load/store width (`d41f962d`, #1901), the
+unreadable-layout allocation refusal (`1979d2dd`, #1931) and
+`c32d1e23` (#1932), which checks signed bit updates, trap
+outcomes and faultable string transfers and moves the
+inline-assembly counts below. The other commits move no count
+cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -53,7 +61,7 @@ inline assembly inventories.
 | [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly `e63defca` | 16,979 | 1,788 | 1,788 | 0 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions `7661c060` | 16,979 | 254 | 254 | 112 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions `64468253` | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-assembly), inline assembly sites `aee449b2` | 22,069 | 21,820 | 17,086 | 14,278 |
+| [Canonical sequential effects](#linked-inline-assembly), inline assembly sites `c32d1e23` | 22,069 | 21,851 | 17,722 | 15,174 |
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
@@ -101,7 +109,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `fd5a8393`.
+This refresh consolidates `origin/main` at revision `c32d1e23`.
 The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -114,9 +122,9 @@ snapshot. Check citations, ancestry and coverage with
 | Inductive SSA loop bounds | `66962af2` (#1762) | 1,408 / 5,011 combined comparable; 2,347 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
-| [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
+| [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `fd5a8393` | #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `c32d1e23` | #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -351,19 +359,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `fd5a8393` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head fd5a8393`.
+at `c32d1e23` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head c32d1e23`.
 
-| Scope at `fd5a8393` | Files | Physical lines | Delta | Reduction |
+| Scope at `c32d1e23` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,733 | +157 | −1.077113% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,682 | +2,525 | −30.955008% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,892 | +2,963 | −29.841877% |
+| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,865 | +289 | −1.982711% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,814 | +2,657 | −32.573250% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,024 | +3,095 | −31.171316% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 3,843 | +478 | −14.205052% |
-| Solver Lean | 417 → 278 | 94,199 → 89,733 | −4,466 | 4.741027% |
+| Solver Lean | 417 → 278 | 94,199 → 90,009 | −4,190 | 4.448030% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 89,733 | +19,082 | −27.008818% |
+| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,009 | +19,358 | −27.399471% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals
@@ -373,8 +381,11 @@ included. File removals, moves and externalization earn no extra credit.
 
 #### Linked inline assembly
 
-For the canonical sequential effect at instruction entry, `aee449b2`
-(#1705) retains all 12,427 prior receipts and adds **1,851** nonempty
+For the canonical sequential effect at instruction entry, `c32d1e23`
+(#1932) retains all 14,278 prior closed receipts and adds **896**
+nonempty effects (403 invalid-opcode traps, 233 pause steps and 260
+register-indexed BTS/BTR sites), on top of `aee449b2` (#1705),
+which retained all 12,427 prior receipts and added **1,851** nonempty
 effects. The [Linux report](../usecases/linux/SUBSYSTEM_REPORT.md)
 reconciles every source prefix in the [subsystem table](#subsystem-totals).
 
@@ -383,15 +394,17 @@ reconciles every source prefix in the [subsystem table](#subsystem-totals).
 | `db1629b2` (#1266) | 22,069 | 21,735 | 334 | 15,818 | 6,419 | 4,313 | 10,732 |
 | `512e2b74` (#1430) | 22,069 | 21,769 | 300 | 15,818 | 8,114 | 4,313 | 12,427 |
 | `aee449b2` (#1705) | 22,069 | 21,820 | 249 | 17,086 | 9,965 | 4,313 | 14,278 |
+| `c32d1e23` (#1932) | 22,069 | 21,851 | 218 | 17,722 | 10,861 | 4,313 | 15,174 |
 
-At `aee449b2`, **9,965 + 4,313 = 14,278 / 22,069 (64.70%)**.
-The [22 nonempty families](../usecases/linux/SUBSYSTEM_REPORT.md#nonempty-linked-families)
+At `c32d1e23`, **10,861 + 4,313 = 15,174 / 22,069 (68.76%)**.
+The [nonempty families](../usecases/linux/SUBSYSTEM_REPORT.md#nonempty-linked-families)
 count instruction addresses. Empty barriers count zero-length cuts.
-The conditional tier includes 15,818 direct proofs and 1,268 linked call
-transfers. Callee execution and concurrent atomicity remain separate.
-**21,820 + 249 = 22,069**. The 249 remaining sites meet the ≤250 target
-with **0 unclassified** across [14 semantic responsibilities](../usecases/linux/SUBSYSTEM_REPORT.md#local-certificates-and-residual-responsibilities).
-Their primary debts are 122 ISA, 98 control-flow, 11 device, 10 privilege
+The conditional tier includes 15,818 direct proofs, 1,268 linked call
+transfers, 403 invalid-opcode traps and 233 pause steps. Callee
+execution and concurrent atomicity remain separate.
+**21,851 + 218 = 22,069**. The 218 remaining sites have
+**0 unclassified** across [14 semantic responsibilities](../usecases/linux/SUBSYSTEM_REPORT.md#local-certificates-and-residual-responsibilities).
+Their primary debts are 122 ISA, 67 control-flow, 11 device, 10 privilege
 and 8 interrupt obligations.
 
 ### Linked executable memory preservation
@@ -1579,7 +1592,7 @@ against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
 scope for both sets of tiers and the later sites' primary debt.
 
-The [current inventory](#linked-inline-assembly) at `aee449b2` includes
+The [current inventory](#linked-inline-assembly) at `c32d1e23` includes
 both parts. The following subsections retain the earlier experiments
 and their original proof boundaries.
 

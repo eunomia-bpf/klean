@@ -182,13 +182,17 @@ example : runEntry wrongReturn 10 [3] = some 99 := by decide
   | none => false)
 -- memcpy with overlapping ranges is rejected.
 #guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
-  | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
-        [(.reg "p"), (.int 64 1), (.int 32 4), (.int 1 0)], none, false⟩)).isNone
+  | some st =>
+      match applyInstr st (some "q") (.gep (.i 8) (.reg "p") [⟨.i 64, .int 64 1⟩]) with
+      | some st' => (applyInstr st' none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
+          [(.reg "p"), (.reg "q"), (.int 32 4), (.int 1 0)], none, false⟩)).isNone
+      | none => false
   | none => false)
 -- memcpy of zero bytes from an unknown source is accepted (no access).
-#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+#guard (match applyInstr { empty with regs := [("far", .word 999)] } (some "p")
+    (.alloca (.i 32) none) with
   | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
-        [(.reg "p"), (.int 64 999), (.int 32 0), (.int 1 0)], none, false⟩)).isSome
+        [(.reg "p"), (.reg "far"), (.int 32 0), (.int 1 0)], none, false⟩)).isSome
   | none => false)
 -- memcpy with a poison length is rejected.
 #guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
@@ -253,6 +257,20 @@ example : runEntry wrongReturn 10 [3] = some 99 := by decide
 -- GEP into a scalar type with a second index is rejected.
 #guard (applyInstr empty (some "q") (.gep (.i 32) (.int 64 0)
   [⟨.i 64, .int 64 0⟩, ⟨.i 32, .int 32 0⟩])).isNone
+
+-- An alloca count is unsigned at its declared width: `i8 -1` and `i8 255` are
+-- the same 255 elements, also when the register word has higher bits set.
+private def extent (r : Rt) (i : Instr) : Option Nat :=
+  (applyInstr r (some "p") i).map fun st => (st.mem.bytesOf 1).length
+#guard extent empty (.alloca (.i 8) (some (.int 8 (-1))) 8) == some 255
+#guard extent empty (.alloca (.i 8) (some (.int 8 255)) 8) == some 255
+#guard extent (empty.bindResult (some "n") (.word 0x1ff)) (.alloca (.i 8) (some (.reg "n")) 8)
+  == some 255
+#guard extent empty (.alloca (.i 8) none) == some 1
+#guard extent empty (.alloca (.i 8) (some (.int 64 0))) == some 0
+-- An extent that a 64-bit block offset cannot address is rejected, not allocated.
+#guard extent empty (.alloca (.i 64) (some (.int 64 (2 ^ 61)))) == none
+#guard extent empty (.alloca (.i 8) (some (.int 128 (2 ^ 64))) 128) == none
 
 -- Alloca with an unbound count is rejected; alloca with count zero makes an empty block.
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.reg "missing")))).isNone

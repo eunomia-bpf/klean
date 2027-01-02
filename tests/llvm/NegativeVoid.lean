@@ -52,7 +52,7 @@ private def empty : Rt := { mem := Mem.empty }
     (.call ⟨.fn "llvm.lifetime.start.p0", [(.int 32 4), .poison], some (.i 1), false⟩)).isNone
 -- A returning `llvm.mem.*` is rejected: memory intrinsics have no return.
 #guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.memset.p0.i32",
-    [(.int 64 0), (.int 8 0), (.int 32 0), (.int 1 0)], some (.i 32), false⟩)).isNone
+    [.null, (.int 8 0), (.int 32 0), (.int 1 0)], some (.i 32), false⟩)).isNone
 
 -- Pointer `eq`/`ne` use packed identity: distinct blocks are never equal,
 -- regardless of the order oracle.

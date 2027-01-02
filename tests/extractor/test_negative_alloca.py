@@ -4,7 +4,13 @@ count read masks it), a non-integer count operand degrades to `extram`
 instead of a guessed size, and a trailing `inalloca`/`preallocated`/
 `swiftself` flag refuses the instruction rather than dropping the flag
 and allocating a stack frame. Each rejection is paired with the
-untampered count emission."""
+untampered count emission.
+
+A leading `inalloca`/`swiftself`/`preallocated` modifier, a counted
+allocation in a nonzero `addrspace(N)`, and any other unrecognized
+comma-separated tail are likewise refused at canonicalization and
+emission, rather than collapsing onto the ordinary stack allocation.
+`addrspace(0)` is the default space and stays a positive control."""
 
 from pathlib import Path
 import sys
@@ -62,6 +68,51 @@ class NegativeAllocaCounts(unittest.TestCase):
                       emit("%p = alloca i32, i64 2"))
         self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 2))",
                       emit("%p = alloca i32, i64 2, align 16"))
+
+    def test_leading_modifier_and_addrspace_refuse(self):
+        # Leading modifiers and a nonzero address space mark the block
+        # as not an ordinary stack allocation; they must survive as a
+        # refusal, not collapse onto the counted stack allocation.
+        for line in ("%p = alloca inalloca i8, i64 2",
+                     "%p = alloca swiftself i8, i64 2",
+                     "%p = alloca preallocated i8, i64 2",
+                     "%p = alloca inalloca i8",
+                     "%p = alloca i8, i64 2, addrspace(1)",
+                     "%p = alloca i8, addrspace(1)",
+                     "%p = alloca i8, i64 2, align 8, addrspace(1)"):
+            with self.subTest(line=line):
+                out = emit(line)
+                self.assertIn('Instr.extram "unsupported alloca form" 0 Val.undef Val.undef',
+                              out, line)
+                self.assertNotIn("Instr.alloca", out, line)
+                canon = K.canon_insn(K.parse_one_insn(line))
+                self.assertIn("unsupported form", canon, line)
+                self.assertNotEqual(canon, K.canon_insn(
+                    K.parse_one_insn("%p = alloca i8, i64 2" if "i64 2" in line else "%p = alloca i8")))
+        # `addrspace(0)` is the default space: the plain form emits.
+        self.assertIn("Instr.alloca (Ty.i 8) (some (Val.int 64 2))",
+                      emit("%p = alloca i8, i64 2, addrspace(0)"))
+        self.assertEqual(K.canon_insn(K.parse_one_insn("%p = alloca i8, i64 2, addrspace(0)")),
+                         K.canon_insn(K.parse_one_insn("%p = alloca i8, i64 2")))
+
+    def test_unknown_comma_tail_refuses(self):
+        # An unrecognized comma-separated tail (or a repeated `align`)
+        # must refuse the instruction, not be silently dropped.
+        for line in ("%p = alloca i8, i64 2, foo 3",
+                     "%p = alloca i8, i64 2, align 8, align 16",
+                     "%p = alloca i8, i64 2, align 0"):
+            with self.subTest(line=line):
+                out = emit(line)
+                self.assertIn('Instr.extram "unsupported alloca form" 0 Val.undef Val.undef',
+                              out, line)
+                self.assertNotIn("Instr.alloca", out, line)
+                self.assertIn("unsupported form",
+                              K.canon_insn(K.parse_one_insn(line)), line)
+        # The accounted tails still emit.
+        self.assertIn("Instr.alloca (Ty.i 8) (some (Val.int 64 2))",
+                      emit("%p = alloca i8, i64 2, align 16"))
+        self.assertIn("Instr.alloca (Ty.i 8) none",
+                      emit("%p = alloca i8, align 8"))
 
 
 if __name__ == "__main__":

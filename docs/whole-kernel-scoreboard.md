@@ -2,12 +2,18 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `5602f72f` (PR #1554). Every updated
-row below is reconciled against the exact merged commit cited in its
-section; the remaining rows retain their earlier property-specific
-measurements and are not re-measured here. The header revision cited
-before this refresh, bc8d092b, does not resolve in this repository's
-history and is not cited further.
+This scoreboard is consolidated at `8f9856be` (PR #1650, the current
+`origin/main` HEAD), superseding the `8cc9409f` (PR #1631) consolidation
+below. No headline count in this refresh was re-measured: every
+updated row reconciles against the exact merged commit cited in its
+section, and the remaining rows retain their earlier property-specific
+measurements. The commits after `8cc9409f` are a scoreboard refresh
+(`7d2da30e`), a replay-check repair (`a97e3386`), negative
+soundness pins for division signs and cast boundaries (`4ee0f5e1`),
+a CI deduplication (`e23ae815`) and summary replay drivers gated in
+`check.py` (`8f9856be`), and change no count cited here. The header
+revision cited before the earlier refresh, bc8d092b, does not
+resolve in this repository's history and is not cited further.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -87,8 +93,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `5602f72f`
-(PR #1554) as the provenance index. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `8f9856be`
+(PR #1650) as the provenance index, superseding the `8cc9409f`
+(PR #1631) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -110,6 +117,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
+| Current `origin/main` HEAD (no count changed since `5602f72f`) | `8f9856be` (PR #1650) | Run all summary replay drivers from `check.py` and gate the inventory; no scoreboard count re-measured |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -134,6 +142,37 @@ not sum to the combined counts. `dispatch.py`, `ssa.py` and
 the comparable 871 / 5,011 above; the 96-function ranked-loop replay
 in its section remains a pre-nested internal count.
 
+The 126 / 316 split is the earlier, disjoint baseline in
+`tests/summary/README.md` (the `#1016` replay at `b8658368`, PR
+#1136), not the consolidated 871 / 1,219 above, and the two must
+not be added or compared as if they were the same population: the
+126 are internal-body proofs for the whole function, while the 316
+are caller-only proofs for functions that make direct calls, whose
+bounds charge caller steps only, exclude callee work and give no
+guarantee of callee termination: every reply, including poison or
+a fault, is covered, and a callee can return. In that baseline,
+94 of the 316 caller-only functions also pass the locality test
+(call-free cycles), so 220 of the full baseline is the loop-local
+count (126 internal-body plus 94 caller-only), leaving 222 with
+calls in cycles under the historical classification, and all 126
+internal proofs remain internal under the current checker.
+
+| Baseline snapshot (`b8658368`) | Cyclic | Internal-body | Caller-only (direct calls) | Combined |
+| --- | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 362 | 15 | 27 | 42 |
+| BusyBox 1.37.0 | 224 | 4 | 2 | 6 |
+| Linux 7.4 | 4,425 | 107 | 287 | 394 |
+| Total | 5,011 | 126 | 316 | 442 |
+
+The Linux figures 107 and 287 in `tests/summary/README.md` are the
+Linux row above, and remain separate from the 201 historical
+direct-call step-bound functions, which count whole direct-call
+trees on the callee-executing call-stack machine
+([step bounds through direct callees](#step-bounds-through-direct-callees))
+rather than caller-only loop bounds. The consolidated `65fcca87` counts above supersede this
+baseline; the baseline is kept only to record the internal-body
+vs caller-only distinction.
+
 The linked preemption counter proof has **22 live witness paths**
 across 8 entrypoints, checked by `tests/resource/preempt_deps.lean`
 (proof bodies only, no types, imports or axiom-audit registrations).
@@ -153,6 +192,18 @@ not a direct `Fast.closed -> FlowOwnership.verified` hop:
 | `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
 | `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
 | `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+
+These 8 rows are the complete set of Iris / MoverLogic witness paths
+checked by `tests/resource/preempt_deps.lean`: 4 targets from each of
+`LinkedCounter.closed` and `LinkedCounter.Fast.replay`, namely
+`Iris.BI.sep_mono_left`, `UPred.bupd_ownM_update`,
+`MoverLogic.thread_effect_reducible` and
+`MoverLogic.right_commute_state` (the file's `ownership` and `moves`
+lists). The same file additionally checks, but this table does not
+list, the machine-lift witness `Solver.Core.Reachable.invariant_induction`
+from `PreemptionClosure.replay`, `Solver.Resource.verified`,
+`verifiedNet`, `Correlated.verified_correlated`, `Nested.verified`
+and `Shared.verified`.
 
 #### Universal SSA-to-binary translation validation
 
@@ -179,7 +230,13 @@ translation statements are recorded in
 [`.klean/AxiomCheck.lean`](../.klean/AxiomCheck.lean). An adversarial
 `0x74` JE to `0x75` JNE ELF byte-flip is rejected. The earlier
 `1114eb18` (PR #1373) count of 851 universal proofs is superseded by
-the strict-default 1,263 above.
+the strict-default 1,263 above. The **633** figure sometimes
+associated with this population is not a translation-validation
+count: no 633-function population exists in this repository's
+history, and the strict-default (1,263) and body (1,351) totals
+above are the complete reconciliation of this population. The
+only 633-sized figure in the tree is the unrelated `63309b96`
+commit id (PR #1265), which is not a count.
 
 #### Whole-function mutable-memory certificates
 

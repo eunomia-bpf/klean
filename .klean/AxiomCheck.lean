@@ -12,6 +12,8 @@ import Solver.Resource.Capabilities
 import Solver.Core.Submachine
 import Solver.Resource
 import Solver.CallGraph
+import Solver.CallGraph.ABIProjection
+import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
@@ -131,6 +133,7 @@ import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
 import Solver.Certificate.CounterSchedule
+import Solver.Resource.CounterSchedule
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -153,6 +156,10 @@ import Solver.Binary.Restore
 import Solver.Binary.Save
 import Solver.Binary.Resume
 import Solver.Certificate.FlowOwnership
+import Solver.Resource.DerivedContext
+import Solver.Binary.NativeCells
+import Solver.Resource.ConcurrentPublication
+import Solver.Certificate.ModuleCert
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
 open Lean
@@ -171,7 +178,40 @@ run_meta do
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Resource.DerivedContext.derived_contexts_cover_calls,
+    ``Solver.Resource.DerivedContext.recursive_calls_preserve_context,
+    ``Solver.Resource.DerivedResources.release_owned,
+    ``Solver.Resource.DerivedResources.reached_state,
+    ``Solver.Resource.DerivedResources.blocking_union_permissions,
+    ``Solver.Binary.NativeCells.address_aligned,
+    ``Solver.Binary.NativeCells.address_bounded,
+    ``Solver.Binary.NativeCells.address_injective,
+    ``Solver.Binary.NativeCells.span_iff,
+    ``Solver.Binary.NativeCells.read_pack,
+    ``Solver.Binary.NativeCells.typed_bytes,
+    ``Solver.Resource.ConcurrentPublication.field_owned,
+    ``Solver.Resource.ConcurrentPublication.protected_cell_step,
+    ``Solver.Resource.ConcurrentPublication.preservation,
+    ``Solver.Resource.ConcurrentPublication.history,
+    ``Solver.Resource.ConcurrentPublication.owned_update,
+    ``Solver.Certificate.ModuleImage.write_cell,
+    ``Solver.Certificate.ModuleSafe.changed_owned,
+    ``Solver.Certificate.ModuleSafe.release_held,
+    ``Solver.Certificate.ModuleCert.check_sound,
+    ``Solver.Certificate.module_link_safe,
+    ``Solver.Certificate.SafeWorld.call_safe,
+    ``Solver.Certificate.WorldExtension.induction,
+    ``Solver.Certificate.replay_sound,
+    ``Solver.Certificate.counterexample_sound,
+    ``Solver.Certificate.ModuleSafe.excludes,
+    ``Solver.Certificate.diagnose_violation_iff,
     ``Solver.Core.CpuRule.interleaveSim,
+    ``Solver.Certificate.CheckedImage.preserve,
+    ``Solver.Certificate.heap_invariant_reachable,
+    ``Solver.Certificate.heap_invariant_machine,
+    ``Solver.Certificate.list_walk_total,
+    ``Solver.Certificate.worklist_total,
+    ``Solver.Certificate.tree_dfs_total,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
     ``Solver.Machine.Arch.X86.Halt.shadowed_run,
@@ -1755,6 +1795,14 @@ run_meta do
     ``Solver.CallGraph.Field.SSA.Bound.binding,
     ``Solver.CallGraph.Field.SSA.importExtension,
     ``Solver.CallGraph.Field.SSA.siteSafe,
+    ``Solver.CallGraph.Field.WorldInv.peer,
+    ``Solver.CallGraph.Field.Runtime.read_local,
+    ``Solver.CallGraph.Field.Runtime.read_install,
+    ``Solver.CallGraph.Field.Runtime.Checked.extension,
+    ``Solver.CallGraph.Field.Runtime.Checked.publish,
+    ``Solver.CallGraph.Field.Runtime.Checked.binding,
+    ``Solver.CallGraph.Field.Runtime.Checked.safe,
+    ``Solver.CallGraph.Field.Runtime.Checked.close,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,
@@ -1829,6 +1877,8 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.CallGraph.typed_call_frame,
+    ``Solver.CallGraph.nested_call_compose,
     ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,
@@ -1951,6 +2001,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterSchedule.interleaved,
     ``Solver.Certificate.CounterSchedule.replay,
+    ``Solver.Certificate.CounterSchedule.peer_write,
+    ``Solver.Certificate.CounterSchedule.PeerStep.dispatch,
+    ``Solver.Certificate.CounterSchedule.peer_changes_memory,
+    ``Solver.Certificate.CounterSchedule.Runs.embed,
+    ``Solver.Certificate.CounterSchedule.InterleavedRuns.agree,
+    ``Solver.Certificate.CounterSchedule.peer_interleaved,
+    ``Solver.Certificate.CounterSchedule.legacy_interleaved,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,

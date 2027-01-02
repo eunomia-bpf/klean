@@ -27,7 +27,8 @@ class ReadTemplates(unittest.TestCase):
                          "bsrq $1,${0:q}"):
             fn = parse(template)
             plans = ssa.returning_plans(fn)
-            self.assertEqual(plans, {ssa.TEMPLATES: {"residual": ["binaryBinding"]}})
+            self.assertEqual(sorted(plans), ["returning_step_bounds", ssa.TEMPLATES])
+            self.assertEqual(plans[ssa.TEMPLATES], {"residual": ["binaryBinding"]})
             out = StringIO()
             K.emit_lean_fn(out, fn)
             definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -47,7 +48,7 @@ class ReadTemplates(unittest.TestCase):
                          '  %v = call i64 asm "tzcnt $1,$0", "=r,r"(i64 %a)\n'
                          "  ret i64 %v\n}\n")
         plans = ssa.returning_plans(fn)
-        self.assertEqual(plans, {ssa.TEMPLATES: {"residual": ["binaryBinding"]}})
+        self.assertEqual(sorted(plans), ["returning_step_bounds", ssa.TEMPLATES])
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -69,7 +70,8 @@ class ReadTemplates(unittest.TestCase):
                          "pushq %rax", "stosq", "xchgq %rax,(%rdi)", "lock addq %rax,(%rdi)",
                          "btsq $2,$1", "addq $1,$0", "notq $0", "setne $0", "nop;;pause",
                          "pause\\0A\\09movq %rax,(%rdi)"):
-            self.assertEqual(ssa.returning_plans(parse(template)), {})
+            self.assertEqual(list(ssa.returning_plans(parse(template))),
+                             ["returning_step_bounds"])
 
 
 if __name__ == "__main__":

@@ -2185,6 +2185,10 @@ def emit_insn(ins, entry_slot=None):
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
+    elif op == "ptrtoint" and "pointer_bits" in ins:
+        # Only a flat word has an integer address; `zext` would keep the
+        # low bits of a block-tagged pointer instead.
+        body = f"Instr.ptrtoint {iw(ins.get('to'), 64)} {lean_val(ins['v'], 64)}"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

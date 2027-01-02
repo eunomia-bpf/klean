@@ -230,7 +230,8 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       have move : Transfer ⟨name, .call c⟩ r t :=
         ⟨keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true⟩
       have none : scalarCall c = none := by
-        simp [localCall] at external; exact Option.not_isSome_iff_eq_none.mp external.1
+        simp [localCall] at external
+        exact external.1
       have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
         cases name <;> rfl
       refine tail t move ?_ trivial
@@ -322,7 +323,6 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
-    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → Effect.localCall c = true)
     (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →

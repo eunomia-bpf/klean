@@ -30,14 +30,18 @@ class BarrierAdmission(unittest.TestCase):
         self.assertNotIn("read_only", ssa.plans(fn))
         plans = ssa.returning_plans(fn)
         self.assertEqual(sorted(plans), ["returning_access_order", "returning_step_bounds"])
+        steps = plans["returning_step_bounds"]
+        self.assertTrue(steps["assembly"])
+        self.assertFalse(steps["nonblank_assembly"])
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
         ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_instructions_are_rejected(self):
-        self.assertEqual(sorted(ssa.returning_plans(parse("mfence"))),
-                         ["returning_step_bounds", ssa.STEP_TEMPLATES])
+        plans = ssa.returning_plans(parse("mfence"))
+        self.assertEqual(sorted(plans), ["returning_step_bounds", ssa.STEP_TEMPLATES])
+        self.assertTrue(plans["returning_step_bounds"]["nonblank_assembly"])
 
     def test_only_explicit_stores_cross_nonblank_assembly(self):
         source = """define void @write(ptr %p, i32 %x) {

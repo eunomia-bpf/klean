@@ -148,6 +148,13 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import EDSL.Concurrency.C23Atomic.OrderCoherence
+import EDSL.Concurrency.C23Atomic.ReleaseSequence
+import EDSL.Concurrency.C23Atomic.Check.Soundness
+import EDSL.Concurrency.TSOWord
+import EDSL.Concurrency.Linearizability
+import EDSL.ELF.Loader
+import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Move
@@ -1240,6 +1247,18 @@ run_meta do
     ``MachCSL.kperm_base,
     ``MachCSL.kperm_step,
     ``MachCSL.iOwn_alloc_same_name,
+    ``MachCSL.zext32_toNat,
+    ``MachCSL.extract_zero,
+    ``MachCSL.imm_p80,
+    ``MachCSL.add_ofNat_zero,
+    ``MachCSL.imm_m80,
+    ``MachCSL.msb_false,
+    ``MachCSL.subw_bytes,
+    ``MachCSL.lui_mask,
+    ``MachCSL.li_m1,
+    ``MachCSL.toInt_ofNat,
+    ``MachCSL.add_inj,
+    ``Solver.Machine.Arch.X86.Broadcast.Request.count_eq,
     ``Solver.Certificate.FlowOwnership.snapshot_updates,
     ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
     ``Solver.Certificate.FlowOwnership.verified,

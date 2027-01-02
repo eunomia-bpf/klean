@@ -1,7 +1,7 @@
 Leancc
 Copyright 2026 Eunomia Labs / Leancc Contributors
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+Licensed under the MIT License (see LICENSE).
 
 This product includes third-party software components (see THIRD_PARTY_NOTICES.md
 for complete provenance, copyright notices, modification summaries, and full
@@ -11,22 +11,24 @@ license texts):
    - MoverLogicLeanProof (MIT License)
      Copyright (c) 2024 Cormac Flanagan and Stephen N. Freund
      Source: https://github.com/stephenfreund/MoverLogicLeanProof (commit 316ecc9)
-   - eDieSeL (Apache License 2.0)
-     Copyright 2026 Irvinwop
-     Source: https://github.com/Irvinwop/eDieSeL (commit da86efb)
    - MachCSL (MIT License, reproduced below)
      Copyright (c) 2026 Massachusetts Institute of Technology
      Source: https://github.com/mit-pdos/xv6iris
      Commit: 5cb9df992c45829f6210b3e4176962d7b7a4c408
-     Leancc uses the same-name allocation proof and the three BI rules
-     from KApply. It omits tactic code and target examples, adds provenance
-     headers and adapts the allocation proof to Iris-Lean v4.35.0.
+     Leancc uses the same-name allocation proof, the three BI rules from
+     KApply, and the `bv_decide`-free `BitVec` lemmas from BvLemmas (omitting
+     the two `bv_decide`-only lemmas `va_aligned` and `add_sext_4056`).
+     It omits tactic code and target examples, adds provenance headers
+     and adapts the allocation proof to Iris-Lean v4.35.0.
 
 2. Pinned external Lake dependencies (`.lake/packages/`):
    - compcertlean-verifier / proofcert (facebookresearch/proofcert): separate
      Lake git dependency with its own license boundary (`compcert-port/` is
      LGPL-2.1-or-later; `verifier/` is Apache-2.0 except six LGPL modules
      listed in upstream NOTICE).
+   - eDieSeL (Apache License 2.0)
+     Copyright 2026 Irvinwop
+     Source: https://github.com/Irvinwop/eDieSeL (commit da86efb8e46b1a78561cefb7a13b2809fe1723cb)
    - bpflean (eunomia-bpf/bpflean), x86lean (jyh/x86lean), LNSym
      (leanprover/LNSym, Apache-2.0), and transitive ELFSage
      (GaloisInc/ELFSage, MIT License).

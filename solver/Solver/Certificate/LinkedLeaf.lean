@@ -1,7 +1,7 @@
 import Solver.Certificate.LinkedStep
 import Solver.Isa.Jit.Elf
 import Solver.Machine.Relocation
-import Solver.ThirdParty.EDSL.ELF.Format
+import EDSL.ELF.Format
 
 /-! Straight-line x86-64 regions on a sequential instruction port. The
 decoder consumes the actual fetch at RIP. There is no candidate table in

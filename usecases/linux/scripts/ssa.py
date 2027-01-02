@@ -243,16 +243,17 @@ def resumable(ins):
     return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
 
 
-def step_plan(fn, *, calls=False, templates=False, gotos=False):
+def step_plan(fn, *, calls=False, assembly=False, templates=False, gotos=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls.
 
-    A returning call or blank template counts once. `templates` also admits
-    straight-line assembly statements, each counted once.
+    `calls` admits returning calls and `assembly` admits body assembly
+    statements; `intrinsic` and `lowered` instructions are always admitted.
+    `templates` also admits straight-line assembly statements, each counted
+    once, conditional on the text check.
     """
-    # An assembly statement counts once, like a returning call. `templates`
-    # keeps only those that pass the text check.
-    asm = {"call_asm"} if calls and not templates else set()
-    body = SCALAR | {"store"} | ({"call"} if calls else set()) | asm
+    # An assembly statement counts once, like a returning call.
+    body = (SCALAR | {"store"} | ({"call"} if calls else set())
+            | ({"call_asm"} if assembly else set()))
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
@@ -281,7 +282,7 @@ def step_plan(fn, *, calls=False, templates=False, gotos=False):
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
     if calls_out(fn) or has_assembly(fn):
-        return step_plan(fn, calls=True)
+        return step_plan(fn, calls=True, assembly=True)
     return None
 
 
@@ -293,7 +294,11 @@ def template_step_plan(fn):
 
 
 def goto_step_plan(fn):
-    """Only functions with an `asm goto`, which no other step-bound search admits."""
+    """Only functions with an `asm goto`, which no other step-bound search admits.
+
+    The branching row's replay guard rejects non-blank body assembly, so such
+    mixed functions stay unproposed here.
+    """
     if any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins):
         return step_plan(fn, calls=True, gotos=True)
     return None
@@ -312,13 +317,6 @@ def loop_step_plan(fn):
     plan = forward.solve(fn).get("StepBound")
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     return plan if isinstance(plan, dict) else None
-
-
-def returning_loop_step_plan(fn):
-    """Loops in functions with calls or assembly statements, on the returning machine."""
-    if not (calls_out(fn) or has_assembly(fn)):
-        return None
-    return forward.solve(fn, calls=True).get("StepBound")
 
 
 def store_sources(fn, *, calls=False):

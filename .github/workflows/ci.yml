@@ -199,6 +199,7 @@ jobs:
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 -m unittest tests/summary/test_production_replay.py
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_load_whitespace.py
@@ -283,7 +284,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
-          python3 tests/extractor/test_linked_sites.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
@@ -311,6 +312,7 @@ jobs:
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
+          lake env lean -DwarningAsError=true tests/boot/alternative.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
           lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean

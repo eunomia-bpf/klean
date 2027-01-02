@@ -11,6 +11,23 @@ This directory is a **purely declarative consumer** of `klean`'s generic [`extra
 - `ci/`: `action.yml`, `pillars.c`, `pillars.toml`, `smoke.py`.
 - `SUBSYSTEM_REPORT.md`: honest automatic solver baseline (**198 / 301** graphs certified with zero hand-written proofs; remaining 103 tracked as generic solver gaps).
 
+## Boot-selected Alternative Text
+
+The booted kernel does not run the linked bytes at its alternative sites: every
+listed site is rewritten, including one whose replacement is not selected.
+`scripts/alternatives.py` has Lean read the table and instruction bytes from a
+`vmlinux` and derive the installed bytes for an explicit set of CPU feature
+bits, using the record layout and NOP table in `packs/alternatives.toml`:
+
+```bash
+python3 usecases/linux/scripts/alternatives.py vmlinux --feature 673
+```
+
+Sites in a form `Solver.Machine.Alternative` does not model are printed as
+`refused`. The report is evaluated, not kernel-checked, and it covers this
+table only: retpoline, return-thunk and later text patching are not applied.
+No linked certificate uses the installed text yet.
+
 ## Running Declarative Smoke Tests
 
 ```bash

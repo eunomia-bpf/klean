@@ -1,0 +1,6 @@
+[submodule "toolchain/llvm-project"]
+	path = toolchain/llvm-project
+	url = https://github.com/eunomia-bpf/llvm-project.git
+	branch = leancc-llvm-19
+	shallow = true
+	update = none

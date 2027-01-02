@@ -1382,29 +1382,39 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     last_src = None
 
     def place(t):
-        """Open an implicit block if needed and number this instruction."""
+        """Open an implicit block if needed and number this instruction.
+
+        Returns the result name of a value that the text leaves unnamed.
+        Calls keep none: a discarded call result is not transported.
+        """
         nonlocal slot, ended
         head = INSTRUCTION.match(t.strip())
         if not head:
             return
         result, op, rest = head.groups()
+        implicit = None
         if not blocks or ended:
             blocks.append((str(slot) if blocks else "entry", []))
             slot += 1
         if result is None:
             if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
                 slot += 1
+                if op not in ("call", "invoke", "callbr"):
+                    implicit = f"%{slot - 1}"
         elif result.isdigit():
             slot = int(result) + 1
         ended = op in TERMINATORS
+        return implicit
 
     def push_insn(t):
         nonlocal last_src
         last_src = t
-        place(t)
+        implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
+        if implicit is not None:
+            ins["result"] = implicit
         if ins.get("indirect") and callees and "!callees" in t:
             refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
             if len(refs) == 1 and refs[0] in callees:
@@ -1426,6 +1436,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 # separate instruction. `place` already numbered it.
                 joined = last_src + "\n" + st
                 if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    reparsed["result"] = prev["result"]
                     blocks[-1][1][-1] = reparsed
                     last_src = joined
                     consumed = True

@@ -19,12 +19,17 @@ variable {P : Platform} {M : MachineSemantics P}
 
 /-- The image binding is independent of the proposed invariant. Coverage,
 absence of hidden dead ends, loader fidelity and concrete replay are proof
-obligations for the supplied execution semantics. -/
+obligations for the supplied execution semantics. The control projection `pc`
+is part of that semantics binding: the platform state is abstract, so its
+fidelity is supplied rather than derived. `atEntry` starts every execution
+considered here at the image's own entry address. -/
 structure ModuleImage (M : MachineSemantics P) where
   name : String
   binary : Image
   init : MachineState P
   loaded : Loaded binary init.memory
+  pc : MachineState P → Nat
+  atEntry : pc init = binary.entry
   effects : ∀ s l t, Reachable M init s → M.step s l t → Footprint s l t
   size : Nat
   point : MachineState P → Fin size
@@ -328,10 +333,12 @@ theorem callback_safe (h : c.check = true)
 end ModuleCert
 
 /-- An import resolves at the actual post-call state. Caller and provider
-agree on action identities and sleep effects. Dispatch cannot grant sleep permission. -/
+agree on the control projection, action identities and sleep effects, so the
+call lands on the provider's image entry. Dispatch cannot grant sleep permission. -/
 def Resolved (world : List (ModuleImage M)) (caller : ModuleImage M) : Prop :=
   ∀ s cpu sym t, Reachable M caller.init s → M.step s (.vis (.externalCall cpu sym)) t →
     ∃ provider ∈ world, provider.name = sym ∧ provider.init = t ∧
+      provider.pc = caller.pc ∧
       provider.resource = caller.resource ∧ provider.maySleep = caller.maySleep ∧
       (provider.SleepAllowed (provider.point t) → caller.SleepAllowed (caller.point s))
 
@@ -368,11 +375,11 @@ theorem module_link_safe {world next : List (ModuleImage M)} (old : SafeWorld wo
 theorem SafeWorld.call_safe {world : List (ModuleImage M)} (safe : SafeWorld world)
     (mem : image ∈ world) {s cpu sym t} (path : Reachable M image.init s)
     (call : M.step s (.vis (.externalCall cpu sym)) t) :
-    ∃ i ∈ world, i.name = sym ∧ i.init = t ∧ ModuleSafe i ∧
+    ∃ i ∈ world, i.name = sym ∧ i.init = t ∧ image.pc t = i.binary.entry ∧ ModuleSafe i ∧
       i.resource = image.resource ∧ i.maySleep = image.maySleep ∧
       (i.SleepAllowed (i.point t) → image.SleepAllowed (image.point s)) := by
-  obtain ⟨i, hi, name, entry, ctx⟩ := safe.imports _ mem _ _ _ _ path call
-  exact ⟨i, hi, name, entry, safe.safe _ hi, ctx⟩
+  obtain ⟨i, hi, name, start, control, ctx⟩ := safe.imports _ mem _ _ _ _ path call
+  exact ⟨i, hi, name, start, control ▸ start ▸ i.atEntry, safe.safe _ hi, ctx⟩
 
 theorem WorldExtension.induction (W : Nat → List (ModuleImage M))
     (base : SafeWorld (W 0)) (extend : ∀ n, WorldExtension (W n) (W (n + 1))) :
@@ -380,7 +387,7 @@ theorem WorldExtension.induction (W : Nat → List (ModuleImage M))
   | 0 => base
   | n + 1 => module_link_safe (WorldExtension.induction W base extend n) (extend n)
 
-/-- Branch choices from the actual entry. A missing final choice claims a
+/-- Branch choices from the image entry. A missing final choice claims a
 resource leak at exit. No state, event or permission is supplied by the witness. -/
 structure Counterexample where
   route : List Nat
@@ -424,7 +431,7 @@ def checkCounterexample (image : ModuleImage M) (w : Counterexample) : Bool :=
             transfer image.resource held l = none)
 
 def GenuineViolation (image : ModuleImage M) (w : Counterexample) : Prop :=
-  ∃ trace s held, replay image image.init w.route = some (trace, s) ∧
+  image.pc image.init = image.binary.entry ∧ ∃ trace s held, replay image image.init w.route = some (trace, s) ∧
     Steps M image.init trace s ∧ trace.foldlM (transfer image.resource) [] = some held ∧
     match w.finalChoice with
     | none => (¬ ∃ l t, M.step s l t) ∧ held ≠ []
@@ -440,7 +447,7 @@ theorem counterexample_sound {w : Counterexample}
     split at ok
     · contradiction
     next held owns =>
-      refine ⟨trace, s, held, run, replay_sound run, owns, ?_⟩
+      refine ⟨image.atEntry, trace, s, held, run, replay_sound run, owns, ?_⟩
       split at ok
       next last =>
         simp only [Bool.and_eq_true, List.isEmpty_iff, Bool.not_eq_true'] at ok
@@ -456,7 +463,7 @@ theorem counterexample_sound {w : Counterexample}
 
 theorem ModuleSafe.excludes (safe : ModuleSafe image) {w : Counterexample} :
     ¬ GenuineViolation image w := by
-  rintro ⟨trace, s, held, _, path, owns, bad⟩
+  rintro ⟨_, trace, s, held, _, path, owns, bad⟩
   have reach : Reachable M image.init s := ⟨trace, path⟩
   split at bad
   · obtain ⟨actual, eq, balanced⟩ := safe.balance _ _ path

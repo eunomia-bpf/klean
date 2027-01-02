@@ -1424,6 +1424,7 @@ run_meta do
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
+    ``Klean.Llvm.Reduced.switchTargets_sound,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.verifiedStores,
     ``Klean.Llvm.Reduced.exactDivOK_sound,

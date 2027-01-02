@@ -345,6 +345,7 @@ run_meta do
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
+    ``Solver.EndToEnd.LinkedBlock.Action.trap_stops,
     ``Solver.EndToEnd.LinkedBlock.Receipt.closed,
     ``Solver.EndToEnd.LinkedGraph.Good.fairExit,
     ``Solver.EndToEnd.LinkedGraph.fair_run,

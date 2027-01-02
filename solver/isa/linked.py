@@ -35,6 +35,18 @@ def inventory(elf):
     return ranges
 
 
+def exit_kind(part):
+    """Name the transfer or trap which may end a proposed prefix."""
+    if part == b"\x0f\x0b":
+        return "trap"
+    if part[0] in (0xc3, 0xe9, 0xeb):
+        return "return" if part[0] == 0xc3 else "direct_jump"
+    i = int(0x40 <= part[0] <= 0x4f)
+    if len(part) > i + 1 and part[i] == 0xff and part[i + 1] >> 3 & 7 == 4:
+        return "indirect_jump"
+    return None
+
+
 def propose(elf, ranges, path, *, entries_only=False):
     # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
     insns = {}
@@ -88,7 +100,7 @@ def propose(elf, ranges, path, *, entries_only=False):
                 addr += len(part)
                 # A conditional edge may skip an earlier return or jump.
                 branched |= conditional
-                if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
+                if (prefix is None and exit_kind(part)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
@@ -414,7 +426,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 checked_theorem(out, selected, f"LinkedBlock.SelectedBounded {pc} {chunks}",
                                 f"{name}.selectedBounded")
                 extra.update(selected_theorem=selected, selected_steps=len(parts))
-            end = "return" if parts[-1] == b"\xc3" else "direct_jump"
+            end = exit_kind(parts[-1]) or "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
                 end = "conditional_graph"

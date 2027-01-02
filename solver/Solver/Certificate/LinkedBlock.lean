@@ -33,6 +33,12 @@ inductive Action where
   | nop (src : Option Operand)
   | exit
   | jump (disp : Val)
+  /-- The destination gets no contract. -/
+  | jumpIndirect (src : Operand)
+  /-- `BT mem, imm8` reads the operand and writes flags only. -/
+  | testBit (z : Size) (ea : Ea) (off : Val)
+  /-- `ud2`: the processor stops. A resuming exception handler is not modelled. -/
+  | trap
 
 def Action.op : Action → Op
   | .landing => .endbr64
@@ -56,9 +62,12 @@ def Action.op : Action → Op
   | .nop x => .nop x
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
+  | .jumpIndirect x => .jmp (.indirect x)
+  | .testBit z ea v => .bit .bt z (.mem ea) (.imm v)
+  | .trap => .ud2
 
 def Action.terminal : Action → Bool
-  | .exit | .jump _ => true
+  | .exit | .jump _ | .jumpIndirect _ | .trap => true
   | _ => false
 
 /-- Restrict the shared decoder to the register-only write fragment.
@@ -90,6 +99,9 @@ def classify : Op → Option Action
   | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
+  | .jmp (.indirect x) => some (.jumpIndirect x)
+  | .bit .bt z (.mem ea) (.imm v) => some (.testBit z ea v)
+  | .ud2 => some .trap
   | _ => none
 
 /-- Both graph and block use the same prefix policy and exact-slice check. -/
@@ -171,6 +183,16 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   case jump =>
     simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  case jumpIndirect =>
+    simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
+    split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  case testBit z ea v =>
+    simp only [op, terminal]
+    simp [Cpu.undefBit, Cpu.setRip, Cpu.setFlags]
+    exact live
+  case trap =>
+    simp only [op, terminal, Bool.true_eq_false, false_implies, and_true]
+    cases h : s.ms <;> simp [Cpu.halt, h]
 
 abbrev Block := List Bytes
 
@@ -197,6 +219,16 @@ theorem split_fetch {m : Mem} {pc : Val} {x y : Bytes}
 
 def platform (p : Platform) : Platform :=
   { Solver.Machine.Arch.X86.platform p with ControlState := Block }
+
+/-- `ud2` stops the processor and leaves registers, memory and RIP unchanged.
+Nothing is claimed about a handler that resumes after it. -/
+theorem Action.trap_stops (n : Nat) (s : Cpu) (live : s.stopped = false) :
+    (Action.trap.run n s).stopped = true ∧ (Action.trap.run n s).regs = s.regs ∧
+      (Action.trap.run n s).mem = s.mem ∧ (Action.trap.run n s).rip = s.rip := by
+  have legal : Op.ud2.lockIllegal = false := rfl
+  simp only [run, op, X86.step, live, legal, Bool.false_eq_true, ite_false]
+  have running : s.ms = none := by simpa [Cpu.stopped] using live
+  simp [Cpu.halt, Cpu.stopped, running]
 
 variable {p : Platform}
 abbrev State (p : Platform) := MachineState (platform p)

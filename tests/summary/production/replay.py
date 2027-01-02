@@ -1,9 +1,9 @@
 """Audit the published Lean terms and rerun inference without an IR tree."""
-import re
+from hashlib import sha1, sha256
+import sys
 from report import HERE, cross_tab, cycles, executions, key, lines, read, table
 import reuse
 
-PUBLIC = re.compile(r"^theorem\s+(cert_\d+)\s*:\s*(.*?):=", re.M | re.S)
 CONSUMERS = {"dispatch.selectors", "ssa.stores", "ssa.steps"}
 
 
@@ -12,54 +12,30 @@ def replay(source, count):
 
 
 def check_evidence(row):
-    """Check the archived structure of one shared-cutpoint subject without Lean."""
+    """Require the archived subject to equal what its definition generates.
+
+    Archived Lean text is never parsed: comments, extra declarations and
+    altered propositions all differ from the generator's output.
+    """
     fn = row["function"]
     assert row["name"] == fn["name"]
+    assert row["ir_hash"] == sha1(reuse.rp.extract.canon_fn(fn).encode()).hexdigest()[:16]
     assert set(row["consumers"]) == CONSUMERS
-    assert set(row["mutation"]["rejected"]) == CONSUMERS
-    step = row["step"]
-    assert step["ranking"] in ("ascending", "acyclic")
-    assert step["limit"] > 0 and step["rows"]
-    declaration = reuse.rp.declaration(fn).strip()
-    f = "fn_" + reuse.rp.extract.lean_symbol(fn["name"])
-    batches = row["replay"]
-    assert isinstance(batches, list) and batches
-    headers, certificates = [], 0
-    for batch in batches:
-        assert batch.get("result") == "passed"
-        code = batch["lean"]
-        assert isinstance(code, str) and declaration in code
-        found = PUBLIC.findall(code)
-        names = [name for name, _ in found]
-        assert len(found) == batch["certificates"] == len(set(names))
-        assert names == [f"cert_{i}" for i in range(len(names))]
-        certificates += len(names)
-        headers.extend(" ".join(header.split()) for _, header in found)
-    assert certificates == len(headers) == 3
-    assert len([h for h in headers if h.startswith("Solver.EndToEnd.Dispatch.Verified ")]) == 1
-    assert len([h for h in headers if h.startswith("Klean.Llvm.Reduced.StoresVerified ")]) == 1
-    assert all(f in h for h in headers)
-    if step["ranking"] == "ascending":
-        bounds = [h for h in headers if h.startswith("Solver.Certificate.LoopBound.Verified ")]
-        assert len(bounds) == 1 and bounds[0].split()[2] == str(step["limit"])
-    else:
-        bounds = [h for h in headers if "Solver.Certificate.LoopBound.Within " in h]
-        assert len(bounds) == 1
-        assert re.fullmatch(r"∀ x, Dispatch\.entry \S+ x → "
-                            rf"Solver\.Certificate\.LoopBound\.Within {step['limit']} x",
-                            bounds[0])
-    negative = row["mutation"]["lean"]
-    assert isinstance(negative, str) and declaration in negative
-    found = PUBLIC.findall(negative)
-    assert [name for name, _ in found] == ["cert_0"]
-    body = " ".join(found[0][1].split())
-    assert body.count("= false") == 3
-    assert f"check {f} " in body and f"checkPlan {f} " in body
-    check = ("Solver.Certificate.InductiveBound.check " if step["ranking"] == "ascending"
-             else "Solver.Certificate.InductiveBound.checkAtArity ")
-    assert check in body
-    assert negative.count(row["mutation"]["cut"]) >= 3
-    return "".join(batch["lean"] for batch in batches), negative
+    expected = reuse.evidence(row["unit"], fn)
+    assert row["replay"] == expected["replay"], "archived certificates differ from the generator"
+    assert row["mutation"] == expected["mutation"], "archived mutation differs from the generator"
+    cuts, step = expected["cuts"], expected["step"]
+    assert row["inferences"] == expected["inferences"] == 1
+    assert row["sameProduct"] and row["sameCutMap"]
+    # A loop receipt also carries its unit and residual columns.
+    assert all(row["step"][k] == v for k, v in step.items())
+    assert row["invariant"] == sha256(reuse.rp.certificate(cuts).encode()).hexdigest()
+    assert len(row["cuts"]) == len(cuts) > 1
+    for item, ((pred, label), env) in zip(row["cuts"], sorted(cuts.items())):
+        assert (item["pred"], item["label"]) == (pred, label)
+        assert item["intervals"] == {k: vars(v) for k, v in env.items()}
+        assert item["cut"] == reuse.rp.cutpoint(pred, label, env)
+    return expected
 
 
 def validate(stats, rows):
@@ -77,27 +53,27 @@ def validate(stats, rows):
 
 
 def shared(row):
-    fn = row["function"]
-    positive, negative = check_evidence(row)
-    count, cuts, step = reuse.project(fn, row["unit"])
-    assert count == row["inferences"] == 1 and row["sameProduct"] and row["sameCutMap"]
-    assert step["rows"] == row["step"]["rows"] and step["limit"] == row["step"]["limit"]
-    assert len(cuts) == len(row["cuts"]) > 1
-    for item, ((pred, label), env) in zip(row["cuts"], sorted(cuts.items())):
-        assert (item["pred"], item["label"]) == (pred, label)
-        assert item["intervals"] == {k: vars(v) for k, v in env.items()}
-        assert item["cut"] == reuse.rp.cutpoint(pred, label, env)
-    if step["ranking"] == "ascending":
+    expected = check_evidence(row)
+    if expected["step"]["ranking"] == "ascending":
         assert all(row["sweep"][k]["tiers"]["ClosedForProperty"] == 1 for k in CONSUMERS)
-    assert positive.count(reuse.rp.certificate(cuts)) >= 2 and step["rows"] in positive
-    for batch in row["replay"]:
+    # Check the regenerated text, which the archive was just required to equal.
+    for batch in expected["replay"]:
         replay(batch["lean"], batch["certificates"])
-    replay(negative, 1)
+    replay(expected["mutation"]["lean"], 1)
 
 
-def main():
+def reused(rows):
+    for row in rows:
+        shared(row)
+    print(f"Reuse: {len(rows)} functions, 1 inference each, {3 * len(rows)} mutation rejections")
+
+
+def main(argv):
+    assert argv in ([], ["--shared"]), "usage: replay.py [--shared]"
     stats = read(HERE / "summary.json")
     rows = validate(stats, read(HERE / "reuse.json"))
+    if argv:
+        return reused(rows)
     inventory = list(lines(HERE / "cycles.jsonl"))
     assert len(set(map(key, inventory))) == len(inventory) == 5011
     assert table(inventory) == stats["bounds"] and stats["loopVisits"] == 0
@@ -166,10 +142,8 @@ def main():
           f"({counts['cyclicCompleted']} cyclic sites)", flush=True)
     print(f"Repeated call: {counts['repeatedVisits']} visits in one completed caller execution", flush=True)
     assert len(rows) == stats["sharedStepRows"] >= 10
-    for row in rows:
-        shared(row)
-    print(f"Reuse: {len(rows)} functions, 1 inference each, {3 * len(rows)} mutation rejections")
+    reused(rows)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

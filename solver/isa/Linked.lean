@@ -20,25 +20,13 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
   guard rest.isEmpty
   return xs
 
-/-- Propagate ranks from exits in waves. Unresolved nodes keep rank zero.
-The emitted proof rechecks the proposed ranks against every decoded edge. -/
+/-- Rank ranges with an internal jump. The emitted proof rechecks the proposed
+ranks against every decoded edge. -/
 private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
   let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
   guard (Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g)
-  let mut ns := List.replicate g.length 0
-  let nodes := Solver.EndToEnd.LinkedGraph.decoded g
-  for k in [:g.length] do
-    let r := Solver.EndToEnd.LinkedRange.ranks g ns
-    let updated := nodes.map fun (addr, next, op) =>
-      if r addr != 0 then r addr else
-      match op with
-      | none => 0
-      | some a =>
-        if Solver.EndToEnd.LinkedRange.successors e (fun dst => r dst != 0)
-            next a then k+1 else 0
-    if updated == ns then break
-    ns := updated
+  let ns := Solver.EndToEnd.LinkedRange.propose e g
   guard (ns.headD 0 != 0)
   return ns
 

@@ -118,6 +118,47 @@ theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s 
 def ranks (g : Table) (ns : List Nat) : Rank :=
   fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
 
+/-- The addresses which `successors` asks of its predicate, read off the rule
+itself. `none` means that no predicate admits the node. -/
+def required (e : Extent) (next : Val) (a : Node) : Option (List Val) :=
+  let targets := next :: match a with
+    | .scalar (.jump d) | .branch _ d => [next + d]
+    | .scalar _ => []
+  if successors e (fun _ => true) next a then
+    some (targets.filter fun t => !successors e (· != t) next a)
+  else none
+
+/-- Untrusted rank search over the reversed graph, visiting each node and edge
+once. A node is ranked after all its successors, one above the largest of them;
+unresolved nodes keep rank zero. `checkRanks` rechecks the result. -/
+def propose (e : Extent) (g : Table) : List Nat := Id.run do
+  let nodes := (decoded g).toArray
+  let mut index : Std.HashMap Val Nat := {}
+  for h : j in [:nodes.size] do
+    index := index.insertIfNew nodes[j].1 j
+  let mut pending := Array.replicate nodes.size 0
+  let mut preds : Array (List Nat) := Array.replicate nodes.size []
+  let mut ns := Array.replicate nodes.size 0
+  let mut queue : Array Nat := #[]
+  for h : j in [:nodes.size] do
+    let (_, next, op) := nodes[j]
+    let some deps := op.bind (required e next) |>.bind (·.mapM (index[·]?)) | continue
+    pending := pending.set! j deps.length
+    for d in deps do
+      preds := preds.modify d (j :: ·)
+    if deps.isEmpty then
+      ns := ns.set! j 1
+      queue := queue.push j
+  -- Ranks leave the queue in increasing order, so the last successor is largest.
+  for head in [:nodes.size] do
+    let some j := queue[head]? | break
+    for q in preds[j]! do
+      pending := pending.modify q (· - 1)
+      if pending[q]! == 0 then
+        ns := ns.set! q (ns[j]! + 1)
+        queue := queue.push q
+  return ns.toList
+
 structure Row where
   table : Nat
   symbol : Nat

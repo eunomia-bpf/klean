@@ -258,6 +258,8 @@ jobs:
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
           python3 tests/extractor/test_linked_sites.py
+      - name: Linked range rank search
+        run: lake env lean -DwarningAsError=true tests/boot/range_ranks.lean
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition

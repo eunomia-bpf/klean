@@ -6,7 +6,11 @@ import Solver.CallGraph.ReadOnly
 A column is keyed by caller and call-site ordinal. Each entry names an ELF64
 x86-64 RELA record by section and index. The relocated section, its symbol
 table, the relocation type, the referenced symbol and the addend are read from
-the object. The final word is located through an indexed program header.
+the object. No other record applied to that section may overlap the slot.
+The final word is located through an indexed program header.
+
+The graph has no table identity, so each receipt also takes the slots that
+extraction saw the site read, and a column must name exactly those.
 This is a static property of the two files. It does not prove which selector
 is live, and it does not prove that the linker produced the image from this
 object. -/
@@ -57,6 +61,31 @@ private def sectionAt (f : File) (i kind : Nat) : Option Section := do
 private def entryAt (f : File) (s : Section) (i : Nat) : Option Nat := do
   guard (f.field (s.header+56) 8 == some 24 && s.len % 24 == 0 && (i+1)*24 ≤ s.len)
   return s.off + 24*i
+
+/-- Section header `i` adds no second write to the eight bytes at `slot`.
+A RELA section applied to `data` may overlap them only with the named record.
+REL and CREL sections applied to `data` are rejected. -/
+def Entry.alone (obj : File) (e : Entry) (sh stride data slot i : Nat) : Bool :=
+  let h := sh + i*stride
+  obj.field (h+44) 4 != some data ||
+    match obj.field (h+4) 4 with
+    | some 4 => (sectionAt obj i 4).any fun s =>
+        s.len % 24 == 0 && (List.range (s.len/24)).all fun k =>
+          (i == e.rela && k == e.index) ||
+            (obj.field (s.off + 24*k) 8).any fun r => r + 8 ≤ slot || slot + 8 ≤ r
+    | some 9 => false
+    | some 0x40000014 => false
+    | some _ => true
+    | none => false
+
+def Entry.unique (obj : File) (e : Entry) : Bool := Option.isSome do
+  let relas ← sectionAt obj e.rela 4
+  let data ← obj.field (relas.header+44) 4
+  let sh ← obj.field 40 8
+  let stride ← obj.field 58 2
+  let count ← obj.field 60 2
+  guard ((List.range count).all
+    (e.alone obj sh stride data (e.inputTable.value + e.offset)))
 
 /-- The record relocates `offset` bytes into the named object with the
 absolute address of the named function. A section symbol plus addend is
@@ -114,7 +143,7 @@ def Entry.placed (linked : File) (e : Entry) : Bool := Option.isSome do
   return ()
 
 def Entry.check (obj linked : File) (e : Entry) : Bool :=
-  e.relocates obj && e.placed linked &&
+  e.relocates obj && e.unique obj && e.placed linked &&
     linked.field e.fileOffset 8 == some e.linkedCode.value
 
 /-- `ordinal` indexes the caller's call sites in extraction order. -/
@@ -125,24 +154,44 @@ structure Column where
 
 def Column.implementations (c : Column) : List Nat := c.entries.map Entry.implementation
 
-def Column.check (g : Graph) (obj linked : File) (c : Column) : Bool :=
+/-- Table name and byte offset of each element, in column order. -/
+def Column.slots (c : Column) : List (List UInt8 × Nat) :=
+  c.entries.map fun e => (e.tableName, e.offset)
+
+/-- What extraction saw one call site read. -/
+structure Read where
+  caller : Nat
+  ordinal : Nat
+  slots : List (List UInt8 × Nat)
+
+def Column.reads (rs : List Read) (c : Column) : Bool :=
+  (rs.find? fun r => r.caller == c.caller && r.ordinal == c.ordinal).any
+    fun r => r.slots == c.slots
+
+def Column.check (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Bool :=
+  c.reads rs &&
   ((g.lookup c.caller).bind fun r => r.sites[c.ordinal]?).any
       (ReadOnly.matchesSite c.implementations) &&
     !c.entries.isEmpty && c.entries.all (Entry.check obj linked)
 
-def Column.Bound (g : Graph) (obj linked : File) (c : Column) : Prop :=
+def Column.Bound (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Prop :=
+  (∃ r ∈ rs, r.caller = c.caller ∧ r.ordinal = c.ordinal ∧ r.slots = c.slots) ∧
   (∃ row site, g.lookup c.caller = some row ∧ row.sites[c.ordinal]? = some site ∧
     ReadOnly.matchesSite c.implementations site = true) ∧
   ∀ (i : Nat) (e : Entry), c.entries[i]? = some e →
-    e.relocates obj = true ∧ e.placed linked = true ∧
+    e.relocates obj = true ∧ e.unique obj = true ∧ e.placed linked = true ∧
     linked.field e.fileOffset 8 = some e.linkedCode.value ∧
     c.implementations[i]? = some e.implementation
 
-theorem Column.bound {g : Graph} {obj linked : File} {c : Column}
-    (ok : c.check g obj linked = true) : c.Bound g obj linked := by
+theorem Column.bound {g : Graph} {rs : List Read} {obj linked : File} {c : Column}
+    (ok : c.check g rs obj linked = true) : c.Bound g rs obj linked := by
   simp only [check, Bool.and_eq_true] at ok
-  obtain ⟨⟨site, _⟩, all⟩ := ok
-  constructor
+  obtain ⟨⟨⟨read, site⟩, _⟩, all⟩ := ok
+  refine ⟨?_, ?_, ?_⟩
+  · obtain ⟨r, found, same⟩ := (Option.any_eq_true _ _).mp read
+    have key := List.find?_some found
+    simp only [Bool.and_eq_true, beq_iff_eq] at key
+    exact ⟨r, List.mem_of_find?_eq_some found, key.1, key.2, beq_iff_eq.mp same⟩
   · cases found : g.lookup c.caller with
     | none => simp [found] at site
     | some row =>
@@ -152,6 +201,6 @@ theorem Column.bound {g : Graph} {obj linked : File} {c : Column}
   · intro i e hit
     have one := List.all_eq_true.mp all e (List.mem_of_getElem? hit)
     simp only [Entry.check, Bool.and_eq_true, beq_iff_eq] at one
-    exact ⟨one.1.1, one.1.2, one.2, by simp [implementations, List.getElem?_map, hit]⟩
+    exact ⟨one.1.1.1, one.1.1.2, one.1.2, one.2, by simp [implementations, List.getElem?_map, hit]⟩
 
 end Solver.CallGraph.Relocation

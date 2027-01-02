@@ -1063,7 +1063,7 @@ def solve(files, shard_size, report_path, output):
         rows.append(row)
         if not fn["returns_twice"] and (plan := store_plan(fn)):
             definition = declaration(fn)
-            if "Instr.extram " not in definition:
+            if not extract.has_extram(definition):
                 ns = f"Store{i}"
                 name = f"{ns}.fn_{extract.lean_symbol(fn['name'])}"
                 code = f"namespace {ns}\n{definition}end {ns}\n" + store_theorem(len(pending), name, plan)
@@ -1084,7 +1084,7 @@ def solve(files, shard_size, report_path, output):
         row.update(status="closed", ssa_sha256=sha256(declaration(fn).encode()).hexdigest(),
                    certificate_sha256=sha256(code.encode()).hexdigest(), cuts=len(selected[i].cuts),
                    uses_summary=bool(selected[i].dependencies), dependencies=list(selected)[1:],
-                   arbitrary_results="Instr.extram" in code or "Callee.asm" in code or
+                   arbitrary_results=extract.has_extram(code) or "Callee.asm" in code or
                                      "Callee.indirect" in code)
         if len(pending) == shard_size:
             flush()

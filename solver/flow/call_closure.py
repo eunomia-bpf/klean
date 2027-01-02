@@ -86,6 +86,14 @@ def supported(ins):
     return False
 
 
+def return_shape(fn):
+    """True when each `ret` terminator agrees with the declared return type:
+    a void function returns no operand, and a non-void function returns one."""
+    void = fn.get("ret") == "void"
+    return all((ins.get("v") is None) == void
+               for _, body in fn["blocks"] for ins in body if ins["op"] == "ret")
+
+
 def paths(fn):
     """Count paths from the entry, or None for cycles and unsupported exits."""
     edges = {}
@@ -159,6 +167,9 @@ def screen(row, resolve):
             if (ins.get("v") is None and declared != "void") or \
                     (ins.get("v") is not None and ins.get("ty") != declared):
                 return "return-type", None
+    if not return_shape(fn):
+        return "return-shape", None
+
     count = paths(fn)
     if count is None:
         return "control-flow", None

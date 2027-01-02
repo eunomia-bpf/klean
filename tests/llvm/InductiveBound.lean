@@ -417,8 +417,8 @@ example (rt : Rt) : ∃ f k,
     rw [← word, resumed]
     exact .step (.tau (fun _ _ _ => none) rfl)
       (.step (.tau (fun _ _ _ => none) rfl) (.step (.ret (fun _ _ _ => none) rfl) (.stop _)))
-  exact ⟨k, rfl, call, .push _ rfl call entry (.stop _),
-    .pop _ rfl call entry ret (.inr rfl) after, branch⟩
+  exact ⟨k, rfl, call, .push _ (by decide +kernel) call entry (.stop _),
+    .pop _ (by decide +kernel) call entry ret (.inr rfl) after, branch⟩
 
 open InductiveBound.Sentinel
 

@@ -1043,12 +1043,60 @@ def callee_sets(text):
     return sets
 
 
-def parse_fn_body(lines, triple="", callees=None, *, abi=None):
-    """Split function body lines into labelled blocks of parsed instructions."""
+TERMINATORS = frozenset((
+    "ret", "br", "switch", "indirectbr", "invoke", "callbr", "resume",
+    "catchswitch", "catchret", "cleanupret", "unreachable"))
+VOID_OPS = frozenset(("store", "fence", "br", "switch", "indirectbr", "resume",
+                      "ret", "catchret", "cleanupret", "unreachable"))
+# Flags, calling conventions and result attributes may precede a call's type.
+VOID_CALL = re.compile(r"(?:\w+(?:\((?:[^()]|\([^()]*\))*\))?\s+)*?void\b")
+INSTRUCTION = re.compile(
+    rf"(?:%({SYMBOL})\s*=\s*)?(?:(?:tail|musttail|notail)\s+)?([a-z_]+)\b\s*(.*)", re.S)
+
+
+def incomplete(buf):
+    """True when a balanced instruction still continues on the next line."""
+    code = re.sub(QUOTED, '""', buf)
+    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+        return True
+    head = INSTRUCTION.match(code)
+    if not head or head[2] not in ("invoke", "callbr"):
+        return False
+    end = r"\bunwind\s+label\s" if head[2] == "invoke" else r"\bto label\s[^\[]*\["
+    return not re.search(end, code)
+
+
+def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
+    """Split function body lines into labelled blocks of parsed instructions.
+
+    A block ends at its terminator, whether or not replay models it. Unnamed
+    blocks and results take LLVM's shared local numbers, which start at
+    `first_slot` after the unnamed arguments.
+    """
     blocks = []
     buf = None
+    slot = first_slot
+    ended = False
+
+    def place(t):
+        """Open an implicit block if needed and number this instruction."""
+        nonlocal slot, ended
+        head = INSTRUCTION.match(t.strip())
+        if not head:
+            return
+        result, op, rest = head.groups()
+        if not blocks or ended:
+            blocks.append((str(slot) if blocks else "entry", []))
+            slot += 1
+        if result is None:
+            if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
+                slot += 1
+        elif result.isdigit():
+            slot = int(result) + 1
+        ended = op in TERMINATORS
 
     def push_insn(t):
+        place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
@@ -1078,13 +1126,12 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
                 if lbl.startswith("%"):
                     lbl = lbl[1:]
                 blocks.append((lbl, []))
+                ended = False
+                if lbl.isdigit():
+                    slot = int(lbl) + 1
                 continue
         buf = st if buf is None else buf + "\n" + st
-        if (("callbr" in buf or "invoke" in buf)
-                and re.match(rf"^(?:%{SYMBOL}\s*=\s*)?(?:callbr|invoke)\s", buf)
-                and not re.search(r"\bto label ", re.sub(QUOTED, "", buf))):
-            continue
-        if balanced(buf):
+        if balanced(buf) and not incomplete(buf):
             push_insn(buf)
             buf = None
     if buf is not None:
@@ -1778,7 +1825,23 @@ def iter_functions(text, *, asm_rules=None):
                 j += 1
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
-            blocks = parse_fn_body(body, triple, callees, abi=abi)
+            # parameters: name list and types
+            ptypes = []
+            pnames = []
+            next_slot = 0
+            if params.strip():
+                for piece in split_top(params):
+                    piece = strip_attrs(piece)
+                    ty, k = read_ty(piece, 0)
+                    vp = strip_attrs(piece[k:].strip())
+                    vm = re.match(rf"^([%@]{SYMBOL})", vp)
+                    ptypes.append(str(ty))
+                    pnames.append(vm.group(1) if vm else "")
+                    if vm and vm[1][1:].isdigit():
+                        next_slot = int(vm[1][1:]) + 1
+                    elif not vp and piece != "...":
+                        next_slot += 1
+            blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
@@ -1810,20 +1873,6 @@ def iter_functions(text, *, asm_rules=None):
                         if (ptr == "ptr" and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
                                 and re.fullmatch(r"i[1-9]\d*", integer) and int(integer[1:]) <= 64):
                             ins["pointer_bits"] = 64
-            # parameters: name list and types
-            ptypes = []
-            pnames = []
-            next_slot = 0
-            if params.strip():
-                for piece in split_top(params):
-                    piece = strip_attrs(piece)
-                    ty, k = read_ty(piece, 0)
-                    vp = strip_attrs(piece[k:].strip())
-                    vm = re.match(rf"^([%@]{SYMBOL})", vp)
-                    ptypes.append(str(ty))
-                    pnames.append(vm.group(1) if vm else "")
-                    if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
-                        next_slot += 1
             # LLVM numbers an unnamed entry after the unnamed arguments.
             # Phi nodes keep the first block's LLVM name in the AST and have
             # it translated to "entry" at emission.
@@ -2219,6 +2268,10 @@ def emit_insn(ins, entry_slot=None):
     elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
           and not re.fullmatch(SIZED, ins.get("elem", ""))):
         body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
+    elif op == "ptrtoint" and "pointer_bits" in ins:
+        # Only a flat word has an integer address; `zext` would keep the
+        # low bits of a block-tagged pointer instead.
+        body = f"Instr.ptrtoint {iw(ins.get('to'), 64)} {lean_val(ins['v'], 64)}"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

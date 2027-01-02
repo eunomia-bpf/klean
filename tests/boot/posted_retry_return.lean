@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedBudget
+import Solver.EndToEnd.PolledRoundtrip
 
 namespace PostedRetryReturnTest
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath

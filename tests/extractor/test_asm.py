@@ -35,6 +35,11 @@ class AsmTest(unittest.TestCase):
             (r"\A0cli", "unknown"), (r"cli\A0", "unknown"),
             (r"lock\A0addl $$1,(%rax)", "unknown"), (r"lock\01addl $$1,(%rax)", "unknown"),
             (r"lock\0Aaddl $$1,(%rax)", "x86LockRmw"),
+            # CR, LF and CRLF end an assembly statement: a second
+            # instruction after any of them is not a LOCK prefix.
+            (r"lock addl $$1,(%rax)\0Dsti", "unknown"),
+            (r"lock addl $$1,(%rax)\0Ast i".replace(" ", ""), "unknown"),
+            (r"lock addl $$1,(%rax)\0D\0Asti", "unknown"),
             (r"\09cli", "x86Cli"), (r"\0Acli", "x86Cli"),
             (r"lock\09addl $$1,(%rax)", "x86LockRmw"),
         ]:
@@ -115,6 +120,22 @@ class AsmTest(unittest.TestCase):
         self.assertEqual(classify(malformed), "unknown")
         self.assertEqual(classify(inc.replace("incq ", r"incq\09")), "preemptInc")
         self.assertEqual(classify(inc.replace("incq ", r"incq\01")), "unknown")
+        # A CR, LF or CRLF between mnemonic and %gs operand ends the
+        # statement, so the operand belongs to a different instruction.
+        for sep in (r"\0A", r"\0D", r"\0D\0A"):
+            self.assertEqual(classify(inc.replace("incq ", "incq" + sep)), "unknown")
+        add = ('call void asm "addl $1, %gs:$0", "=*m,*m"'
+               '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+        self.assertEqual(classify(add.replace("addl ", r"addl\0D")), "unknown")
+        self.assertEqual(classify(read.replace("movq ", r"movq\0A")), "unknown")
+        # The original escaped text is kept for contract identity.
+        rules = K.asm_global_rules({"depth": "preempt"})
+        cr = inc.replace("incq ", r"incq\0D")
+        bad, = K.asm_sites(next(iter(K.iter_functions(
+            f'target triple = "{X86}"\ndefine void @f() {{\n  {cr}\n  ret void\n}}\n',
+            asm_rules=rules))))
+        self.assertIn(r"\0D", bad["text"])
+        self.assertEqual(bad["kind"], "unknown")
         rules = K.asm_global_rules({"depth": "preempt"})
         ir = f'target triple = "{X86}"\ndefine void @f() {{\n  {malformed}\n  ret void\n}}\n'
         bad, = K.asm_sites(next(iter(K.iter_functions(ir, asm_rules=rules))))

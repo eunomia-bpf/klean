@@ -2362,6 +2362,63 @@ def arrives (cs : Plan) (p l : String) (e : Env) : Bool :=
   | some shared => subset e shared
   | none => edge cs.cuts p l e
 
+/-- The listed cases cover the whole span. The length guard comes first so
+that a wide span is never enumerated. -/
+def exhaustive (s : Span) (cases : List Case) : Bool :=
+  decide (s.hi - s.lo < cases.length) &&
+  (List.range (s.hi - s.lo + 1)).all fun i => cases.any fun c => mask 64 c.value == s.lo + i
+
+/-- Destinations a switch can reach from a bounded selector. Without a bound,
+every listed destination remains. -/
+def switchTargets (b : Value) (d : String) (cases : List Case) : List String :=
+  match b with
+  | some (some s) =>
+    let listed := (cases.filter fun c =>
+      decide (s.lo ≤ mask 64 c.value ∧ mask 64 c.value ≤ s.hi)).map Case.target
+    if exhaustive s cases then listed else d :: listed
+  | _ => d :: cases.map Case.target
+
+/-- The destination taken by the existing terminator semantics is kept. -/
+theorem switchTargets_sound {rt : Rt} {ty : Ty} {e : Env} {v : Val} {d l : String}
+    {cases : List Case} (h : Holds rt e)
+    (run : finish rt ty (.switch v d cases) = some (.jump l)) :
+    l ∈ switchTargets (read e 64 v) d cases := by
+  have all : l ∈ d :: cases.map Case.target := SSA.jump run
+  have sound := read_sound h 64 v
+  unfold switchTargets
+  split
+  case h_2 => exact all
+  rename_i s bounded
+  rw [bounded] at sound
+  obtain ⟨w, value, inside⟩ := sound
+  have concrete : evalVal rt 64 v = some w := by simp [evalVal, value, Scalar.concrete]
+  simp only [finish, concrete, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+    Option.some.injEq, Exit.jump.injEq] at run
+  dsimp only
+  cases found : cases.find? (fun c => mask 64 c.value == w) with
+  | some c =>
+    rw [found] at run
+    simp only [Option.map_some, Option.getD_some] at run
+    have eq : mask 64 c.value = w := by simpa using List.find?_some found
+    have mem : l ∈ (cases.filter fun c =>
+        decide (s.lo ≤ mask 64 c.value ∧ mask 64 c.value ≤ s.hi)).map Case.target :=
+      List.mem_map.mpr ⟨c, List.mem_filter.mpr
+        ⟨List.mem_of_find?_eq_some found, decide_eq_true (eq ▸ inside)⟩, run⟩
+    split
+    · exact mem
+    · exact List.mem_cons_of_mem _ mem
+  | none =>
+    rw [found] at run
+    simp only [Option.map_none, Option.getD_none] at run
+    split
+    · rename_i full
+      simp only [exhaustive, Bool.and_eq_true, List.all_eq_true, List.any_eq_true] at full
+      obtain ⟨c, mem, hit⟩ := full.2 (w - s.lo)
+        (List.mem_range.mpr (Nat.lt_succ_of_le (Nat.sub_le_sub_right inside.2 _)))
+      rw [Nat.add_sub_of_le inside.1] at hit
+      exact absurd hit (List.find?_eq_none.mp found c mem)
+    · exact run ▸ List.mem_cons_self
+
 /-- For a callee we may only need the result of a successful return.
 Both successors still have to preserve its invariant. Only a row checking
 all of its own selectors can be used as a dispatch root. -/
@@ -2369,7 +2426,8 @@ def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : 
   match term with
   | .cbr c yes no => (!cs.selectors || (read e 1 c).isSome) &&
     arrives cs p yes (refineBranch e g c true) && arrives cs p no (refineBranch e g c false)
-  | .switch v .. => (!cs.selectors || (read e 64 v).isSome) && (SSA.targets term).all fun l => arrives cs p l e
+  | .switch v d cases => (!cs.selectors || (read e 64 v).isSome) &&
+    (switchTargets (read e 64 v) d cases).all fun l => arrives cs p l e
   | .br l => arrives cs p l e
   | .ret v => returns cs e v
   | .unreachable => true
@@ -2468,7 +2526,7 @@ private theorem jump_sound {l : String} {b : Block}
   case br =>
     simp [SSA.targets] at target
     exact ⟨e, target.symm ▸ out, h⟩
-  case switch => exact ⟨e, List.all_eq_true.mp out.2 l target, h⟩
+  case switch => exact ⟨e, List.all_eq_true.mp out.2 l (switchTargets_sound h run), h⟩
   case cbr =>
     simp [finish, Option.bind_eq_some_iff] at run
     obtain ⟨x, hx, rfl⟩ := run

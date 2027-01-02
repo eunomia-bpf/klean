@@ -5,8 +5,8 @@ open Solver.Resource.Shared Iris Iris.ORA
 
 namespace CounterTest
 
-def block : Resource.Block := ⟨[], [], true, [0]⟩
-def leaf : Resource.Fn := ⟨⟨0, 0, [0]⟩, [block]⟩
+def block : Resource.Block := ⟨[], [], true, [0], [], []⟩
+def leaf : Resource.Fn := ⟨⟨0, 0, [0], []⟩, [block]⟩
 
 example : accepts leaf block = true := by decide
 example : ¬ (✓ view 1 2) := by rw [view_valid_iff]; decide
@@ -14,9 +14,10 @@ example : ✓ view 5 3 := view_valid_iff.mpr (by decide)
 
 -- Balanced arithmetic alone cannot stand in for projected counter actions.
 def active : Resource.Block := { block with acts := [.acq 1, .rel 1] }
-def nested : Resource.Fn := ⟨⟨0, 1, [0]⟩, [active]⟩
+def nested : Resource.Fn := ⟨⟨0, 1, [0], []⟩, [active]⟩
 example : Resource.check (.leaf 0 nested) = true ∧ accepts nested active = false := by decide
-example : accepts { leaf with sum := ⟨0, 0, [0, 1]⟩ } block = false := by decide
+example : accepts { leaf with sum := ⟨0, 0, [0, 1], []⟩ } block = false := by decide
+example : accepts { leaf with sum := ⟨0, 0, [0], [3]⟩ } block = false := by decide
 
 -- Both arms reach a return. Replacing the first RET with a tail jump or
 -- inserting an actual counter store cannot earn a closed receipt.

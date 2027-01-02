@@ -241,6 +241,7 @@ jobs:
           python3 tests/extractor/test_negative_shifts_divisions.py
           python3 tests/extractor/test_negative_width1.py
           python3 tests/extractor/test_negative_terminator_shape.py
+          python3 tests/extractor/test_negative_glob_addr.py
           python3 tests/extractor/test_negative_operand_arity.py
           python3 tests/extractor/test_has_extram.py
           python3 tests/extractor/test_negative_arity.py

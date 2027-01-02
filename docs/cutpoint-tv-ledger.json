@@ -513,6 +513,6 @@
       ]
     }
   ],
-  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). For duplicate definitions (strchr and strnlen), llvm-dwarfdump must identify the matching subprogram name and extent and a unique absolute compilation unit matching the IR source_filename. Both resolve to lib/string.c. This checks unit identity, not reproducibility of the compilation. Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
+  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). For duplicate definitions (strchr and strnlen), llvm-symbolizer must map the first and last bytes of the linked symbol to its name, entry address and the same absolute source file. Exactly one IR source_filename must match that file. Both resolve to lib/string.c. This checks source attribution only. It does not prove reproducibility of the compilation. Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
   "acyclic_replay": "docs/tv-identity-ledger.json"
 }

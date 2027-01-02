@@ -30,20 +30,23 @@ def cycle(fn):
 
 
 def linked_definition(path, pc, size, name, definitions):
-    """Disambiguate only by the linked subprogram's compilation unit."""
+    """Require a unique source match at both ends of a duplicate symbol."""
     if len(definitions) > 1:
-        dump = subprocess.check_output(
-            ["llvm-dwarfdump", f"--lookup={pc:#x}", path], text=True)
-        unit, _, sub = dump.partition("DW_TAG_subprogram")
-        sources = re.findall(r'DW_AT_name\s+\("(/[^"]*)"\)', unit)
-        starts = re.findall(r"DW_AT_low_pc\s+\((0x[0-9a-fA-F]+)\)", sub)
-        ends = re.findall(r"DW_AT_high_pc\s+\((0x[0-9a-fA-F]+)\)", sub)
-        names = re.findall(r'DW_AT_(?:name|abstract_origin)\s+\((?:0x\w+ )?"([^"]+)"\)', sub)
-        if ("DW_TAG_compile_unit" not in unit or len(sources) != 1 or names != [name]
-                or [int(x, 16) for x in starts] != [pc]
-                or [int(x, 16) for x in ends] != [pc + size]):
-            raise ValueError(f"missing linked unit for {name}")
-        definitions = [(src, fn) for src, fn in definitions if src == sources[0]]
+        first, last = json.loads(subprocess.check_output([
+            "llvm-symbolizer", f"--obj={path}", "--output-style=JSON", "--verbose",
+            "--no-inlines", hex(pc), hex(pc + size - 1)]))
+        start, = first["Symbol"]
+        end, = last["Symbol"]
+        source = start.get("StartFileName", "")
+        if (not Path(source).is_absolute() or any(
+                frame.get("FunctionName") != name or frame.get("StartFileName") != source
+                or int(frame.get("StartAddress") or "0", 16) != pc for frame in (start, end))):
+            raise ValueError(f"missing linked source for {name}")
+        # Require the exact compiler-emitted module directive. No basename
+        # or suffix matching, even if only one public definition remains.
+        directive = f'source_filename = "{source}"'
+        definitions = [(text, fn) for text, fn in definitions
+                       if directive in text.splitlines()]
     if len(definitions) != 1:
         raise ValueError(f"expected one source definition for {name}")
     _, fn = definitions[0]
@@ -65,11 +68,9 @@ def extract_rows(path, ir, names):
     for _, file in tv.cache.inputs(ir, None):
         text = file.read_text()
         if pat.search(text):
-            source = re.search(r'^source_filename = "([^"]+)"$', text, re.M)
-            unit = tv.extract.decode_hex_escapes(source[1]) if source else None
             for fn in tv.extract.iter_functions(text):
                 if fn["name"] in sources:
-                    sources[fn["name"]].append((unit, fn))
+                    sources[fn["name"]].append((text, fn))
     rows = []
     for name in names:
         ((pc, size), (table, slot)), = found[name].items()

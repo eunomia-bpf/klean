@@ -236,6 +236,7 @@ jobs:
           python3 tests/extractor/test_negative_operand_arity.py
           python3 tests/extractor/test_has_extram.py
           python3 tests/extractor/test_negative_arity.py
+          python3 tests/extractor/test_negative_asm_locks.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

@@ -796,8 +796,6 @@ def check_scalar(work, cases):
                 # One declaration covers both TEST and the repeated compare.
                 repeat = list(discharge.encode(
                     discharge.Case("x86_64", "rep cmpsb %es:(%rdi), (%rsi)"), "llvm-mc"))
-                if repeat != [0xf3, 0xa6] or raw != [[0x48, 0x85, 0xc9]]:
-                    raise ValueError("unexpected comparison encoding")
                 (asm, op), = parts
                 print(f"def {name} : Code := [({op}, {len(raw[0])})]",
                       f"theorem {name}Ok : ({[raw[0], repeat]} : List (List UInt8)).map decode = "

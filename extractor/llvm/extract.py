@@ -503,7 +503,12 @@ def parse_inline_asm(body, result, triple, callbr=False):
     end = closing_paren(body, match.end())
     if end is None:
         return {"result": result, "op": "extram", "raw": body}
-    operands = [a.strip() for a in split_top(body[match.end():end]) if a.strip()]
+    # An empty top-level slot is malformed IR, not a dropped operand: a
+    # genuinely empty `()` has one blank field and stays zero arguments.
+    parts = split_top(body[match.end():end])
+    if len(parts) > 1 and any(not p.strip() for p in parts):
+        return {"result": result, "op": "extram", "raw": body}
+    operands = [a.strip() for a in parts if a.strip()]
     flags = match[1].split()
     text, constraints = match[2][1:-1], match[3][1:-1]
     site = {
@@ -586,7 +591,14 @@ def parse_call(body, result, op):
             if end is None:
                 break
         direct = operand.startswith("@")
-        inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
+        # An empty top-level slot is malformed IR, not a dropped operand: a
+        # genuinely empty `()` has one blank field and stays zero arguments.
+        # This runs before the checked-intrinsic arity test, so an empty
+        # slot cannot collapse a three-field list into a two-operand call.
+        parts = split_top(body[start:end])
+        if len(parts) > 1 and any(not p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": body}
+        inputs = [a.strip() for a in parts if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,

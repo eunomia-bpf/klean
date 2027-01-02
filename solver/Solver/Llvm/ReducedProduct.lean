@@ -2001,17 +2001,21 @@ theorem advance_sound (h : Valid r a)
         rw [src] at hs
         have pred := congrArg Rt.pred hp
         exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
-    case extractvalue =>
+    case extractvalue v idx =>
       rw [eq] at run
-      simp [applyInstr, Option.bind_eq_some_iff] at run
-      obtain ⟨_, _, rfl⟩ := run
+      -- The result is a checked field or an arbitrary value. Both keep the pairs.
+      have kept : t.pairs = r.pairs := by
+        simp only [applyInstr] at run
+        cases found : r.project v idx <;>
+          simp only [found, Option.pure_def, Option.some.injEq] at run <;>
+          subst run <;> cases st.result <;> rfl
       have hs := h.2
       cases src : a.source with
       | none => trivial
       | some s =>
         cases s <;> try trivial
         rw [src] at hs
-        cases st.result <;> exact hs
+        simpa only [Snapshot, Rt.project, kept] using hs
 
 /-- A comparison is available only through the immediately following
 terminator. A later write (even to a different name) forgets it. -/

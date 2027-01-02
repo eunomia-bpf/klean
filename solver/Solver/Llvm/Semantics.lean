@@ -65,6 +65,16 @@ def Scalar.freeze (bits choice : Nat) (x : Scalar) : Scalar :=
 theorem freeze_defined (w k : Nat) (x : Scalar) :
     ((x.freeze w k).concrete).isSome := by cases x <;> rfl
 
+/-- The value of an aggregate member that this interpreter does not track:
+any word, or poison. Each is selected by some choice. -/
+def Scalar.ofChoice (k : Nat) : Scalar :=
+  if k % 2 = 0 then .word (k / 2) else .poison
+
+theorem Scalar.ofChoice_surjective (x : Scalar) : ∃ k, Scalar.ofChoice k = x := by
+  cases x with
+  | word v => exact ⟨2 * v, by simp [ofChoice]⟩
+  | poison => exact ⟨1, rfl⟩
+
 /-- Symbolic addresses for standalone replay. A leading digit distinguishes
 lengths, then each Unicode scalar occupies 21 bits. A linked execution can
 supply its own bindings, including aliases and unresolved weak symbols. -/
@@ -97,7 +107,8 @@ structure Rt where
   /-- Shared by the leading phi instructions on this dynamic block visit.
   The first phi saves the incoming register list before writing its result. -/
   phiRegs : Option (List (String × Scalar)) := none
-  /-- A replay supplies one arbitrary choice per dynamic freeze. -/
+  /-- A replay supplies one arbitrary choice per dynamic freeze or
+  untracked aggregate operation. -/
   choices : Nat → Word := fun _ => 0
   cursor : Nat := 0
   /-- Block identities reserved for private storage by the embedding. It
@@ -137,6 +148,10 @@ def Rt.bindResult (r : Rt) (name : Option String) (v : Scalar) : Rt :=
   match name with
   | some n => r.set n v
   | none => r
+
+/-- Bind an arbitrary value, consuming one choice. -/
+def Rt.havoc (r : Rt) (name : Option String) : Rt :=
+  { r.bindResult name (Scalar.ofChoice (r.choices r.cursor)) with cursor := r.cursor + 1 }
 
 /-- Outside freeze the compact replay takes zero as one witness for undef. -/
 def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
@@ -859,8 +874,14 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let (v, _) ← inc.find? (fun x => x.2 == r.pred)
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
-  | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue .. | .extram .. =>
+  | .extractvalue src idx =>
+      -- Checked pairs keep their fields. Any other member is arbitrary.
+      match r.project src idx with
+      | some x => return bind x
+      | none => return r.havoc name
+  -- The aggregate is not tracked: its word over-approximates every member.
+  | .insertvalue .. => return r.havoc name
+  | .extram .. =>
       -- Unsupported operations may write memory or compute any value.
       none
 

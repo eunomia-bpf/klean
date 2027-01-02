@@ -31,7 +31,7 @@ example : occupied 0x7ffffffffffc 5 = false := by decide +kernel
 -- A CALL starting in the hole returns to the first high-canonical byte:
 -- the return is canonical but the fetch is not.
 example : occupied 0xffff7ffffffffffb 5 = false := by decide +kernel
-example : canonical (BitVec.ofNat 64 (0xffff7ffffffffffb + 5)) = true := by decide +kernel
+example : X86.canonical (BitVec.ofNat 64 (0xffff7ffffffffffb + 5)) = true := by decide +kernel
 -- The allocation boundary: the first high-canonical byte fetches cleanly,
 -- and a store ending exactly there may be followed by RET.
 example : checked 0xffff800000000000 [store, ret] = some true := by decide +kernel

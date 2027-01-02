@@ -1669,6 +1669,7 @@ run_meta do
     ``Solver.CallGraph.Relocation.Column.bound,
     ``Solver.CallGraph.Relocation.Installation.bound,
     ``Solver.CallGraph.Relocation.Use.bound,
+    ``Solver.CallGraph.Relocation.Use.Bound.targets,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,

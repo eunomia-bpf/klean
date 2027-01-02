@@ -551,12 +551,36 @@ install:
             self.assertTrue(site["write_frame"])
             records = result["rows"][site["row"]]["sites"][0]["installation"]["records"]
             self.assertEqual(len(records), 2)
-            # Corrupt one of the actual linked immediates. Never keep a subset.
+            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+            import replay
+            data = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+            # Keep the original certificate and change only the linked word.
+            # Combine the tiny fixture's modules for the negative replay.
+            imports, body = set(), []
+            for name, code in replay.scc.snapshot_modules(*data, (obj, image)):
+                if name in ("GraphProof", "Images", "InstallProof") or name.startswith("Inputs"):
+                    for line in code.splitlines():
+                        if line.startswith("import Solver."):
+                            imports.add(line)
+                        elif not line.startswith("import "):
+                            body.append(line)
+            proof = "\n".join([*sorted(imports), *body])
+
+            def check():
+                return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                                       "--stdin"], cwd=ROOT, input=proof, text=True, capture_output=True)
+
+            accepted = check()
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
             changed = bytearray(image.read_bytes())
             changed[records[1]["file_offset"]] ^= 1
             image.write_bytes(changed)
-            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
-            import replay
+            rejected = check()
+            log = rejected.stdout + rejected.stderr
+            self.assertEqual(rejected.returncode, 1, log)
+            self.assertIn("Installation.check", log)
+            self.assertIn("decide", log)
+            self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
             rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
             self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
 

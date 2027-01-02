@@ -443,4 +443,29 @@ theorem Use.bound {g img obj linked a u}
       (Bool.and_eq_true_iff.mp exactMatch).1).2
     exact of_decide_eq_true (all _ (List.mem_append_left _ (eq.symm ▸ List.mem_map_of_mem mem)))
 
+/-- Exact coverage in both directions, including repeated phi alternatives.
+This transfers an all-target property without treating one good arm as a
+proof for the other implementations. -/
+theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj linked a u) :
+    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known abi t) ∧
+      ∀ j, j ∈ t.targets ↔ ∃ e ∈ a.entries, e.implementation = j ∧
+        e.named g img = true ∧ e.immediate obj linked = true := by
+  have ok := binding.2.1
+  simp only [Use.check, Option.any_eq_true, Bool.and_eq_true] at ok
+  obtain ⟨r, hr, _, _, _, site, hs, good, same⟩ := ok
+  cases site with
+  | unknown => simp [exactSite] at same
+  | known abi t =>
+    refine ⟨r, abi, t, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
+    · have mem := List.all_eq_true.mp (Bool.and_eq_true_iff.mp same).2 j hit
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.contains_iff_mem.mp mem)
+      exact ⟨e, he, rfl, binding.1.2 e he⟩
+    · rintro ⟨e, he, rfl, _, _⟩
+      obtain ⟨_, _, row, _, _, hrow, hsite, ht⟩ := binding.2.2 e he
+      rw [hr] at hrow
+      cases Option.some.inj hrow
+      rw [hs] at hsite
+      cases Option.some.inj hsite
+      exact ht
+
 end Solver.CallGraph.Relocation

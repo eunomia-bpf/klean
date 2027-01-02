@@ -48,9 +48,9 @@ def ForShape (P : Fn → Prop) (f : Fn) : Prop := ∀ g, shape g = shape f → P
 an extracted operand is unread: it assumes only that the block shape is that
 of the source. -/
 theorem forShape {P : Fn → Prop} {f : Fn} {r : Ranks} {limit : Nat}
-    (sound : ∀ {g}, check g r limit = true → P g) (ok : check f r limit = true) :
+    (sound : ∀ g, check g r limit = true → P g) (ok : check f r limit = true) :
     ForShape P f :=
-  fun g same => sound (by rw [check_eq, same, ← check_eq]; exact ok)
+  fun g same => sound g (by rw [check_eq, same, ← check_eq]; exact ok)
 
 def remaining (r : Ranks) : Control → Nat
   | .running f => cost r f.block

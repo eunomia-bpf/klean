@@ -33,7 +33,7 @@ theorem calling_shape : ForShape (fun g => VerifiedReturning g [] 2) calling :=
 def stored : Fn :=
   { calling with blocks := [
       { label := "entry",
-        body := [{ result := none, body := .store (.i 32) (.imm 64) (.imm 1) 0 }],
+        body := [{ result := none, body := .store (.i 32) (.int 64 64) (.int 32 1) 0 }],
         term := .ret none }] }
 
 example : VerifiedReturning stored [] 2 := calling_shape stored rfl

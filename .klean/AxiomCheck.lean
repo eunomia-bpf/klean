@@ -1612,6 +1612,15 @@ run_cmd do
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Solver.CallGraph.ObjectFrame.fieldCall]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
+
+run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,

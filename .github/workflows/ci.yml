@@ -202,6 +202,7 @@ jobs:
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_unmodelled.py
+          python3 tests/extractor/test_negative_vector_lanes.py
           python3 tests/extractor/test_negative_conversion_direction.py
           python3 tests/extractor/test_negative_memory.py
           python3 tests/extractor/test_negative_returns.py
@@ -218,12 +219,15 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeEdges.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeFence.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeOperands.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativePhiEdge.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativePtrCompare.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePhiSource.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeVoid.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeBounds.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeAggregates.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeVectorLanes.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePtrtoint.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeAlloca.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeArgGlob.lean
@@ -232,6 +236,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativeConversionDirection.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCountdown.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeDangling.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeDispatch.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeDivisions.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeFreezeSwitch.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeGep.lean
@@ -269,6 +274,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/NegativeSplits.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeSuccessorHeight.lean
           python3 tests/extractor/test_negative_ptrtoint.py
+          python3 tests/extractor/test_negative_ptr_compare.py
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py

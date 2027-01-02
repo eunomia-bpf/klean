@@ -1,16 +1,18 @@
-"""Check one linked echo invocation on /dev/null or /proc/self/comm.
+"""Check one linked echo invocation on a pre-initialized null descriptor.
 
 The boot layout and observation offsets below describe the BusyBox, musl
 1.2.5 and Linux 7.4 fixture. Exploration proposes instruction lengths only.
 The proof embeds all three files again and starts from the initial state.
-The null case stops in kernel mode with RDI = 0 at __x64_sys_exit_group + 13
-(0xffffffff8105336d in this fixture), before executing call do_group_exit. The comm case stops after the
-exit-code store at do_exit + 0x148.
+The null case executes the call in __x64_sys_exit_group and stops at the entry of
+do_group_exit in kernel mode with RDI = 0. The addresses come from the ELF
+symbol table and the proof checks their names and extents on the same file.
+The comm case stops after the exit-code store at do_exit + 0x148.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,8 +20,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import imports
+import linked_array
 import pointers
 import translated
+from extract_asm_regions import Elf
 
 
 BIAS = 0x70000000
@@ -40,6 +44,41 @@ def symbols(path):
         if len(fields) == 3:
             result.setdefault(fields[2], int(fields[0], 16))
     return result
+
+
+# Fixture assumption: file_operations.write is 32 bytes into null_fops in this build.
+SLOT = 32
+HANDOFF = {"table": "null_fops", "service": "write_null",
+           "caller": "__x64_sys_exit_group", "callee": "do_group_exit"}
+
+
+def handoff(path):
+    """Propose symbol entries and the slot's segment; Lean checks both."""
+    elf = Elf(path)
+    wanted = {name: 1 if role == "table" else 2 for role, name in HANDOFF.items()}
+    syms = linked_array.symbols(elf, wanted)
+    found = {role: syms[name] for role, name in HANDOFF.items()}
+    slot = found["table"]["addr"] + SLOT
+    off, = struct.unpack_from("<Q", elf.data, 32)
+    stride, count = struct.unpack_from("<HH", elf.data, 54)
+    for i in range(count):
+        kind, _, _, va, _, size = struct.unpack_from("<II4Q", elf.data, off + i*stride)
+        if kind == 1 and va <= slot and slot + 8 <= va + size:
+            return found | {"load": i}
+    raise ValueError("unbacked function-pointer slot")
+
+
+def handoff_source(found):
+    literal = {role: linked_array.literal(found[role]) for role in HANDOFF}
+    return f"""
+def handoff : LinkedWrite.Handoff where
+  table := {literal["table"]}
+  offset := {SLOT}
+  load := {found["load"]}
+  service := {literal["service"]}
+  caller := {literal["caller"]}
+  callee := {literal["callee"]}
+"""
 
 
 def initial(names, images, rows, comm=False):
@@ -107,11 +146,6 @@ def bootOf (client library kernel : LinkedWrite.Object) : Boot where
 """
 
 
-def exit_call_pc(kernel):
-    """Address of the call instruction, before control enters do_group_exit."""
-    return kernel["__x64_sys_exit_group"] + 13
-
-
 def probe(paths, images, rows, names, comm=False):
     """Search for decoded lengths using the loadable prefix of each file."""
     lines = ["import Solver.EndToEnd.LinkedWrite", OPEN]
@@ -166,7 +200,7 @@ def explore : IO Unit := do""")
       break
 #eval explore
 """)
-    stop = names[2]["do_exit"] + 0x148 if comm else exit_call_pc(names[2])
+    stop = names[2]["do_exit"] + 0x148 if comm else names[2]["do_group_exit"]
     return "\n".join(lines).replace("DESTINATION", str(stop))
 
 
@@ -180,7 +214,8 @@ def route(trace, names):
     restore = perform + 2  # ENDBR64 and the result move, before RET
     resume = pcs.index(pcs[write] + 2, restore)
     status = pcs.index(client["echo_main"] + 0xa3, resume)  # after SETNE %bpl
-    cuts = [0, app, write, resume, status, terminate, len(trace)]
+    call = len(trace) - 1
+    cuts = [0, app, write, resume, status, terminate, call]
     counts = dict(zip(("dispatch", "request", "service", "compare", "finish", "terminate"),
                       (b - a for a, b in zip(cuts, cuts[1:]))))
     return f"""
@@ -198,9 +233,10 @@ def route : Route where
   statusReg := .rbp
   finish := {widths[status:terminate]}
   exitNumber := 231
-  terminate := {widths[terminate:]}
-  destination := {exit_call_pc(kernel)}
-""", counts
+  terminate := {widths[terminate:call]}
+  site := {pcs[call]}
+  destination := {kernel["do_group_exit"]}
+""", counts | {"call": 1}
 
 
 def output_route(trace, names, images):
@@ -247,7 +283,7 @@ def output_route(trace, names, images):
     return "\n".join(fields), counts
 
 
-def proof(paths, images, rows, names, proposal, comm=False):
+def proof(paths, images, rows, names, proposal, comm=False, *, found=None):
     """Bind parsed PT_LOAD tables, import receipts and the route to the same files."""
     lines = ["import Solver.EndToEnd.LinkedWrite", imports.certificate(*paths[:2], rows),
              OPEN, initial(names, images, rows, comm)]
@@ -269,10 +305,17 @@ def proof(paths, images, rows, names, proposal, comm=False):
     receipts = ".nil"
     for i in reversed(range(len(rows))):
         receipts = f".cons match{i} ({receipts})"
-    slot = names[2]["proc_pid_set_comm_operations" if comm else "null_fops"] + 32
+    slot = names[2]["proc_pid_set_comm_operations" if comm else "null_fops"] + SLOT
     target = list(names[2]["comm_write" if comm else "write_null"].to_bytes(8, "little"))
-    suffix = "Output" if comm else ""
-    lines.extend([proposal, f"""
+    lines.append(proposal)
+    if comm:
+        closure = """theorem closed : LinkedWrite.ClosedOutput boot route :=
+  LinkedWrite.closedOutput boot_valid (by decide +kernel)"""
+    else:
+        lines.append(handoff_source(found or handoff(paths[2])))
+        closure = """theorem closed : LinkedWrite.Closed boot route handoff :=
+  LinkedWrite.closed boot_valid (by decide +kernel) (by decide +kernel)"""
+    lines.extend([f"""
 def boot := bootOf Client.obj Provider.obj Supervisor.obj
 theorem boot_valid : boot.valid :=
   ⟨Client.valid, Provider.valid, Supervisor.valid, {receipts},
@@ -285,8 +328,7 @@ theorem fileOperation :
 theorem nonempty : ∃ s, LinkedWrite.InitialEnv boot s :=
   LinkedWrite.nonempty boot_valid
 
-theorem closed : LinkedWrite.Closed{suffix} boot route :=
-  LinkedWrite.closed{suffix} boot_valid (by decide +kernel)
+{closure}
 
 run_cmd do
   unless Klean.constantOk (← Lean.getEnv) ``boot_valid do throwError "invalid boot proof"
@@ -345,10 +387,16 @@ def replay(paths, directory, witness, comm=False):
         "boundaries": [
             "Boot.valid checks ELF load maps and the four dynamic imports",
             "InitialEnv fixes argv, TLS, allocator, stdio, task, stacks and descriptor table",
-            "fd 1 is /dev/null with null_fops.write = write_null",
+            "fd 1 is /dev/null; the run arrives at the write_null address",
+            "Initially the eight bytes at null_fops + 32, taken to be the write member, "
+            "encode write_null in one selected file-backed PT_LOAD and in RAM; other "
+            "segments covering that address are not excluded, and the run does not "
+            "show that dispatch read this slot",
+            "The symbol addresses are checked; their ELF virtual windows are not "
+            "bound to the bytes the boot mapping executes",
             "Unpatched linked vmlinux, sequential execution without interrupts",
-            f"Stopped at __x64_sys_exit_group + 13 ({exit_call_pc(names[2]):#x}) "
-            "in kernel mode with RDI = 0, before executing call do_group_exit",
+            f"Executed the call in __x64_sys_exit_group and stopped at the address of "
+            f"do_group_exit ({names[2]['do_group_exit']:#x}) in kernel mode with RDI = 0",
         ],
     }
     if comm:

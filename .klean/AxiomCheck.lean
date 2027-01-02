@@ -326,6 +326,7 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.LinkedWrite.nonempty,
+    ``Solver.EndToEnd.LinkedWrite.Handoff.Bound,
     ``Solver.EndToEnd.LinkedWrite.closed,
     ``Solver.EndToEnd.LinkedWrite.closedOutput,
     ``Solver.EndToEnd.UserSegment.opAt_decode,

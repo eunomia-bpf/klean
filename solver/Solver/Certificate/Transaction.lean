@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Projection
+import Solver.Core.Projection
 
 /-! A single coherent allocation, one outstanding transaction, one foreground
 continuation and a non-nesting completion handler. The device can advance

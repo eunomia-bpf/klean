@@ -8,7 +8,7 @@ import Solver.Machine.Memory.Progress
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
-import Solver.EndToEnd.PagedBlock
+import Solver.EndToEnd.TranslatedBlock
 import Solver.AxiomGate
 import Solver.Flow
 import Solver.Flow.Projection

@@ -7,6 +7,7 @@ checker independently evaluates every instruction, guard, and successor.
 from collections import deque
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from functools import cached_property
 from io import StringIO
 import json
 import re
@@ -487,7 +488,11 @@ def counter_floor(update, test, side):
         return None
     if update["op"] == "add" and update.get("flags", {}).get("nuw"):
         return 0
-    if update["op"] == "lshr":
+    if update["op"] == "udiv":
+        if step < 2 or update.get("flags", {}).get("exact"):
+            return None
+        stride = 1
+    elif update["op"] == "lshr":
         if step >= width or update.get("flags", {}).get("exact"):
             return None
         stride = 1
@@ -673,7 +678,7 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn, calls=None, results=None, *, selectors=True, stores=False, parameters=None):
+def infer(fn, calls=None, results=None, *, selectors=True, stores=False, parameters=None, retain_stores=False):
     calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -698,7 +703,7 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False, paramet
                     k = int(value)
                     thresholds.update((max(0, k-1), k, k+1))
     thresholds = sorted(thresholds)
-    live = live_inputs(blocks, stores=stores)
+    live = live_inputs(blocks, stores=stores or retain_stores)
     index = {l: i for i, l in enumerate(blocks)}
     start = ("", "entry")
     if parameters is None:
@@ -752,7 +757,46 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False, paramet
     return cuts
 
 
-def store_plan(fn):
+class ReducedProduct:
+    """One fixed point per entry assumption. A failed observation cannot
+    invalidate the other projections or justify assuming full arity."""
+    def __init__(self, fn):
+        self.fn = fn
+        self.blocks = dict(fn["blocks"])
+        self.slot = fn.get("entry_slot")
+
+    @cached_property
+    def step_parameters(self):
+        entry = self.blocks.get("entry")
+        if not entry:
+            return []
+        first = entry[0]
+        strict = (first["op"] in SCALAR | {"icmp", "trunc"}
+                  and first.get("lhs", first.get("v", "")).startswith("%"))
+        return self.fn["pnames"][:1] if strict else []
+
+    @cached_property
+    def cuts(self):
+        return infer(self.fn, selectors=False, retain_stores=True)
+
+    @cached_property
+    def step_cuts(self):
+        if self.step_parameters == self.fn["pnames"]:
+            return self.cuts
+        return infer(self.fn, selectors=False, retain_stores=True, parameters=self.step_parameters)
+
+    @cached_property
+    def encoded(self):
+        return certificate(self.cuts) if self.cuts else None
+
+    def project(self, *, selectors=False, stores=False):
+        if self.cuts and all(transfer(self.blocks[label], pred, self.slot, env, {},
+                                      check=selectors, stores=stores) is not None
+                             for (pred, label), env in self.cuts.items()):
+            return dict(cuts=self.encoded)
+
+
+def store_plan(fn, product=None):
     """Check explicit stores even across arbitrary replies.
 
     Unhandled intrinsics and assembly lower to calls. Transfer forgets
@@ -763,10 +807,7 @@ def store_plan(fn):
         return None
     if any("call_ranges" in i for _, _, i in extract.instructions(fn)):
         return None
-    cuts = infer(fn, selectors=False, stores=True)
-    if cuts is None:
-        return None
-    return dict(cuts=certificate(cuts))
+    return (product or ReducedProduct(fn)).project(stores=True)
 
 
 def store_report(total, count):

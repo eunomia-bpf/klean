@@ -268,3 +268,78 @@ example : LoopBound.checkCycles (withCall (.fn "f") "v") [("entry", 2), ("loop",
   by decide +kernel
 example : LoopBound.LocalCycles (nested "inc" "dec") :=
   LoopBound.localCycles_of_check (levels := []) (by decide +kernel)
+
+-- Increment through the all-ones boundary. Either a moving target or
+-- an even stride would invalidate the modular distance argument.
+private def toEnd (stride : Int) (dst : String) :=
+  single (.i 64) ⟨some "next", .binop .add {} 64 (.reg "x") (.int 64 stride)⟩
+    ⟨some dst, .zext 64 64 (.reg "next") false⟩ (.icmp .ne 64 (.reg "next") (.reg "n"))
+
+example : LoopBound.Verified (toEnd 1 "copy") limit :=
+  verified (a := one (.distance "n")) (by decide +kernel)
+example : check (toEnd 2 "copy") (one (.distance "n")) limit = false := by decide +kernel
+example : check (toEnd 1 "n") (one (.distance "n")) limit = false := by decide +kernel
+example : check (toEnd 1 "copy") (one (.distance "p")) limit = false := by decide +kernel
+example : distanceRank 8 (some (.word 0)) (some (.word 1)) <
+    distanceRank 8 (some (.word 255)) (some (.word 1)) := by decide +kernel
+
+example : LoopBound.Verified (counter .udiv {} 10 .ne 0) 1292 :=
+  verified (a := plan 1) (by decide +kernel)
+example : check (counter .udiv {} 1 .ne 0) (plan 1) 1292 = false := by decide +kernel
+
+private def leaf (term : Term) : Fn :=
+  { name := "f", params := [], ret := .i 64, blocks := [⟨"entry", [], term⟩] }
+
+private def leafPlan : Plan := #[⟨"", "entry", 1, 0, "", 0, 0, 0, 0, 0, none⟩]
+
+example : LoopBound.Direct.Verified (withCall (.fn "f") "v")
+    (leaf (.ret (some (.int 64 3)))) (limit * 3) :=
+  LoopBound.Direct.verified (cost := 1)
+    (responding_sound (a := one 1) (by decide +kernel))
+    (by decide +kernel) (by decide +kernel) (directEntry (a := leafPlan) (by decide +kernel))
+
+-- A caller-only bound says nothing about a spinning or missing callee.
+example : tableOK (leaf (.br "entry")) leafPlan 1 = false := by decide +kernel
+example : LoopBound.Direct.boundTo (withCall (.fn "other") "v") (leaf (.ret none)) = false :=
+  by decide +kernel
+
+open InductiveBound.Sentinel
+
+private def buffer (bytes : List UInt8) : Mem :=
+  ⟨2, [(1, { bytes, init := List.replicate bytes.length true })]⟩
+
+-- A concrete initialized zero, including room for the post-load GEP.
+example : terminated (buffer [23, 7, 0, 9]) [1] (ptrOf 1 0) 2 = true := by decide +kernel
+example : terminated (buffer [23, 7, 8, 9]) [1] (ptrOf 1 0) 2 = false := by decide +kernel
+example : terminated (buffer [23, 7, 0]) [1] (ptrOf 1 0) 2 = false := by decide +kernel
+example : terminated (buffer [23, 7, 0, 9]) [] (ptrOf 1 0) 2 = false := by decide +kernel
+example : terminated (buffer [23, 7, 0, 9]) [1] (ptrOf 1 0) 3 = false := by decide +kernel
+
+-- No distance witnesses an unterminated span. The last byte cannot
+-- even advance, and no earlier iteration sees the required zero.
+example (n : Nat) : terminated (buffer [11, 19, 27]) [1] (ptrOf 1 0) n = false := by
+  cases n with
+  | zero => decide +kernel
+  | succ n =>
+    cases n with
+    | zero => decide +kernel
+    | succ n =>
+      cases n with
+      | zero => decide +kernel
+      | succ n => rfl
+
+example : terminated ⟨2, [(1, { bytes := [0,0], init := [true,true], poison := [true,false] })]⟩
+    [1] (ptrOf 1 0) 0 = false := by decide +kernel
+example : terminated ⟨2, [(1, { bytes := [0,0], init := [false,true] })]⟩
+    [1] (ptrOf 1 0) 0 = false := by decide +kernel
+
+-- Reading from a computed address forces it to be concrete, even
+-- though the loop branch only tests the unconstrained loaded byte.
+private def addressLoop (flags : Flags) (ptr : String) :=
+  single (.i 64) ⟨some "next", .binop .add flags 64 (.reg "x") (.int 64 1)⟩
+    ⟨some "b", .load (.i 8) (.reg ptr) 0⟩ (.icmp .ne 8 (.reg "b") (.int 8 0))
+
+example : LoopBound.Verified (addressLoop {nuw := true} "next") limit :=
+  verified (a := one 0) (by decide +kernel)
+example : check (addressLoop {} "next") (one 0) limit = false := by decide +kernel
+example : check (addressLoop {nuw := true} "p") (one 0) limit = false := by decide +kernel

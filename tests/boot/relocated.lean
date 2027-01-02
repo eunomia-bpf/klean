@@ -1,4 +1,4 @@
-import Solver.EndToEnd.BootRelocation
+import Solver.EndToEnd.Boot
 
 /-! Relocation tables for two instruction sets applied to a real ELF64 byte
 string. Expected encodings are those `ld.lld --no-relax` produces for the same

@@ -198,12 +198,14 @@ structure Routed (r : Route) (cfg : Cfg) (key : String) (i : Tid)
   exit : foldEffects cfg r.blocks [] = some []
   concrete : Transfer (r.project cfg) key i s h u v pc count
 
-theorem routed {r : Route} {cfg : Cfg} {inv : Inv} {key : String} {i : Tid}
-    {s h u v : MachineState P} {pc : MachineState P → Option Nat} {count : MachineState P → Nat}
-    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
-    (entry : pc s = some 0) (branch : pc u = some 1) (ret : pc v = none)
-    (up : count h = count s + 1) (down : count u = count s) (kept : count v = count u) :
-    Routed r cfg key i s h u v pc count := by
+/-- Preserve the original walk and expose the checked two-block projection
+for the concrete machine transfer. -/
+theorem Route.sound {r : Route} {cfg : Cfg} {inv : Inv} {key : String}
+    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true) :
+    WalkFrom cfg cfg.entry r.blocks ∧ foldExcludes cfg r.blocks [] = true ∧
+    foldEffects cfg r.blocks [] = some [] ∧
+    checkInvE (r.project cfg) #[some [], some []] [] [] = true ∧
+    accepts (r.project cfg) 1 key = true := by
   simp only [Route.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
   obtain ⟨⟨⟨⟨⟨bound, start⟩, edges⟩, last⟩, acts⟩, cert⟩ := ok
   have walk : WalkFrom cfg cfg.entry r.blocks := by
@@ -216,6 +218,15 @@ theorem routed {r : Route} {cfg : Cfg} {inv : Inv} {key : String} {i : Tid}
   obtain ⟨_, safe, finish⟩ := checkInvE_sound cfg inv [] [] checked _ _ _ walk bound
     (checkInvE_entry _ _ _ _ checked)
   obtain ⟨_, done, rfl⟩ := finish last
+  exact ⟨walk, safe, done, cert, acts⟩
+
+theorem routed {r : Route} {cfg : Cfg} {inv : Inv} {key : String} {i : Tid}
+    {s h u v : MachineState P} {pc : MachineState P → Option Nat} {count : MachineState P → Nat}
+    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
+    (entry : pc s = some 0) (branch : pc u = some 1) (ret : pc v = none)
+    (up : count h = count s + 1) (down : count u = count s) (kept : count v = count u) :
+    Routed r cfg key i s h u v pc count := by
+  obtain ⟨walk, safe, done, cert, acts⟩ := Route.sound checked ok
   exact ⟨walk, safe, done, transfer cert acts entry branch ret up down kept⟩
 
 end Solver.Certificate.CounterTransfer

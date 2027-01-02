@@ -385,31 +385,40 @@ generated proof also exhibits a quiet kernel state for the handler premise.
 
 Lean then replays the decoded fast path between the save and the test:
 `do_syscall_64`, the compare tree in `x64_sys_call`, `__x64_sys_write`, and
-the exit work back to the test instruction. It checks that the service
-receives the caller's three arguments, that the returned count is stored
-in the saved RAX slot, that the other saved slots and the callee-saved
-registers survive, and that the success byte is nonzero. On this path the
-kernel does not read the saved original RAX: the number arrives in RSI.
-Changing the result offset or the success byte in a copy of the image
-makes the certificate fail.
+the exit work back to the test instruction, including
+`arch_exit_to_user_mode_prepare` and its alternative-instruction stub. It
+checks that the service receives the caller's three arguments, that the
+returned count is stored in the saved RAX slot, that the other saved slots and
+the callee-saved registers survive the exit work, and that the success byte is
+nonzero. On this path the kernel does not read the saved original RAX: the
+number arrives in RSI. The stub lies in a second loadable segment, which the
+ELF file does not mark executable; the certificate binds its bytes with the
+file's own permission bits.
 
-The write service and the user-mode exit preparation are not executed.
-Each is assumed to return under the calling convention, the service with
-the copy count. The task words read on this path are assumed quiet, the
-saved trap flag clear and the return address in user range. STI, CLI and
+Only the write service is not executed. It is assumed to return under the
+calling convention with the copy count. The task words read on this path are
+assumed quiet, bit 6 of the CPU feature byte tested by the exit work clear,
+the saved trap flag clear and the return address in user range. STI, CLI and
 the GS exchanges only advance the instruction pointer or stay outside the
-model. The image is the unpatched ELF file. Under those premises the
-caller reads all 12 bytes and receives 12 in RAX. Given a continuation
-that compares that count with the request and reaches the exit stub, the
-next trap carries status zero. Runtime loading, the intervening control
-paths, the application code which fills the buffer, actual device
-readiness, physical delivery and process termination remain open. The
-host trace supplies no evidence of UART traffic.
+model. The replayed bytes are the linked ones, before the booted kernel
+patches its alternative sites, so a running kernel may execute different
+instructions at those sites. Under those premises the caller reads all 12
+bytes and receives 12 in RAX. Given a continuation that compares that count
+with the request and reaches the exit stub, the next trap carries status zero.
+Runtime loading, the intervening control paths, the application code which
+fills the buffer, actual device readiness, physical delivery and process
+termination remain open. The host trace supplies no evidence of UART traffic.
+
+The replay also rejects these changes: a different observed payload byte, a
+count stored beside the saved result slot, a false success byte, a restore
+which reloads the wrong register, exit work which overwrites the saved-frame
+pointer, and an exit stub which loads the status register. The first is a
+comparison with the expected bytes, not a proof of how the buffer is filled.
 
 The handler premise of the certificate names existential kernel states. Once one quiet state exists,
 `FullWrite.Handled` is equivalent to assuming the register file at SYSRETQ
 (`FullWrite.Handled.iff_ready`). The replay shows that this register file is
-what the decoded fast path computes under the two contracts above. It does
+what the decoded fast path computes under the service contract above. It does
 not show that a kernel execution takes that path.
 
 The client side has a limit of its own. This build has no applet which

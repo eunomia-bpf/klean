@@ -85,6 +85,7 @@ jobs:
             curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
+      - run: sudo apt-get update -qq && sudo apt-get install -y python3-pyelftools python3-z3
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
@@ -106,6 +107,10 @@ jobs:
             .lake/packages
             .lake/build
           key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+      - name: Install Python ISA dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends python3-capstone python3-pyelftools
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py

@@ -229,6 +229,7 @@ CASES = {
                       "some .poison", "some (.word 255)"),
     "overshift": ("evalBinary .shl {} 8 (.word 1) (.word 8)", "some .poison", "some (.word 0)"),
     "signed_min": ("evalBinary .sdiv {} 8 (.word 128) (.word 255)", "none", "some (.word 128)"),
+    "i1_poison": ("evalBinary .sdiv {} 1 .poison (.word 1)", "some .poison", "none"),
     "signed_order": ("compareInt .slt 8 255 1", "true", "compareInt .ult 8 255 1"),
     "exact": ("evalBinary .udiv {exact := true} 8 (.word 7) (.word 2)",
               "some .poison", "some (.word 3)"),
@@ -297,6 +298,9 @@ run_meta do
 
     def test_reject_signed_min(self):
         self.rejection("signed_min")
+
+    def test_reject_i1_poison(self):
+        self.rejection("i1_poison")
 
     def test_reject_signed_order(self):
         self.rejection("signed_order")

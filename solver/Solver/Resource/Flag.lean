@@ -82,4 +82,16 @@ theorem orMask_preserves_testBit {x v f : Nat}
   rw [Nat.testBit_or, h i hi]
   simp
 
+/-- A unit acquisition cannot carry into a high flag field if there
+is room in the low counter field. The flag width is unrestricted. -/
+theorem acquire_high {x y bits : Nat} (up : y = x + 1)
+    (room : x % 2 ^ bits + 1 < 2 ^ bits) : y / 2 ^ bits = x / 2 ^ bits := by
+  have pos : 0 < 2 ^ bits := Nat.pow_pos (by decide)
+  have split := Nat.mod_add_div x (2 ^ bits)
+  apply Nat.div_eq_of_lt_le
+  · rw [Nat.mul_comm]
+    omega
+  · rw [Nat.mul_comm, Nat.mul_add, Nat.mul_one]
+    omega
+
 end Solver.Resource

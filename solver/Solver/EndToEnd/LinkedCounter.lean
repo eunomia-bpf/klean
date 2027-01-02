@@ -607,6 +607,12 @@ inductive Action where
   | store (z : Size) (ea : Ea) (src : Operand)
   | unary (k : UnKind) (z : Size) (ea : Ea)
   | alu (k : BinKind) (z : Size) (ea : Ea) (src : Operand)
+  | cas (z : Size) (ea : Ea) (r : GPR)
+  | swap (z : Size) (ea : Ea) (r : GPR)
+  | fetchAdd (z : Size) (ea : Ea) (r : GPR)
+  | bitImm (z : Size) (r : GPR) (v : Val)
+  | bitRead (z : Size) (ea : Ea) (r : GPR)
+  | count (k : BitCntKind) (z : Size) (r : GPR) (src : Operand)
   | widen
 
 def Action.op : Action → _root_.X86.Op
@@ -614,6 +620,12 @@ def Action.op : Action → _root_.X86.Op
   | .store z ea src => .mov z (.mem ea) src
   | .unary k z ea => .un k z (.mem ea)
   | .alu k z ea src => .bin k z (.mem ea) src
+  | .cas z ea r => .cmpxchg z (.mem ea) r
+  | .swap z ea r => .xchg z (.mem ea) (.reg r)
+  | .fetchAdd z ea r => .xadd z (.mem ea) r
+  | .bitImm z r v => .bit .bt z (.reg r) (.imm v)
+  | .bitRead z ea r => .bit .bt z (.mem ea) (.reg r)
+  | .count k z r src => .bitcnt k z r src
   | .widen => .cext .cdqe
 
 def classify (op : _root_.X86.Op) : Option Action :=
@@ -624,17 +636,27 @@ def classify (op : _root_.X86.Op) : Option Action :=
     | .mov z (.mem ea) src => some (.store z ea src)
     | .un k z (.mem ea) => some (.unary k z ea)
     | .bin k z (.mem ea) src => some (.alu k z ea src)
+    | .cmpxchg z (.mem ea) r => some (.cas z ea r)
+    | .xchg z (.mem ea) (.reg r false) => some (.swap z ea r)
+    | .xadd z (.mem ea) r => some (.fetchAdd z ea r)
+    | .bit .bt z (.reg r false) (.imm v) => some (.bitImm z r v)
+    | .bit .bt z (.mem ea) (.reg r false) => some (.bitRead z ea r)
+    | .bitcnt k z r src => some (.count k z r src)
     | .cext .cdqe => some .widen
     | _ => none
 
 def safe (a : Val) (c : Cpu) (n : Nat) : Action → Bool
   | .basic (.plain _ op) => op.valid
   | .basic (.call _) | .basic (.push _) => apart a .q (c.regs.get .rsp - 8)
-  | .store z ea _ | .unary _ z ea | .alu _ z ea _ =>
+  | .fetchAdd z ea r =>
+    let nr := c.rip + BitVec.ofNat 64 n
+    let next := c.setReg z r (c.readOperand z nr (.mem ea))
+    apart a z (ea.addr next nr)
+  | .cas z ea _ | .swap z ea _ | .store z ea _ | .unary _ z ea | .alu _ z ea _ =>
     apart a z (ea.addr c (c.rip + BitVec.ofNat 64 n))
   | _ => true
 
-set_option maxHeartbeats 1300000 in
+set_option maxHeartbeats 1700000 in
 theorem safe_word {act : Action} {a : Val} {c : Cpu} {n : Nat}
     (live : c.stopped = false) (legal : act.op.lockIllegal = false)
     (ok : safe a c n act = true) :
@@ -663,6 +685,41 @@ theorem safe_word {act : Action} {a : Val} {c : Cpu} {n : Nat}
       simp only [Action.op, LinkedFlow.Action.op]
       simp only [word, Cpu.readMem, Cpu.push, Cpu.writeMem, Cpu.setReg, Cpu.setRip]
       apply frame; exact ok
+  | cas z ea r =>
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, Operand.isImm, Bool.false_eq_true, ite_false]
+    split
+    · simp only [word, Cpu.readMem, Cpu.setRip, Cpu.writeOperand, Cpu.writeMem, Cpu.setFlags]
+      apply frame; exact ok
+    · rfl
+  | swap z ea r =>
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, word, Cpu.readMem, Cpu.setRip, Cpu.writeOperand, Cpu.writeMem,
+      Cpu.setReg, Operand.isImm, wellFormed2, Operand.isMem, Bool.or_self, Bool.not_false,
+      Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false]
+    apply frame; exact ok
+  | fetchAdd z ea r =>
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, Operand.isImm, Bool.false_eq_true, ite_false, word, Cpu.readMem,
+      Cpu.setRip, Cpu.writeOperand, Cpu.writeMem, Cpu.setFlags, Cpu.setReg]
+    apply frame; exact ok
+  | bitImm z r v =>
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    rfl
+  | bitRead z ea r =>
+    apply unchanged
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op]
+    split
+    · simp [Cpu.halt, ms]
+    · rfl
+  | count k z r src =>
+    apply unchanged
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op]
+    split
+    · simp [Cpu.halt, ms]
+    · cases k <;> first | rfl | (simp only [bitScanStep]; split <;> rfl)
   | widen => simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]; rfl
   | unary k z ea =>
     simp only [safe] at ok
@@ -928,6 +985,16 @@ theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
   · have eq : word a v.isa = word a (adjust .dec q.dec.bytes.length a m.isa) := congrArg (·.readSize .q a) vm
     rw [eq, fall_word, midVal, BitVec.add_sub_cancel]
   · exact (congrArg (·.readSize .q a) tm).trans zm
+
+/-- The modular round trip only needs successful execution, even when
+the outer increment wraps. It gives no natural-number acquisition at wrap.
+The same equality restores any chosen mask of entry flags. -/
+theorem restoreMask {q : Plan} {slot : Val} {h u t : Arch}
+    (nz : word (x.isa.gsBase + slot) x.isa ≠ 0)
+    (lifted : lift q.code = some g) (ok : select q slot x = some (h, u, t)) (mask : Val) :
+    word (x.isa.gsBase + slot) t.isa &&& mask = word (x.isa.gsBase + slot) x.isa &&& mask := by
+  obtain ⟨_, _, _, _, _, _, _, down, kept⟩ := path 0 nz lifted ok
+  rw [kept, down]
 
 /-- Nonempty invocation domain and universal execution on that domain.
 The selected CPU reaches RET through actual fetched steps. -/

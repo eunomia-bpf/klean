@@ -97,6 +97,35 @@ class CounterTest(unittest.TestCase):
             for events in (["je", "inc", "dec"], ["jne", "inc"], ["jne", "dec", "inc"]):
                 self.assertIsNone(linked_counter.route(view, row, obj, key, events, 0))
 
+    def test_switch_and_unknown_effects(self):
+        text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
+            "entry:", "entry:\n  switch i32 %n, label %take [ i32 3, label %done\n"
+            "    i32 9, label %done ]\ntake:")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pair.ll").write_text(text)
+            pack = root / "pair.toml"
+            pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                "__preempt_count", "depth"))
+            _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                root, linked_counter.summary.load_pack(pack))
+
+        def match(source, events, stores=0):
+            return linked_counter.route(source, row, obj, key, events, stores)
+
+        events = ["jne", "jne", "inc", "dec"]
+        self.assertEqual(match(fn, events), ([0, 1], [3]))
+        self.assertIsNone(match(fn, ["jne", "jne", "dec", "inc"]))
+        self.assertIsNone(match(fn, events[:-1]))
+        self.assertIsNone(match(fn, [*events[:3], ("call", "unknown"), "dec"]))
+        # A matching store count is insufficient for an unknown write.
+        body = fn["blocks"][1][1]
+        body.insert(1, dict(op="store", raw="store i64 0, ptr @depth"))
+        self.assertIsNone(match(fn, events, 1))
+        site = dict(body[0]["site"], text="andq $$1, %gs:$0")
+        body[1] = dict(body[0], site=site)
+        self.assertIsNone(match(fn, events, 1))
+
     def test_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

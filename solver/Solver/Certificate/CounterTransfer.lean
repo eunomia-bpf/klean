@@ -1,5 +1,6 @@
 import Solver.Certificate.FlowOwnership
 import Solver.Resource.MoverBridge
+import Solver.Resource.Flag
 import Solver.Iris.Adequacy
 
 /-! Transfer a guarded acquire/release block and its return to a concrete
@@ -123,6 +124,7 @@ structure Transfer (cfg : Cfg) (key : String) (i : Tid) (s h u v : MachineState 
   inc : Moves i (count s) (count h) bump
   dec : Moves i (count h) (count u) drop
   reduction : Reducible i (count s) (count h) (count u)
+  flags : ∀ bits, count s % 2 ^ bits + 1 < 2 ^ bits → count h / 2 ^ bits = count s / 2 ^ bits
   restored : count v = count s
 
 theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
@@ -157,7 +159,7 @@ theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
     FlowOwnership.verified _ (FlowOwnership.snapshot_updates cfg) read bound checked ledger,
     ⟨by rw [acts]; exact gain, by simp [acts, balanceListK, lose], up, down⟩,
     view_valid_iff.mpr (by omega), stateInterp_update (frame := count s) rfl up,
-    stateInterp_update up down, inc, dec, reducible inc dec, kept.trans down⟩
+    stateInterp_update up down, inc, dec, reducible inc dec, fun _ => acquire_high up, kept.trans down⟩
 
 /-- Contract silent SSA blocks on either side of the release branch. Keep
 the original walk and its invariant in addition to the two observed cuts. -/

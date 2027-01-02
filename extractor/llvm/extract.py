@@ -1247,10 +1247,18 @@ def parse_one_insn(text, triple="", *, abi=None):
                 parts = split_top(s[pos:])
                 if len(parts) == 3:
                     field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
-                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                    if field and (index := re.fullmatch(r"\s*([01])\s*", parts[2])):
+                        # The inserted value is one whole scalar of the
+                        # selected field's type: nothing may be left unread.
+                        member = "i1" if index[1] == "1" else "i" + PAIR.fullmatch(ty)[1]
+                        value = re.fullmatch(
+                            rf"\s*{member}\s+(%{SYMBOL}|-?[0-9]+|true|false|undef|poison|zeroinitializer)\s*",
+                            parts[1])
+                        if not value:
+                            return {"result": result, "op": "extram", "raw": s[:200]}
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
-                                "idx": int(parts[2].strip())}
+                                "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
             # letting it degrade to the untracked aggregate form, which
@@ -1279,8 +1287,7 @@ def aggregate_operands(s, kw):
     count = 2 if kw == "extractvalue" else 3
     # Exactly the type, operand(s) and index path: a surplus index must
     # not be silently dropped, leaving a shorter path than the source.
-    if len(parts) != count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
-                                     if not p.startswith("!")):
+    if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
         return None
     values = []
     for part in parts[:count - 1]:
@@ -1393,6 +1400,27 @@ def incomplete(buf):
     return not re.search(end, code)
 
 
+def join_comma_lines(lines):
+    """Append each comma-led line to the instruction line before it.
+
+    No LLVM instruction starts with a comma, so such a line carries operands
+    or attachments of the previous one, and an instruction has to be complete
+    before its operands are read or its position is numbered. Blank and
+    comment-only lines between the two mean nothing to LLVM.
+    """
+    out = []
+    last = None
+    for raw in lines:
+        code = strip_comment(raw).strip()
+        if code.startswith(",") and last is not None:
+            out[last] = strip_comment(out[last]).rstrip() + code
+            continue
+        if code and not code.startswith("#"):
+            last = len(out)
+        out.append(raw)
+    return out
+
+
 def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     """Split function body lines into labelled blocks of parsed instructions.
 
@@ -1404,7 +1432,6 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
-    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction.
@@ -1432,8 +1459,6 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         return implicit
 
     def push_insn(t):
-        nonlocal last_src
-        last_src = t
         implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1448,29 +1473,15 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
 
-    for raw in lines:
+    for raw in join_comma_lines(lines):
         st = raw.strip()
-        consumed = False
-        # A call's trailing group or metadata may start on the next line.
-        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+        # A call's trailing attribute group may start on the next line.
+        if buf is None and st.startswith("#") and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
-                # A comma-led operand line belongs to the `alloca` above it:
-                # re-parse the joined instruction so its count, alignment
-                # and unsupported form are decided together, not as a
-                # separate instruction. `place` already numbered it.
-                joined = last_src + "\n" + st
-                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
-                    reparsed["result"] = prev["result"]
-                    blocks[-1][1][-1] = reparsed
-                    last_src = joined
-                    consumed = True
-            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
-        if consumed:
-            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:

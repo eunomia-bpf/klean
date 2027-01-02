@@ -137,6 +137,57 @@ class NegativeAggregateArity(unittest.TestCase):
         self.assertEqual(first_insn(fn)["member"], 0)
         self.assertIn("Instr.insertvalue Val.undef Val.undef 0", emit(fn))
 
+    def statement(self, line):
+        return first_insn(parse(f"  {line}\n  ret i32 %x"))
+
+    def test_attachment_in_the_index_position_is_extram(self):
+        for line in ("%v = extractvalue { i32, i32 } zeroinitializer, !dbg",
+                     "%v = insertvalue { i32, i32 } zeroinitializer, i32 9, !dbg",
+                     "%v = extractvalue { i64, i1 } %p, !dbg"):
+            with self.subTest(line=line):
+                self.assertIn("Instr.extram", emit(parse(f"  {line}\n  ret i32 %x")))
+
+    def test_incomplete_or_unread_insert_value_is_extram(self):
+        for value, index in (("", 0), ("i64", 0), ("i1", 1), ("i32 %x", 0),
+                             ("i64 %x", 1), ("i64 %x %y", 0), ("i1 true false", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                self.assertEqual(self.statement(line)["op"], "extram")
+
+    def test_whole_insert_values_stay_tracked(self):
+        for value, index in (("i64 %x", 0), ("i64 -7", 0), ("i1 %x", 1), ("i1 true", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                found = self.statement(line)
+                self.assertEqual((found["op"], found["idx"]), ("insertvalue", index))
+
+
+class CommaLedContinuation(unittest.TestCase):
+    """A line that starts with a comma belongs to the instruction before it."""
+
+    def assert_same_as_one_line(self, split, whole):
+        left, right = parse(split), parse(whole)
+        self.assertEqual(left["blocks"], right["blocks"])
+        self.assertEqual(emit(left), emit(right))
+
+    def test_split_alloca_count_is_one_counted_allocation(self):
+        for count in (2, 3):
+            whole = f"  %a = alloca i8, i64 {count}, align 8\n  ret i32 %x"
+            for split in (f"  %a = alloca i8\n  , i64 {count}, align 8\n  ret i32 %x",
+                          f"  %a = alloca i8 ; note\n\n  ; note\n  , i64 {count}\n"
+                          "  , align 8\n  ret i32 %x"):
+                with self.subTest(split=split):
+                    self.assert_same_as_one_line(split, whole)
+        two = "  %a = alloca i8\n  , i64 2\n  ret i32 %x"
+        self.assertNotEqual(emit(parse(two)), emit(parse(two.replace("i64 2", "i64 3"))))
+
+    def test_split_operand_of_other_instructions(self):
+        for head, tail in (("store i32 %x", ", ptr %p"), ("%v = add i32 %x", ", %y"),
+                           ("%v = load i32", ", ptr %p")):
+            with self.subTest(head=head):
+                self.assert_same_as_one_line(f"  {head}\n  {tail}\n  ret i32 %x",
+                                             f"  {head}{tail}\n  ret i32 %x")
+
 
 if __name__ == "__main__":
     unittest.main()

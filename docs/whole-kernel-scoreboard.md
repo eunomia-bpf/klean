@@ -733,7 +733,7 @@ are [counted separately](#ranked-loops-with-inline-assembly).
 
 | Proposal over 16,979 emitted functions | Accepted by the kernel |
 | --- | ---: |
-| Step bound for functions with ranked loops and calls | 295 |
+| Step bound for functions with ranked loops and calls | 318 |
 
 These functions make external calls, and the rows above for ranked loops and
 for returning calls do not include them. The replay did not repeat the
@@ -804,7 +804,7 @@ A counter that depends on a statement's output stays unranked, and `callbr`
 stays excluded.
 
 A replay over the emitted functions of the minimal build had the kernel accept
-**90** further step bounds in functions with a non-blank template, and reject
+**98** further step bounds in functions with a non-blank template, and reject
 none. These functions appear in neither table above. The replay skipped the
 inventory identity check. The sweep reports them within the returning-loop row
 and again as `step_bounds.returning_loops.inline_assembly`.

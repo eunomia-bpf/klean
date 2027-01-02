@@ -1,5 +1,4 @@
-import Solver.Certificate.LinkedArrayDecode
-import Solver.Certificate.LinkedArrayMemory
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
 import Solver.AxiomGate

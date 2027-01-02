@@ -97,6 +97,14 @@ def Mem.hasPoison (m : Mem) (b ofs w : Nat) : Bool :=
   | some blk => ((blk.poison.drop ofs).take w).any id
   | none => false
 
+/-- Make every byte of block `b` unwritten again, as in a fresh allocation.
+The size is unchanged, and a missing block stays missing. -/
+def Mem.forget (m : Mem) (b : Nat) : Mem :=
+  { m with blocks := m.blocks.map (fun x =>
+    if x.1 == b then (x.1, { x.2 with
+      init := List.replicate x.2.init.length false,
+      poison := List.replicate x.2.poison.length false }) else x) }
+
 /-- Nesting depth of a type's aggregate/array structure (termination measure). -/
 def tyDepth (t : Ty) : Nat :=
   match t with

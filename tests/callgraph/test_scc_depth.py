@@ -149,6 +149,60 @@ done:
         self.assertEqual(rows["reject_mixed"]["step_bound"]["saved_continuations"], 1)
         for name in ("left", "right", "save_recursive"):
             self.assertNotIn("step_bound", rows[name])
+
+    def test_ineligible_ranked_proposals_do_not_suppress_valid_ones(self):
+        # The Lean checker requires 1 < w for an slt rank and 1 <= w <= 64
+        # for a variable latch. Ineligible proposals must be dropped here,
+        # or one bad function kills the single RankProof module for all.
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        def slt(name, ty):
+            return f"""define void @{name}({ty} %n) {{
+entry:
+  %c = icmp slt {ty} %n, 1
+  br i1 %c, label %exit, label %rec
+rec:
+  %m = add {ty} %n, -1
+  call void @{name}({ty} %m)
+  br label %exit
+exit:
+  ret void
+}}
+"""
+
+        def latch(name, ty):
+            return f"""define void @{name}({ty} %n, {ty} %limit) {{
+entry:
+  %stop = icmp eq {ty} %n, 0
+  br i1 %stop, label %end, label %start
+start:
+  %dec = sub {ty} %n, 1
+  br label %loop
+loop:
+  %i = phi {ty} [ 0, %start ], [ %next, %loop ]
+  call void @{name}({ty} %dec, {ty} %limit)
+  %next = add {ty} %i, 1
+  %more = icmp ult {ty} %next, %limit
+  br i1 %more, label %loop, label %end
+end:
+  ret void
+}}
+"""
+
+        rows, _, bodies, ranked = replay.propose(
+            {"input.ll": slt("narrow", "i1") + slt("wide", "i32") + latch("huge", "i65")}, None)
+        by_name = {rows[i]["name"]: plan for i, plan in ranked.items()}
+        self.assertNotIn("narrow", by_name)
+        self.assertIn("wide", by_name)
+        # The i65 latch keeps a depth-only proposal, without a loop bound.
+        self.assertIn("huge", by_name)
+        self.assertEqual(by_name["huge"]["order"], [])
+        self.assertIsNone(by_name["huge"]["loop"])
+        self.assertTrue(by_name["wide"]["order"])
+        # The shared RankProof module carries only the two eligible plans.
+        self.assertEqual(replay.scc.render_ranked(rows, ranked).count("theorem ranked"), 2)
+
     def test_nondecreasing_self_call_rejected(self):
         # Forging `first` into a self-call with the same argument makes its
         # component recursive. The replay must still succeed, but no step

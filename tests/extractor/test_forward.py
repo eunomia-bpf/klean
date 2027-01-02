@@ -253,6 +253,120 @@ exit:
         self.assertIn(".signedLive false", plan(split)["rows"])
         self.assertIsNone(plan(split.replace("ptr %addr", "ptr %p")))
 
+    def test_explicit_pointer_progress(self):
+        source = """target datalayout = "e-p:64:64"
+define void @walk(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %cur = phi ptr [ %p, %entry ], [ %next, %loop ]
+  %byte = load i8, ptr %cur
+  %stop = icmp eq i8 %byte, 0
+  %next = getelementptr inbounds i8, ptr %cur, i64 1
+  br i1 %stop, label %done, label %loop
+done:
+  ret void
+}
+"""
+        def expand(text):
+            fn, = extract.iter_functions(text, expand_addresses=True)
+            return fn
+
+        fn = expand(source)
+        self.assertEqual(forward.solve(fn)["StepBound"]["ranking"], "linear")
+        code = forward.reduced_product.declaration(fn)
+        self.assertIn("Instr.select", code)
+        self.assertIn("Val.poison", code)
+        for bad in (source.replace("inbounds ", ""), source.replace("i64 1", "i64 0"),
+                    source.replace("i64 1", "i64 -1"), source.replace("64:64", "64:64:64:32"),
+                    source.replace("load i8, ptr %cur", "load i8, ptr %p")):
+            self.assertNotIn("StepBound", forward.solve(expand(bad)))
+        for _, _, i in extract.instructions(fn):
+            if i["op"] == "select":
+                i["f"] = "%cur"
+        self.assertNotIn("StepBound", forward.solve(fn))
+
+    def test_address_expressions_and_copy_widths(self):
+        body = """target datalayout = "e-p:64:64"
+@g = external global i64
+define void @copy(ptr %p, ptr %q) {
+entry:
+  %v = load <4 x i32>, ptr %p, align 4
+  store <4 x i32> %v, ptr %q, align 4
+  store <2 x i8> <i8 1, i8 -1>, ptr %p
+  %x = load i8, ptr getelementptr inbounds (i8, ptr @g, i64 3)
+  %y = add i64 1, ptrtoint (ptr @g to i64)
+  ret void
+}
+"""
+        def emit(text):
+            fn, = extract.iter_functions(text, expand_addresses=True)
+            return forward.reduced_product.declaration(fn)
+
+        code = emit(body)
+        self.assertFalse(extract.unresolved(code))
+        self.assertEqual(code.count("Instr.load"), 3)
+        self.assertEqual(code.count("Instr.store"), 3)
+        self.assertIn("65281", code)
+        self.assertIn("Instr.ptrtoint 64", code)
+        for bad in (body.replace("load <", "load volatile <"), body.replace("e-p:", "E-p:"),
+                    body.replace("store <4", "store volatile <4"),
+                    body.replace("ret void", "%z = extractelement <4 x i32> %v, i32 0\n  ret void")):
+            self.assertTrue(extract.unresolved(emit(bad)))
+
+    def test_repeated_return_groups(self):
+        unit = """declare void @twice() #1
+declare void @once() #0
+define void @f() {
+entry:
+  call void @once() #0
+  ret void
+}
+attributes #0 = { nounwind }
+attributes #1 = { returns_twice }
+"""
+        def blocked(text):
+            fn, = extract.iter_functions(text)
+            return extract.repeated_returns(text)(fn)
+
+        self.assertFalse(blocked(unit))
+        for bad in (unit.replace("call void @once()", "call void @twice()"),
+                    unit.replace("call void @once() #0", "call void @once() #1"),
+                    unit.replace("declare void @once() #0", "declare void @once()\n\n  #1"),
+                    unit.replace("call void @once()", "call void %unknown()")):
+            self.assertTrue(blocked(bad))
+
+    def test_three_nested_latches(self):
+        source = """
+  br label %outer
+outer:
+  %i = phi i8 [ 0, %entry ], [ %a, %last ]
+  br label %middle
+middle:
+  %j = phi i8 [ 0, %outer ], [ %b, %mid ]
+  br label %inner
+inner:
+  %k = phi i8 [ 0, %middle ], [ %c, %inner ]
+  %c = add nuw i8 %k, 1
+  %again = icmp ne i8 %c, 6
+  br i1 %again, label %inner, label %mid
+mid:
+  %b = add nuw i8 %j, 1
+  %next = icmp ne i8 %b, 5
+  br i1 %next, label %middle, label %last
+last:
+  %a = add nuw i8 %i, 1
+  %more = icmp ne i8 %a, 4
+  br i1 %more, label %outer, label %exit
+exit:
+  ret void"""
+        plan = forward.solve(function(source))["StepBound"]
+        self.assertEqual((plan["ranking"], plan["induction"]), ("lexicographic", 3))
+        self.assertRegex(plan["rows"], r'\[⟨\d+, "i", 8, 0, 0⟩, ⟨\d+, "j", 8, 0, 0⟩\]')
+        for bad in (source.replace("%b, %mid", "%j, %mid"),
+                    source.replace("%c, %inner", "%k, %inner")):
+            self.assertNotIn("StepBound", forward.solve(function(bad)))
+
     def test_linear_self_loop(self):
         text = """
   br label %loop
@@ -547,7 +661,7 @@ exit:
         body = "  %a = ptrtoint ptr %p to i32\n  ret void"
         def emit(layout):
             return extract.emit_insn(function(body, layout)["blocks"][0][1][0])
-        self.assertIn("Instr.trunc 64 32", emit("e-p:64:64"))
+        self.assertIn("Instr.ptrtoint 32", emit("e-p:64:64"))
         for layout in ("e-p:32:32", "e-p:64:64-ni:0"):
             self.assertIn("Instr.extram", emit(layout))
 

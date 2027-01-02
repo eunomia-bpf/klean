@@ -94,6 +94,32 @@ class NegativeUnmodelledOps(unittest.TestCase):
             self.assertEqual(ssa.plans(fn), {}, body)
             self.assertEqual(ssa.returning_plans(fn), {}, body)
 
+    def test_fence_orderings_drop_all_plans(self):
+        # Every fence ordering is unmodelled: the plain and returning
+        # searches propose nothing, and the emitted body lowers the fence
+        # to `Instr.extram` rather than an identity step. The load-only
+        # counterpart is proposed, so the drop is attributable to the fence.
+        # `consume`, `unordered` and `unseq_cst` are not valid fence
+        # orderings, so the valid fence orderings are the remaining four.
+        for ordering in ("seq_cst", "acquire", "release", "acq_rel"):
+            fn = valid_parse(self, f"  fence {ordering}\n  ret i32 %x")
+            self.assertEqual([ins["op"] for _, block in fn["blocks"]
+                              for ins in block], ["fence", "ret"], ordering)
+            self.assertEqual(ssa.plans(fn), {}, ordering)
+            self.assertEqual(ssa.returning_plans(fn), {}, ordering)
+            self.assertIn('Instr.extram "other" 0 Val.undef Val.undef',
+                          emit(fn), ordering)
+        fn = valid_parse(self, "  fence seq_cst\n  ret i32 %x")
+        self.assertNotIn('Instr.extram', emit(parse("  ret i32 %x")))
+        fn = valid_parse(self, "  %v = load i32, ptr %p, align 4\n"
+                               "  ret i32 %v", decl="define i32 @f(ptr %p)")
+        self.assertEqual(sorted(ssa.plans(fn)), ["read_only", "step_bounds"])
+        fn = valid_parse(self, "  %v = load i32, ptr %p, align 4\n"
+                               "  fence seq_cst\n  ret i32 %v",
+                         decl="define i32 @f(ptr %p)")
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertEqual(ssa.returning_plans(fn), {})
+
     def test_landingpad_drops_all_plans(self):
         # Well-formed: a personality function and an invoke whose unwind
         # edge reaches the landingpad.
@@ -124,6 +150,15 @@ class NegativeFixtureGate(unittest.TestCase):
                             module_text("  %v = atomic load i32, ptr %p seq_cst, align 4\n"
                                         "  ret i32 %v", decl="define i32 @f(ptr %p)"))
 
+    def test_gate_rejects_invalid_fence_spellings(self):
+        # A fence with an operand, an unknown ordering, or no ordering at
+        # all is not valid IR; the gate must fail before any empty-plan
+        # assertion could credit the spelling.
+        for body in ("  fence seq_cst i32\n  ret i32 %x",
+                     "  fence banana\n  ret i32 %x",
+                     "  fence\n  ret i32 %x"):
+            with self.assertRaises(AssertionError, msg=body):
+                assert_valid_ir(self, module_text(body))
     def test_gate_rejects_landingpad_without_unwind_predecessor(self):
         with self.assertRaises(AssertionError):
             assert_valid_ir(self, module_text("  %lp = landingpad { i8*, i32 } cleanup\n"

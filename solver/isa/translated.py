@@ -168,7 +168,7 @@ def executable(loads, pc, n):
 
 
 def emit_ports(out, loads, ports, receipts):
-    print("import ElfData\nimport Solver.EndToEnd.TranslatedPort\nimport Solver.AxiomGate",
+    print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
           file=out)
     print("open Solver.EndToEnd.TranslatedPort", file=out)
     for row in ports:

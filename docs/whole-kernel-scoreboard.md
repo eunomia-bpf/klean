@@ -127,10 +127,10 @@ roots reach the four targets through `CounterTransfer.transfer`:
 | `LinkedCounter.closed` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
 | `LinkedCounter.closed` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
 | `LinkedCounter.closed` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
-| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
-| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
 
 #### Universal SSA-to-binary translation validation
 
@@ -289,7 +289,7 @@ Their 884 instructions include 16 short and 113 near external branches.
 The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
 with the 3,053 first-transfer receipts above.
 
-[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
+[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedRange.lean) checks
 the full function extent and bytes against an executable ELF mapping.
 The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
@@ -313,7 +313,7 @@ ledger `conditional-targets.jsonl` records the source and target names,
 instruction bytes, displacement, theorem and index within its batch.
 Different extents proposed for the same destination remain open.
 
-[`LinkedExit`](../solver/Solver/EndToEnd/LinkedExit.lean) checks both
+[`LinkedExit`](../solver/Solver/EndToEnd/LinkedRange.lean) checks both
 function symbols and the complete source partition against one ELF64 file.
 Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
 boundary with the condition true, the byte machine and lifted graph take
@@ -367,7 +367,7 @@ The other **1,853** entries cover **9,323** saved words. They include
 1,623 short and 230 long immediate encodings. These entries overlap other
 properties and do not increase the counts through a transfer.
 
-[LinkedAllocation.batch](../solver/Solver/EndToEnd/LinkedAllocation.lean)
+[LinkedAllocation.batch](../solver/Solver/EndToEnd/LinkedWrites.lean)
 checks the exact ELF64 function extent, loaded prefix bytes and decoded
 instructions. From a live entry CPU, the sequential machine executes the
 prefix to a live endpoint. With `n` pushes and reservation `a`, RSP falls

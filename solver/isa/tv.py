@@ -1,8 +1,9 @@
-"""Check scalar and empty void SSA returns against complete named ELF64 functions at link addresses.
+"""Check scalar and void SSA returns against complete named ELF64 functions at link addresses.
 
 Run after building Solver.Certificate.Translation. Supply the same build's
 unmodified linked image and extracted .ll directory. Universal proofs cover arbitrary
-entry CPUs. Only the fallback receipts name individual ABI inputs.
+entry CPUs. Stores require a disjoint return slot. Call transfers are modular
+over a linked callee contract. Only fallback receipts name individual ABI inputs.
 """
 import argparse
 from collections import defaultdict
@@ -119,6 +120,7 @@ def result_range(fn):
     lo, hi = int(match[2]) % modulus, int(match[3]) % modulus
     return (lo, hi) if lo != hi else None
 
+
 def has_result_range(fn):
     """True when the return type carries a range, regardless of noundef."""
     head = fn["header"]
@@ -127,12 +129,20 @@ def has_result_range(fn):
                 r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0]).group(1))
 
 
-def plain_reads(fn):
-    """Straight-line scalar reads, excluding volatile, atomic and constant expressions."""
-    if len(fn["blocks"]) != 1:
+def nonnull_result(fn):
+    """True when a pointer result promises nonnull, which replay does not establish."""
+    head = fn["header"]
+    at = head.find("@" + fn["name"])
+    return (at >= 0 and fn["ret"] == "ptr"
+            and "nonnull" in re.findall(r"\w+", head[:at]))
+
+
+def plain_reads(fn, *, branches=False):
+    """Ordinary scalar reads, excluding volatile, atomic and constant expressions."""
+    if not branches and len(fn["blocks"]) != 1:
         return None
     reads = []
-    for ins in fn["blocks"][0][1]:
+    for ins in (i for _, block in fn["blocks"] for i in block):
         if ins["op"] == "load":
             match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
                                  r"(?:, align [0-9]+)?", ins["raw"])
@@ -151,6 +161,49 @@ def direct_load(fn):
     if [ins["op"] for ins in ops] != ["load", "ret"] or ops[0].get("attachments"):
         return None
     return reads[0]
+
+
+def effect_candidate(fn, symbols, chunks, ops):
+    """One ordinary scalar write, or one statically bound ABI transfer."""
+    insns = [i for _, block in fn["blocks"] for i in block]
+    if "store" in ops:
+        if ops not in (["store", "ret"], ["gep", "store", "ret"]):
+            return None
+        if not re.fullmatch(r"store (?:ptr|i(?:8|16|32|64)) (?:%[-.$\w]+|-?\d+|null), "
+                            r"ptr %[-.$\w]+(?:, align \d+)?", insns[-2]["raw"]):
+            return None
+        return {"write": True}
+    if ops.count("call") != 1 or ops.count("cbr") > 1 or ops[-1] != "ret":
+        return None
+    # A single pre-call read is resolved in the entry memory. The callee
+    # can change arbitrary data, so the suffix may not reuse that memory.
+    if ops.count("load") > 1 or ops.count("gep") > 1 or "load" in ops[ops.index("call"):]:
+        return None
+    call = insns[ops.index("call")]
+    name = call.get("callee")
+    if call.get("indirect") or name not in symbols or name.startswith("llvm."):
+        return None
+    if any(v in ("poison", "undef") for v in call["args"]):
+        return None
+    tys = call.get("arg_tys", [])
+    if len(tys) != len(call["args"]) or any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", t) for t in tys):
+        return None
+    body = [b for b in chunks if b != [243, 15, 30, 250]]
+    direct = any(len(b) == 5 and b[0] == 232 for b in body)
+    # Pure tail forwarding, including argument loads and conditional dispatch.
+    if not direct and not ("cbr" in ops or "load" in ops or len(body) == 1):
+        return None
+    if not direct and not any(b[0] in (233, 235) or 112 <= b[0] <= 127 or
+                              b[0] == 15 and len(b) == 6 for b in body):
+        return None
+    # Count CALL only for straight-line dispatch. Conditional wrappers
+    # use the tail rule, where one branch can return without dispatch.
+    if direct and ("cbr" in ops or not any(b == [195] for b in body)):
+        return None
+    pc, size, table, slot = symbols[name]
+    return dict(callee=name, target=pc, target_size=size, target_table=table, target_slot=slot,
+                arg_bits=[64 if t == "ptr" else int(t[1:]) for t in tys],
+                direct=direct, optional="cbr" in ops)
 
 
 def candidates(elf, ir, loads, population=None):
@@ -190,6 +243,8 @@ def body_candidates(elf, ir, loads, population=None):
         if len(sources.get(name, ())) > 1:
             sources[name] = prevailing(sources[name])
 
+    targets = {name: (r["pc"], r["size"], *where) for r in rows
+               for name, where in r["symbols"].items() if len(addresses[name]) == 1}
     pairs = list(linked_value.unique_pairs(rows, addresses, sources))
     if population is not None:
         # Count raw sized STT_FUNC entries, including aliases and both tables.
@@ -204,14 +259,17 @@ def body_candidates(elf, ir, loads, population=None):
         if not positional_abi(fn):
             continue
         ops = [ins["op"] for _, insns in fn["blocks"] for ins in insns]
-        void = fn["ret"] == "void" and ops == ["ret"]
+        effect = "store" in ops or "call" in ops
+        void = fn["ret"] == "void" and (ops == ["ret"] or effect)
         if not void and not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue
         if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):
             continue
-        if set(ops) & {"store", "call", "call_asm", "extram", "callbr", "switch"}:
+        if set(ops) & {"call_asm", "extram", "callbr", "switch"}:
             continue
-        reads = plain_reads(fn)
+        if effect and (len(ops) > 16 or row["size"] > 64):
+            continue
+        reads = plain_reads(fn, branches=effect)
         if "load" in ops and reads is None:
             continue
         ptr = reads[0] if reads else None
@@ -229,12 +287,15 @@ def body_candidates(elf, ir, loads, population=None):
         if pos != pc + size:
             continue
         table, slot = row["symbols"][name]
+        extra = effect_candidate(fn, targets, chunks, ops) if effect else {}
+        if extra is None:
+            continue
         body = linked_value.emit_definition(fn, extract)
         if extract.UNSUPPORTED in body:
             continue
         globals_used = set(re.findall(r'Val.glob "([^"]+)"', body))
         obj = objects.get(next(iter(globals_used))) if len(globals_used) == 1 else None
-        if ptr and globals_used and obj is None:
+        if globals_used and (effect or (ptr and obj is None)):
             continue
         literal = (ops == ["ret"] and
                    re.fullmatch(r"-?[0-9]+|null|true|false", str(fn["blocks"][0][1][0].get("v"))) is not None)
@@ -242,7 +303,12 @@ def body_candidates(elf, ir, loads, population=None):
             ins.get("attachments") for _, block in fn["blocks"] for ins in block if ins["op"] == "load")
         signature = poisonable_signature(fn)
         interval = result_range(fn) if not annotated else None
-        yield dict(name=name, body_only=signature or annotated or has_result_range(fn), result_range=interval,
+        promise = nonnull_result(fn)
+        # The wrapping interval [1, 0) contains precisely the nonzero pointers.
+        if promise and not signature and not annotated:
+            interval = (1, 0)
+        yield dict(**extra, name=name, nonnull_result=promise,
+                   body_only=signature or annotated or has_result_range(fn) or promise, result_range=interval,
                    unit=unit, pc=pc, size=size, segment=segment, table=table,
                    literal=literal, void=void, compare="icmp" in ops, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
@@ -290,6 +356,13 @@ def arguments(i, row):
 
 def proof_args(row, graph):
     """Supply the same witness to open-term search and file-bound replay."""
+    if row.get("write"):
+        return "Symbolic.Modular", "none", graph
+    if "callee" in row:
+        flags = ", ".join(str(x).lower() for x in (row["direct"], row["optional"], "push" in row))
+        return ("Symbolic.Modular",
+                f'(some ⟨{json.dumps(row["callee"])}, {row["target"]}, {row["target_size"]}, '
+                f'{row["target_table"]}, {row["target_slot"]}, {row["arg_bits"]}, {flags}⟩)', graph)
     if row["load"] or row["obj"]:
         obj = row["obj"]
         binding = "none" if obj is None else (
@@ -341,13 +414,17 @@ def propose(batch, work):
         code.append(declarations(i, row))
         code.append(f"""run_cmd do
   if let some (.ret v) := Solver.Certificate.LinkedValue.check {pc} none {chunks} then
-    if {str("bounds" not in row).lower()} && returns {fn} v then
+    if {str("bounds" not in row and "callee" not in row and "write" not in row).lower()} && returns {fn} v then
       IO.println s!"tv [{i},null,[],{{v}}]"
       return
   if let some g := Solver.Binary.lift (Solver.Binary.layout {pc} {chunks}) then
     let body := g.dropWhile fun inst => match inst.2 with
       | .user ⟨.endbr64, _⟩ => true
       | _ => false
+    -- The framed transfer supports one explicit save plus the return PC.
+    if {str("callee" in row).lower()} && (body.countP (fun inst => match inst.2 with
+        | .user ⟨.push .q _, _⟩ => true
+        | _ => false)) > 1 then return
     if let (_, .user ⟨.push .q x, _⟩) :: _ := body then
       IO.println ("push {i} " ++ (reprStr x).replace "\\n" " ")
     if g.any (fun inst => match inst.2 with
@@ -359,6 +436,7 @@ def propose(batch, work):
         | _ => false) then
       IO.println "setcc {i}"
     IO.println ("graph {i} " ++ (reprStr g).replace "\\n" " ")
+  if {str("callee" in row or "write" in row).lower()} then return
   for seed in [0, 1, 18446744073709551615] do
     if let some (ns, v) := checkInput {args} {row['fuel']} (sample {pc} seed) then
       IO.println s!"tv [{i},{{seed}},{{ns}},{{v}}]"
@@ -380,12 +458,13 @@ def propose(batch, work):
             i, seed, widths, value = json.loads(line[3:])
             inputs[i].append((batch[i], seed, widths, value))
     # Framed stores have a separate theorem without a result-range premise.
-    graphs = {i: g for i, g in graphs.items() if not ("bounds" in batch[i] and "push" in batch[i])}
+    graphs = {i: g for i, g in graphs.items()
+              if not ("bounds" in batch[i] and "push" in batch[i] and "callee" not in batch[i])}
     universal = set(symbolic(batch, graphs, work))
     for i, row in enumerate(batch):
         if i in universal:
             yield dict(row, graph=graphs[i]), None, None, None
-        elif "bounds" not in row:
+        elif "bounds" not in row and "callee" not in row and "write" not in row:
             yield from inputs[i]
 
 
@@ -399,11 +478,11 @@ def replay(batch, work):
   install (tab := {row['table']}) (slot := {row['slot']}) virtParsed virt{seg}Valid virt{seg}Mem
     (by decide +kernel) (by decide +kernel) (by decide +kernel)
 """)
-        if "bounds" in row and ("graph" not in row or "push" in row):
+        if "bounds" in row and ("graph" not in row or ("push" in row and "callee" not in row)):
             raise ValueError("a result range needs a universal return proof")
         if "graph" in row:
             ns, param, _ = proof_args(row, row["graph"])
-            extra = f" {param}" if ns == "Symbolic.Load" else ""
+            extra = f" {param}" if ns in ("Symbolic.Load", "Symbolic.Modular") else ""
             fuel = "" if extra else f" (fuel := {param})"
             push = f' (x := {row["push"]})' if ns == "Symbolic.Spill" else ""
             check = " (by decide +kernel)" if extra or push else ""
@@ -425,7 +504,7 @@ def replay(batch, work):
         if "graph" in row:
             kind = "universal_constant" if row["literal"] else "universal_symbolic"
             rule = proof_args(row, row["graph"])[0] + ".sound"
-            if row["load"] or "push" in row:
+            if row["load"] or "push" in row or row.get("write") or row.get("direct"):
                 kind = "universal_memory"
         elif seed is None:
             kind, rule = "universal_constant", "constant"
@@ -435,28 +514,46 @@ def replay(batch, work):
                    theorem="Solver.Certificate.Translation." + rule)
 
 
-def validate(path, ir, work, population=None):
+def validate(path, ir, work, population=None, *, body=False):
     elf = Elf(path)
     header, loads, _ = translated.layout(elf.data)
-    image = work / "ElfData.lean"
-    with image.open("w") as out:
-        translated.emit(out, header, loads)
-    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", f"--root={work}",
-                    "-o", image.with_suffix(".olean"), image], cwd=ROOT, check=True,
-                   env=dict(os.environ, LEANCC_ELF=str(path), LEAN_NUM_THREADS="1"))
-    for rows in cache.shards(candidates(elf, ir, loads, population), 48):
+    prepare(path, work, header, loads)
+    search = body_candidates if body else candidates
+    for rows in cache.shards(search(elf, ir, loads, population), 48):
+        if body and population is not None:
+            population["eligible_candidates"] += len(rows)
         for batch in cache.shards(propose(rows, work), 24):
             yield from replay(batch, work)
 
 
-def _scoped_report(receipts):
-    """Count PCs once within one reporting scope."""
+def prepare(path, work, header, loads):
+    image = work / "ElfData.lean"
+    with image.open("w") as out:
+        translated.emit(out, header, loads)
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", f"--root={work}",
+                    "-o", image.with_suffix(".olean"), image], cwd=ROOT, check=True,
+                   env=dict(os.environ, LEANCC_ELF=str(path), LEAN_NUM_THREADS="1"))
+
+
+def _scoped_report(receipts, population=None):
+    """Count PCs once. Conditional jumps and moves can also occur in read proofs."""
     by_kind = defaultdict(set)
     branching, flags, void = set(), set(), set()
+    writes, calls, tails, spills = set(), set(), set(), set()
     for row in receipts:
         by_kind[row["kind"]].add(row["pc"])
         if row["kind"] == "specific_input":
             continue
+        pc = row["pc"]
+        if row.get("write"):
+            writes.add(pc)
+        if "callee" in row:
+            if not row["direct"]:
+                tails.add(pc)
+            elif not row["optional"]:
+                calls.add(pc)
+        if "push" in row and not row.get("optional"):
+            spills.add(pc)
         if row.get("void"):
             void.add(row["pc"])
         if row.get("setcc") and row.get("compare"):
@@ -468,7 +565,16 @@ def _scoped_report(receipts):
     symbolic = by_kind["universal_symbolic"] - constants - memory
     universal = constants | symbolic | memory
     specific = by_kind["specific_input"] - universal
-    return dict(universal_const=len(constants), universal_symbolic=len(symbolic),
+    counts = dict(population or {})
+    if "eligible_candidates" in counts:
+        matched = counts["matched_llvm_functions"]
+        eligible = counts["eligible_candidates"]
+        counts.update(unmatched_entries=counts["total_elf_symbols"] - matched,
+                      ineligible_matches=matched - eligible,
+                      without_receipt=eligible - len(universal | specific))
+    return dict(counts, universal_const=len(constants), universal_symbolic=len(symbolic),
+                universal_spills=len(spills), universal_writes=len(writes),
+                universal_direct_calls=len(calls), universal_tail_transfers=len(tails),
                 universal_branching=len(branching & universal), universal_memory=len(memory),
                 universal_setcc=len(flags & universal), universal_void=len(void & universal),
                 universal_total=len(universal), sample_only=len(specific),
@@ -479,9 +585,9 @@ def report(receipts, population=None):
     """Count PCs once per scope. Projection-only receipts never enter default totals."""
     default = [row for row in receipts if not row.get("body_only")]
     body = [row for row in receipts if row.get("body_only")]
-    totals = _scoped_report(default)
+    totals = _scoped_report(default, population)
     body_totals = _scoped_report(body)
-    return dict(population or {}, **totals,
+    return dict(totals,
                 body_universal_const=body_totals["universal_const"],
                 body_universal_symbolic=body_totals["universal_symbolic"],
                 body_universal_branching=body_totals["universal_branching"],
@@ -498,12 +604,15 @@ def main():
     parser.add_argument("elf", type=Path)
     parser.add_argument("ir", type=Path)
     parser.add_argument("--receipts", type=Path, required=True)
+    parser.add_argument("--body", action="store_true",
+                        help="compare extracted bodies without signature or attachment refinements")
     args = parser.parse_args()
     population = {}
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
-        rows = list(validate(args.elf.resolve(), args.ir.resolve(), Path(tmp), population))
+        rows = list(validate(args.elf.resolve(), args.ir.resolve(), Path(tmp), population, body=args.body))
     args.receipts.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    print(json.dumps(report(rows, population)))
+    summarize = _scoped_report if args.body else report
+    print(json.dumps(summarize(rows, population)))
 
 
 if __name__ == "__main__":

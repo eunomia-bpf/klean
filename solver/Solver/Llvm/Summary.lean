@@ -145,6 +145,10 @@ def instrSafe (e : CEnv) (i : Instr) : Bool :=
       !nneg || match cval e fw v with
         | some x => (evalZext fw tw true (.word x)).concrete.isSome
         | none => false
+  | .ptrtoint _ v =>
+      match v with
+      | .int .. | .null => true
+      | _ => false
   | .trunc fw tw v fl =>
       if fl.nuw || fl.nsw then
         match cval e fw v with

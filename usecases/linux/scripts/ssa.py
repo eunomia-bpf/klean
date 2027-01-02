@@ -38,6 +38,9 @@ LOOPS = "loop_step_bounds"
 RETURNING_LOOPS = "returning_loop_step_bounds"
 # Functions with `asm goto`, on the machine that also takes its branches.
 GOTOS = "goto_step_bounds"
+# Every row that bounds steps. None is proposed over an unresolved operand.
+STEP_BOUNDS = ("step_bounds", "returning_step_bounds", STEP_TEMPLATES, LOOPS,
+               RETURNING_LOOPS, GOTOS)
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
@@ -610,9 +613,9 @@ def candidates(work, build, pack, inventory, selectors=None):
             raise ValueError("unexpected assembly in SSA replay: " + key)
         if "Instr.extram " in definition:
             continue
-        if extract.UNSUPPORTED in definition:
-            proposed.pop(LOOPS, None)
-            proposed.pop(RETURNING_LOOPS, None)
+        if extract.unresolved(definition):
+            for key in STEP_BOUNDS:
+                proposed.pop(key, None)
         if "Val.undef" in definition:
             proposed.pop("access_order", None)
             proposed.pop("returning_access_order", None)

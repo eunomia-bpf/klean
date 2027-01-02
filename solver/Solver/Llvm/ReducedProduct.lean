@@ -1624,6 +1624,9 @@ def inferValue (a : State) : Instr → Value
     truncateValue fw tw fl (clip fw b)
   | .sext fw tw v => (read a.regs fw v).map (signExtend fw tw)
   | .freeze ty v => some ((read a.regs ty.bits v).getD none)
+  | .ptrtoint tw v => do
+    let b ← read a.regs 64 v
+    some (some (clip tw (some (clip 64 b))))
   | .alloca .. => some none
   | .gep _ base steps =>
     if (read a.regs 64 base).isSome &&
@@ -1891,6 +1894,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
         fun on => Nat.lt_of_le_of_lt (clip_sound fx _).2 (ok on)
       cases on : nneg <;> simp [applyInstr, hx, evalZext, on, Scalar.map, positive] at run
       all_goals subst t; exact bind _ (clip_sound (b := some _) (clip_sound fx _) _)
+    case ptrtoint tw v =>
+      obtain ⟨u, hu, rfl⟩ := fact
+      obtain ⟨x, hx, fx⟩ := operand h.1 hu
+      simp [applyInstr, hx, evalPtrtoint, Option.bind_eq_some_iff] at run
+      obtain ⟨y, ⟨flat, rfl⟩, rfl⟩ := run
+      have same : maskU 64 x = x := Nat.mod_eq_of_lt flat
+      have fits := clip_sound (b := some _) (same ▸ clip_sound fx 64) tw
+      exact bind _ fits
     case freeze ty v =>
       subst b
       by_cases eq : (v == Val.undef) = true

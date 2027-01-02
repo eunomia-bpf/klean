@@ -35,7 +35,7 @@ theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs)
     (up : forwardTable (layout (BitVec.ofNat 64 pc) xs) = true) : Bounded pc xs := by
   intro p s i tr t g path
-  have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
+  have ok : Good g (entry s i pc xs) i := (receipt.payload p s i).1.initPre
   obtain ⟨count, rest⟩ := ok.bounded up tr t path
   exact ⟨Nat.le_trans count (Nat.le_of_eq (layout_length ..)), rest⟩
 

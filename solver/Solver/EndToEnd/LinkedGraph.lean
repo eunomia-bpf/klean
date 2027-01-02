@@ -20,6 +20,22 @@ def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
         (Solver.Machine.Image.fetch (load img before) pc raw.length).map UInt8.toBitVec
 
 open Solver.Machine.Image in
+/-- The per-state execution payload carried by a receipt. -/
+theorem Receipt.payload {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) (p : Platform) (s : State p) (i : CpuId) :
+    ContractSatisfied (machine p i (layout (BitVec.ofNat 64 pc) xs) true)
+        (entry s i pc xs) (contract p i (layout (BitVec.ofNat 64 pc) xs)) ∧
+    (∀ tr t, Steps (machine p i (layout (BitVec.ofNat 64 pc) xs) true)
+        (entry s i pc xs) tr t →
+      Steps (machine p i (layout (BitVec.ofNat 64 pc) xs) false)
+        (entry s i pc xs) (mapTrace some tr) t) ∧
+    ∀ file img, parse file false = some img →
+      window img (fun _ => true) pc raw.length = some raw →
+      ∀ before, X64.fetch (cpu (entry s i pc xs) i) raw.length =
+        (Solver.Machine.Image.fetch (load img before) pc raw.length).map UInt8.toBitVec :=
+  receipt.2.2 p s i
+
+open Solver.Machine.Image in
 theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by

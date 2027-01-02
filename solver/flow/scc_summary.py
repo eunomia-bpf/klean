@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 
+import barrier
 import indirect_targets as indirect
 import object_frame
 import summary
@@ -1304,7 +1305,7 @@ def dispatch_main(ap, args, paths, rules):
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
+    sources = [__file__, barrier.__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
                summary.flow.__file__, ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Flow/SSA.lean", ROOT / "solver/Solver/Flow/Dispatch.lean",
                *sorted((ROOT / "solver/Solver/Llvm").glob("*.lean")),
@@ -1864,7 +1865,7 @@ def main():
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, forward.__file__, indirect.__file__, object_frame.__file__,
+    sources = [__file__, barrier.__file__, forward.__file__, indirect.__file__, object_frame.__file__,
                summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",

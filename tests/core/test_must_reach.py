@@ -131,38 +131,53 @@ DATALAYOUT = ('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:6
 TRIPLE = 'target triple = "x86_64-pc-linux-gnu"'
 ALIAS = "@strchrnul = weak dso_local alias ptr (ptr, i32), ptr @__strchrnul"
 PLAIN_BYTE_LOAD = re.compile(r"%[\w.]+ = load i8, ptr %[\w.]+, align 1")
+ATTR_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"\s*=\s*"(?:\\.|[^"\\])*"|\w+\([^)]*\)|"(?:\\.|[^"\\])*"|\S+')
 
 
 def source_subject(ir):
     """Check the modeled premises on the input text and return the function
     bodies, without comments or alias and loop metadata. Each attribute group
-    reference is replaced by the group's contents, so numbering is irrelevant."""
+    reference is replaced by the group's sorted contents, so numbering and
+    token order are irrelevant. Group identity is numeric: `#0` and `#00`
+    name the same group. Attribute definitions must be single-line, at module
+    scope, with exactly the supported spelling; anything else is rejected."""
     import extract
 
-    lines = extract.strip_comment(ir).splitlines()
-    groups, rest = {}, []
+    lines = [line.strip() for line in extract.strip_comment(ir).splitlines()]
+    lines = [line for line in lines if line]
+    attrs, module, bodies, inside = {}, [], [], False
     for line in lines:
-        line = line.strip()
-        group = re.fullmatch(r"attributes (#\d+) = \{(.*)\}", line)
-        if group:
-            if group[1] in groups:
-                raise ValueError(f"repeated attribute group: {line}")
-            groups[group[1]] = "{" + group[2] + "}"
-        elif line:
-            rest.append(line)
-
-    def expand(name):
-        if name not in groups:
-            raise ValueError(f"undefined attribute group: {name}")
-        return " " + groups[name]
-
-    module, bodies, inside = [], [], False
-    for line in rest:
-        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", line)
-        line = re.sub(r" (#\d+)\b", lambda m: expand(m[1]), line).strip()
+        if line.startswith("attributes ") or line == "attributes":
+            group = re.fullmatch(r"attributes #(\d+) = \{ (.+) \}", line)
+            if not group or inside:
+                raise ValueError(f"bad attribute group: {line}")
+            number, body = int(group[1]), group[2]
+            tokens = [re.sub(r"\s+", " ", t).strip() for t in ATTR_TOKEN.findall(body)]
+            if number in attrs or not tokens or " ".join(ATTR_TOKEN.findall(body)) != body.strip():
+                raise ValueError(f"bad attribute group: {line}")
+            attrs[number] = " ".join(sorted(tokens))
+            continue
         inside = inside or line.startswith("define ")
         (bodies if inside else module).append(line)
         inside = inside and line != "}"
+
+    def canonical(match):
+        number = int(match.group(1))
+        if number not in attrs:
+            raise ValueError(f"undefined attribute group #{number}")
+        return f"#{attrs[number]}"
+    def expand(line):
+        # Strip `!N` metadata first so its hashes/numbers are not mistaken
+        # for group references; then expand only bare `#N` group references.
+        line = re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", line)
+        line = re.sub(r'(?<![\w"#])#(\d+)(?!\d)', canonical, line)
+        if re.search(r'(?<![\w"#])#\d+', line):
+            raise ValueError(f"unresolved attribute reference: {line}")
+        return line.strip()
+
+    bodies = [line for line in (expand(line) for line in bodies) if line]
+    module = [expand(line) for line in module]
     for kind, expected in (("target datalayout", DATALAYOUT), ("target triple", TRIPLE),
                            ("@strchrnul ", ALIAS)):
         found = [line for line in module if line.startswith(kind)]
@@ -276,6 +291,8 @@ class MustReachTests(unittest.TestCase):
             "flag": ("getelementptr inbounds i8", "getelementptr i8"),
             "null is valid": ("attributes #0 = { ", "attributes #0 = { null_pointer_is_valid "),
             "noreturn": ("attributes #0 = { ", "attributes #0 = { noreturn "),
+            "extra-whitespace group": ("attributes #0 = { nofree", "attributes #0  =  {  nofree"),
+            "duplicate group": ("attributes #0 = { nofree", "attributes #0 = { nofree }\nattributes #0 = { nofree"),
             "inline attribute": (") #0 {", ") noreturn #0 {"),
             "undefined group": (") #0 {", ") #1 {"),
             "missing group": ("attributes #0 =", "; attributes #0 ="),
@@ -285,6 +302,26 @@ class MustReachTests(unittest.TestCase):
                 self.assertIn(old, SSA)
                 with self.assertRaises(ValueError):
                     emit(SSA.replace(old, new, 1))
+        # Positive controls: numeric identity, renumbering, token reorder.
+        self.assertEqual(emit(SSA.replace("#0", "#00")), subject)
+        line, = [l for l in SSA.splitlines() if l.startswith("attributes #0")]
+        body = line.split("{ ", 1)[1].rsplit(" }", 1)[0]
+        tokens = ATTR_TOKEN.findall(body)
+        self.assertGreater(len(tokens), 2)
+        self.assertEqual(emit(SSA.replace(line, line.replace(body, " ".join(reversed(tokens))), 1)), subject)
+        # Appended copies must be rejected, whatever spelling: duplicate,
+        # zero-padded duplicate with noreturn, extra-whitespace duplicate,
+        # and a split (two-line) definition.
+        bad_appends = [
+            line,
+            line.replace("#0", "#00").replace(" }", " noreturn }"),
+            line.replace(" = { ", "  =  {  "),
+            line.rsplit(" }", 1)[0] + "\n}",
+        ]
+        for bad in bad_appends:
+            with self.subTest(bad=bad[:40]):
+                with self.assertRaises(ValueError):
+                    emit(SSA + "\n" + bad + "\n")
 
     def test_missing_nul(self):
         self.reject("strlen_total", "B1.LoadedInput", "Unterminated", """

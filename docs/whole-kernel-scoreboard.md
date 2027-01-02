@@ -919,7 +919,9 @@ A replay over the emitted functions of the minimal build had the kernel accept
 **98** further step bounds in functions with a non-blank template, and reject
 none. These functions appear in neither table above. The replay skipped the
 inventory identity check. The sweep reports them within the returning-loop row
-and again as `step_bounds.returning_loops.inline_assembly`.
+and again as `step_bounds.returning_loops.nonblank_assembly`. The wider
+`inline_assembly` subset of that row also counts functions whose statements are
+all blank barriers.
 
 The returning-call search also reads either field of a two-word call result,
 whose value the machine leaves arbitrary. A field read of any other aggregate,

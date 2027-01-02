@@ -13,6 +13,7 @@ import Solver.ThirdParty.EDSL.Concurrency.TSOWord
 import Solver.ThirdParty.EDSL.Concurrency.Linearizability
 import Solver.ThirdParty.EDSL.Concurrency.Linearizability.Batch
 import Solver.ThirdParty.EDSL.Concurrency.CallTrace
+import Solver.ThirdParty.EDSL.Concurrency.CallTrace.Invocations
 import Solver.ThirdParty.EDSL.Concurrency.AtomicCalls
 import Solver.ThirdParty.EDSL.Concurrency.ModuloCounter
 import Solver.ThirdParty.EDSL.Concurrency.ModuloCounter.Relabel

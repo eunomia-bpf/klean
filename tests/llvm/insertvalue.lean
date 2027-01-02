@@ -31,10 +31,12 @@ private def field0 (idx : Nat) : Fn :=
 #guard (runFn (field0 0) 2 start).map Scalar.concrete == some (some 42)
 #guard (runFn (field0 1) 2 start).map Scalar.concrete == some (some 44)
 #guard (runFn (field0 1) 2 start).map Scalar.concrete != some (some 42)
--- An index outside the pair fails rather than fabricating a field.
-#guard (runFn (field0 2) 2 start).isNone
--- Inserting into a register that holds no pair fails.
+-- An index outside the pair is an untracked aggregate: the choice decides it.
+#guard (runFn (field0 2) 2 { start with choices := fun _ => 6 }).map Scalar.concrete ==
+    some (some 3)
+-- Inserting into a register that holds no pair is an untracked aggregate too.
 #guard (runFn (field0 0) 2 start).isSome
 #guard (runFn ({ name := "g", params := [], ret := .i 64, blocks := [⟨"entry",
       [⟨some "%upd", .insertvalue (.reg "%missing") (.int 64 1) 0⟩],
-      .ret (some (.reg "%upd"))⟩] } : Fn) 2 start).isNone
+      .ret (some (.reg "%upd"))⟩] } : Fn) 2 { start with choices := fun _ => 6 })
+    == some (.word 3)

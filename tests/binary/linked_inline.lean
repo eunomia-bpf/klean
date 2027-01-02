@@ -170,3 +170,49 @@ example : shortDecode [0x67, 0x66, 0x0f, 0xba, 0x2f, 32] = none := by decide +ke
 example : shortDecode [0x67, 0x8e, 0x27] = none := by decide +kernel
 example : shortDecode [0xfa] = none := by decide +kernel
 example : padding 64 6 = 0 ∧ padding 65 6 = 63 := by decide +kernel
+
+open Solver.EndToEnd.LinkedSpecial (parseAction Action)
+open Solver.Isa.LockedAtomic (bitResult)
+
+-- Signed bit -1 selects bit 7 of the preceding byte. The carry comes
+-- from the entry value, including when the destination bit is cleared.
+private def bitEntry : X86.Cpu :=
+  (entry.setReg .q .rax 1).setReg .q .rcx (-1)
+
+private def setBit := bitResult true { base := some .rax } .rcx 4 bitEntry
+private def resetBit := bitResult false { base := some .rax, lock := true } .rcx 5 setBit
+private def badBit := bitResult true { base := some .rax } .rcx 4
+  (bitEntry.setReg .q .rax 0x800000000001)
+
+example : setBit.readMem .b 0 = 137 ∧ setBit.flags.cf = false ∧ setBit.rip = 4100 := by
+  decide +kernel
+example : resetBit.readMem .b 0 = 9 ∧ resetBit.flags.cf = true ∧ resetBit.rip = 4105 := by
+  decide +kernel
+example : badBit.stopped = true ∧ badBit.rip = 4096 := by decide +kernel
+example : parseAction [0xf0, 0x48, 0x0f, 0xb3, 8] =
+    some (.update false { base := some .rax, lock := true } .rcx) := by decide +kernel
+example : parseAction [0x48, 0x0f, 0xab, 8] =
+    some (.update true { base := some .rax } .rcx) := by decide +kernel
+example : (Action.fault.result 2 entry).stopped = true ∧
+    (Action.fault.result 2 entry).rip = 4096 ∧ (Action.relax.result 2 entry).rip = 4098 := by
+  decide +kernel
+
+private def strings : X86.Cpu :=
+  (entry.setReg .q .rcx 2).setReg .q .rdi 8
+
+private def observe (o : Outcome) : Nat × Nat × Nat × Nat :=
+  let view := fun (tag : Nat) (c : X86.Cpu) =>
+    (tag, c.rip.toNat, (c.regs.get .rcx).toNat, (c.readMem .b 8).toNat)
+  match o with
+  | .restart c => view 0 c
+  | .complete c => view 1 c
+  | .fault c => view 2 c
+
+private def permit (_ : X86.Val) := true
+private def deny (_ : X86.Val) := false
+
+example : observe (attempt false permit permit strings) = (0, 4096, 1, 9) := by decide +kernel
+example : observe (attempt true deny permit strings) = (0, 4096, 1, 7) := by decide +kernel
+example : observe (attempt false deny permit strings) = (2, 4101, 2, 0) := by decide +kernel
+example : observe (attempt true permit deny (fillByte strings)) = (2, 4101, 1, 7) := by decide +kernel
+example : observe (attempt false deny deny entry) = (1, 4101, 0, 0) := by decide +kernel

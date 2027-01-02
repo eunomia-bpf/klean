@@ -326,6 +326,10 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     work.mkdir(parents=True, exist_ok=False)
     raw = elf.read_bytes()
     original = sha256(raw).hexdigest()
+    # Every reader and generated proof uses this copy. A later change to the caller's
+    # file cannot separate the receipts from the bytes named by `elf_sha256`.
+    elf = work / "input.elf"
+    elf.write_bytes(raw)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
     if saves_only:

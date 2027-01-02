@@ -1,5 +1,5 @@
 import Solver.Core.Contract
-import Solver.Resource.Compose
+import Solver.Resource.Net
 
 /-! Lift checked counter summaries to any machine with a call-stack observation.
 The observation is a premise. It is not derived from compiled code here.
@@ -31,20 +31,32 @@ def Verified (t : Tree) (f : Nat) : Prop :=
       AllAssumptionsHold (residual t M init read f B c₀) →
         ContractSatisfied M init (contract read F.sum f B c₀)
 
+/-- The same observation ledger suffices with or without a peak bound. -/
+theorem observed_steps {t : Tree} {M : MachineSemantics P} {init m : MachineState P}
+    {read : MachineState P → State} {f c₀ : Nat} {B : Block}
+    (ledger : AllAssumptionsHold (residual t M init read f B c₀)) (reach : Reachable M init m) :
+    Steps t (initial f B c₀) (read m) := by
+  have both : Reachable M init m ∧ Steps t (initial f B c₀) (read m) := by
+    refine Reachable.invariant_induction (M := M) (init := init)
+      (Inv := fun m => Reachable M init m ∧ Steps t (initial f B c₀) (read m))
+      ⟨.refl _, by rw [ledger.1]; exact .refl _⟩ ?_ m reach
+    intro a l b h step
+    exact ⟨h.1.step step, h.2.trans (ledger.2.1 a l b h.1 step)⟩
+  exact both.2
+
 theorem verified {t : Tree} (ok : check t = true) (f : Nat) : Verified t f := by
   intro F B hf hb c₀ req P M init read ledger
-  have start := ledger.1
-  refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
-  intro m reach
-  have run : Steps t (initial f B c₀) (read m) := by
-    have both : Reachable M init m ∧ Steps t (initial f B c₀) (read m) := by
-      refine Reachable.invariant_induction (M := M) (init := init)
-        (Inv := fun m => Reachable M init m ∧ Steps t (initial f B c₀) (read m))
-        ⟨.refl _, by rw [start]; exact .refl _⟩ ?_ m reach
-      intro a l b h step
-      refine ⟨h.1.step step, ?_⟩
-      exact h.2.trans (ledger.2.1 a l b h.1 step)
-    exact both.2
-  exact sound ok hf hb req run
+  exact ⟨ledger.1, fun _ _ _ _ _ => trivial,
+    fun _ reach => sound ok hf hb req (observed_steps ledger reach), fun _ _ _ => trivial⟩
+
+/-- Net-only replay establishes underflow freedom and return deltas. -/
+theorem verifiedNet {t : Tree} (ok : checkNet t = true) {f : Nat} {F : Fn} {B : Block}
+    (hf : t.lookup f = some F) (hb : F.blocks[0]? = some B) {c₀ : Nat} (req : F.sum.req ≤ c₀)
+    (M : MachineSemantics P) (init : MachineState P) (read : MachineState P → State)
+    (ledger : AllAssumptionsHold (residual t M init read f B c₀)) :
+    ContractSatisfied M init
+      { contract read F.sum f B c₀ with post := fun m => NetSafe F.sum c₀ (read m) } :=
+  ⟨ledger.1, fun _ _ _ _ _ => trivial,
+    fun _ reach => soundNet ok hf hb req (observed_steps ledger reach), fun _ _ _ => trivial⟩
 
 end Solver.Resource

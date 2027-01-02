@@ -17,6 +17,48 @@ to that constant, which the caller sees as an absolute outcome.
 
 namespace Solver.Resource
 
+/-- Replace the low bits only on equality with the comparison operand.
+The sum is reduced at word width before it is masked to counter width. -/
+def maskedExchange (bits flags current expected : Nat) (delta : Int) : Nat :=
+  if current = expected then
+    let next := ((expected : Int) + delta) % ↑(2 ^ (bits + flags) : Nat)
+    (expected &&& ((2 ^ flags - 1) * 2 ^ bits)) ||| (next.toNat &&& (2 ^ bits - 1))
+  else current
+
+/-- A failed retry is silent. On success the projected counter receives
+exactly the signed delta, provided the low field does not wrap. -/
+theorem maskedExchange_effect {bits flags current expected : Nat} {delta : Int}
+    (width : current < 2 ^ (bits + flags))
+    (room : current = expected →
+      0 ≤ (current % 2 ^ bits : Nat) + delta ∧ (current % 2 ^ bits : Nat) + delta < ↑(2 ^ bits : Nat)) :
+    let result := maskedExchange bits flags current expected delta
+    result / 2 ^ bits = current / 2 ^ bits ∧
+      (result % 2 ^ bits : Nat) = (current % 2 ^ bits : Nat) + if current = expected then delta else 0 := by
+  by_cases eq : current = expected
+  · subst expected
+    have mask : 0 < 2 ^ bits := Nat.pow_pos (by decide)
+    have hi : current / 2 ^ bits < 2 ^ flags := by
+      rw [Nat.div_lt_iff_lt_mul mask, Nat.mul_comm, ← Nat.pow_add]
+      exact width
+    have lo : ((current : Int) + delta) % ↑(2 ^ (bits + flags) : Nat) % ↑(2 ^ bits : Nat) =
+        (current % 2 ^ bits : Nat) + delta := by
+      rw [Int.emod_emod_of_dvd _ (Int.ofNat_dvd.mpr (Nat.pow_dvd_pow 2 (Nat.le_add_right _ _))),
+        ← Int.emod_add_emod, ← Int.natCast_emod,
+        Int.emod_eq_of_lt (room rfl).1 (room rfl).2]
+    have pos : 0 < (↑(2 ^ (bits + flags) : Nat) : Int) := by
+      have h : 0 < (2 : Nat) ^ (bits + flags) := Nat.pow_pos (by decide)
+      omega
+    have small := Nat.mod_lt (((current : Int) + delta) % ↑(2 ^ (bits + flags) : Nat)).toNat mask
+    simp only [maskedExchange, ite_true, Nat.and_two_pow_sub_one_eq_mod]
+    constructor
+    · rw [Nat.or_div_two_pow, Nat.and_div_two_pow, Nat.mul_div_cancel _ mask,
+        Nat.and_two_pow_sub_one_of_lt_two_pow hi, Nat.div_eq_of_lt small, Nat.or_zero]
+    · rw [Nat.or_mod_two_pow, Nat.and_mod_two_pow, Nat.mul_mod_left, Nat.and_zero,
+        Nat.zero_or, Nat.mod_eq_of_lt small, Int.natCast_emod,
+        Int.toNat_of_nonneg (Int.emod_nonneg _ (Int.ne_of_gt pos))]
+      exact lo
+  · simp [maskedExchange, eq]
+
 structure Summary where
   req : Nat
   peak : Nat

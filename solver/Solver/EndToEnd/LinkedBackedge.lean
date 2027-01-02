@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedGraph
+import Solver.Certificate.LinkedGraph
 
 /-! Taken backward branches into a loop header. A checked step that
 lands strictly behind its own RIP, followed by a non-branching

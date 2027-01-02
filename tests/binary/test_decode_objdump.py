@@ -210,8 +210,22 @@ def expected(op, length):
         return kind, [operand(args[0][1], "q")]
     if kind == "jcc":
         return "j" + tail(args[0]), [relative(args[1])]
+    if kind == "loop":
+        # objdump spells loopz as loope and loopnz as loopne.
+        return {"loop": "loop", "loope": "loope", "loopne": "loopne"}[tail(args[0])], [relative(args[2])]
+    if kind == "jcxz":
+        return "jecxz" if args[0] == "true" else "jrcxz", [relative(args[1])]
+    if kind == "cmpxchg":
+        # Destination (r/m) first, source register second; `lock` is a
+        # prefix, not an operand.
+        z = size(args[0])
+        return "cmpxchg", [operand(args[1], z), reg(args[2], z)]
     if kind == "nop":
         return ("nop", "xchg"), None
+    if kind == "xchg":
+        return "xchg", [operand(args[1], size(args[0])), operand(args[2], size(args[0]))]
+    if kind == "xadd":
+        return "xadd", [operand(args[1], size(args[0])), reg(args[2], size(args[0]))]
     if kind in ("strop", "repstrop"):
         name, z = tail(args[-2]), size(args[-1])
         return name, [("string", PTR[z], kind == "repstrop")]
@@ -286,7 +300,7 @@ def expected(op, length):
 
 # ---- objdump ----------------------------------------------------------------
 
-IGNORED_PREFIX = re.compile(r"(?:rex(?:\.[WRXB]+)?|data16|addr32|cs|ds|es|ss|fs|gs|rep|repz)$")
+IGNORED_PREFIX = re.compile(r"(?:rex(?:\.[WRXB]+)?|data16|addr32|cs|ds|es|ss|fs|gs|rep|repz|lock)$")
 
 
 def objdump_operand(text, end):
@@ -360,7 +374,7 @@ def mismatch(code, length, op, slot, shown):
         return None if ok else f"string operation {wanted}: {text}"
     got = [objdump_operand(part, slot) for part in operands.split(",")] if operands else []
     # Branch targets are absolute addresses in the scanned image.
-    if names[0] == "call" or names[0].startswith("j"):
+    if names[0] == "call" or names[0].startswith("j") or names[0] in ("loop", "loope", "loopne"):
         got = [("imm", (v[1] - slot) & MASK) if v[0] == "imm" else v for v in got]
     if len(got) != len(wanted):
         return f"operands {wanted}: {text}"
@@ -384,7 +398,10 @@ def decode(strings):
 def main():
     # One fixed form per operation class that random bytes rarely reach.
     fixed = ["0f05", "f30f1efa", "98", "4898", "99", "4899", "f4", "c3", "fc", "fd",
-             "d1e0", "48d3e8", "c1f805", "48c1c007", "f348a5", "aa"]
+             "d1e0", "48d3e8", "c1f805", "48c1c007", "f348a5", "aa",
+             "e0fe", "e1fe", "e2fe", "67e3fe", "e3fe",
+             "0fb1c3", "480fb1c3", "0fb10b", "0fb103",
+             "87c3", "0fc103"]
     rows = decode(fixed + samples())
     missing = set(fixed) - {code.hex() for code, _, _ in rows}
     if missing:

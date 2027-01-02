@@ -41,6 +41,119 @@ exit:
 
 
 class Forward(unittest.TestCase):
+    def test_shared_cuts(self):
+        from unittest.mock import patch
+        import tempfile
+        from hashlib import sha1
+        sys.path.insert(0, str(ROOT / "usecases/linux/scripts"))
+        import dispatch
+        import ssa
+        import reduced_product as rp
+
+        source = """@out = external global i8
+define void @digits(i64 %x) {
+entry:
+  %seed = trunc i64 %x to i8
+  br label %loop
+loop:
+  %i = phi i8 [ %seed, %entry ], [ %q, %loop ]
+  %q = udiv i8 %i, 10
+  store i8 %q, ptr @out
+  %more = icmp ne i8 %q, 0
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+"""
+        fn, = extract.iter_functions(source)
+        ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
+        selectors, products = [], []
+
+        def submit(unit, digest, twice, product):
+            self.assertEqual(digest, ir_hash)
+            products.append(product)
+            selectors.append(dispatch.candidate(unit, product.fn, twice, product))
+            self.assertIs(product.cuts, product.step_cuts)
+
+        with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temp:
+            work = Path(temp)
+            (work / "ir").mkdir()
+            (work / "ir/input.ll").write_text(source)
+            with (patch.object(rp, "infer", wraps=rp.infer) as infer,
+                  patch.object(forward.State, "advance", side_effect=AssertionError("second analysis"))):
+                batch = list(ssa.candidates(work, None, ROOT / "tests/extractor/preempt.toml",
+                                            {"digits@input.ll": ir_hash}, selectors=submit))
+                self.assertEqual(infer.call_count, 1)
+        (_, _, plans), = batch
+        cuts = selectors[0][1]["cuts"]
+        self.assertIs(cuts, plans["reduced_stores"]["cuts"])
+        for (pred, label), env in products[0].cuts.items():
+            self.assertIn(rp.cutpoint(pred, label, env), plans[ssa.LOOPS]["rows"])
+        forward.cache.run_lean(dispatch.certificates(selectors), 1, forward.cache.MEMORY_MIB)
+        ssa.check(batch)
+
+    def test_short_arity_cuts(self):
+        # A store can use all formal parameters. A step bound also
+        # covers shorter argument lists and cannot import that fact.
+        fn = function("""  store i64 %n, ptr %p
+  ret void""")
+        product = forward.reduced_product.ReducedProduct(fn)
+        self.assertIn("%n", product.cuts["", "entry"])
+        self.assertNotIn("%n", product.step_cuts["", "entry"])
+        self.assertIsNot(product.cuts, product.step_cuts)
+
+    def test_private_sentinel(self):
+        source = """define void @scan(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %q = phi ptr [ %p, %entry ], [ %next, %loop ]
+  %x = load i8, ptr %q, align 1
+  %stop = icmp eq i8 %x, 0
+  %next = getelementptr i8, ptr %q, i64 1
+  br i1 %stop, label %exit, label %loop
+exit:
+  ret void
+}
+"""
+        def scan(text):
+            fn, = extract.iter_functions(text)
+            self.assertNotIn("StepBound", forward.solve(fn))
+            return forward.sentinel_plan(fn)
+        self.assertTrue(scan(source))
+        for bad in (source.replace("i64 1", "i64 2"), source.replace("i64 1", "i64 0"),
+                    source.replace("ptr %q, align", "ptr %p, align"),
+                    source.replace("%next, %loop", "%p, %loop")):
+            self.assertIsNone(scan(bad))
+
+    def test_executed_callee(self):
+        source = """define void @caller(i8 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ %n, %entry ], [ %next, %loop ]
+  call void @leaf()
+  %next = add i8 %i, -1
+  %more = icmp ne i8 %next, 0
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+define void @leaf() {
+entry:
+  ret void
+}
+"""
+        def propose(text):
+            caller, leaf = extract.iter_functions(text)
+            plan = forward.solve(caller)["CallerBound"]
+            return forward.direct_plan(caller, plan, {"leaf": leaf})
+        _, plan = propose(source)
+        self.assertEqual(plan["calleeLimit"], 1)
+        self.assertIsNone(propose(source.replace("entry:\n  ret void", "entry:\n  br label %entry")))
+        self.assertIsNone(propose(source.replace("entry:\n  ret void",
+                                                 "entry:\n  call void @other()\n  ret void")))
+
     def test_inductive_bound(self):
         text = """define i8 @digits(i64 %input) {
 entry:
@@ -111,6 +224,34 @@ exit:
                     text.replace("label %head, label %exit", "label %head, label %head")):
             self.assertIsNone(plan(bad))
             self.assertEqual(plan(bad, 7), {"visits": 7})
+
+    def test_address_demand(self):
+        source = """
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %addr = getelementptr [8 x i8], ptr %p, i64 0, i64 %i
+  %value = load i8, ptr %addr
+  %next = add nuw i64 %i, 1
+  %more = icmp ne i8 %value, 0
+  br i1 %more, label %loop, label %exit
+exit:
+  ret void"""
+        def plan(text):
+            return forward.solve(function(text)).get("StepBound")
+
+        self.assertEqual(plan(source)["ranking"], "linear")
+        for bad in (source.replace("nuw ", ""), source.replace("ptr %addr", "ptr %p"),
+                    source.replace("  %value = load i8, ptr %addr",
+                                   "  %q = select i1 %cond, ptr %addr, ptr %p\n"
+                                   "  %value = load i8, ptr %q")):
+            self.assertIsNone(plan(bad))
+        split = source.replace("  %next = add nuw i64 %i, 1", "").replace(
+            "  br i1 %more, label %loop, label %exit",
+            "  br i1 %more, label %step, label %exit\nstep:\n"
+            "  %next = add nsw i64 %i, -1\n  br label %loop").replace("%next, %loop", "%next, %step")
+        self.assertIn(".signedLive false", plan(split)["rows"])
+        self.assertIsNone(plan(split.replace("ptr %addr", "ptr %p")))
 
     def test_linear_self_loop(self):
         text = """

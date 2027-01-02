@@ -311,17 +311,17 @@ def goto_step_plan(fn):
     return None
 
 
-def returning_loop_step_plan(fn):
+def returning_loop_step_plan(fn, product=None):
     """Loops in functions with calls or assembly statements, on the returning machine."""
     if not (calls_out(fn) or has_assembly(fn)):
         return None
-    plan = forward.solve(fn, calls=True).get("StepBound")
+    plan = forward.solve(fn, calls=True, product=product, step_only=True).get("StepBound")
     return plan if isinstance(plan, dict) else None
 
 
-def loop_step_plan(fn):
+def loop_step_plan(fn, product=None):
     """Budgets for call-free loops whose edge certificates Lean can check directly."""
-    plan = forward.solve(fn).get("StepBound")
+    plan = forward.solve(fn, product=product, step_only=True).get("StepBound")
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     return plan if isinstance(plan, dict) else None
 
@@ -428,7 +428,7 @@ def access_plan(fn, *, calls=False):
     return sorted(marked), counts
 
 
-def plans(fn):
+def plans(fn, product=None):
     """Search independently. A failed proposal gives no evidence for another property."""
     result = {}
     if read_only_candidate(fn):
@@ -436,7 +436,7 @@ def plans(fn):
     if bound := step_plan(fn):
         ranks, limit = bound
         result["step_bounds"] = dict(ranks=ranks, limit=limit)
-    elif loop := loop_step_plan(fn):
+    elif loop := loop_step_plan(fn, product):
         result[LOOPS] = loop
     if sources := store_sources(fn):
         keys, reads, counts = sources
@@ -448,13 +448,15 @@ def plans(fn):
     return result
 
 
-def returning_plans(fn):
+def returning_plans(fn, product=None):
     """Functions outside the call-free rows, so no row overlaps its call-free one.
 
     Only the step bound admits assembly other than blank barriers and read
     templates: it counts the statement and claims nothing about its effects.
     """
     fn = call_fields(fn)
+    if product and product.blocks != dict(fn["blocks"]):
+        product = None
     result = {}
     if bound := goto_step_plan(fn):
         result[GOTOS] = dict(ranks=bound[0], limit=bound[1])
@@ -465,7 +467,7 @@ def returning_plans(fn):
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1],
                                                **assembly_classes(fn))
-    elif loop := returning_loop_step_plan(fn):
+    elif loop := returning_loop_step_plan(fn, product):
         result[RETURNING_LOOPS] = dict(loop, **assembly_classes(fn))
     if not calls_out(fn):
         return result
@@ -560,7 +562,7 @@ def private_plans(fn, proposed, returns_twice):
     return result
 
 
-def candidates(work, build, pack, inventory):
+def functions(work, build, pack, inventory):
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
     pending = inventory.copy()
@@ -573,45 +575,53 @@ def candidates(work, build, pack, inventory):
             ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
             if pending.pop(key, None) != ir_hash:
                 raise ValueError("SSA identity mismatch: " + key)
-            proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
-            if not returns_twice and (plan := rp.store_plan(fn)):
-                proposed["reduced_stores"] = plan
-            proposed |= private_plans(fn, proposed, returns_twice)
-            if not proposed:
-                continue
-            out = StringIO()
-            # The identity above hashes the parsed body; field reads are for replay.
-            extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
-            definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # The step bound and the reduced store proof make no claim about
-            # effects inside arbitrary assembly calls. Every other proposal
-            # still requires a barrier, except read templates of a proposal
-            # that checks them.
-            strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
-                                        RETURNING_LOOPS}
-            if not marker or (strict and any(
-                    "site" in i and not barrier(i)
-                    and not (TEMPLATES in proposed and read_template(i))
-                    and not (STEP_TEMPLATES in proposed and straight_template(i))
-                    and not (GOTOS in proposed and resumable(i))
-                    for _, _, i in extract.instructions(fn))):
-                raise ValueError("unexpected assembly in SSA replay: " + key)
-            if "Instr.extram " in definition:
-                continue
-            if extract.UNSUPPORTED in definition:
-                proposed.pop(LOOPS, None)
-                proposed.pop(RETURNING_LOOPS, None)
-            if "Val.undef" in definition:
-                proposed.pop("access_order", None)
-                proposed.pop("returning_access_order", None)
-                proposed.pop("private_access_order", None)
-                proposed.pop("private_returning_access_order", None)
-            if proposed:
-                row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
-                           definition_sha256=sha256(definition.encode()).hexdigest())
-                yield row, definition, proposed
+            yield unit, key, ir_hash, returns_twice, rp.ReducedProduct(fn)
     if pending:
         raise ValueError("incomplete SSA replay")
+
+
+def candidates(work, build, pack, inventory, selectors=None):
+    for unit, key, ir_hash, returns_twice, product in functions(work, build, pack, inventory):
+        fn = product.fn
+        if selectors:
+            selectors(unit, ir_hash, returns_twice, product)
+        proposed = plans(fn, product) | ({} if returns_twice else returning_plans(fn, product))
+        if not returns_twice and (plan := rp.store_plan(fn, product)):
+            proposed["reduced_stores"] = plan
+        proposed |= private_plans(fn, proposed, returns_twice)
+        if not proposed:
+            continue
+        out = StringIO()
+        # The identity above hashes the parsed body; field reads are for replay.
+        extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
+        definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+        # The step bound and the reduced store proof make no claim about
+        # effects inside arbitrary assembly calls. Every other proposal
+        # still requires a barrier, except read templates of a proposal
+        # that checks them.
+        strict = proposed.keys() - {"reduced_stores", "returning_step_bounds",
+                                    RETURNING_LOOPS}
+        if not marker or (strict and any(
+                "site" in i and not barrier(i)
+                and not (TEMPLATES in proposed and read_template(i))
+                and not (STEP_TEMPLATES in proposed and straight_template(i))
+                and not (GOTOS in proposed and resumable(i))
+                for _, _, i in extract.instructions(fn))):
+            raise ValueError("unexpected assembly in SSA replay: " + key)
+        if "Instr.extram " in definition:
+            continue
+        if extract.UNSUPPORTED in definition:
+            proposed.pop(LOOPS, None)
+            proposed.pop(RETURNING_LOOPS, None)
+        if "Val.undef" in definition:
+            proposed.pop("access_order", None)
+            proposed.pop("returning_access_order", None)
+            proposed.pop("private_access_order", None)
+            proposed.pop("private_returning_access_order", None)
+        if proposed:
+            row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
+                       definition_sha256=sha256(definition.encode()).hexdigest())
+            yield row, definition, proposed
 
 
 def certificate(i, name, key, plan):
@@ -703,7 +713,7 @@ def tiers(total, counts):
                 ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
 
 
-def replay(work, build, pack, lock, inventory, units):
+def replay(work, build, pack, lock, inventory, units, selectors=None):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
              for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, LOOPS,
                        RETURNING_LOOPS, GOTOS]}
@@ -711,7 +721,7 @@ def replay(work, build, pack, lock, inventory, units):
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
-        inputs = candidates(work, build, pack, inventory["function_hashes"])
+        inputs = candidates(work, build, pack, inventory["function_hashes"], selectors)
         for batch in cache.shards(inputs, 32):
             check(batch, guard)
             for row, _, proposed in batch:

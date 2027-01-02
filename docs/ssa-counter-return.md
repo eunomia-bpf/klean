@@ -1,23 +1,32 @@
 # SSA preemption balance on a guarded return
 
-The Linux 7.4 minimal x86-64 replay increased **ClosedForProperty from
-32 to 141 of 645 guarded functions** (21.86%). All 32 baseline entries
-remain. Each function counts once, even with several matching paths.
-The 141 distinct entry addresses exclude the separate 982 preserving ELF ranges.
+Lean verified **271 of 645 guarded Linux 7.4 functions (42.02%)** on the
+minimal x86-64 image. The replay retained all 163 functions from the
+Boolean-guard baseline (25.27%) and added 108. Each receipt has a distinct
+entry address and executes a caller increment and guarded decrement.
+A return that bypasses the pair does not count. The separate preserving
+ELF ranges do not contribute to this total.
 
 | Measurement on 2027-01-02 UTC | Functions |
 | --- | ---: |
 | Extracted from 773 C units | 16,979 |
 | Guarded Flow certificates | 645 |
-| Call-frame certificates | 2,757 |
-| Locally certified and conditionally machine verified | 3,402 |
-| Closed on a nonzero, nonwrapping return path | 141 |
-| With an executed direct call | 61 |
-| With a call between the outer updates | 50 |
-| With a callee updating the same word and restoring it | 16 |
-| With that callee pair inside the outer holding | 13 |
+| Closed on a nonzero, nonwrapping return path | 271 |
+| With an executed direct call | 138 |
+| With a call between the outer updates | 103 |
+| With a callee updating the same word and restoring it | 39 |
+| With that callee pair inside the outer holding | 19 |
+| With an executed LOCK prefix | 54 |
+| Traversing an SSA switch | 19 |
 
-The baseline at `edb352b5` and the extended checker used the same
+The categories overlap. Of the 108 additions, 62 executed direct calls,
+34 entered a second call before returning from the first, 16 ran balanced
+callee updates, 46 executed a locked instruction and 18 traversed a
+switch. Four of the 271 selected walks tested a single SSA condition
+more than once. The recorded arms agreed in all four, including one
+newly closed function. This is a count of observed paths.
+
+Both runs used the same
 [minimal build](whole-kernel-scoreboard.md#minimal-build-and-assembly-accounting)
 and extracted IR with Clang 19.1.7 and Lean 4.35.0. The original
 straight-line receipt is unchanged. Digests identify the inputs.
@@ -33,33 +42,45 @@ straight-line receipt is unchanged. Digests identify the inputs.
 
 ## Where coverage stops
 
-At the baseline, 182 guarded functions fell outside the three-action
-filter. Of the other 463, 391 failed SSA selection. Whole-function
-inspection found both a non-intrinsic call and a store in 215, a call
-alone in 154, a store alone in 8, and neither in 14. Of 72 matching SSA
-walks, 71 linked and 32 had matching machine walks.
+At the baseline (`4fbc77a9`), the 482 unresolved entries split into
+10 ambiguous SSA names, 225 with no returning trace in the search,
+182 with returns but no supported single outer pair, 63 that failed to
+match an SSA walk and two without a passing domain witness. Among the
+182, 167 only returned on paths that skipped the pair. In the group
+without returns, the longest observed attempts stopped at a LOCK prefix
+in 78 cases, outside the available instruction table in 58 and at PUSHF
+in 43. A different input or a broader decoder may recover these cases.
 
-The current driver discovers returning instruction sequences by executing
-candidate inputs with the ISA interpreter. It then matches ordered caller
-updates, direct call names, normalized branch outcomes and store counts
-against a walk through the original SSA blocks. Only the selected release
-must feed the checked assume, truncation and false edge. Alternative
-release blocks may occur on other arms.
+The replay explores sparse entry examples and brings direct callees
+into the instruction table for three rounds. It searches the original
+CFG by block and position in the caller event sequence. A switch can
+consume several jumps. A computed Boolean may lower to a comparison
+with either zero or one. The search matches the ordered calls, the
+exact updates in each block, and store counts allowing for bounded
+copies and stack spills. Only the false successor of the release's
+assume and truncation sequence is eligible. The kernel checks the chosen
+machine trace and the SSA resource walk independently. Correspondence
+of their data predicates remains outside the proof.
 
-| Filter on guarded functions | Remaining |
+| First unsuccessful stage | Functions |
 | --- | ---: |
-| Guarded candidate | 645 |
-| Single resource and selected counter object | 645 |
-| Unique SSA name | 635 |
-| Linked function and eight-byte object | 635 |
-| Returning machine walk with one outer pair | 209 |
-| Matching guarded SSA walk and executable mapping | 141 |
-| Checked invocation and audited proof | 141 |
+| No unique linked entry | 10 |
+| No returning trace found | 146 |
+| Return without a supported caller pair and symbol walk | 200 |
+| No matching SSA route and executable mapping | 13 |
+| No accepted invocation witness | 5 |
+| **Total open** | **374** |
 
-Among the selected functions, 123 cross more than two SSA blocks and
-14 have more than three projected actions in the full CFG. The search
-uses finite input examples, excludes repeated PCs and indirect calls,
-and can miss feasible paths. A failed search gives no counterexample.
+Of the 200 entries with a return but no supported pair, 167 bypassed
+both updates, 27 had two updates but failed the required trace shape
+and six had another update pattern. Of 146 entries with no return,
+the longest attempts stopped at PUSHF in 44, outside the instruction
+table in 39, at CLI in 14, at an unsupported LOCK in 11 and at a
+repeated address in 11. The other 27 include indirect control transfers
+and unsupported instructions.
+
+The search excludes repeated instruction addresses and indirect calls.
+A failed search gives no counterexample.
 
 ## What closes
 
@@ -71,7 +92,7 @@ headroom checks. A kernel-checked witness proves the domain nonempty.
 The theorem covers every input in that domain. Restoration follows from
 the proof. A witness makes no claim about reachability in a live kernel.
 
-There are 82 executed CALL instructions in the receipts. For example,
+There are 254 executed CALL instructions in the receipts. For example,
 `rhtab_map_delete_elem` at `0xffffffff8111bc60` calls `rhtab_lookup_elem`
 at `0xffffffff8111bc70` with the outer holding live. The callee enters at
 `0xffffffff8111f5f0`, updates the same GS word at `0xffffffff8111f608`
@@ -85,9 +106,17 @@ steps and counter preservation across each segment. It tracks the saved
 continuation, stack pointer and depth at each call. A nested RET must
 restore all three. A nested release cannot consume its caller's holding.
 Unit INC/DEC and immediate ADD/SUB use the decoded length and distinct
-carry semantics. Stack saves, CALL pushes and scalar stores require
-byte separation from the observed word. The full calling convention
-remains outside the counter guarantee.
+carry semantics. Stack saves, CALL pushes, scalar stores, XCHG, CMPXCHG
+and XADD require byte separation from the observed word. Even a failed
+comparison needs separation. XADD excludes addresses depending on its
+source register. A LOCK prefix must be legal for the decoded memory
+destination. No atomicity against another writer is assumed or proved.
+
+`Fast.restoreMask` proves restoration of any masked bits on a successful
+nonzero walk, including modular cancellation at the outer wrap boundary.
+`Fast.domain` still excludes that boundary for natural-number ownership.
+`Transfer.flags` gives preservation of high bits at the interior cut
+when the low field has room. The full calling convention remains open.
 
 `CounterTransfer.routed` proves a walk from the original CFG entry,
 exclusion safety and empty exit holdings using the original invariant.
@@ -101,19 +130,11 @@ All equal-length paths on the selected CPU agree at the three cuts.
 
 `tests/resource/preempt_deps.lean` breadth-first searches theorem bodies
 with `Expr.getUsedConstants`. It fails if any requested endpoint is
-unreachable. The following lines are its output for the two production
-roots. Each arrow denotes a direct constant reference in the proof term.
-
-```text
-Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left
-Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update
-Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible
-Solver.EndToEnd.LinkedCounter.closed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state
-Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.routed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> Iris.BI.sep_mono_left
-Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.routed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.FlowOwnership.verified -> UPred.ownM_update_frame -> UPred.bupd_ownM_update
-Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.routed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.reducible -> MoverLogic.thread_effect_reducible
-Solver.EndToEnd.LinkedCounter.Fast.replay -> Solver.EndToEnd.LinkedCounter.Fast.closed -> Solver.Certificate.CounterTransfer.routed -> Solver.Certificate.CounterTransfer.transfer -> Solver.Certificate.CounterTransfer.moves -> MoverLogic.right_commute_state
-```
+unreachable. The checked paths from `LinkedCounter.closed` and
+`LinkedCounter.Fast.replay` reach both `Iris.BI.sep_mono_left` and
+`UPred.bupd_ownM_update`, as well as `MoverLogic.thread_effect_reducible`
+and `MoverLogic.right_commute_state`. Run the command below for each
+intermediate constant and the other machine and resource roots.
 
 The Iris path frames ownership updates. The authoritative view also uses
 `Shared.stateInterp_update` and `Shared.view_update`. For the observed
@@ -124,45 +145,46 @@ operation on a distinct thread's cell. These paths establish dependencies
 of the checked proof terms. They do not establish that every possible
 proof of balance needs those libraries.
 
-This is a sequential byte execution with immutable loaded text and local
+The guarded replay uses sequential execution with immutable text and local
 virtual data. The commutation result concerns the projected operations
-on distinct cells. It does not cover concurrent writes to the same word,
-page translation or runtime text changes. Extraction, SSA projection
-and the correspondence between SSA and x86 data predicates are outside
-Lean. Compiler equivalence, zero-entry scheduling, wraparound and
-executions outside the selected paths remain open.
+on distinct cells. Concurrent writes to the same word, page translation,
+runtime text changes, extraction, compiler equivalence, zero-entry
+scheduling, ownership across wraparound and executions outside the selected paths remain open.
 
 ## Preemption between the instructions
 
-`LinkedCounter.Receipt` also carries `LinkedCounter.Preempted`, proved by
-`LinkedCounter.preempt` from the same decoded bytes. It instantiates
-`Resource.Shared.Adequate` with a block whose actions are `acq 1` and `rel 1`.
+The 270 longer `Fast.Receipt` paths prove sequential guarded returns.
+The five-instruction `LinkedCounter.Receipt` also carries
+`LinkedCounter.Preempted`, proved by `LinkedCounter.preempt` from the
+same decoded bytes. It instantiates `Resource.Shared.Adequate` with a
+block whose actions are `acq 1` and `rel 1`.
 Each selected instruction maps to zero or one shared counter step. This holds
 for every split of the entry word into an outside frame and an own share, and
 the share is returned when the call stack empties. Between two selected
 instructions an outside step may change other data memory and other CPUs.
 
-The following are assumptions of that statement, not consequences of the bytes:
-outside steps keep this CPU's registers and flags, the text, and the counter
-word. Selected steps stop once RSP leaves its entry value. There is no fairness
+The interleaving result assumes that outside steps keep this CPU's
+registers and flags, the text, and the counter word. Selected steps stop once RSP leaves its entry value. There is no fairness
 claim, and no atomicity claim against another writer of the word.
 
 ## Reproduce
 
 Set `BUILD` to the reference kernel build and `WORK` to a fresh directory.
 The replay reports only the functions certified by this linked check in
-its tier counts. The broader Flow totals above include independent
-checks from the [whole-kernel sweep](whole-kernel-scoreboard.md).
+its tier counts. The generated proofs import `EnvSpec.Flow` and
+`Solver.AxiomGate` from the existing build cache.
 
 ```sh
-export LEAN_NUM_THREADS=1
-lake build Solver.Certificate.CounterTransfer Solver.EndToEnd.LinkedCounter EnvSpec.Flow Solver.AxiomGate
-lake env lean -j1 -DwarningAsError=true tests/resource/preempt_deps.lean
+export LAKE_JOBS=1 LEAN_NUM_THREADS=1
+lake build Solver.Resource Solver.Certificate.CounterTransfer Solver.EndToEnd.PreemptionClosure Solver.EndToEnd.LinkedCounter Solver.Binary.Decode
+lake env lean -j1 -DwarningAsError=true tests/resource/guarded_atomic.lean
+lake env lean -j1 tests/resource/preempt_deps.lean
+lake env lean -j1 .klean/AxiomCheck.lean
 python3 -m unittest discover -s tests/resource -p test_linked_counter.py
 python3 extractor/llvm/extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
   --pack tests/extractor/preempt.toml --jobs 2 \
   --asm-jsonl "$WORK/sites.jsonl" --json "$WORK/extract.json"
-python3 solver/flow/linked_counter.py "$BUILD/vmlinux" --ir "$WORK/ir" \
+python3 tests/resource/guarded_replay.py "$BUILD/vmlinux" --ir "$WORK/ir" \
   --pack tests/extractor/preempt.toml --work "$WORK/return"
 cat "$WORK/return/counter.json"
 ```

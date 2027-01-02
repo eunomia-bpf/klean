@@ -1,6 +1,6 @@
 """Bind a guarded SSA counter pair to an x86-64 ELF entry and its fast return."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from hashlib import sha256
 import json
 import os
@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import summary
+from resource_tx import boolean_branches, names_global, template_names
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "solver/isa"))
@@ -67,76 +68,130 @@ def guarded(body, down):
             and branch["cond"] == trunc["result"] and branch["t"] != branch["f"])
 
 
-def route(fn, row, obj, key, events, stores):
-    """Consume the actual caller's ordered branch, call and update events.
-    Other arms may release separately. Check the projection on this walk."""
+def unclassified_access(ins, obj):
+    """Only the two exact update templates can write the observed global."""
+    if "site" in ins:
+        site = ins["site"]
+        if quiet(ins) or update(ins, obj):
+            return False
+        return template_names(site, [obj]) or any(names_global(arg, obj) for arg in site["operands"])
+    return ins["op"] != "load" and names_global(str(ins), obj)
+
+
+def branch_arms(defs, cond, jump):
+    """Propose CFG arms from the taken condition, including inverted jumps."""
+    cmp = defs.get(cond)
+    if not cmp or cmp["op"] != "icmp" or not (cc := CONDITIONS.get(cmp["pred"])):
+        # Assembly flag outputs need not materialize as TEST.
+        return ("t", "f")
+    if cmp["ty"] == "i1" and defs.get(cmp["lhs"], {}).get("op") in (
+            "and", "or", "select", "trunc", "xor"):
+        # A computed Boolean can be compared to one or to zero. Prefer
+        # the direct polarity, then try the other with the same event.
+        return ("f", "t") if jump == INVERSE[cc] else ("t", "f")
+    conditions = {cc}
+    if cc == "jg" and cmp["rhs"] == "-1":
+        conditions.add("jns")
+    if cc == "jl" and cmp["rhs"] == "0":
+        conditions.add("js")
+    # A comparison with the adjacent immediate can use an inclusive jump.
+    inclusive = {"jb": "jbe", "ja": "jae", "jl": "jle", "jg": "jge"}
+    if cmp["rhs"].isdigit() and cc in inclusive:
+        conditions.add(inclusive[cc])
+    if cmp["rhs"] == "0" and cc in ("je", "jne"):
+        conditions.update(("jae", "jns") if cc == "je" else ("jb", "js"))
+    if jump in conditions:
+        return ("t",)
+    if INVERSE[jump] in conditions:
+        return ("f",)
+    return ()
+
+
+def route(fn, row, obj, key, events, stores, spills=0):
+    """Match a lowered switch or flag-producing operation on the original CFG.
+
+    Search the product of block and caller event position. Data predicates
+    are proposal evidence only. Lean checks the original Flow invariant,
+    the exact action projection and the concrete branch outcomes separately.
+    """
+    if [e for e in events if e in ("inc", "dec")] != ["inc", "dec"]:
+        return
     blocks = fn["blocks"]
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
-    b = row["proof"][0]["entry"]
-    path, actions, comparisons = [], [], {}
-    pos = split = writes = copies = 0
-    while b not in path:
-        path.append(b)
+    defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
+    queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0)])
+    seen = set()
+    while queue:
+        b, pos, path, split, writes, copies = queue.popleft()
+        state = b, pos, writes, copies, split is not None
+        if state in seen or b in path:
+            continue
+        seen.add(state)
+        path = [*path, b]
         body = blocks[b][1]
-        release = False
+        actions = []
         for ins in body:
-            if ins["op"] == "call" and (ins["callee"] or "").startswith(("llvm.memset.", "llvm.memcpy.")):
-                # A constant-size intrinsic can lower to multiple scalar stores.
-                if not ins["args"][2].isdigit():
-                    return
-                copies += int(ins["args"][2])
-                continue
-            if ins["op"] == "store":
+            op = ins["op"]
+            if "site" in ins and (event := update(ins, obj)):
+                if event == "inc":
+                    actions.extend(["ban:" + key, "acq:" + key])
+                else:
+                    actions.append("rel:" + key)
+                    if not guarded(body, ins):
+                        break
+                    split = len(path)
+            elif unclassified_access(ins, obj):
+                break
+            elif op == "store":
                 writes += 1
                 continue
-            if ins["op"] == "icmp":
-                comparisons[ins["result"]] = ins
-            if quiet(ins):
+            elif quiet(ins):
                 continue
-            if "site" in ins:
-                sel = summary.extract.asm_selector(ins["site"])
-                if len(sel) == 3 and sel[1] != obj and sel[2] in ("inc", "dec"):
-                    # Other objects still need a concrete byte separation proof.
+            elif "site" in ins:
+                text = ins["site"]["text"].strip()
+                if re.fullmatch(r"(?:lock +)?(?:xadd|cmpxchg|xchg|inc|dec|add|sub|or|and|xor|mov)[blwq] [^;\\]+", text):
                     writes += 1
                     continue
-                event = update(ins, obj)
-                if event == "inc":
-                    actions.extend([(b, "ban:" + key), (b, "acq:" + key)])
-                elif event == "dec" and guarded(body, ins):
-                    actions.append((b, "rel:" + key))
-                    release = True
-                else:
-                    return
-            elif ins["op"] == "call" and ins["callee"]:
-                event = ("call", ins["callee"])
+                if re.fullmatch(r"(?:btq|tzcnt|bsrq) [^;\\]+|cmp \$1,\$2; sbb \$0,\$0", text):
+                    continue
+                break
+            elif op == "call" and (callee := ins["callee"]):
+                if callee.startswith(("llvm.memset.", "llvm.memcpy.")) and ins["args"][2].isdigit():
+                    copies += int(ins["args"][2])
+                    continue
+                if callee.startswith(("llvm.umin.", "llvm.smin.", "llvm.umax.", "llvm.smax.")):
+                    continue
+                event = ("call", callee)
             else:
-                return
-            if pos >= len(events) or events[pos] != event:
-                return
-            pos += 1
-        term = body[-1]
-        if term["op"] == "ret":
-            projected = [act for block in path for act in row["flow_actions"] if act[0] == block]
-            if split and pos == len(events) and actions == projected and writes <= stores <= writes + copies:
-                return path[:split], path[split:]
-            return
-        if term["op"] == "br":
-            b = labels[term["target"]]
-        elif release:
-            split = len(path)
-            b = labels[term["f"]]
-        elif term["op"] == "cbr" and pos < len(events):
-            cmp = comparisons.get(term["cond"])
-            if not cmp or not (op := CONDITIONS.get(cmp["pred"])):
-                return
-            if cmp["rhs"] == "0" and op == "jl":
-                op = "js"
-            if events[pos] not in (op, INVERSE[op]):
-                return
-            b = labels[term["t" if events[pos] == op else "f"]]
+                break
+            if pos == len(events) or events[pos] != event:
+                break
             pos += 1
         else:
-            return
+            if actions != [act for j, act in row["flow_actions"] if j == b]:
+                continue
+            term = body[-1]
+
+            def push(label, end):
+                queue.append((labels[label], end, path, split, writes, copies))
+
+            if term["op"] == "ret":
+                if split and pos == len(events) and writes <= stores <= writes + copies + spills:
+                    return path[:split], path[split:]
+            elif term["op"] == "br":
+                push(term["target"], pos)
+            elif split == len(path):
+                push(term["f"], pos)
+            elif term["op"] == "switch":
+                # A switch can lower to a sequence of conditional jumps.
+                for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
+                    if events[end] not in INVERSE:
+                        break
+                    for label in [term["default"], *(dst for _, dst in term["cases"])]:
+                        push(label, end + 1)
+            elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
+                for arm in branch_arms(defs, term["cond"], events[pos]):
+                    push(term[arm], pos + 1)
 
 
 def pair(fn, row, rules):
@@ -221,7 +276,7 @@ def counter_op(raw, pc, slot):
         return "inc" if raw[3] == 5 else "dec"
 
 
-def match_trace(table, fn, symbols, pcs, slot):
+def match_trace(table, fn, symbols, pcs, slot, spills=None):
     """Extract caller events. Require exact entry, target and return boundaries."""
     cuts, events, callees, stack = [], [], [], []
     stores = 0
@@ -259,11 +314,15 @@ def match_trace(table, fn, symbols, pcs, slot):
             if op not in INVERSE:
                 return
             events.append(INVERSE[op] if pcs[i + 1] == pc + len(raw) else op)
+        elif op in ("lock", "xchg", "cmpxchg", "xadd"):
+            stores += 1
         elif re.fullmatch(r"(mov|inc|dec|add|sub|or|and|xor|neg|not)[bwlq]?", op):
             # AT&T destination, ignoring commas within a scaled index.
             dst = re.split(r",(?![^()]*\))", words[1])[-1]
             if not dst.startswith("%") or ":" in dst:
                 stores += 1
+                if spills is not None and op.startswith("mov") and dst.endswith("(%rsp)"):
+                    spills.append(pc)
     if len(cuts) == 2 and not stack and cuts[1] + 2 < len(pcs):
         return cuts, events, stores, callees
 
@@ -378,7 +437,7 @@ def parseRow [Lean.FromJson α] (line : String) : IO α := do
 """
 
 
-def traces(elf, image, rows, work, profile):
+def traces(elf, image, rows, work, profile, examples=samples):
     """Use the ISA interpreter to discover sparse paths before kernel replay."""
     table = instructions(elf)
     wanted = {row["name"]: 2 for row, _ in rows}
@@ -396,13 +455,20 @@ def traces(elf, image, rows, work, profile):
         start = fn["addr"]
         pcs = [p for p in range(start, start + fn["size"]) if p in table]
         needed.update(pcs)
-        for pc in pcs:
+        cases[start] = row, key, source, fn, slot, pcs
+    # Expand direct calls in rounds. This only supplies bytes to the
+    # search. symbolWalk and run still check each call and return.
+    frontier = needed.copy()
+    for _ in range(3):
+        extra = set()
+        for pc in frontier:
             words = table[pc][1]
             if words[0] == "call" and not words[1].startswith("*"):
                 target = int(words[1], 16)
-                if callee := by_addr.get(target):
-                    needed.update(range(target, target + callee["size"]))
-        cases[start] = row, key, source, fn, slot, pcs
+                if target not in needed and target not in extra and (callee := by_addr.get(target)):
+                    extra.update(p for p in range(target, target + callee["size"]) if p in table)
+        frontier = extra - needed
+        needed.update(frontier)
     profile["linked"] = len(cases)
     probe = work / "Explore.lean"
     probe.write_text("import Solver.EndToEnd.LinkedCounter\nimport Lean\nopen Solver.EndToEnd\n"
@@ -413,37 +479,40 @@ def traces(elf, image, rows, work, profile):
             if pc in table:
                 print(json.dumps([pc, list(table[pc][0])]), file=out)
         for pc, (_, _, _, _, slot, pcs) in cases.items():
-            seeds = list(samples(table, pcs))
+            seeds = list(examples(table, pcs))
             print("@" + json.dumps([pc, [slot["addr"], seeds]]), file=out)
     result = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", probe],
                             env=dict(os.environ, COUNTER_INPUT=str(inputs)), cwd=ROOT,
                             text=True, stdout=subprocess.PIPE)
     if result.returncode:
         raise ValueError(result.stdout)
-    matched = set()
+    matched, returning = set(), set()
     for line in result.stdout.splitlines():
         pc, (arg, (words, pcs)) = json.loads(line)
         row, key, source, fn, slot, _ = cases[pc]
-        match = match_trace(table, fn, by_addr, pcs, slot["addr"])
+        returning.add(pc)
+        spills = []
+        match = match_trace(table, fn, by_addr, pcs, slot["addr"], spills)
         if not match:
             continue
         cuts, events, stores, callees = match
         if [event for event in events if event in ("inc", "dec")] != ["inc", "dec"]:
             continue
         matched.add(pc)
-        path = route(source, row, slot["name"], key, events, stores)
+        path = route(source, row, slot["name"], key, events, stores, len(spills))
         if path:
             yield row, key, fn, slot, path, pcs, cuts, callees, (arg, list(map(tuple, words))), table
+    profile["returning"] = len(returning)
     profile["machine_walk"] = len(matched)
 
 
-def proposals(elf, image, loads, rows, work, profile):
+def proposals(elf, image, loads, rows, work, profile, examples=samples):
     attempts = []
     probe = work / "Select.lean"
     with probe.open("w") as out:
         out.write("import Solver.EndToEnd.LinkedCounter\nopen Solver.EndToEnd\n" + WITNESS)
         for row, key, fn, slot, path, pcs, cuts, callees, seed, table in traces(
-                elf, image, rows, work, profile):
+                elf, image, rows, work, profile, examples):
             lo = min(pcs)
             hi = max(pc + len(table[pc][0]) for pc in pcs)
             j = translated.executable(loads, lo, hi - lo)
@@ -558,7 +627,7 @@ run_cmd do
 """
 
 
-def replay(elf, ir, pack, work):
+def replay(elf, ir, pack, work, *, examples=samples):
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     (work / "counter.json").unlink(missing_ok=True)
@@ -569,11 +638,12 @@ def replay(elf, ir, pack, work):
     pack_data = pack.read_bytes()
     profile = dict(linked=0, machine_walk=0)
     total, rows = candidates(ir, summary.load_pack(pack), profile)
+    rows = [(r, (obj, key, boolean_branches(fn))) for r, (obj, key, fn) in rows]
     proof = work / "Counter.lean"
     receipts = []
     with proof.open("w") as out:
         out.write(HEADER + WITNESS)
-        selected = list(proposals(elf, image, loads, rows, work, profile))
+        selected = list(proposals(elf, image, loads, rows, work, profile, examples))
         general = []
         for attempt in selected:
             row, key, fn, slot, j, literal, path, pcs, chunks, seed, calls, nested = attempt
@@ -598,8 +668,15 @@ def replay(elf, ir, pack, work):
                                  pcs=list(map(hex, pcs)), lengths=list(map(len, chunks)),
                                  blocks=path, calls=calls, nested_updates=nested, witness=seed, domain=f"Fast.domain plan{i}",
                                  theorem=f"counter{i}", residual=[]))
+    if len({r["pc"] for r in receipts}) != len(receipts):
+        raise ValueError("duplicate entry address")
     profile["executed_calls"] = sum(bool(r.get("calls")) for r in receipts)
     profile["calls_while_held"] = sum(any(c["held"] for c in r.get("calls", [])) for r in receipts)
+    profile["locked"] = sum(any(chunk[0] == 0xf0 for chunk in chunks)
+                            for *_, chunks, seed, calls, nested in selected)
+    sources = {r["name"]: fn for r, (_, _, fn) in rows}
+    profile["switch"] = sum(any(sources[r["symbol"]]["blocks"][i][1][-1]["op"] == "switch"
+                                for part in r.get("blocks", []) for i in part) for r in receipts)
     profile["updating_callees"] = sum(bool(r.get("nested_updates")) for r in receipts)
     if receipts:
         source = work / "ElfData.lean"

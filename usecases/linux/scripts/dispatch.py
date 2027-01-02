@@ -1,17 +1,17 @@
 """Replay branch and switch selector definedness over a complete build."""
 from collections import Counter
 import fcntl
-from hashlib import sha1, sha256
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
 import re
 import sys
-from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "solver/flow"))
 import cache as flow_cache
 import forward
+from reduced_product import ReducedProduct
 from reduced_product import TOTAL_INTRINSIC
 import summary as flow_summary
 
@@ -166,16 +166,24 @@ def entry_facts(fn):
 
 # Return the emitted definition and its receipt for one proposed function.
 # Functions with calls use the machine in which every external call may return.
-def candidate(unit, fn, returns_twice):
+def candidate(unit, fn, returns_twice, product: ReducedProduct | None = None):
     llvm = flow_summary.extract
     counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
     # The return model does not cover a call that returns more than once.
     if (counts["call"] or counts["call_asm"]) and returns_twice:
         return None
-    proof = entry_facts(fn)
-    if proof is None:
-        return None
-    facts, reads, answered, joins = proof
+    # The reduced proof is for the hardware machine. Retain the slice
+    # checker for arbitrary returns and conditional load contracts.
+    reduced = None
+    if product is not None and not counts["call"] and not counts["call_asm"]:
+        reduced = product.project(selectors=True)
+    if reduced:
+        facts, reads, answered, joins = [], [], False, []
+    else:
+        proof = entry_facts(fn)
+        if proof is None:
+            return None
+        facts, reads, answered, joins = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
     # Keep the complete emitted body, including assembly calls. Only the
@@ -194,17 +202,22 @@ def candidate(unit, fn, returns_twice):
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
                       required_loads=reads, assembly_calls=counts["call_asm"],
-                      loads=bool(reads), call_results=answered, joins=joins, residual=residual)
+                      loads=bool(reads), call_results=answered, joins=joins, residual=residual, **(reduced or {}))
 
 
 def certificates(batch):
     llvm = flow_summary.extract
-    chunks = ["import Solver.Flow.Dispatch\n"
+    chunks = ["import Solver.Llvm.ReducedProduct\nimport Solver.Flow.Dispatch\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
     def table(rows):
         return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
 
     for i, (code, row) in enumerate(batch):
+        if "cuts" in row:
+            name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
+            chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n")
+            chunks.append(forward.statement(i, name, "Dispatch", row))
+            continue
         facts = table(row["incoming"])
         suffix, joins = (("Joins", f" (joins := [{table(row['joins'])}])") if row["joins"]
                          else ("", ""))
@@ -223,34 +236,17 @@ def certificates(batch):
     return "".join(chunks)
 
 
-def replay(work, build, pack, lock, extract, units):
-    llvm = flow_summary.extract
-    data = flow_summary.read_pack(pack)
-    rules = llvm.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
-    pending = extract["function_hashes"].copy()
+def replay(work, build, pack, lock, extract, units, *, with_ssa=False):
+    import ssa
+
     totals = Counter()
     path = work / "dispatch.jsonl"
-
-    def candidates():
-        for unit, source in flow_cache.inputs(work / "ir", build):
-            text = source.read_text()
-            returns_twice = re.search(r"\breturns_twice\b", text) is not None
-            for fn in llvm.iter_functions(text, asm_rules=rules):
-                key = quote(fn["name"], safe="$") + "@" + unit
-                ir_hash = sha1(llvm.canon_fn(fn).encode()).hexdigest()[:16]
-                if pending.pop(key, None) != ir_hash:
-                    raise ValueError("dispatch replay identity mismatch: " + key)
-                if not any(i["op"] in ("cbr", "switch")
-                           for _, _, i in llvm.instructions(fn)):
-                    continue
-                totals["with_dispatch"] += 1
-                item = candidate(unit, fn, returns_twice)
-                if item is not None:
-                    item[1]["ir_hash"] = ir_hash
-                    yield item
+    batch = []
 
     with lock.open("a") as guard, path.open("w") as receipts:
-        for batch in flow_cache.shards(candidates(), 32):
+        def flush():
+            if not batch:
+                return
             code = certificates(batch)
             fcntl.flock(guard, fcntl.LOCK_EX)
             try:
@@ -266,10 +262,29 @@ def replay(work, build, pack, lock, extract, units):
                     totals["returning_closed"] += not row["residual"]
                 totals["call_results"] += row["call_results"]
                 print(json.dumps(row), file=receipts)
-    if pending:
-        raise ValueError("incomplete dispatch replay")
-    return dict(property="defined branch and switch selectors", unit="emitted SSA function",
+            batch.clear()
+
+        def submit(unit, ir_hash, returns_twice, product):
+            fn = product.fn
+            if not any(i["op"] in ("cbr", "switch") for _, _, i in flow_summary.extract.instructions(fn)):
+                return
+            totals["with_dispatch"] += 1
+            item = candidate(unit, fn, returns_twice, product)
+            if item is not None:
+                item[1]["ir_hash"] = ir_hash
+                batch.append(item)
+                if len(batch) == 32:
+                    flush()
+
+        if with_ssa:
+            properties = ssa.replay(work, build, pack, lock, extract, units, selectors=submit)
+        else:
+            for unit, _, ir_hash, twice, product in ssa.functions(work, build, pack, extract["function_hashes"]):
+                submit(unit, ir_hash, twice, product)
+        flush()
+    report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
                 theorem="Solver.EndToEnd.Dispatch.verified",
+                reduced_theorem="Klean.Llvm.Reduced.verified",
                 conditional_theorem="Solver.EndToEnd.Dispatch.verifiedSlice",
                 returning_conditional_theorem="Solver.EndToEnd.Dispatch.verifiedReturningSlice",
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
@@ -280,6 +295,7 @@ def replay(work, build, pack, lock, extract, units):
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),
                 with_dispatch=totals["with_dispatch"],
                 tiers=tiers(len(extract["function_hashes"]), totals))
+    return (report, properties) if with_ssa else report
 
 
 def tiers(total, counts):

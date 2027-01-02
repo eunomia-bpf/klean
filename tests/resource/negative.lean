@@ -56,6 +56,57 @@ example : run 1 [false, false] = none := by decide
 example : run 1 [false, true] = some 1 := by decide
 example : run 0 [true, false] = some 0 := by decide
 
+-- `checkNet` accepts what `check` rejects (a peak below the acquisition is
+-- unread by the net checker), but still rejects every underflow tampering.
+example : checkNet (.fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)) = true := by decide
+-- Peak below the acquisition: check rejects, checkNet accepts (peak unread).
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = true := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+-- Underflow still rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [-1], []⟩ [.rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+-- Release exceeding requirement rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [-2], []⟩ [.rel 2] [0])) (.leaf 1 goodLock)) = false := by decide
+-- A need at height zero rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.need] [0])) (.leaf 1 goodLock)) = false := by decide
+-- A need after an acquisition accepted by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨1, 1, [1], []⟩ [.acq 1, .need] [0])) (.leaf 1 goodLock)) = true := by decide
+-- Unknown callee rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.call 7] [0])) (.leaf 1 goodLock)) = false := by decide
+-- A callee that leaks (delta 1) with a caller claiming balance is rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 2, [0], []⟩ [.acq 1, .call 1] [0]))
+  (.leaf 1 (line ⟨0, 1, [1], []⟩ [.acq 1] [0]))) = false := by decide
+-- Entry height not zero rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1, .rel 1] [1])) (.leaf 1 goodLock)) = false := by decide
+-- A return delta not listed in the summary is rejected by checkNet.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 1, [1], []⟩ [.acq 1, .rel 1] [0])) (.leaf 1 goodLock)) = false := by decide
+-- Empty deltas with a returning block are rejected by checkNet (no height returns).
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [], []⟩ [] [0])) (.leaf 1 goodLock)) = false := by decide
+-- Empty deltas with a non-returning block are accepted by checkNet.
+example : checkNet (.fork 1 (.leaf 0 ⟨⟨0, 0, [], []⟩, [⟨[], [], false, [0], [], []⟩]⟩) (.leaf 1 goodLock)) = true := by decide
+-- Nested.admits: balanced summary with an entry block is admitted.
+example : Nested.admits (.fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)) 0 = true := by decide
+-- A leaking handler is not admitted.
+example : Nested.admits (.fork 1 (.leaf 0 (line ⟨0, 1, [1], []⟩ [.acq 1] [0])) (.leaf 1 goodLock)) 0 = false := by decide
+-- A handler requiring entry is not admitted.
+example : Nested.admits (.fork 1 (.leaf 0 (line ⟨1, 0, [-1], []⟩ [.rel 1] [0])) (.leaf 1 goodLock)) 0 = false := by decide
+-- An unknown handler is not admitted.
+example : Nested.admits (.fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)) 7 = false := by decide
+-- Nested.balanced: empty deltas are balanced only if req is zero.
+example : Nested.balanced ⟨0, 0, [], []⟩ = true := by decide
+example : Nested.balanced ⟨1, 0, [0], []⟩ = false := by decide
+example : Nested.balanced ⟨0, 0, [1], []⟩ = false := by decide
+-- Tx: ofTrace of a release-first trace requires one; seq with wrong peak is not WellFormed.
+example : (Solver.Resource.ofTrace [false, true]).req = 1 := by decide
+example : (Solver.Resource.ofTrace [true, false]).req = 0 := by decide
+example : (Solver.Resource.ofTrace [true, false]).delta = 0 := by decide
+example : (Solver.Resource.ofTrace [true, true, false]).peak = 2 := by decide
+example : ¬ Tx.WellFormed ⟨0, 2, 1⟩ := by simp [Tx.WellFormed]
+example : Tx.WellFormed ⟨0, 2, 2⟩ := by simp [Tx.WellFormed]
+example : Tx.WellFormed ⟨1, -1, 0⟩ := by simp [Tx.WellFormed]
+example : ¬ Tx.WellFormed ⟨0, -1, 0⟩ := by simp [Tx.WellFormed]
+-- run: a release after two acquisitions leaves one.
+example : run 0 [true, true, false] = some 1 := by decide
+example : run 0 [true, false, false] = none := by decide
 /-- A multi-block function: entry may release only after an acquisition, and
 the successor's height list must name exactly the heights the entry can
 arrive at. Both tamperings break `done`/`walk` reconciliation. -/

@@ -308,9 +308,13 @@ def replay(paths, directory, witness):
         "boundaries": [
             "Boot.valid checks ELF load maps and the four dynamic imports",
             "InitialEnv fixes argv, TLS, allocator, stdio, task, stacks and descriptor table",
-            "fd 1 is /dev/null with null_fops.write = write_null, checked in the file and in RAM",
+            "fd 1 is /dev/null; the run arrives at the write_null address",
+            "Initially null_fops.write = write_null in the file and in RAM; "
+            "the run does not show that dispatch read this slot",
+            "The symbol addresses are checked; their ELF virtual windows are not "
+            "bound to the bytes the boot mapping executes",
             "Unpatched linked vmlinux, sequential execution without interrupts",
-            f"Executed the call in __x64_sys_exit_group and stopped at the entry of "
+            f"Executed the call in __x64_sys_exit_group and stopped at the address of "
             f"do_group_exit ({names[2]['do_group_exit']:#x}) in kernel mode with RDI = 0",
         ],
     }

@@ -834,8 +834,11 @@ instance (b : Boot) (va : Nat) (bytes : List UInt8) (p : LoadHeader) :
   unfold SlotBound; infer_instance
 
 /-- The route's addresses are the named entries of the same kernel file, and
-the service slot holds its target both in the file and in initialized RAM.
-The two slot facts are separate: an overlay can hide a changed file. -/
+the service slot initially holds its target both in the file and in
+initialized RAM. The two slot facts are separate: an overlay can hide a
+changed file. This does not say that dispatch read the slot, nor that
+instruction fetch, which uses the boot mapping, reads the ELF virtual
+windows of `caller` and `callee`. -/
 def Handoff.Bound (h : Handoff) (b : Boot) (q : Route) : Prop :=
   h.table.matches b.kernel.file false = true ∧
   h.service.matches b.kernel.file true = true ∧
@@ -851,8 +854,8 @@ def Handoff.Bound (h : Handoff) (b : Boot) (q : Route) : Prop :=
 instance (h : Handoff) (b : Boot) (q : Route) : Decidable (h.Bound b q) := by
   unfold Handoff.Bound; infer_instance
 
-/-- One connected execution. Its final observation is the entry of the named
-exit handler with the exit status, before task teardown. -/
+/-- One connected execution. Its final observation is the checked symbol
+address of the exit handler with the exit status, before task teardown. -/
 def Closed (b : Boot) (q : Route) (h : Handoff) : Prop :=
   let machine := UserSegment.Physical.machine closedPlatform b.map 0
   h.Bound b q ∧ ∃ s₀ a s u v y z w : Snapshot,

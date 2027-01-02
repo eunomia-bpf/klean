@@ -254,23 +254,29 @@ count of 7 SCC proofs and 48 / 2,835 indirect calls is superseded.
 
 #### 4-layer closed null-write and exit-group handoff
 
-`5602f72f` (PR #1554) proves the single connected execution from
+`5602f72f` (PR #1554) proves one connected execution over **1,052**
+linked ELF instructions of unmodified BusyBox 1.37.0
+`busybox_unstripped`, musl 1.2.5 `libc.so` and Linux 7.4 `vmlinux`: from
 `echo_main` through `malloc`, a RAM-coherent payload, musl `write`,
 `entry_SYSCALL_64`, `do_syscall_64`, `__x64_sys_write`, `ksys_write`,
-`fdget_pos`, `vfs_write`, the loaded `null_fops.write` (`write_null`),
+`fdget_pos`, `vfs_write`, arrival at `write_null`,
 `arch_exit_to_user_mode_prepare`, `SYSRET`, `echo_main`'s status check
-`0`, `free`, and musl `_Exit(0)` into `__x64_sys_exit_group`, then
-through its `call` to the entry of `do_group_exit` in kernel mode with
-`RDI = 0`. It is one connected execution over **1,053** linked ELF
-instructions of unmodified BusyBox 1.37.0 `busybox_unstripped`, musl
-1.2.5 `libc.so` and Linux 7.4 `vmlinux`, using `LinkedWrite.closed`
-plus the constructive non-vacuity `LinkedWrite.nonempty` with ZERO
-`Dispatch.Returns`. `LinkedWrite.Handoff.Bound` (issue #1577) checks
+`0`, `free`, and musl `_Exit(0)` into `__x64_sys_exit_group`. The
+handoff certificate (issue #1577) extends it by one instruction, **1,053**
+in total: the `call` in `__x64_sys_exit_group` executes and the run stops
+at the address of `do_group_exit` in kernel mode with `RDI = 0`. It uses
+`LinkedWrite.closed` plus the constructive non-vacuity
+`LinkedWrite.nonempty` with ZERO `Dispatch.Returns`.
+
+`LinkedWrite.Handoff.Bound` checks separate facts on the same `vmlinux`:
 the names and extents of `null_fops`, `write_null`,
-`__x64_sys_exit_group` and `do_group_exit` on the same `vmlinux`, and
-the `null_fops.write` slot both in the file and in initialized RAM.
-The run observes entry into `do_group_exit`; it does not cover task
-teardown:
+`__x64_sys_exit_group` and `do_group_exit`, and the initial value of the
+`null_fops.write` slot both in the file and in initialized RAM. The run
+reaches the checked symbol addresses. Two links remain open: that
+dispatch read its target from that slot (#1623), and that the bytes
+executed at the call and reached at `do_group_exit` are those of the ELF
+virtual windows of the named symbols, since instruction fetch uses the
+boot mapping. The run does not cover task teardown:
 
 | Layer | Count |
 | --- | ---: |
@@ -279,7 +285,7 @@ teardown:
 | ConditionallyMachineVerified | 1 |
 | ClosedForProperty | 1 |
 
-`usecases/busybox/ci/test_closed_replay.py` passes 9/9, with 8/8
+`usecases/busybox/ci/test_closed_replay.py` passes 10/10, with 9/9
 non-OOM tamper rejections. The separate async TTY
 [`usecases/busybox/scripts/console.py`](../usecases/busybox/scripts/console.py)
 row stays honest at Extracted 1, LocallyCertified 1,

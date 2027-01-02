@@ -35,8 +35,9 @@ class TarjanOrderTest(unittest.TestCase):
                 log = result.stdout + result.stderr
                 self.assertEqual(result.returncode, status, log)
                 if status:
-                    self.assertIn("decide", log)
-                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+                    self.assertIn("Tactic `decide` proved that the proposition", log)
+                    self.assertIn("is false", log)
+                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier|timeout")
 
     def test_empty_and_isolated(self):
         self.assertEqual(components({}), [])

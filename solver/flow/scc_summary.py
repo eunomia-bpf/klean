@@ -1788,7 +1788,11 @@ def receiver_module(rows, inputs):
             field = site["slots"][0][1]
             lines.append(f'theorem field{key} : column{key}.receiver graph {name} '
                          f'0x{row["implementation"]} {field} = true := by decide +kernel')
-            lines.append(f'def selected{key} := Column.selected bound{key} field{key}')
+            lines.append(f'theorem selected{key} : column{key}.Bound graph targets reads obj linked ∧ '
+                         f'readsField {name} {k} {field} false = true ∧ '
+                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]}) ∧ '
+                         f'∀ e ∈ column{key}.entries, e.offset = {field} := '
+                         f'Column.selected bound{key} field{key}')
     if len(lines) > 6:
         yield "ReceiverProof", "\n".join(lines) + "\nend SlotReplay\n"
 

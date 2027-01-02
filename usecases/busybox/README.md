@@ -366,8 +366,11 @@ Lean checks the following facts for this invocation.
   reset status 0x20 as both the ready mask and the proposed sample value.
 
 The machine result assumes the application reaches the installed function
-with that buffer, the library delivers its arguments and preserves the
-bytes, and the instruction and buffer mappings hold. The translated entry
+with that buffer and the library forwards its arguments. A successful
+read fixes the count and proves that every source byte resolves. The
+translated user steps preserve physical RAM and the TLB, so the same
+bytes reach the stub. Lean checks the return address against the captured
+write PC and verifies its canonicality. The translated entry
 block, physical copy, synchronous device execution and SYSRET share RAM at
 their boundaries. The handler must connect the sites, route the bytes,
 restore the frame and report the copy count. Under those premises the

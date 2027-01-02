@@ -1,4 +1,4 @@
-import Solver.Certificate.LoadMap
+import Solver.EndToEnd.LinkedPointer
 
 /-! Taken conditional edges in one loaded ELF64 image. The claim ends at
 the first complete instruction fetch at the destination. -/
@@ -152,5 +152,42 @@ theorem batch {f : File} {img : Image} {src dst : Mapping} {s : Entry}
     rw [h] at eq
     simpa [key] using eq
   exact replay parsed sv sm dv dm source (same ▸ hy) (List.all_eq_true.mp ok x hx)
+
+open Solver.EndToEnd.LinkedBlock (Block mirror install cpu)
+
+/-- The symbol extent fixes the cut. No bytes beyond it are required. -/
+def Exclusion (f : File) (img : Image) (e : Entry) (xs : Block) : Prop :=
+  parse f.bytes false = some img ∧ e.valid f = true ∧ xs.flatten.length = e.size ∧
+  LinkedGraph.acceptExit e.base xs = true ∧
+  ∀ prior, let m := LinkedPointer.store img prior
+    Loaded img (mirror m) ∧ ∀ (p : Platform) (s : LinkedBlock.State p) (i : CpuId),
+      let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 e.base, ms := none } xs
+      let g := LinkedGraph.layout (BitVec.ofNat 64 e.base) xs
+      let cut := LinkedGraph.outside e.base e.size
+      let exec := LinkedGraph.machine p i g true (cut := cut)
+      ContractSatisfied exec start (LinkedGraph.contract p i g cut) ∧
+      ∀ tr t, Steps exec start tr t →
+        Steps (LinkedGraph.machine p i g false (cut := cut)) start (mapTrace some tr) t
+
+theorem exclusion {f : File} {img : Image} {src : Mapping} {e : Entry} {xs : Block}
+    (parsed : parse f.bytes false = some img)
+    (sv : src.ok f) (sm : src.segment f ∈ img.segments)
+    (ok : (e.valid f && decide (src.base ≤ e.base ∧ e.base + e.size ≤ src.base + src.len) &&
+      (f.slice (src.off + (e.base - src.base)) e.size).map UInt8.toBitVec == xs.flatten &&
+      xs.flatten.length == e.size && LinkedGraph.acceptExit e.base xs) = true) :
+    Exclusion f img e xs := by
+  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨sym, lo, hi⟩, bytes⟩, len⟩, accepted⟩ := ok
+  refine ⟨parsed, sym, len, accepted, fun prior => ?_⟩
+  have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
+  refine ⟨loaded, ?_⟩
+  intro p s i start g cut exec
+  have good : LinkedGraph.Good g start i cut := by
+    apply LinkedGraph.good_install
+    · unfold cut
+      rw [← len]
+      exact (Bool.and_eq_true_iff.mp accepted).1
+    · rw [LinkedPointer.fetch_mirror, len, fetch_slice sv sm loaded lo hi, bytes]
+  exact ⟨LinkedGraph.verified good, fun _ _ path => ((LinkedGraph.rule p i g cut).replay good path).1⟩
 
 end Solver.EndToEnd.LinkedExit

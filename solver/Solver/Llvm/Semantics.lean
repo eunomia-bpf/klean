@@ -162,7 +162,7 @@ def idxVal (r : Rt) (s : GepStep) : Option Int :=
   | .null => some 0
   | _ => none
 
-/-- GEP over a composite type: first index scales by `typeSize elem`, later
+/-- GEP over a composite type: first index scales by `allocSize elem`, later
 indices descend into aggregate fields / array elements using the layout.
 Null-base with a non-zero offset and out-of-block offsets are UB. -/
 def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : Option Word :=
@@ -182,12 +182,12 @@ def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : 
         | some vi =>
             -- A field offset is already a displacement, not an element stride.
             let step : Option (Int × Ty) := do
-              if i == 0 then return (vi * typeSize elem, elem)
+              if i == 0 then return (vi * allocSize elem, elem)
               match curObj with
               | .agg fields =>
                 guard (vi ≥ 0)
                 return (fieldOffset curObj vi.toNat, ← fields[vi.toNat]?)
-              | .arr _ e => return (vi * typeSize e, e)
+              | .arr _ e => return (vi * allocSize e, e)
               | _ => failure
             match step with
             | none => none
@@ -814,7 +814,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let n ← match count with
         | some c => evalVal r 64 c
         | none => some 1
-      let (mem, b) := r.mem.alloc (typeSize elem * n)
+      let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
       if let some (op, w) := scalarCall c then

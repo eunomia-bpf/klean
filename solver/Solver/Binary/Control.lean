@@ -1,5 +1,6 @@
 import Solver.Binary.Direction
-import Solver.EndToEnd.LinkedBlock
+import Solver.Binary.LinkedCfg
+import Solver.Isa.Jit.Elf
 
 /-! Intraprocedural control flow over a complete linked range. All instructions
 are checked, including both successors of a branch and code after calls.
@@ -174,7 +175,6 @@ theorem graph_verified {f : Range} (ok : check f = true) (s : MachineState (plat
     exact ⟨_, i, op, hit, live, rfl, rfl⟩
 
 open Solver.Machine.Image
-open Solver.EndToEnd
 
 private theorem layout_cons (pc : Nat) (bs : List UInt8) (xs : List (List UInt8)) :
     layout pc (bs :: xs) = ⟨pc, bs⟩ :: layout (pc + bs.length) xs := by
@@ -209,11 +209,11 @@ theorem bound_chunks {m : PhysicalMemory} {pc : Nat} {xs : List (List UInt8)}
 /-- A concrete initial text store for every accepted range. -/
 theorem installed (m : Mem) (pc : Nat) (xs : List (List UInt8))
     (bound : pc + xs.flatten.length ≤ 2^64) :
-    Bound (layout pc xs) (LinkedBlock.mirror
-      (LinkedBlock.overlay m pc (xs.flatten.map UInt8.toBitVec))) := by
+    Bound (layout pc xs) (LinkedCfg.mirror
+      (LinkedCfg.overlay m pc (xs.flatten.map UInt8.toBitVec))) := by
   apply bound_chunks
-  have eq := LinkedBlock.fetched m pc (xs.flatten.map UInt8.toBitVec) (by rw [List.length_map]; exact bound)
-  rw [List.length_map, LinkedBlock.mirror_fetch] at eq
+  have eq := LinkedCfg.fetched m pc (xs.flatten.map UInt8.toBitVec) (by rw [List.length_map]; exact bound)
+  rw [List.length_map, LinkedCfg.mirror_fetch] at eq
   simpa [List.map_map, Function.comp_def] using congrArg (List.map UInt8.ofBitVec) eq
 
 abbrev Body := List (List UInt8)
@@ -226,8 +226,8 @@ def accept (pc size : Nat) (xs : Body) : Bool :=
 def Closed (pc size : Nat) (xs : Body) : Prop :=
   let code := layout pc xs
   size ≠ 0 ∧ xs.flatten.length = size ∧
-  (∀ m, Bound code (LinkedBlock.mirror
-    (LinkedBlock.overlay m pc (xs.flatten.map UInt8.toBitVec)))) ∧
+  (∀ m, Bound code (LinkedCfg.mirror
+    (LinkedCfg.overlay m pc (xs.flatten.map UInt8.toBitVec)))) ∧
   ∃ g, lift code = some g ∧ g.head?.map Prod.fst = some pc ∧
     ∀ (p : Platform) (s : MachineState (platform p)), Bound code s.memory →
       ContractSatisfied (machine p (fromBytes code)) s (contract p ⟨pc, pc + size, g⟩) ∧

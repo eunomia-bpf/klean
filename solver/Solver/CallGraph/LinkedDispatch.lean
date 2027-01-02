@@ -1,5 +1,6 @@
+import Solver.CallGraph.Budget
 import Solver.CallGraph.ReadOnly
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Bind ordered SSA imports to absolute pointers in a fixed-address ELF image.
 Graph keys are entry addresses. The selector may change between loads. -/
@@ -86,5 +87,75 @@ theorem Resolved.invoke {k j : Nat} (resolved : Resolved program g caller call k
   rw [← current]
   exact .invoke after pc next resolved.external (current.symm ▸ List.mem_of_getElem? resolved.selected)
     found entry
+
+open Klean.Llvm.Effect (enter)
+open Budget (Code total reserve counted)
+
+/-- A push spends one step and releases the difference between the maximum
+reservation and this implementation's cost. The suffix starts a fresh counter
+on the *pushed* stack, so its bound includes the pop and all older frames. -/
+def Budgeted {d : Solver.Machine.DeviceSpec} (code : Code) (bind : Klean.Llvm.Effect.Hardware.Binding)
+    (c : CpuId) (s : ReadOnly.State p d) (f : Frame) (rest : List Stmt)
+    (call : Call) (j : Nat) (args : List Word) (rt after : Rt) : Prop :=
+  let stk := (s.cpus c).arch.2
+  let reserved := reserve code (ReadOnly.choices code.image stk.current call)
+  ∃ b x, code.lookup j = some b ∧ b.limit ≤ reserved ∧ enter b.fn args rt = some x ∧
+    let t := ReadOnly.switch s c ⟨j, (stk.current, resume f rest after) :: stk.saved⟩ x
+    ReadOnly.Transfer code.image c s .tau t ∧
+    (∀ n m, counted code bind c (s, n) .tau (t, m) ↔ m = n + 1) ∧
+    total code c t + 1 + (reserved - b.limit) = total code c s ∧
+    ∀ tr z n, InstSteps (counted code bind c) (t, 0) tr (z, n) →
+      n + total code c z + 1 + (reserved - b.limit) ≤ total code c s
+
+/-- The pointer load chooses the SSA entry key. This bounds selected SSA steps,
+without assuming a correspondence between SSA and machine instruction counts. -/
+theorem budgetAt {prior : X86.Mem} {entry pc : Nat} {code : Code}
+    {d : Solver.Machine.DeviceSpec} {c : CpuId} {root s : ReadOnly.State p d}
+    {bind : Klean.Llvm.Effect.Hardware.Binding} {limit : Nat} {f : Frame} {name rest}
+    (receipts : ∀ r ∈ rows, Receipt file img r)
+    (ordered : matchesImport code.image (s.cpus c).arch.2.current call slot rows = true)
+    (loaded : init.memory = mirror (store img prior))
+    (stableRun : ContractSatisfied M init (stable p entry pc))
+    (reach : Reachable M init u) {k : Nat} (lt : k < rows.length)
+    (verified : Budget.Verified code)
+    (sat : ContractSatisfied (ReadOnly.machine code.image p d bind c) root
+      (Budget.contract code p d bind c limit))
+    (run : Reachable (ReadOnly.machine code.image p d bind c) root s)
+    (here : (s.cpus c).control = .running f)
+    (next : f.block.body = ⟨name, .call call⟩ :: rest)
+    (external : (scalarCall call).isSome = false)
+    (args : List Word) (rt after : Rt) :
+    Budgeted code bind c s f rest call ((pointer (slot k)).load u.memory 0) args rt after := by
+  let j := (pointer (slot k)).load u.memory 0
+  have hit := loadAt receipts ordered loaded stableRun reach lt
+  have dispatch := (sat.reachPost s run).2.1 f name call rest here next external
+  obtain ⟨b, found, le, invoke⟩ := dispatch.2 j (List.mem_of_getElem? hit)
+  obtain ⟨x, entered, push⟩ := invoke args rt after
+  let stk := (s.cpus c).arch.2
+  let t := ReadOnly.switch s c ⟨j, (stk.current, resume f rest after) :: stk.saved⟩ x
+  obtain ⟨y, started, fresh⟩ := verified j b found args rt
+  have same := Option.some.inj (started.symm.trans entered)
+  subst y
+  have cost : Budget.remaining code j x = b.limit := by
+    have pre : total code c (ReadOnly.switch s c ⟨j, []⟩ x) = b.limit :=
+      (fresh p d bind c s).initPre
+    simpa [total, Budget.fuel, ReadOnly.switch, Solver.Machine.DMA.update] using pre
+  let reserved := reserve code (ReadOnly.choices code.image stk.current call)
+  have exactCost : total code c t + 1 + (reserved - b.limit) = total code c s := by
+    cases callerHit : code.lookup (s.cpus c).arch.2.current with
+    | none => simp [ReadOnly.choices, Code.lookup_image, callerHit] at hit
+    | some callerBody =>
+      simp only [t, total, Budget.fuel, ReadOnly.switch, Solver.Machine.DMA.update, ↓reduceIte, cost]
+      simp [stk, reserved, here, Budget.remaining, callerHit, resume, Budget.cost, next,
+        Budget.charge, external, ReadOnly.choices, Code.lookup_image] at le ⊢
+      omega
+  refine ⟨b, x, found, le, entered, push, ?_, exactCost, ?_⟩
+  · intro n m
+    exact ⟨fun step => (Budget.counted_iff sat run step).mpr (.inr push),
+      fun inc => ⟨.inr push, .inr ⟨.inr push, inc⟩⟩⟩
+  intro tr z n path
+  have bound := (sat.reachPost t (run.step (.inr push))).2.2 tr z n path
+  rw [← exactCost]
+  exact Nat.add_le_add_right (Nat.add_le_add_right bound 1) _
 
 end Solver.CallGraph.LinkedDispatch

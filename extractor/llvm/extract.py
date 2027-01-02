@@ -268,6 +268,10 @@ def strip_attrs(p):
     return out
 
 
+# LLVM writes `0x...` only for floating point; integer hex is `u0x` or `s0x`.
+FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
+
+
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
@@ -313,10 +317,11 @@ def read_val(s, i):
     m = re.match(r"@[A-Za-z0-9_.$-]+", s[i:])
     if m:
         return (m.group(0), "glob"), i + m.end()
-    m = re.match(r"-?[0-9]+", s[i:])
+    # Before integers: both FP spellings start with an integer.
+    m = re.match(FP_LITERAL, s[i:])
     if m:
-        return (m.group(0), "int"), i + m.end()
-    m = re.match(r"0x[0-9a-fA-F]+", s[i:])
+        return (m.group(0), "float"), i + m.end()
+    m = re.match(r"-?[0-9]+", s[i:])
     if m:
         return (m.group(0), "int"), i + m.end()
     for kw in ("null", "undef", "poison", "true", "false", "zeroinitializer"):
@@ -326,11 +331,6 @@ def read_val(s, i):
     if m:
         return (m.group(0), "agg"), i + m.end()
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
-
-
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
 
 
 INLINE_ASM = re.compile(
@@ -426,16 +426,19 @@ def asm_kind(site):
     return "unknown"
 
 
+PARENS = re.compile(rf'{QUOTED}|[()]')
+
+
 def closing_paren(body, start):
     """Index of the matching ')' given the position just after '('."""
     depth = 1
-    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
+    for token in PARENS.finditer(body, start):
         if token[0] == "(":
             depth += 1
         elif token[0] == ")":
             depth -= 1
             if not depth:
-                return start + token.start()
+                return token.start()
     return None
 
 
@@ -476,6 +479,39 @@ OVERFLOW = re.compile(r"@llvm\.([su])(add|sub|mul)\.with\.overflow\.i([1-9]\d*)"
 PAIR = re.compile(r"\{\s*i([1-9]\d*)\s*,\s*i1\s*\}")
 
 
+def decode_hex_escapes(text):
+    return re.sub(r"\\([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), text)
+
+
+def call_ranges(text):
+    """Keep literal return intervals. An unknown entry marks a parameter
+    constraint, !range metadata or an unparsed interval."""
+    if "range" not in text and "\\" not in text:
+        return []
+    # Metadata names can contain escaped bytes.
+    plain = decode_hex_escapes(re.sub(QUOTED, '""', text))
+    ranges = re.findall(r"\brange\s*\(|!range\b", plain)
+    if not ranges:
+        return []
+    ret = re.search(r"\brange\s*\(\s*i(\d+)\s+(-?\d+)\s*,\s*(-?\d+)\s*\)",
+                    plain.partition("@")[0])
+    return [list(ret.groups()) if ret and len(ranges) == 1 else None]
+
+
+def intrinsic_ranges(text):
+    """An intrinsic declaration can follow the caller."""
+    ranges = {}
+    if "range" in text:
+        for m in re.finditer(rf'^[ \t]*declare\b[^@]*@({SYMBOL})\s*\(', text, re.M):
+            name = decode_hex_escapes(m[1].strip('"'))
+            if not name.startswith("llvm."):
+                continue
+            end = closing_paren(text, m.end())
+            if end is not None and (attrs := call_ranges(text[m.start():end + 1])):
+                ranges[name] = attrs
+    return ranges
+
+
 def parse_call(body, result, op):
     """Keep direct symbols distinct from SSA and constant pointer operands."""
     for match in CALL_TARGET.finditer(body):
@@ -502,7 +538,22 @@ def parse_call(body, result, op):
         inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
-                    indirect=not direct, operand=operand, args=args)
+                    indirect=not direct, operand=operand, args=args,
+                    arg_tys=[read_ty(a, 0)[0] for a in inputs])
+        # The return type is the first type after tail markers, calling
+        # conventions and result attributes (e.g. `call i8 noundef @f`).
+        prefix = body[:match.start()].strip()
+        for _ in range(8):
+            before = prefix
+            prefix = re.sub(r"^(?:tail|musttail|notail|fastcc|ccc|coldcc|fastcallcc|"
+                            r"x86_fastcallcc|x86_64_sysvcc|win64|aarch64_aapcscc|swiftcc|"
+                            r"ptx_device|amdgpu_\w+|hipcc|cc\d+)\s+", "", prefix)
+            prefix = strip_attrs(prefix)
+            if prefix == before:
+                break
+        ret, _ = read_ty(prefix, 0)
+        if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
+            call["ret_ty"] = ret
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -658,7 +709,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
     if kw == "call":
         body = s[len(kw):].strip()
-        return parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        # Inspect the original instruction before metadata and argument
+        # attributes disappear from the compact operand representation.
+        if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
+            ins["call_ranges"] = attrs
+        return ins
     if kw == "store" and integral_pointer(abi, 0):
         # A direct symbol is a pointer value, never a numeric byte offset.
         address = re.fullmatch(rf"store (?:volatile )?ptr (@{SYMBOL}), ptr (%{SYMBOL})(?:, align [0-9]+)?", s)
@@ -686,6 +742,8 @@ def parse_one_insn(text, triple="", *, abi=None):
                "base": base_val, "steps": steps}
         if match := re.match(r"ptr\s+addrspace\((\d+)\)", base.strip()):
             ins["addrspace"] = int(match[1])
+        if base.strip().startswith("<") or any(str(ty).startswith("<") for ty, _ in steps):
+            ins["vector"] = True
         return ins
     if kw in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         rest = s[len(kw):].strip()
@@ -747,8 +805,11 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
         c, _ = read_val(parts[0], 0)
-        return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
-                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
+               "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        if m[1] != "i1":
+            ins["vector"] = True
+        return ins
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
@@ -851,6 +912,11 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
 
     for raw in lines:
         st = raw.strip()
+        # A call's trailing group or metadata may start on the next line.
+        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+            prev = blocks[-1][1][-1]
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+                prev.setdefault("call_ranges", []).extend(attrs)
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1495,6 +1561,7 @@ def iter_functions(text, *, asm_rules=None):
     n = len(lines)
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
+    ranges = intrinsic_ranges(text)
     tags = declaration_tags(text)
     abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
@@ -1521,6 +1588,8 @@ def iter_functions(text, *, asm_rules=None):
             blocks = parse_fn_body(body, triple, callees, abi=abi)
             for _, block in blocks:
                 for ins in block:
+                    if ranges and ins.get("callee") in ranges:
+                        ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -1619,7 +1688,7 @@ def canon_insn(ins, norm):
     op = ins.get("op")
     if ("stored_pointer" in ins or "pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins
             or "site" in ins or ins.get("indirect") or "checked" in ins
-            or (op == "extractvalue" and "idx" in ins)):
+            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1701,6 +1770,10 @@ def lean_ty(x):
     return "Ty.ptr"
 
 
+# LLVM names cannot spell this register, so reading it has no result.
+UNSUPPORTED = '(Val.reg "<unsupported>")'
+
+
 def lean_val(x, bits=64):
     if x is None:
         return "Val.undef"
@@ -1719,10 +1792,17 @@ def lean_val(x, bits=64):
         return "Val.poison"
     if x in ("true", "false"):
         return f"(Val.int {bits} {1 if x == 'true' else 0})"
+    # The word evaluator has no floating-point values.
+    if re.match(FP_LITERAL, x):
+        return UNSIZED
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
-    return "Val.undef"
+    # Metadata arguments annotate a call and carry no run-time value.
+    if x.startswith("metadata "):
+        return "Val.undef"
+    # Val.undef evaluates to zero, which an unread expression need not equal.
+    return UNSUPPORTED
 
 
 def iw(ty, default=64):
@@ -1765,9 +1845,18 @@ def lean_site(site):
     return "{ " + ", ".join(fields) + " }"
 
 
+def lean_arg(value, ty):
+    """A call argument. The evaluator reads all 64 bits of a literal, so a
+    negative one is written as the word of its declared width."""
+    bits = int(iw(ty))
+    if bits <= 64 and re.fullmatch(r"-?\d+", value):
+        value = str(int(value) % (1 << bits))
+    return lean_val(value, bits)
+
+
 def lean_asm_call(ins):
     site = ins["site"]
-    args = [lean_val(value, iw(read_ty(operand, 0)[0]))
+    args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
     ty = strip_attrs(site["signature"])
     if ty.startswith("{") and ty.endswith("}"):
@@ -1783,16 +1872,64 @@ def lean_call(ins):
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
-    args = lean_list(lean_val(a) for a in ins["args"])
-    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    args = lean_list(map(lean_arg, ins["args"], ins["arg_tys"]))
+    # Void, pointer and aggregate returns keep the one-word default.
+    ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
+
+
+# `lean_val` reads a prefix, so a stored value must be one of these in full.
+# A global's address is omitted: an 8-byte store drops its block number.
+STORED = rf"%{SYMBOL}|-?[0-9]+|null|zeroinitializer|undef|poison|true|false"
+
+
+def memory_operands(raw):
+    """Return the type, stored value and address of a load or store, if read."""
+    kind, _, body = raw.partition(" ")
+    body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
+    parts = [part.strip() for part in split_top(body)]
+    if len(parts) < 2 or not parts[1].startswith("ptr "):
+        return None
+    address = parts[1][4:].strip()
+    # The scalar replay does not model ordering. Loads drop it; ordered stores
+    # stay unread.
+    suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
+    if kind == "load":
+        return parts[0], None, re.sub(suffix, "", address)
+    if re.search(suffix, address):
+        return None
+    ty, end = read_ty(parts[0], 0)
+    return ty, parts[0][end:].strip(), address
+
+def lanewise(ins):
+    """True when the operation computes one value per vector lane."""
+    if ins.get("vector"):
+        return True
+    key = {"zext": "from", "sext": "from", "trunc": "from",
+           "ptrtoint": "from", "inttoptr": "from"}.get(ins.get("op"), "ty")
+    return (ins.get("op") in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr",
+                              "udiv", "sdiv", "urem", "srem", "zext", "sext", "trunc",
+                              "ptrtoint", "inttoptr")
+            and str(ins.get(key, "")).startswith("<"))
+
+
+# `lean_ty` sizes only these. Every other type would become an 8-byte pointer.
+SIZED = r"(?:i[1-9]\d*|ptr)"
+SIZED_ACCESS = re.compile(
+    rf"(?:load|store)(?:\s+(?:atomic|volatile))*\s+{SIZED}(?![\w(]|\s+addrspace\b)")
+# No emitted instruction defines this register, so reading it has no result.
+UNSIZED = '(Val.reg "<unsized>")'
 
 
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
     op = ins.get("op")
-    if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+    if lanewise(ins):
+        # The evaluator holds one word per register. No emitted instruction
+        # defines this operand, so the operation has no result.
+        body = 'Instr.freeze (Ty.i 1) (Val.reg "<vector>")'
+    elif op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         w = iw(ins.get("ty"), 32)
         f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "
@@ -1820,6 +1957,12 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
+        body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
+                else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
+          and not re.fullmatch(SIZED, ins.get("elem", ""))):
+        body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
@@ -1855,18 +1998,15 @@ def emit_insn(ins, entry_slot=None):
         value, ptr = ins["stored_pointer"]
         body = f"Instr.store Ty.ptr {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "load":
-        raw = ins.get("raw", "")
-        m = re.match(r"^load(?:\s+(?:volatile|atomic))?\s+(.*?),\s*ptr\s+(.*?)(?:,\s*align.*|,\s*!.*)?$", raw)
-        ty = m.group(1).strip() if m else "i64"
-        ptr = m.group(2).strip() if m else "undef"
+        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
         body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
-        raw = ins.get("raw", "")
-        m = re.match(r"^store(?:\s+(?:volatile|atomic))?\s+(.*?)\s+([~%A-Za-z0-9_.$-]+(?:\([^)]*\))?),\s*ptr\s+([~%A-Za-z0-9_.$-]+)(?:,\s*align.*|,.*)?$", raw)
-        if m:
-            ty, value, ptr = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-        else:
-            ty, value, ptr = "i64", "undef", "undef"
+        operands = memory_operands(ins.get("raw", ""))
+        # Address and value `undef` give an unread store no result.
+        if (operands is None or not re.fullmatch(STORED, operands[1])
+                or lean_val(operands[2]) == UNSUPPORTED):
+            operands = "i64", "undef", "undef"
+        ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         raw = ins.get("raw", "")

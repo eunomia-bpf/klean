@@ -46,6 +46,97 @@ if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
 
 bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
+
+
+# A closed Lean 4 char literal: one non-quote/non-backslash character, a
+# simple escape, a hex escape, or a unicode escape.  Used only when the
+# opening quote is not part of an identifier, so prime identifiers such
+# as `h'` or `x'` are never mistaken for a char literal.
+CHAR_LIT_RE = re.compile(
+    r"'(?:[^'\\\n]|\\.|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})'"
+)
+
+
+def _is_ident_char(ch):
+    return ch.isalnum() or ch in "_'?"
+
+
+def lean_code_lines(lines, *, keep_strings=False):
+    """Yield `(lineno, code)` for Lean source outside comments and strings.
+
+    Block comments nest in Lean 4, and comment delimiters inside string
+    literals or line comments must not change the comment state.  Only the
+    code fragments of a line are returned, so a forbidden construct is
+    reported exactly where it appears in real code.  By default string
+    literals are blanked to `""`; with `keep_strings` they are returned
+    verbatim, for checks where a name inside a string is still a reference.
+    """
+    depth = 0
+    for lineno, line in enumerate(lines, 1):
+        code_parts = []
+        i = 0
+        while i < len(line):
+            if depth > 0:
+                if line.startswith("/-", i):
+                    depth += 1
+                    i += 2
+                elif line.startswith("-/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            elif line.startswith("/-", i):
+                depth = 1
+                i += 2
+            elif line.startswith("--", i):
+                break
+            elif (line[i] == "'" and (i == 0 or not _is_ident_char(line[i - 1]))
+                    and (m := CHAR_LIT_RE.match(line, i)) is not None):
+                # Consume a genuine char literal (e.g. `'"'`, `'\\''`) so a
+                # quote or escape inside it is never treated as a string
+                # opener.  A prime ending an identifier (`h'`, `x'`) does
+                # not match here and falls through as an ordinary char.
+                if keep_strings:
+                    code_parts.append(m.group())
+                else:
+                    code_parts.append("''")
+                i = m.end()
+            elif line[i] == '"':
+                if keep_strings:
+                    code_parts.append(line[i])
+                i += 1
+                while i < len(line):
+                    if line[i] == "\\" and i + 1 < len(line):
+                        if keep_strings:
+                            code_parts.append(line[i:i + 2])
+                        i += 2
+                    elif line[i] == '"':
+                        if keep_strings:
+                            code_parts.append(line[i])
+                        i += 1
+                        break
+                    else:
+                        if keep_strings:
+                            code_parts.append(line[i])
+                        i += 1
+                if not keep_strings:
+                    code_parts.append('""')
+            else:
+                code_parts.append(line[i])
+                i += 1
+        if depth == 0 or code_parts:
+            yield lineno, "".join(code_parts)
+
+
+# Lower layers may never import Solver.EndToEnd: zero exceptions.
+LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Binary", "CallGraph", "Certificate"}
+
+
+def check_layer(module, code):
+    for match in re.finditer(r"\bimport\s+(?:all\s+)?Solver\.EndToEnd\b([\w.]*)", code):
+        yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
+
+
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -54,20 +145,15 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
         rel = lean_file.relative_to(ROOT).as_posix()
         if rel.endswith("AxiomSelftest.lean"):
             continue
-        in_block = False
-        for lineno, line in enumerate(lean_file.read_text(encoding="utf-8").splitlines(), 1):
-            if "/-" in line and "-/" not in line:
-                in_block = True
-                continue
-            if "-/" in line:
-                in_block = False
-                continue
-            if in_block:
-                continue
-            code = line.split("--", 1)[0]
-            code_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
-            if bad_kw.search(code_no_str):
-                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {line.strip()}")
+        source_lines = lean_file.read_text(encoding="utf-8").splitlines()
+        lines = list(lean_code_lines(source_lines))
+        if rel.startswith("solver/Solver/"):
+            module = rel.removeprefix("solver/Solver/").removesuffix(".lean")
+            if module.split("/")[0] in LOWER:
+                ERRORS.extend(check_layer(module, "\n".join(code for _, code in lines)))
+        for lineno, code in lines:
+            if bad_kw.search(code):
+                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
 
 
 kernel_hardcode = re.compile(
@@ -78,7 +164,7 @@ kernel_hardcode = re.compile(
     r'pvscsi|e1000|8139cp|0x3f[89a-f]|0x2f[89a-f]|0xffffffff8[0-9a-f]{7})\b|hello\s+world',
     re.IGNORECASE,
 )
-for top in ("extractor", "solver"):
+for top in ("extractor", "solver", "EnvSpec"):
     base = ROOT / top
     if not base.exists():
         continue
@@ -86,24 +172,18 @@ for top in ("extractor", "solver"):
         if src_file.suffix not in (".lean", ".py", ".rs"):
             continue
         rel = src_file.relative_to(ROOT).as_posix()
-        in_block = False
-        for lineno, line in enumerate(src_file.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            if src_file.suffix == ".lean":
-                if "/-" in line and "-/" not in line:
-                    in_block = True
-                    continue
-                if "-/" in line:
-                    in_block = False
-                    continue
-                if in_block:
-                    continue
-                code = line.split("--", 1)[0]
-            elif src_file.suffix == ".py":
-                code = line.split("#", 1)[0]
-            else:
-                code = line.split("//", 1)[0]
-            if kernel_hardcode.search(code):
-                ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
+        source_lines = src_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if src_file.suffix == ".lean":
+            # Keep string contents visible: a kernel name in a string
+            # literal is still a target-specific reference in the source.
+            for lineno, code in lean_code_lines(source_lines, keep_strings=True):
+                if kernel_hardcode.search(code):
+                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
+        else:
+            comment = "#" if src_file.suffix == ".py" else "//"
+            for lineno, line in enumerate(source_lines, 1):
+                if kernel_hardcode.search(line.split(comment, 1)[0]):
+                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
 
 
 for banned in ("usecases/linux/packs/pvscsi.toml", "usecases/linux/scripts/driver.py"):

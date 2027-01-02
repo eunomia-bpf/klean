@@ -18,7 +18,7 @@ identities and the emitted SSA hashes of closed functions.
 
 ## Step bounds for cyclic control flow
 
-Run both searches on the same emitted functions to compare coverage.
+Run with and without residual path search on the same emitted functions.
 
 ```sh
 .lake/build/bin/klean-solve flow --work-dir tests/summary --loop-visits 0 \
@@ -27,29 +27,195 @@ Run both searches on the same emitted functions to compare coverage.
     --cutpoints .lake/paths.json
 ```
 
-The fast path ranks acyclic graphs by block. When that fails on a cycle
-or disconnected block, the solver explores from entry. Each visit tracks
-the incoming label, register bounds and steps already spent on that path.
-All leading phi instructions read the same predecessor snapshot. Integer
-operations on known words use the scalar evaluator, including overflow
-flags. An exact selector determines one destination. Unknown selectors
-retain every successor, including a switch default.
+The fast path ranks acyclic graphs by block. For a self-loop with a
+phi updated by a constant unsigned division or logical right shift, the
+solver first tries induction. The reduced product widens incoming edge
+intervals at back edges, narrows them, and refines both sides of the last
+comparison. Each incoming edge has a separate phi snapshot. The checker
+reads successors by array index and rechecks both labels, the invariant
+and the remaining credit. Sorted selector and store certificates use a
+binary search over a shared cut array, with an existential search on a
+miss for unordered or duplicate entries.
 
-`--loop-visits` limits the total number of block visits explored per
-function (default 384). Zero disables the fallback. If any work remains,
-the fallback supplies no bound. The JSONL receipt for a successful walk
-records both `visits` (the search budget) and `limit` (the largest step
-count on any explored path). For example, `guarded_count` needs 257
-visits and has a bound of 640 steps. Each statement and terminator costs
-one step, including the truncation emitted before a narrow register switch.
+The rank is the unsigned word carried on the self edge. For example, if
+the rank lies in [1,25] and the update divides by ten, its image lies in
+[0,2]. Split at 3. The high band can re-enter only in the low band and
+the low band must exit when the quotient is zero. Lean checks the split,
+the strict decrease of the actual word and every feasible successor. The
+first iteration is paid separately. Each remaining band pays for one
+whole block including its terminator. Removing the ranked self edges must
+leave an acyclic graph. Unresolved cycles and switches can still use the
+path search.
 
-The evaluator proposes a number. Kernel replay of `LoopBound.verified`
-checks the emitted function and the number together. The contract bounds
-every finite prefix of the selected CPU's invocation for arbitrary argument
-lists and runtimes. Other CPUs and device steps do not consume this budget.
-External calls and unsupported operations are excluded by the same
-`internalBody` check as static ranking. The result allows faults and does
-not guarantee scheduling, successful return or a bound on linked code.
+`--loop-visits` limits only that last search (default 384, zero disables
+it). A visit tracks the predecessor, word facts and steps spent. Unknown
+selectors retain every successor. Exhaustion earns no bound. The JSONL
+StepBound plan for a successful search records `visits` and `limit`.
+For induction it records `rows`, `induction` (number of ranked headers)
+and `limit`. Both search methods establish `LoopBound.Verified` for arbitrary
+argument lists and runtimes. The checker seeds a first-parameter
+word fact only when an empty argument list faults immediately. Other CPUs and device steps
+do not consume the budget. The bound permits faults and gives no guarantee
+of scheduling, successful return or linked execution. For the contracting case,
+`InductiveBound.defined_iff` shows that the same limit suffices whenever
+a successful replay exists.
+
+Linear ranking handles single-latch strongly connected components,
+including multiple such components in one function. After removing
+the proposed latches, the remaining edges must have a finite block
+budget. A certificate uses two sets of incoming edges. The first
+traversal assumes nothing about the counter. On subsequent traversals
+a row has credit `base + scale * rank`. Ordinary edges preserve the
+word and spend base credit. A strict edge lowers the rank and can
+spend one scale unit, enough for another traversal. Exits reserve the
+full cost of their successors, including any later loops.
+
+For an increasing counter the rank is `2^width - x`. A positive
+`add nuw` followed by an integer comparison on its result can continue
+only with a concrete, strictly larger word. Overflow yields poison
+and cannot justify a jump. For a countdown the rank is `x`. The
+continuing branch must establish a lower bound covering the next
+decrement. This admits both `sub` and negative `add`, including strides
+greater than one. The checker follows predecessor-specific parallel
+phi copies and checks for intervening redefinitions. An arbitrary load
+cannot establish the counter's value. The bounds use the full word
+range and may be much larger than a tight trip count.
+
+The proposer checks the latch update and final comparison. Signed lower
+guards can justify unsigned countdowns when they exclude the negative
+half and cover the stride. A positive logical right shift decreases a
+nonzero counter. An AND consuming a decrement, as in `x & (x - 1)`, can
+only reduce the result further. The checker follows both operands through
+the actual register writes.
+
+A positive constant GEP can use an unsigned comparison of the old
+`ptrtoint` offset against an end offset. The update and cast must read the
+same incoming pointer. The checker computes byte displacement from the
+element layout. A variable end permits a unit step. Larger strides need a
+constant bound leaving room before offset wrap. Cross-block pointer order,
+unrelated loads and the size of an unknown allocation supply no progress
+fact. General pointer inequality remains outside this rule.
+
+For a nested component the search removes an outer back edge and checks
+the remaining cyclic components for independent inner latches. A plan
+with `ranking` set to `lexicographic` uses two ranks. Its Nat budget is
+`base + innerScale * innerRank + outerScale * outerRank`. While the outer
+rank is preserved, the inner payment covers the current block. Restarting
+the inner loop spends an outer decrease or a separately prepaid reset.
+The outer scale includes initialization and the entire inner range. Every
+reachable branch, including early exits, has to pay for its successor.
+The checker proves strict descent of total credit by strong induction.
+
+### Zero-visit replay for #1016
+
+Run the following once per IR directory at `edb352b5` and again with the
+new checker, using distinct output paths. These snapshots use Clang
+19.1.7 and the minimal x86-64 Linux build.
+
+```sh
+LEAN_NUM_THREADS=1 lake build Solver.Certificate.LoopBound Solver.Certificate.InductiveBound
+LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+    --step-only --loop-visits 0 --cutpoints "$OUT.json"
+```
+
+The denominator counts each (IR file, function) with a cyclic CFG
+component once, including self-edges, unsupported instructions and
+unreachable cycles. Classification precedes filtering. The numerator
+requires a kernel proof and AxiomGate audit of the emitted function. Count
+JSONL rows with an `induction` field in either plan. An inner and outer
+loop in one function contribute one receipt.
+
+* `StepBound` retains the internal-body requirement of `LoopBound.Verified`.
+  The table counts just its inductive rows. Acyclic receipts are excluded.
+* `CallerBound` proves `LoopBound.Responding` for named calls. Every response,
+  including poison or a fault, is covered by `Within`. The caller pays one
+  step for the call. The bound excludes work inside callees and makes no
+  assumption that a callee terminates. Assembly, indirect calls and
+  unresolved operands do not qualify for this extension.
+* Both prove the same selected-CPU caller budget. The `Loops` summary
+  reports their disjoint counts as `Internal` and `Responding`. `Inductive`
+  sums them. `Nested` is a subset. The ordinary `StepBound` property totals
+  remain separate from the direct-call results.
+
+| Snapshot | IR files | Extracted | Cyclic | Before internal | After internal | Direct callers | All inductive / cyclic | Nested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 1,317 | 1,843 | 362 | 14 (3.87%) | 15 (4.14%) | 27 | 42/362 (11.60%) | 1 |
+| BusyBox 1.37.0 | 148 | 676 | 224 | 4 (1.79%) | 4 (1.79%) | 2 | 6/224 (2.68%) | 0 |
+| Linux 7.4 | 773 | 16,979 | 4,425 | 96 (2.17%) | 107 (2.42%) | 287 | 394/4,425 (8.90%) | 30 |
+| Total | 2,238 | 19,498 | 5,011 | 114 (2.27%) | 126 (2.51%) | 316 | 442/5,011 (8.82%) | 31 |
+
+All 114 baseline inductive receipts replayed again. The earlier 117
+figure includes three more Linux functions than this baseline. At
+`edb352b5` the Linux search proposed 99 and the existing unsupported-value
+filter excluded three before replay. Of the 31 nested proofs, 11 are
+internal and 20 are direct callers. The three new sweeps took 28, 4 and
+223 seconds respectively in one single-threaded run.
+
+The existing internal checker accepts one musl receipt containing an
+unsized access placeholder in both runs. This is a bound on emitted SSA.
+It gives no evidence about the width of the original access.
+
+The table below groups functions lacking an inductive receipt, before
+and after, using the first matching column from left to right. Unresolved
+covers emitted extra instructions, unsupported operands and unsized
+accesses. Control covers switch, invoke and callbr. The last column
+includes local recurrences for which search found no complete ranking.
+
+| Snapshot | Unresolved | Control | Inline assembly | Indirect calls | Other direct calls | Remaining local |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl | 89 → 89 | 63 → 63 | 44 → 44 | 21 → 21 | 114 → 87 | 17 → 16 |
+| BusyBox | 20 → 20 | 48 → 48 | 12 → 12 | 7 → 7 | 108 → 106 | 25 → 25 |
+| Linux | 1,292 → 1,292 | 518 → 518 | 933 → 933 | 197 → 197 | 1,162 → 875 | 227 → 216 |
+
+### Earlier release comparison for #1087
+
+Use the same Clang 19.1.7 IR for each pair of runs. The Linux snapshot
+uses the x86-64 minimal build. Run once per IR directory and budget
+with distinct output names. The property filter keeps unrelated
+selector and store obligations out of this measurement.
+
+```sh
+for visits in 0 384; do
+    LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+        --step-only --loop-visits "$visits" --cutpoints "$OUT-$visits.json"
+done
+```
+
+To reproduce the baseline on `95bb6780`, which predates the filter,
+use its original solver and replay with the same property projection.
+
+```sh
+PYTHONPATH=solver/flow LEAN_NUM_THREADS=1 python3 - "$IR" "$OUT" <<'PYTHON'
+from pathlib import Path
+import sys
+import forward
+
+def steps(fn, loop_visits):
+    step = forward.solve(fn, loop_visits=loop_visits).get("StepBound")
+    return {"StepBound": step} if step else {}
+
+forward.search = steps
+for visits in (0, 384):
+    forward.replay(Path(sys.argv[1]), None, Path(f"{sys.argv[2]}-{visits}.json"),
+                   loop_visits=visits)
+PYTHON
+```
+
+Count audited JSONL receipts by translation unit and function name.
+The first two result columns give StepBound `ClosedForProperty`.
+The last counts only functions with `plans.StepBound.induction` at
+zero visits. A function with several ranked headers counts once.
+
+| Snapshot | IR files | Extracted | Cyclic | 0 visits | 384 visits | By induction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 1,317 | 1,843 | 362 | 248 → 261 | 250 → 262 | 1 → 14 |
+| BusyBox 1.37.0 | 148 | 676 | 224 | 25 → 27 | 28 → 29 | 2 → 4 |
+| Linux 7.4 | 773 | 16,979 | 4,425 | 2,143 → 2,242 | 2,161 → 2,247 | 0 → 99 |
+
+All prior step receipts remain covered. Of 114 new inductive proofs,
+77 cover a multi-block loop and 15 replace a bounded search at 384
+visits. The original contracting proofs for `l64a`, `smart_ulltoa4`
+and `smart_ulltoa5` retain their limits.
 
 ## Invariants and returns
 
@@ -125,6 +291,43 @@ its own selectors is unproved. Only a row checking its own selectors can
 earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
+
+## Callback arguments and borrowed fields
+
+The default `klean-solve flow scc --work-dir IR --json graph.json --out-lean replay.lean`
+and its `--memory` variant join the direct callers of local and hidden definitions.
+The analysis follows pointer parameters through wrappers, recursive forwarding,
+phi nodes and selects. A null input needs a matching default selection. Unknown
+arms, missing callers, address taking and incompatible signatures keep the
+whole site open. Use `--closed-dso` only when the snapshot includes **every**
+caller of its `dso_local` definitions. That linkage alone does not imply a
+closed caller set. The report records this premise as `stats.assumes_closed_dso`.
+
+A callback stored in an entry allocation needs a dominating initializer.
+A recursive call can pass the same record and update disjoint bytes.
+If a callback receives the record, every possible destination for that
+argument must be a local, non-capturing reader. Escapes or even one byte
+of overlap keep the site open.
+
+A separate case covers a null-initialized local or hidden pointer with
+one direct installation. Every incoming edge to the call block must test
+that the loaded register is non-null. A second store, unknown use or
+publication invalidates the proposal. The machine projection must justify
+that every step preserves the observation or installs that exact relocation.
+
+`stats.callback_sites` is a subset of `resolved_indirect`. For each such site
+`callback_ports` lists pairs of input count and parent indices, starting with
+the called value at port zero. Consecutive slices of `callback_inputs` give
+each port's inputs in table order. Direct arguments identify the supplying
+call. Fields record the allocation, offset, extent, initializer and separate
+writes. Guarded installations record the slot and tests.
+
+`ObjectFrame.route` proves that each finite forwarding path originates at
+one of the checked inputs. It uses `ObjectFrame.discharge` on the same table
+as the SCC graph. Table indices enumerate alternatives across invocations.
+Binding actual edges, guards, address decoding and machine steps (including
+interference) to this projection remains an obligation. These counts give
+no linked execution or return-range credit.
 
 ## Indirect return ranges
 

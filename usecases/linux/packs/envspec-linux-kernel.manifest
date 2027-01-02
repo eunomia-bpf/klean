@@ -1,0 +1,8 @@
+pack = linux-kernel
+contract = kmalloc | returns NULL or a fresh block of at least size writable bytes, uninitialised | assumed:kernel allocator reference semantics
+contract = kfree | releases a live allocation; double free is undefined | assumed:kernel allocator reference semantics
+contract = refcount_t | saturating atomic counter: inc is monotone, dec to zero emits release fence | verified
+contract = spin_lock | mutual exclusion: at most one holder; unlock restores the lock state | verified
+contract = rcu_read_lock | nested read-side critical section; rcu_read_unlock pairs with it | verified
+contract = copy_from_user | copies n bytes from user memory; returns bytes not copied (0 on success) | assumed:user-memory faults are modelled as a partial copy
+contract = bpf_map_ops | operations table: every map type provides a consistent map_alloc/map_free pair | assumed:operations-table convention

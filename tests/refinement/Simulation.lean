@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Simulation
+import Solver.Core.Simulation
 
 /-! A two-instruction implementation of one abstract update. The first
 instruction is hidden and stages the value. The second publishes it. -/

@@ -100,11 +100,13 @@ def main():
     ap.add_argument("--work-dir", default="/tmp/klean_ll")
     ap.add_argument("--pack", type=Path, help="declarative resource and target conventions")
     ap.add_argument("--loop-visits", type=int,
-                    help="block visits per path-sensitive --cutpoints search (default 384, 0 disables)")
+                    help="visits for the residual path search (default 384, 0 keeps only static and inductive bounds)")
+    ap.add_argument("--step-only", action="store_true",
+                    help="audit step bounds and report direct-call caller budgets separately with --cutpoints")
     ap.add_argument("--cutpoints", type=Path, help="replay forward SSA certificates into JSON and JSONL")
     ap.add_argument("--snapshot-build", type=Path, help="identify existing IR by compilation database")
     ap.add_argument("--reduced-product", action="store_true",
-                    help="infer and replay defined selector certificates on emitted SSA")
+                    help="infer and replay defined selector and store certificates on emitted SSA")
     ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--emit-lean", help="directory for certificate shards")
@@ -116,6 +118,8 @@ def main():
         ap.error("--snapshot-build requires --cutpoints")
     if args.cutpoints and args.reduced_product:
         ap.error("choose --cutpoints or --reduced-product")
+    if args.step_only and not args.cutpoints:
+        ap.error("--step-only requires --cutpoints")
     if args.loop_visits is not None and (not args.cutpoints or args.loop_visits < 0):
         ap.error("--loop-visits requires --cutpoints and a nonnegative visit budget")
     if args.cutpoints:
@@ -123,7 +127,7 @@ def main():
         if args.build_dir or args.limit or args.only:
             ap.error("--cutpoints uses a complete existing --work-dir snapshot")
         report = forward.replay(Path(args.work_dir), args.snapshot_build, args.cutpoints,
-                                loop_visits=args.loop_visits)
+                                loop_visits=args.loop_visits, step_only=args.step_only)
         print(json.dumps(report))
         return 0
     if args.reduced_product and (args.out_lean or args.pack):

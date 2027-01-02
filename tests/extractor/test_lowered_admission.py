@@ -3,7 +3,6 @@
 from pathlib import Path
 from io import StringIO
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -56,8 +55,7 @@ class LoweredAdmission(unittest.TestCase):
                          [["read_only", "step_bounds"], ["read_only", "step_bounds"],
                           ["returning_read_only", "returning_step_bounds"],
                           ["returning_access_order", "returning_step_bounds"]])
-        with tempfile.NamedTemporaryFile() as guard:
-            ssa.check(batch, guard)
+        ssa.check(batch)
 
     def test_stored_symbol(self):
         body = "  store ptr @object, ptr %p, align 8\n  ret i64 0\n"

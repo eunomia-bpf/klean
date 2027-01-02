@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.SerialTrace
 
 open Solver.EndToEnd.LinkedBlock X86
@@ -16,9 +16,10 @@ example : (decode [0x0f, 0xba, 0x2f, 1]).isNone := by decide +kernel
 -- Group 8 extensions below four are undefined.
 example : (decode [0x0f, 0xba, 0xc0, 1]).isNone := by decide +kernel
 
--- Keep high bytes, segment overrides and word prefixes outside the block fragment.
+-- Keep high bytes, segment overrides and word stores outside the block fragment.
 example : (decode [0x88, 0xe0]).isNone ∧ (decode [0x64, 0x8b, 0x00]).isNone ∧
-    (decode [0x66, 0x89, 0xc0]).isNone ∧ (decode [0x40, 0x88, 0xe0]).isSome := by
+    (decode [0x66, 0x89, 0x00]).isNone ∧ (decode [0x66, 0x89, 0xc0]).isSome ∧
+    (decode [0x40, 0x88, 0xe0]).isSome := by
   decide +kernel
 
 -- Neither truncation nor an extra byte supplies an exact bit instruction.

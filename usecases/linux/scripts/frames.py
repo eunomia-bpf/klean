@@ -95,7 +95,7 @@ def replay(work, build, pack, extract, lock):
             print(json.dumps(dict(id=ids[key], unit=key[0], name=key[1], ir_hash=row["ir_hash"],
                                   calls=edges, open_effects=debt)), file=out)
             bodies.append(f"Body.mk cfg_{ids[key]} {debt} {edges}")
-    code = ("import Solver.EndToEnd.CallFrame\nopen Solver.EndToEnd.CallFrame Klean.Flow\n"
+    code = ("import Solver.Flow.CallFrame\nopen Solver.EndToEnd.CallFrame Klean.Flow\n"
             "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"
             + "\n".join(definitions) + "\ndef bodies : Graph := [" + ",\n".join(bodies) + "]\n"
             f"theorem cert_0 : check bodies {len(ids)} = true := by decide +kernel\n"

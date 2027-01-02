@@ -12,6 +12,7 @@ are assumptions. Termination assumes weak fairness and returning primitives.
 A concrete counterexample is a run of this same effect machine.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -191,14 +192,23 @@ def bind(fn, obj, functions, cfg):
     rels = [(p, k, s) for src, p, k, s, *_ in obj["relocations"]
             if src == sec and offset <= p < offset + size]
     calls = [a for _, _, a in extract.instructions(fn) if a["op"] == "call"]
-    imports = [a["callee"] for a in calls if a["callee"] not in functions
-               and not a["callee"].startswith("llvm.")]
-    for name in imports:
-        require(any(s == name and k == 4 for _, k, s in rels), "unbound import " + name)
-    asm = [a["text"] for _, _, a in extract.instructions(fn) if a["op"] == "call_asm"]
-    for _, kind, sym in rels:
-        if kind == 4:
-            require(sym in imports or any(sym in x.split() for x in asm), "unaccounted PLT call")
+    # One PLT32 site per imported call. Inline assembly accounts only for its
+    # own direct call and jump operands.
+    imports = Counter(a["callee"] for a in calls if a["callee"] not in functions
+                      and not a["callee"].startswith("llvm."))
+    asm = Counter()
+    for _, _, a in extract.instructions(fn):
+        if a["op"] == "call_asm":
+            words = a["text"].replace(";", " ").split()
+            asm.update(s for op, s in zip(words, words[1:])
+                       if op in ("call", "callq", "jmp", "jmpq"))
+    plt = [(p, s) for p, k, s in rels if k == 4]
+    require(len({p for p, _ in plt}) == len(plt), "duplicate relocation site")
+    sites = Counter(s for _, s in plt)
+    for name, count in imports.items():
+        require(sites[name] >= count + asm[name], "unbound import " + name)
+    for name, count in sites.items():
+        require(count == imports[name] + asm[name], "unaccounted PLT call " + name)
     for a in calls:
         name = a["callee"]
         if name in cfg["registrations"]:

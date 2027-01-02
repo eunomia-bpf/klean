@@ -83,6 +83,41 @@ class LkmCertificate(unittest.TestCase):
                          ("snapshot_ioctl", "settle", "msleep", ["1"]))
         self.assertEqual({k.split(":")[0] for k in w["held"]}, {"spinlock", "irq", "rcu"})
 
+    def test_relocation_sites_are_counted_once(self):
+        """Every imported call needs its own PLT32 site in the caller."""
+        data = self.data["dummy-irq"]
+        obj = data["elf"]
+        section, start, size = obj["symbols"]["init_module"][:3]
+        inside = lambda r: r[0] == section and start <= r[1] < start + size
+        printk = [r for r in obj["relocations"]
+                  if inside(r) and r[2] == 4 and r[3] == "_printk"]
+        self.assertEqual(len(printk), 3)
+        taken = {r[1] for r in obj["relocations"] if r[0] == section}
+        spare = next(p for p in range(start, start + size - 3) if p not in taken)
+
+        def project(relocations):
+            mc.Projection(dict(data, elf=dict(obj, relocations=relocations)), self.cfg)
+
+        project(obj["relocations"])
+        missing = [r for r in obj["relocations"] if r != printk[0]]
+        with self.assertRaisesRegex(ValueError, "unbound import _printk"):
+            project(missing)
+        with self.assertRaisesRegex(ValueError, "unaccounted PLT call _printk"):
+            project(obj["relocations"] + [[section, spare, *printk[0][2:]]])
+        # Repeating one fact must not stand in for the site that is gone.
+        with self.assertRaisesRegex(ValueError, "duplicate relocation site"):
+            project(missing + [printk[1]])
+
+    def test_inline_assembly_call_accounts_for_one_site(self):
+        data = self.data["snapshot"]
+        obj = data["elf"]
+        thunk, = [r for r in obj["relocations"] if r[3] == "preempt_schedule_thunk"]
+        taken = {r[1] for r in obj["relocations"] if r[0] == thunk[0]}
+        spare = next(p for p in range(thunk[1] + 1, thunk[1] + 64) if p not in taken)
+        relocations = obj["relocations"] + [[thunk[0], spare, *thunk[2:]]]
+        with self.assertRaisesRegex(ValueError, "unaccounted PLT call preempt_schedule_thunk"):
+            mc.Projection(dict(data, elf=dict(obj, relocations=relocations)), self.cfg)
+
     def test_crossed_artifacts(self):
         for name, other in (("snapshot", "snapshot-sleep"), ("snapshot-sleep", "snapshot")):
             with self.assertRaisesRegex(ValueError, "call order mismatch"):

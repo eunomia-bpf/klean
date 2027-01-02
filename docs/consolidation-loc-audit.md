@@ -49,14 +49,15 @@ Use 61 to describe the pre-consolidation tree and 59 for the pinned
 
 ## Direct-call revision footnotes
 
-The [scoreboard](whole-kernel-scoreboard.md) table credits the commits
-that published the searches. Its detailed measurements name earlier
-source snapshots. The two labels on each row count the same roots once.
+The [scoreboard](whole-kernel-scoreboard.md) table credits the producer
+commits that published the searches, and its detailed measurements name
+those producers plus the input snapshots they were measured against.
+The two labels on each row count the same roots once.
 
-| Property | Measurement snapshot | Implementation and evidence |
+| Property | Producer and input snapshot | Implementation and evidence |
 | --- | --- | --- |
-| Write exclusion | `beeee83a`, 241 roots, 180 cross-unit | `16ac775f` (#1038) introduced `callees.py` and published the 241 result. The earlier tree predates that script. |
-| Step bound | `23835f86`, 201 roots, 157 cross-unit | `637ce749` (#1196) added the step-bound search and reported the measurement. [history.py](../tests/summary/production/history.py) pins that implementation for [reconstruction](../tests/summary/production/cross-tab.json) on the same IR, with maximum bound 156. |
+| Write exclusion | Producer `16ac775f`; input snapshot `beeee83a`, 241 roots, 180 cross-unit | `16ac775f` (#1038) introduced `callees.py` and published the 241 result. The earlier tree predates that script. |
+| Step bound | Producer `637ce749`; input snapshot `23835f86`, 201 roots, 157 cross-unit | `637ce749` (#1196) added the step-bound search and reported the measurement. [history.py](../tests/summary/production/history.py) pins that implementation for [reconstruction](../tests/summary/production/cross-tab.json) on the same IR, with maximum bound 156. |
 
 ## Historical measurements on the #1750 branch
 

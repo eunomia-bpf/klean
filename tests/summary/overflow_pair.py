@@ -61,6 +61,16 @@ def main():
     # non-extractvalue instruction does: freeze clears the pair source
     # and the following projection is unproven.
     mutate("%overflow =", "%extra = freeze i8 %x\n  %overflow =")
+
+    # A member-form extractvalue (no `idx`, e.g. from zeroinitializer)
+    # lowers to Instr.extractvalue and likewise keeps the pair source,
+    # so the following idx-form projections still certify (#1239).
+    member = list(rp.extract.iter_functions(
+        source.replace("  %low = extractvalue { i8, i1 } %pair, 0",
+                       "  %extra = extractvalue { i8, i8 } zeroinitializer, 0\n"
+                       "  %low = extractvalue { i8, i1 } %pair, 0")))
+    assert rp.propose(member[dep], {}, {}) == plan
+    chunks.append(rp.theorem(len(chunks) - 1, member, {dep: plan}, ranks))
     mutate("%overflow =", "br label %next\nnext:\n  %overflow =")
     mutate("%overflow =", "%second = call { i8, i1 } @llvm.umul.with.overflow.i8(i8 %x, i8 %y)\n"
                          "  %overflow =")

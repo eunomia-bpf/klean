@@ -31,7 +31,7 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
+| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
@@ -1193,19 +1193,32 @@ The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
-proofs and two `cmpxchg16b` sites use the system interface. Concurrent
-atomicity and ordering remain open.
+proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
+also have atomicity receipts in the x86-TSO word model. Ordering between
+cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
 The same sites have different proof obligations in the two rows below.
 The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
-and 534 exchange-and-add sites. None establishes atomicity under interference.
-These counts are subsets of the 22,069 sites and do not increase that total.
+and 534 exchange-and-add sites. None of them alone establishes atomicity under
+interference. These counts are subsets of the 22,069 sites and do not increase that total.
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+
+`Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
+compare-exchange and 534 exchange-and-add sites through 30 instruction
+receipts. For every interleaving of other processors between LOCK and unlock,
+the value read is the one in shared memory when the lock was taken, and shared
+memory changes only by the store the decoded instruction computes from it.
+Peers may keep buffering stores while the lock is held. The status is
+conditional on two assumptions: processors implement LOCK as the
+[x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
+model does, and accesses to one cell all use its address and width. Accesses
+that overlap at other widths, page translation and device memory are outside
+the model. No source-level lock or ordering property follows.
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the
@@ -1278,6 +1291,34 @@ the load, including RIP advance and shadow retirement. Each receipt passes
 the axiom audit before counting. The join uses the extraction and symbol
 inventory as provenance. It does not establish compiler correctness,
 reachability, runtime text patching, address translation or fault behavior.
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost. The earlier column
+includes the [divider-clearing alternative](#divider-clearing-alternative).
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,735 | 21,753 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 334 | 316 |
+| IsaContractDebt | 202 | 184 |
+| Functions with every site discharged | 5,263 | 5,274 |
+
+The other tables in this section describe earlier revisions. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
 
 ### Register instructions
 

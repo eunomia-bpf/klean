@@ -682,17 +682,60 @@ def parse_alloca(body):
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
-    """Expand named elements inside arrays and records, leaving cycles unresolved."""
+    """Expand named elements inside arrays and records, leaving cycles unresolved.
+
+    Iterative so a deep named-type chain does not hit the recursion limit.
+    `active` is the chain of named types currently being expanded; a name
+    already on the chain is left unresolved, as before.
+    """
     if not isinstance(ty, str) or "%" not in ty:
         return ty
-    if ty in types and ty not in active:
-        return resolve_alloca_ty(types[ty], types, active | {ty})
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-        return f"[{m[1]} x {resolve_alloca_ty(m[2], types, active)}]"
-    if ty.startswith("{") and ty.endswith("}"):
-        fields = (resolve_alloca_ty(f.strip(), types, active) for f in split_top(ty[1:-1]))
-        return "{ " + ", ".join(fields) + " }"
-    return ty
+    # Stack of actions, evaluated last-in-first-out; each action appends
+    # exactly one result. Rebuild actions sit below their child actions
+    # so they run once every child result is on the stack.
+    stack = [("eval", ty, active)]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            results.append(f"[{action[1]} x {results.pop()}]")
+        elif action[0] == "record":
+            fields = [results.pop() for _ in range(action[1])][::-1]
+            results.append("{ " + ", ".join(fields) + " }")
+        else:
+            _, payload, act = action
+            if payload in types and payload not in act:
+                stack.append(("eval", types[payload], act | {payload}))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2], act))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1])
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip(), act))
+            else:
+                results.append(payload)
+    return results[0]
+
+
+def has_nested_name(ty, types, nested=False, active=frozenset()):
+    """Whether an array or record reaches another named type."""
+    stack = [(ty, nested, active)]
+    while stack:
+        payload, inner, act = stack.pop()
+        if payload in types:
+            if inner or payload not in act:
+                if inner:
+                    return True
+                stack.append((types[payload], False, act | {payload}))
+            continue
+        if m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+            stack.append((m[2], True, act))
+        elif payload.startswith("{") and payload.endswith("}"):
+            for f in split_top(payload[1:-1]):
+                stack.append((f.strip(), True, act))
+    return False
 
 
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
@@ -1585,6 +1628,7 @@ class DataLayout:
         self.aggregate = 8
         line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
         self.available = bool(line)
+        self.little_endian = bool(line and "e" in line[1].split("-"))
         for part in line[1].split("-") if line else ():
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
@@ -1790,7 +1834,142 @@ def declaration_tags(text):
     return result
 
 
-def iter_functions(text, *, asm_rules=None):
+def repeated_returns(text):
+    """Identify single-return callees, including trailing attribute groups.
+
+    In a unit containing returns_twice, require a complete, unambiguous
+    declaration or definition for each named call. Unknown targets (aliases,
+    indirect calls and split declarations) retain the unit-wide exclusion.
+    """
+    if not re.search(r"\breturns_twice\b", text):
+        return None
+    groups = {m[1] for m in re.finditer(r"^[ \t]*attributes\s+#(\d+)\s*=\s*\{([^{}]*)\}[ \t]*$", text, re.M)
+              if not re.search(r"\breturns_twice\b", m[2])}
+
+    def repeated(body):
+        return bool(re.search(r"\breturns_twice\b", body) or
+                    any(n not in groups for n in re.findall(r"#(\d+)\b", body)))
+
+    single = set()
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(";")]
+    for n, line in enumerate(lines):
+        match = re.match(r"^(declare|define)\b[^@]*@([-\w.$]+)\(.*\)", line)
+        if not match or repeated(line):
+            continue
+        if match[1] == "define":
+            if not line.rstrip().endswith("{"):
+                continue
+        elif n + 1 < len(lines) and not re.match(
+                r"^(?:declare\b|define\b|attributes\b|[@!])", lines[n + 1]):
+            continue
+        single.add(match[2])
+
+    def excluded(fn):
+        return (repeated(fn["header"]) or repeated("\n".join(fn["body"])) or
+                any(i["op"] == "call" and i.get("callee") not in single
+                    for _, _, i in instructions(fn)))
+
+    return excluded
+
+
+def scalar_copies(lines, stem):
+    """Expose little-endian byte constants and two-word, non-atomic copies.
+
+    Keep every load at its original site, even when stores may alias it.
+    A vector with any use other than a matching store stays unresolved.
+    """
+    reg = r"%[-\w.$]+"
+    pair = r"<(\d+) x i(8|16|32|64)>"
+    load = re.compile(rf"({reg}) = load {pair}, ptr ({reg})(?:, align \d+)?")
+    store = re.compile(rf"store {pair} ({reg}), ptr ({reg})(?:, align \d+)?")
+    literal = re.compile(rf"store <(\d+) x i8> <(i8 -?\d+(?:, i8 -?\d+)*)>, ptr ({reg})(?:, align \d+)?")
+    replacements, loaded = {}, {}
+    for n, line in enumerate(lines):
+        if " x i" not in line or semantic_attachments(line):
+            continue
+        text = strip_meta(line)
+        if m := literal.fullmatch(text):
+            data = bytes(int(v[3:]) % 256 for v in m[2].split(", "))
+            if len(data) == int(m[1]) and len(data) in (1, 2, 4, 8):
+                value = int.from_bytes(data, "little")
+                replacements[n] = [f"  store i{8*len(data)} {value}, ptr {m[3]}, align 1"]
+            continue
+        tmp = f"{stem}copy.{n}"
+        if m := load.fullmatch(text):
+            src, count, bits, addr = m.groups()
+            if int(count) * int(bits) != 128:
+                continue
+            loaded[src] = (count, bits, tmp)
+            ops = [f"  {tmp}.{k} = load i64, ptr {ptr}, align 1"
+                   for k, ptr in enumerate((addr, tmp))]
+        elif m := store.fullmatch(text):
+            count, bits, src, addr = m.groups()
+            if src not in loaded or loaded[src][:2] != (count, bits):
+                continue
+            ops = [f"  store i64 {loaded[src][2]}.{k}, ptr {ptr}, align 1"
+                   for k, ptr in enumerate((addr, tmp))]
+        else:
+            continue
+        replacements[n] = [f"  {tmp} = getelementptr i8, ptr {addr}, i64 8", *ops]
+    if loaded and any(v in loaded for n, line in enumerate(lines) if n not in replacements
+                      and not line.strip().startswith(("#", ";")) for v in re.findall(reg, line)):
+        return lines
+    return [op for n, line in enumerate(lines) for op in replacements.get(n, [line])]
+
+
+def explicit_addresses(lines, header, abi):
+    """Expose constant address operands and positive inbounds strides in SSA.
+
+    Only integral default-space pointers with a 64-bit index are eligible.
+    For one positive signed displacement, unsigned offset wrap violates
+    inbounds. Keep the GEP (including its provenance), returning poison on
+    wrap. An unused poisoned pointer need not terminate the block.
+    """
+    if not (abi.available and integral_pointer(abi, 0) and abi.index_bits == 64):
+        return lines
+    stem = "%addr."
+    source = header + "\n" + "\n".join(lines)
+    while stem in source:
+        stem += "."
+    if abi.little_endian and " x i" in source:
+        lines = scalar_copies(lines, stem)
+    out = []
+    for line in lines:
+        text = line.strip()
+        tmp = stem + str(len(out))
+        if '"' not in text and ";" not in text:
+            # Materialize only complete, directly consumed expressions.
+            # Never hoist an operand out of a phi, select or another block.
+            if re.match(r"^(?:%[-\w.$]+ = )?(?:load|store) ", text):
+                match = re.search(r", ptr (getelementptr (inbounds )?\(i8, ptr (@[-\w.$]+), "
+                                  r"i64 ([0-9]+)\))(?=,|$)", text)
+                if match and int(match[4]) < 1 << 63:
+                    out.append(f"  {tmp} = getelementptr {match[2] or ''}i8, ptr {match[3]}, i64 {match[4]}")
+                    line = line.replace(match[1], tmp)
+            elif re.match(r"^%[-\w.$]+ = (add|sub) (?:n[us]w )*i64 ", text):
+                match = re.search(r", (ptrtoint \((ptr @[-\w.$]+ to i64)\))(?=,|$)", text)
+                if match:
+                    out.append(f"  {tmp} = ptrtoint {match[2]}")
+                    line = line.replace(match[1], tmp)
+        if " = getelementptr inbounds " in text and not text.startswith(";"):
+            ins = parse_one_insn(text, abi=abi)
+            if (ins and ins["op"] == "gep" and not ins.get("addrspace") and not ins.get("vector")
+                    and ins["base"].startswith("%") and ins["result"] and len(ins["steps"]) == 1
+                    and not text.endswith(",")
+                    and ins["elem"] in ("i8", "i16", "i32", "i64", "ptr")
+                    and (abi.fixed_gep(ins["elem"], ins["steps"]) or 0) > 0):
+                dst, base = ins["result"], ins["base"]
+                out.extend([line.replace(dst, tmp, 1),
+                            f"  {tmp}.lo = ptrtoint ptr {base} to i64",
+                            f"  {tmp}.hi = ptrtoint ptr {tmp} to i64",
+                            f"  {tmp}.ok = icmp ult i64 {tmp}.lo, {tmp}.hi",
+                            f"  {dst} = select i1 {tmp}.ok, ptr {tmp}, ptr poison"])
+                continue
+        out.append(line)
+    return out
+
+
+def iter_functions(text, *, asm_rules=None, expand_addresses=False):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
     triple = target[1] if target else ""
@@ -1841,11 +2020,16 @@ def iter_functions(text, *, asm_rules=None):
                         next_slot = int(vm[1][1:]) + 1
                     elif not vp and piece != "...":
                         next_slot += 1
+            if expand_addresses:
+                body = explicit_addresses(body, line, abi)
             blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
-                        ins["ty"] = resolve_alloca_ty(ins["ty"], module_types)
+                        source = ins["ty"]
+                        ins["ty"] = resolve_alloca_ty(source, module_types)
+                        if not alloca_extent_agrees(source, ins["ty"], module_types, abi):
+                            ins["unsupported_alloca_layout"] = True
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
@@ -1940,7 +2124,8 @@ def canon_insn(ins):
         return (f"{ins['result']} = alloca {ins.get('ty')}"
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
-                + (f", align {ins['align']}" if ins.get("align") else ""))
+                + (f", align {ins['align']}" if ins.get("align") else "")
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -2032,20 +2217,56 @@ def lean_alloca_ty(x):
     allocation. Vectors and float spellings fall back to `Ty.ptr` in
     `lean_ty` for loads/stores, but an allocation of them must not silently
     become one pointer element.
+
+    Iterative: the resolved form of a deep named-type chain is a deeply
+    nested string, and the recursive form overflowed the stack on it.
     """
     if not isinstance(x, str) or not x:
         return None
-    x = x.strip()
-    if x == "ptr" or re.fullmatch(r"i[1-9]\d*", x):
-        return lean_ty(x)
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", x, re.S):
-        inner = lean_alloca_ty(m[2])
-        return f"(Ty.arr {int(m[1])} {inner})" if inner else None
-    if x.startswith("{") and x.endswith("}"):
-        fields = split_top(x[1:-1]) if x[1:-1].strip() else []
-        parts = [lean_alloca_ty(f) for f in fields]
-        return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
-    return None
+    stack = [("eval", x.strip())]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            inner = results.pop()
+            results.append(f"(Ty.arr {int(action[1])} {inner})" if inner else None)
+        elif action[0] == "record":
+            parts = [results.pop() for _ in range(action[1])][::-1]
+            results.append(f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None)
+        else:
+            payload = action[1]
+            if payload == "ptr" or re.fullmatch(r"i[1-9]\d*", payload):
+                results.append(lean_ty(payload))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload, re.S):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2]))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1]) if payload[1:-1].strip() else []
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip()))
+            else:
+                results.append(None)
+    return results[0]
+
+
+# The fixed layout of `Solver.Llvm.allocSize`, written as an LLVM data layout.
+MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
+
+
+def alloca_extent_agrees(source, resolved, types, abi):
+    """Whether the model gives an allocation element the module's stride.
+
+    Without a usable module layout there is no source stride to compare, so
+    named types nested in an array or record stay unresolved.
+    """
+    if lean_alloca_ty(resolved) is None:
+        return True  # Already unresolved at emission.
+    if not abi.available:
+        return not has_nested_name(source, types)
+    actual = abi.layout(resolved)
+    modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
+    return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])
 
 
 # LLVM names cannot spell this register, so reading it has no result.
@@ -2316,7 +2537,7 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None:
+        if elem is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'

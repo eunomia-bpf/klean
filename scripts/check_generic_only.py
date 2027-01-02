@@ -50,9 +50,13 @@ if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"
 # anchor on the keyword itself after a run of modifiers instead of line
 # start. `lean_code_lines` blanks strings and drops comments, so the same
 # text inside a comment or string literal never reaches this pattern.
+# `@[extern` is an attribute, not a keyword: `@` has no word boundary
+# before it at line start or after indentation, so it needs its own
+# attribute-token boundary (not preceded by an identifier character).
 bad_kw = re.compile(
     r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
-    r'unsafe\s+theorem|implemented_by|@\[extern)\b'
+    r'unsafe\s+theorem|implemented_by)\b'
+    r'|(?<![A-Za-z0-9_\'?])@\[extern\b'
     r'|^\s*(?:(?:private|protected|noncomputable|irreducible|macro|'
     r'nonrec|abbrev)\s+)*(?:axiom|opaque)\b')
 

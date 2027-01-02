@@ -106,6 +106,28 @@ class Assume(unittest.TestCase):
                 self.assertIn('Instr.extram "unsupported assumption"', definition(fn))
                 self.assertFalse(forward.intrinsic(fn["blocks"][0][1][0]))
 
+    def test_noreturn_group_and_unread_bracket_decline(self):
+        # `attributes #0 = { noreturn }` makes the block unreachable; the
+        # plain guard would allow paths LLVM proves dead.
+        fn, = K.parse_ll("define i32 @f(i1 %c) {\nentry:\n"
+                         "  call void @llvm.assume(i1 %c) #0\n  ret i32 7\n}\n"
+                         "attributes #0 = { noreturn }\n")
+        ins = fn["blocks"][0][1][0]
+        self.assertIn('Instr.extram "unsupported assumption"', definition(fn))
+        self.assertFalse(forward.intrinsic(ins))
+        self.assertIsNone(dispatch.candidate("unit.c", fn, False))
+        # A non-noreturn group keeps the ordinary guard.
+        plain, = K.parse_ll("define i32 @f(i1 %c) {\nentry:\n"
+                            "  call void @llvm.assume(i1 %c) #0\n  ret i32 7\n}\n"
+                            "attributes #0 = { }\n")
+        self.assertTrue(forward.intrinsic(plain["blocks"][0][1][0]))
+        # `[i32 1]` is rejected by `llvm-as` but must not read as no bundle.
+        bad, = K.parse_ll("define i32 @f() {\nentry:\n"
+                          "  call void @llvm.assume(i1 true) [i32 1]\n  ret i32 7\n}\n")
+        self.assertIn('Instr.extram "unsupported assumption"', definition(bad))
+        self.assertFalse(forward.intrinsic(bad["blocks"][0][1][0]))
+        self.assertIsNone(dispatch.candidate("unit.c", bad, False))
+
     def test_dispatch_declines_unsupported(self):
         for condition, bundle, admitted in (("%c", "", True), ("true", "", True),
                                             ("true", BUNDLE, False),

@@ -929,14 +929,20 @@ def with_bundles(ins, text):
     """Keep operand bundles. No consumer models their effects, so the call
     becomes unsupported; bundles of `llvm.assume` only state facts. A
     residual entry marks a bundle list that did not parse completely."""
-    if bundles := operand_bundles(text):
+    bundles = operand_bundles(text)
+    if not bundles and ins.get("callee") == "llvm.assume" and \
+            re.search(r"\)\s*(?:#\d+\s*)*\[", text):
+        # A bracket suffix that is not a bundle list (e.g. `[i32 1]`) must
+        # not be read as absent: fail closed for an assumption.
+        bundles = [["__residual__", [text.strip()]]]
+    if bundles:
         ins["bundles"] = bundles
         if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":
             ins["call_op"], ins["op"] = ins["op"], "extram"
     return ins
 
 
-def parse_one_insn(text, triple="", *, abi=None):
+def parse_one_insn(text, triple="", *, abi=None, attr_groups=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
@@ -1035,6 +1041,12 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "call":
         body = s[len(kw):].strip()
         ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        if (ins.get("callee") == "llvm.assume" and attr_groups
+                and any(n in attr_groups for n in re.findall(r"#(\d+)\b", text))):
+            # `strip_meta` removed the group reference before parse_call saw
+            # it; a noreturn group makes the call unreachable, so the plain
+            # guard would allow paths LLVM proves dead.
+            ins.pop("condition", None)
         # Inspect the original instruction before metadata and argument
         # attributes disappear from the compact operand representation.
         if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
@@ -1379,7 +1391,7 @@ def join_call_suffixes(lines):
     return out
 
 
-def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
+def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0, attr_groups=None):
     """Split function body lines into labelled blocks of parsed instructions.
 
     A block ends at its terminator, whether or not replay models it. Unnamed
@@ -1413,7 +1425,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         nonlocal last_src
         last_src = t
         place(t)
-        ins = parse_one_insn(t, triple, abi=abi)
+        ins = parse_one_insn(t, triple, abi=abi, attr_groups=attr_groups)
         if ins is None:
             return
         if ins.get("indirect") and callees and "!callees" in t:
@@ -2428,7 +2440,10 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         next_slot += 1
             if expand_addresses:
                 body = explicit_addresses(body, line, abi)
-            blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot)
+            blocks = parse_fn_body(body, triple, callees, abi=abi, first_slot=next_slot,
+                                   attr_groups={m[1] for m in re.finditer(
+                                       r"^[ \t]*attributes\s+#(\d+)\s*=\s*\{([^{}]*)\}[ \t]*$", text, re.M)
+                                       if re.search(r"\bnoreturn\b", m[2])})
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:

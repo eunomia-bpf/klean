@@ -176,6 +176,26 @@ def split_top(s, sep=","):
     return parts
 
 
+def split_words_top(s):
+    """Split on spaces or tabs outside quotes and brackets, preserving quoted bytes."""
+    parts, cur = [], []
+    d = 0
+    for c in (re.findall(rf'{QUOTED}|.', s) if '"' in s else s):
+        if c in ("(", "[", "{", "<"):
+            d += 1
+        elif c in (")", "]", "}", ">"):
+            d -= 1
+        if d == 0 and c in (" ", "\t"):
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(c)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
 # Quoted strings are consumed whole: an `@` inside one cannot start a name.
@@ -402,6 +422,18 @@ def asm_text(site):
                   lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
+def asm_decoded_ok(text):
+    """True when decoded assembly uses only assembler-safe bytes.
+
+    Clang's assembler accepts only space, tab, newline and carriage return
+    as whitespace; any other decoded control byte (for example U+00A0 from
+    ``\\A0``) or byte above ``\\x7e`` is rejected. Both ``asm_kind`` and
+    ``asm_selector`` must see the same verdict, or a malformed template can
+    still be specialized by pack rules after the ISA recognizer refused it.
+    """
+    return all(ord(c) < 0x7f and (c >= " " or c in "\t\n\r") for c in text)
+
+
 def asm_global_rules(table):
     """Map exact printed LLVM global names (without @) to counter roles."""
     if not isinstance(table, dict) or not table:
@@ -420,7 +452,10 @@ def asm_selector(site):
     if (site["kind"] != "unknown" or site["triple"].partition("-")[0] != "x86_64"
             or "inteldialect" in site["flags"]):
         return fallback
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return fallback
+    text = text.strip().lower().rstrip(";").strip()
     if "%gs:" not in text:
         return fallback
     # Template slots count register outputs and labels. LLVM call arguments
@@ -434,11 +469,14 @@ def asm_selector(site):
         if "*" not in constraint or not (symbol := re.search(rf" @({SYMBOL})$", operand)):
             continue
         mem = rf"%gs:\${i}"
-        if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+        # Space or tab only: a CR, LF or CRLF ends the assembly statement,
+        # so a mnemonic and its %gs operand on separate statements are not
+        # one instruction and must not specialize.
+        if m := re.fullmatch(rf"(inc|dec)[lq][ \t]+{mem}", text):
             op = m[1]
-        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq][ \t]+[^,;\r\n]+,[ \t]*{mem}", text):
             op = m[1]
-        elif re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+        elif re.fullmatch(rf"mov[lq][ \t]+{mem},[ \t]*\$\d+", text):
             op = "read"
         else:
             continue
@@ -462,14 +500,17 @@ def asm_kind(site):
     if (not asm_text(site).strip() and "memory" in site["clobbers"]
             and "sideeffect" in site["flags"]):
         return "emptyMemoryClobber"
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return "unknown"
+    text = text.strip().lower().rstrip(";").strip()
     if arch == "x86_64":
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:
             return simple[text]
         locked = re.fullmatch(
             r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
-            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\r\n#]+", text)
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
@@ -844,7 +885,7 @@ def pointer_operand(ty, value):
         return "blockaddress:" + m.group(1)
     if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
         return value
-    m = re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value)
+    m = re.fullmatch(rf"inttoptr\s*\(\s*i([1-9]\d*)\s+(-?\d+)\s+to\s+{re.escape(ty)}\s*\)", value)
     if m:
         return str(int(m[2]) % (1 << min(64, int(m[1]))))
     return None
@@ -1141,7 +1182,9 @@ def parse_one_insn(text, triple="", *, abi=None, attr_groups=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # The separator is the only `to` outside quotes and brackets; a
         # quoted name or a constant expression may spell another inside.
-        words = split_top(after.replace("\t", " "), " ")
+        # Tabs outside quotes delimit words, but a literal tab inside a
+        # quoted SSA name is part of the name and must stay intact.
+        words = split_words_top(after)
         if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
         at = words.index("to")
@@ -1223,10 +1266,18 @@ def parse_one_insn(text, triple="", *, abi=None, attr_groups=None):
                 parts = split_top(s[pos:])
                 if len(parts) == 3:
                     field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
-                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                    if field and (index := re.fullmatch(r"\s*([01])\s*", parts[2])):
+                        # The inserted value is one whole scalar of the
+                        # selected field's type: nothing may be left unread.
+                        member = "i1" if index[1] == "1" else "i" + PAIR.fullmatch(ty)[1]
+                        value = re.fullmatch(
+                            rf"\s*{member}\s+(%{SYMBOL}|-?[0-9]+|true|false|undef|poison|zeroinitializer)\s*",
+                            parts[1])
+                        if not value:
+                            return {"result": result, "op": "extram", "raw": s[:200]}
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
-                                "idx": int(parts[2].strip())}
+                                "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
             # letting it degrade to the untracked aggregate form, which
@@ -1255,8 +1306,7 @@ def aggregate_operands(s, kw):
     count = 2 if kw == "extractvalue" else 3
     # Exactly the type, operand(s) and index path: a surplus index must
     # not be silently dropped, leaving a shorter path than the source.
-    if len(parts) != count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
-                                     if not p.startswith("!")):
+    if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
         return None
     values = []
     for part in parts[:count - 1]:
@@ -1391,6 +1441,27 @@ def join_call_suffixes(lines):
     return out
 
 
+def join_comma_lines(lines):
+    """Append each comma-led line to the instruction line before it.
+
+    No LLVM instruction starts with a comma, so such a line carries operands
+    or attachments of the previous one, and an instruction has to be complete
+    before its operands are read or its position is numbered. Blank and
+    comment-only lines between the two mean nothing to LLVM.
+    """
+    out = []
+    last = None
+    for raw in lines:
+        code = strip_comment(raw).strip()
+        if code.startswith(",") and last is not None:
+            out[last] = strip_comment(out[last]).rstrip() + code
+            continue
+        if code and not code.startswith("#"):
+            last = len(out)
+        out.append(raw)
+    return out
+
+
 def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0, attr_groups=None):
     """Split function body lines into labelled blocks of parsed instructions.
 
@@ -1402,32 +1473,39 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0, att
     buf = None
     slot = first_slot
     ended = False
-    last_src = None
 
     def place(t):
-        """Open an implicit block if needed and number this instruction."""
+        """Open an implicit block if needed and number this instruction.
+
+        Returns the result name of a value that the text leaves unnamed.
+        Calls keep none: a discarded call result is not transported.
+        """
         nonlocal slot, ended
         head = INSTRUCTION.match(t.strip())
         if not head:
             return
         result, op, rest = head.groups()
+        implicit = None
         if not blocks or ended:
             blocks.append((str(slot) if blocks else "entry", []))
             slot += 1
         if result is None:
             if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
                 slot += 1
+                if op not in ("call", "invoke", "callbr"):
+                    implicit = f"%{slot - 1}"
         elif result.isdigit():
             slot = int(result) + 1
         ended = op in TERMINATORS
+        return implicit
 
     def push_insn(t):
-        nonlocal last_src
-        last_src = t
-        place(t)
+        implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi, attr_groups=attr_groups)
         if ins is None:
             return
+        if implicit is not None:
+            ins["result"] = implicit
         if ins.get("indirect") and callees and "!callees" in t:
             refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
             if len(refs) == 1 and refs[0] in callees:
@@ -1436,28 +1514,15 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0, att
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
 
-    for raw in join_call_suffixes(lines):
+    for raw in join_comma_lines(join_call_suffixes(lines)):
         st = raw.strip()
-        consumed = False
-        # A call's trailing group or metadata may start on the next line.
-        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+        # A call's trailing attribute group may start on the next line.
+        if buf is None and st.startswith("#") and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
-                # A comma-led operand line belongs to the `alloca` above it:
-                # re-parse the joined instruction so its count, alignment
-                # and unsupported form are decided together, not as a
-                # separate instruction. `place` already numbered it.
-                joined = last_src + "\n" + st
-                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
-                    blocks[-1][1][-1] = reparsed
-                    last_src = joined
-                    consumed = True
-            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
-        if consumed:
-            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:

@@ -145,9 +145,9 @@ theorem Rt.project_setPair (r : Rt) (name : String) (v : Scalar × Scalar) :
   simp [setPair, project]
 
 /-- Replace one field of the 2-field pair held under `src` (a `.reg` name)
-with `v`, keeping the other field. The result is stored under `name` when
-given, else under `src`. Returns `none` when `src` is not a stored pair or
-`idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
+with `v`, keeping the other field. The result is stored under `name`; without
+a name it is discarded, and `src` keeps its fields. Returns `none` when `src`
+is not a stored pair or `idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
 def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option String) :
     Option Rt := do
   let .reg srcName := src | failure
@@ -158,7 +158,7 @@ def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option S
     | _ => none
   match name with
   | some n => return r.setPair n pair
-  | none => return r.setPair srcName pair
+  | none => return r
 
 private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {idx : Nat}
     {name : Option String} {n : String} {x y : Scalar}
@@ -166,9 +166,9 @@ private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {
     r.insertPair (.reg srcName) v idx name =
       match idx, name with
       | 0, some n' => some (r.setPair n' (v, y))
-      | 0, none => some (r.setPair srcName (v, y))
+      | 0, none => some r
       | 1, some n' => some (r.setPair n' (x, v))
-      | 1, none => some (r.setPair srcName (x, v))
+      | 1, none => some r
       | _, _ => none := by
   unfold Rt.insertPair
   simp only [hfind]
@@ -192,9 +192,15 @@ private theorem insertPair_preserves {r : Rt} {src : Val} {v : Scalar} {idx : Na
       obtain ⟨n', x, y⟩ := e
       rw [insertPair_eq_setPair hfind] at h
       cases idx with
-      | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+      | zero =>
+        cases name <;> simp at h <;> subst t
+        · rfl
+        · exact hf _ _
       | succ k => cases k with
-        | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+        | zero =>
+          cases name <;> simp at h <;> subst t
+          · rfl
+          · exact hf _ _
         | succ _ => simp at h
   | _ => simp [Rt.insertPair] at h
 

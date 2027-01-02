@@ -431,13 +431,16 @@ theorem Installation.bound {g img obj linked a}
 
 -- Re-read the indirect instruction at the graph ordinal, counting direct
 -- imports but excluding local instructions and inline assembly.
-def readsField (f : Fn) (index field : Nat) (passesBase := true) : Bool := Option.isSome do
+def readsField (f : Fn) (index field : Nat) (passesBase := true)
+    (siteCount : Option Nat := none) : Bool := Option.isSome do
   let calls := (f.blocks.flatMap Block.body).filterMap fun s =>
     match s.body with
     | .call c => match c.callee with
       | .asm .. => none
       | _ => if Effect.localCall c then none else some c
     | _ => none
+  -- A graph-only site such as invoke or callbr shifts later ordinals.
+  guard (siteCount.all (· == calls.length))
   let c ← calls[index]?
   let .indirect (.reg reg) := c.callee | none
   let .load .ptr addr _ ← definition f reg | none
@@ -467,7 +470,8 @@ structure Use where
 
 def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : Bool :=
   (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
-    r.implementation == b.implementation && readsField b.fn u.ordinal a.field &&
+    r.implementation == b.implementation &&
+    readsField b.fn u.ordinal a.field true (some r.sites.length) &&
     (r.sites[u.ordinal]?).any fun site =>
       checkSite g r site && exactSite (a.entries.map Entry.implementation) site
 

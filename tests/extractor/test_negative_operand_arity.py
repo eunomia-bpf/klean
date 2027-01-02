@@ -76,10 +76,31 @@ class NegativeCastArity(unittest.TestCase):
                    decl="define i64 @f()")
         self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
 
+    def test_tab_separator_inside_a_constant_expression(self):
+        fn = parse("  %v = ptrtoint ptr inttoptr (i64\t42 to ptr) to i64\n  ret i64 %v",
+                   decl="define i64 @f()")
+        self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
+
     def test_separator_inside_a_quoted_name(self):
         fn = parse('  %v = zext i32 %"a to b" to i64\n  ret i64 %v',
                    decl='define i64 @f(i32 %"a to b")')
         self.assertIn(r'Instr.zext 32 64 (Val.reg "\"a to b\"")', emit(fn))
+
+    def test_tab_in_quoted_name_is_preserved_next_to_space_sibling(self):
+        fn = parse('  %v = zext i32 %"a\tb" to i64\n  ret i64 %v',
+                   decl='define i64 @f(i32 %"a\tb", i32 %"a b")')
+        self.assertEqual(first_insn(fn)["v"], '%"a\tb"')
+        emitted = emit(fn)
+        self.assertIn("Instr.zext 32 64", emitted)
+        cast = emitted.split("Instr.zext", 1)[1].split(" }]", 1)[0]
+        self.assertIn("a\\tb", cast)
+        self.assertNotIn("a b", cast)
+
+    def test_tabs_outside_quoted_name_still_delimit_cast(self):
+        fn = parse("  %v = zext i32 %x\tto\ti64\n  ret i64 %v",
+                   decl="define i64 @f(i32 %x)")
+        self.assertEqual(first_insn(fn)["op"], "zext")
+        self.assertIn('Instr.zext 32 64 (Val.reg "x")', emit(fn))
 
     def test_single_operand_stays_a_cast(self):
         fn = parse("  %v = zext i32 %x to i64\n  ret i32 %v")
@@ -115,6 +136,57 @@ class NegativeAggregateArity(unittest.TestCase):
         self.assertEqual(first_insn(fn)["op"], "insertvalue")
         self.assertEqual(first_insn(fn)["member"], 0)
         self.assertIn("Instr.insertvalue Val.undef Val.undef 0", emit(fn))
+
+    def statement(self, line):
+        return first_insn(parse(f"  {line}\n  ret i32 %x"))
+
+    def test_attachment_in_the_index_position_is_extram(self):
+        for line in ("%v = extractvalue { i32, i32 } zeroinitializer, !dbg",
+                     "%v = insertvalue { i32, i32 } zeroinitializer, i32 9, !dbg",
+                     "%v = extractvalue { i64, i1 } %p, !dbg"):
+            with self.subTest(line=line):
+                self.assertIn("Instr.extram", emit(parse(f"  {line}\n  ret i32 %x")))
+
+    def test_incomplete_or_unread_insert_value_is_extram(self):
+        for value, index in (("", 0), ("i64", 0), ("i1", 1), ("i32 %x", 0),
+                             ("i64 %x", 1), ("i64 %x %y", 0), ("i1 true false", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                self.assertEqual(self.statement(line)["op"], "extram")
+
+    def test_whole_insert_values_stay_tracked(self):
+        for value, index in (("i64 %x", 0), ("i64 -7", 0), ("i1 %x", 1), ("i1 true", 1)):
+            with self.subTest(value=value, index=index):
+                line = f"%v = insertvalue {{ i64, i1 }} %p, {value}, {index}"
+                found = self.statement(line)
+                self.assertEqual((found["op"], found["idx"]), ("insertvalue", index))
+
+
+class CommaLedContinuation(unittest.TestCase):
+    """A line that starts with a comma belongs to the instruction before it."""
+
+    def assert_same_as_one_line(self, split, whole):
+        left, right = parse(split), parse(whole)
+        self.assertEqual(left["blocks"], right["blocks"])
+        self.assertEqual(emit(left), emit(right))
+
+    def test_split_alloca_count_is_one_counted_allocation(self):
+        for count in (2, 3):
+            whole = f"  %a = alloca i8, i64 {count}, align 8\n  ret i32 %x"
+            for split in (f"  %a = alloca i8\n  , i64 {count}, align 8\n  ret i32 %x",
+                          f"  %a = alloca i8 ; note\n\n  ; note\n  , i64 {count}\n"
+                          "  , align 8\n  ret i32 %x"):
+                with self.subTest(split=split):
+                    self.assert_same_as_one_line(split, whole)
+        two = "  %a = alloca i8\n  , i64 2\n  ret i32 %x"
+        self.assertNotEqual(emit(parse(two)), emit(parse(two.replace("i64 2", "i64 3"))))
+
+    def test_split_operand_of_other_instructions(self):
+        for head, tail in (("store i32 %x", ", ptr %p"), ("%v = add i32 %x", ", %y"),
+                           ("%v = load i32", ", ptr %p")):
+            with self.subTest(head=head):
+                self.assert_same_as_one_line(f"  {head}\n  {tail}\n  ret i32 %x",
+                                             f"  {head}{tail}\n  ret i32 %x")
 
 
 if __name__ == "__main__":

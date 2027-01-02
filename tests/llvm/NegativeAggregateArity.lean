@@ -86,14 +86,14 @@ private def withPair (r : Rt) : Option Rt :=
     (.insertvalue (.int 64 9) (.int 64 1) 1) with
   | some st => st.get "u" == some (.word 3) | none => false)
 
--- A result-free insert still writes the pair under the source name,
--- but an unbound insert rejects even with `none`.
+-- A result-free insert leaves the source pair unchanged, and an unbound
+-- insert rejects even with `none`.
 #guard (match withPair empty with
   | some st => match applyInstr st none
         (.insertvalue (.reg "p") (.int 64 42) 0) with
       | some st' => match applyInstr st' (some "a")
             (.extractvalue (.reg "p") 0) with
-          | some st'' => st''.get "a" == some (.word 42) | none => false
+          | some st'' => st''.get "a" == some (.word 44) | none => false
       | none => false
   | none => false)
 #guard (match withPair empty with

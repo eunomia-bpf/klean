@@ -1,8 +1,8 @@
 import Solver.Llvm.Semantics
 
 /-! Negative soundness tests for `insertvalue` field writes the other
-negative suites do not pin: writing field 1 keeps field 0, an in-place
-write (`none` result) updates the source pair itself, a `poison` insert
+negative suites do not pin: writing field 1 keeps field 0, a write with no
+result name leaves the source pair unchanged, a `poison` insert
 value poisons only the written field, an `undef` insert reads as word 0,
 and a non-register source havocs instead of reporting a pair. The
 untampered write into field 0 is pinned alongside, so a kept sibling
@@ -37,16 +37,16 @@ private def withPair (r : Rt) : Option Rt :=
           | some st'' => st''.get "a" == some (.word 1) | none => false
       | none => false
   | none => false)
--- An in-place write (no result name) updates the source pair itself:
--- reading field 1 from `"p"` afterwards reports the inserted word.
+-- A write with no result name is discarded: the source pair keeps both
+-- fields, as the SSA value it names cannot change.
 #guard (match withPair empty with
   | some st => match applyInstr st none (.insertvalue (.reg "p") (.int 64 7) 1) with
       | some st' => match applyInstr st' (some "a") (.extractvalue (.reg "p") 1) with
-          | some st'' => st''.get "a" == some (.word 7) | none => false
+          | some st'' => st''.get "a" == some (.word 1) | none => false
       | none => false
   | none => false)
 #guard (match withPair empty with
-  | some st => match applyInstr st none (.insertvalue (.reg "p") (.int 64 7) 1) with
+  | some st => match applyInstr st none (.insertvalue (.reg "p") (.int 64 7) 0) with
       | some st' => match applyInstr st' (some "a") (.extractvalue (.reg "p") 0) with
           | some st'' => st''.get "a" == some (.word 44) | none => false
       | none => false

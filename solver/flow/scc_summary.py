@@ -25,7 +25,9 @@ depth bounds self-call nesting, block_bound also charges local loops and
 continuations. Both use the SSA control projection with atomic imports.
 Structural proofs quantify over a checked topological order of the field
 loads, including loads after atomic callbacks. In --snapshot mode, installed
-sites require the load to observe the named phi store. The own_steps and
+sites list candidates from a named phi store. Reaching installation, receiver
+identity and interference are unproved, so they stay ownership-bound and give
+the caller no read-only or step-bound closure. The own_steps and
 own_read_only columns use the returning-call machine: they exclude callee
 steps, assembly execution and device effects. Frame columns use the graph
 projection and its binding obligations. Cached proposals are checked again.
@@ -1973,11 +1975,14 @@ def own_properties(rows, bodies, inputs):
 
 def identities(rows, ranked):
     return dict(scope=dict(structural="checked acyclic input covering all recursive field loads",
-                           installed="load observes the indicated installation on this receiver",
+                           installed="candidates only: reaching installation, receiver identity and "
+                                     "absence of interfering writes are unproved",
                            initializer="linked initial contents, subject to selector and preservation",
                            symbolic="no ELF receipt",
                            own="returning SSA invocation only, excluding callees and assembly execution",
-                           frame="projected effects under table, external and execution bindings"),
+                           frame="projected effects under table, external and execution bindings; "
+                                 "write_frame and resource_frame describe the listed candidate bodies "
+                                 "and do not discharge the call site while ownership is set"),
                 recursive=[dict(row=i, name=rows[i]["name"], unit=rows[i]["unit"],
                                 implementation=rows[i]["implementation"], measure=p["measure"],
                                 fields=p.get("fields"), tail_fields=p.get("tail_fields"),
@@ -1988,6 +1993,15 @@ def identities(rows, ranked):
                                          else "Solver.CallGraph.Ranked.verified"))
                            for i, p in sorted(ranked.items())],
                 indirect=indirect.identity_report(rows))
+
+
+def installation_images(elf):
+    obj, linked = elf
+    return "Images", ("import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n"
+                     "namespace SlotReplay\nopen Solver.Binary.Artifact\n"
+                     f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
+                     f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
+                     "end SlotReplay\n")
 
 
 def snapshot_modules(rows, components, bodies, ranked, elf):
@@ -2005,12 +2019,7 @@ def snapshot_modules(rows, components, bodies, ranked, elf):
             images = True
         yield name, code
     if not images and any("installation" in s for r in rows for s in r["sites"]):
-        obj, linked = elf
-        yield "Images", ("import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n"
-                         "namespace SlotReplay\nopen Solver.Binary.Artifact\n"
-                         f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
-                         f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
-                         "end SlotReplay\n")
+        yield installation_images(elf)
     yield from receiver_module(rows, inputs)
     yield from installed_modules(rows, inputs)
     yield "OwnProof", own_properties(rows, bodies, inputs)

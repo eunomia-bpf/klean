@@ -75,7 +75,7 @@ def plays (leaf : Fn) (cut : Option Frame) (args : List Nat) (v : UInt64)
     match next addr f, execute v m x with
     | .vis (.call name) k, some (.halted (.word ret)) =>
       match k (response w) with
-      | .running r => name == leaf.name && ret == w && restored dst w r &&
+      | .running r => name == leaf.name && !isMemName leaf.name && ret == w && restored dst w r &&
           (advance v (.running r)).isSome
       | _ => false
     | _, _ => false
@@ -100,16 +100,17 @@ private theorem played {leaf : Fn} {cut args v m w dst}
   split at ok <;> try contradiction
   rename_i r reply
   simp only [Bool.and_eq_true, beq_iff_eq, Option.isSome_iff_exists] at ok
-  obtain ⟨⟨⟨rfl, rfl⟩, saved⟩, y, advanceEq⟩ := ok
+  obtain ⟨⟨⟨⟨rfl, ordinary⟩, rfl⟩, saved⟩, y, advanceEq⟩ := ok
+  rw [Bool.not_eq_true'] at ordinary
   have step := advances advanceEq
   have path := executes run
   refine ⟨f, x, k, r, y, rfl, nextEq, enterEq, path, reply, saved, advanceEq, step, ?_⟩
   constructor
-  · refine Prefix.pop addr nextEq enterEq path (res := response ret) (Or.inr rfl) ?_
+  · refine Prefix.pop addr ordinary nextEq enterEq path (res := response ret) (Or.inr rfl) ?_
     rw [reply]
     exact Prefix.step step (.stop _)
   · intro other
-    refine Pair.Trace.pop addr (Or.inl rfl) nextEq enterEq path (res := response ret) (Or.inr rfl) ?_
+    refine Pair.Trace.pop addr (Or.inl rfl) ordinary nextEq enterEq path (res := response ret) (Or.inr rfl) ?_
     rw [reply]
     exact Pair.Trace.step step (.stop _)
 
@@ -184,7 +185,8 @@ def finishes (leaf : Fn) (cut : Option Frame) (args : List Nat) (v : UInt64)
       match k (response w) with
       | .running r =>
         match execute v rest (.running r) with
-        | some (.halted (.word result)) => name == leaf.name && ret == w && result == answer
+        | some (.halted (.word result)) =>
+          name == leaf.name && !isMemName leaf.name && ret == w && result == answer
         | _ => false
       | _ => false
     | _, _ => false
@@ -220,11 +222,12 @@ private theorem completed {caller leaf : Fn} {inputs load n label args v m w res
   split at ok <;> try contradiction
   rename_i result tail
   simp only [Bool.and_eq_true, beq_iff_eq] at ok
-  obtain ⟨⟨rfl, rfl⟩, rfl⟩ := ok
+  obtain ⟨⟨⟨rfl, ordinary⟩, rfl⟩, rfl⟩ := ok
+  rw [Bool.not_eq_true'] at ordinary
   have callee := executes run
   have suffix := executes tail
   have popped : Prefix leaf (.running f) (m+2+rest) := by
-    refine Prefix.pop addr nextEq enterEq callee (res := response ret) (Or.inr rfl) ?_
+    refine Prefix.pop addr ordinary nextEq enterEq callee (res := response ret) (Or.inr rfl) ?_
     rw [reply]
     exact localPrefix suffix
   obtain ⟨start, init, global⟩ := budget.2.2.2 inputs base

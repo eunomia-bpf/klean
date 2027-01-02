@@ -587,6 +587,32 @@ exit:
                 else:
                     self.assertEqual(plans[0]["StepBound"]["ranking"], "pointer-distance")
 
+    def test_i1_latch_index_is_not_a_unit_step(self):
+        # `1` at declared width 1 is the word for -1, not a +1 byte step:
+        # the pointer-distance proposal must decline it, while the same
+        # latch at width 2 or 64 still earns the receipt.
+        body = """
+  %end = getelementptr i8, ptr %p, i64 16
+  br label %head
+head:
+  %cur = phi ptr [ %p, %entry ], [ %next, %body ]
+  %done = icmp eq ptr %cur, %end
+  br i1 %done, label %exit, label %body
+body:
+  %next = getelementptr i8, ptr %cur, {index}
+  br label %head
+exit:
+  ret void"""
+
+        def plan(index):
+            return forward.solve(function(body.format(index=index)),
+                                 step_only=True).get("StepBound")
+
+        self.assertIsNone(plan("i1 1"))
+        for index in ("i2 1", "i64 1"):
+            with self.subTest(index=index):
+                self.assertEqual(plan(index)["ranking"], "pointer-distance")
+
     def test_diamond_and_preupdate_guard(self):
         body = DIAMOND
 

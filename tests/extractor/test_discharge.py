@@ -1081,6 +1081,22 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
         self.assertEqual(K.asm_text(row), "a\\0Ab\n\t\\reg")
         self.assertEqual(row["text"], r"a\\0Ab\0A\09\\reg")
 
+    def test_non_ascii_whitespace_stays_residual(self):
+        # A decoded \xa0 byte is not assembler whitespace. It must not be
+        # stripped away to discharge as the bare `nop` it surrounds, on
+        # either the direct lowering or the projection fallback.
+        for text in (r'"\A0nop"', r'"nop\A0"', r'"\A0nop\A0"', r'"\A0nop;"'):
+            row, = extract(f'call void asm sideeffect {text}, ""()')
+            with self.subTest(text=text):
+                self.assertEqual(D.lower(row), "whitespace")
+                self.assertIsNone(D.project(row, "whitespace"))
+        for text in ('" nop "', r'"\09nop\09"', '"nop"'):
+            row, = extract(f'call void asm sideeffect {text}, ""()')
+            with self.subTest(text=text):
+                case = D.lower(row)
+                self.assertIsInstance(case, D.Case)
+                self.assertEqual((case.asm, case.op), ("nop", ".nop none"))
+
     def test_unhandled_templates(self):
         for text in ("lock btl $1,$0", "lock addl $0,$1", "movl $1,$0; cli",
                      "movl $1,$0; nop", "movl $9,$0", "lock cmpxchg16b $0",

@@ -778,7 +778,10 @@ def pointer_bound(blocks):
                     and not inc.get("unsupported_index_width")
                     and not inc.get("unsupported_addrspace")
                     and inc["elem"] == "i8" and len(inc["steps"]) == 1
-                    and inc["steps"][0][1] == "1"):
+                    and inc["steps"][0][1] == "1"
+                    # `1` at width 1 is the word for -1, not +1: only a
+                    # declared width of at least 2 reads it as a unit step.
+                    and int(extract.iw(inc["steps"][0][0])) >= 2):
                 args = (head, latch, exits, base[1:], stop[1:], cur[1:], nxt[1:], init, step)
                 limit = len(entry) + (len(header) + len(body)) * (2**64 + 1) + len(end)
                 return dict(limit=limit, induction=1, ranking="pointer-distance",

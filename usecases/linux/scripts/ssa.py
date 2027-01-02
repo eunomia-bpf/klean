@@ -83,6 +83,16 @@ def barrier(ins):
     return ins["op"] == "call_asm" and all(c in " \t\r\n" for c in ins["text"])
 
 
+def linked_barrier(site):
+    """A zero-instruction SSA call with a compiler marker and no data dependencies."""
+    return (site["triple"].startswith("x86_64-") and not site["callbr"] and not site["successors"]
+            and barrier(dict(op="call_asm", text=site["text"]))
+            and site["kind"] == "emptyMemoryClobber" and site["flags"] == ["sideeffect"]
+            and not site["operands"] and site["result"] is None and site["signature"] == "void"
+            and "memory" in site["clobbers"]
+            and site["constraints"] == ",".join("~{" + c + "}" for c in site["clobbers"]))
+
+
 def external_call(ins):
     """A call with no scalar evaluator: only the returning-call machine resumes it."""
     return barrier(ins) or ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)

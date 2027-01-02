@@ -93,6 +93,8 @@ def ledger(work, extract, asm, units, lock, binary=None):
                     pending.remove(key)
                     closed[part] += 1
                     scope["closed"][part] += 1
+                    if site["kind"].startswith("x86Lock"):
+                        scope.setdefault("locked_closed", Counter())[site["kind"]] += 1
                 if site["kind"].startswith("x86Lock"):
                     scope["locked_issued"][site["kind"]] += 1
             if fn not in after:
@@ -289,6 +291,21 @@ def check_locked(report, extract):
     assembly["locked_kinds"] = {k: locked_tiers(v, issued[k]) for k, v in kinds.items()}
     assembly["locked_tiers"] = locked_tiers(totals, issued.total())
 
+    # Project linked receipts onto the sequential tier only. A physical
+    # byte-step result does not close whole-program concurrency.
+    closed = Counter()
+    for scope in report["scopes"].values():
+        linked = scope.pop("locked_closed", Counter())
+        closed.update(linked)
+        for kind, n in linked.items():
+            tier = scope["locked_kinds"][kind]["sequential"]
+            if n > tier["ConditionallyMachineVerified"]:
+                raise ValueError("linked LOCK without a sequential receipt")
+            tier["ClosedForProperty"] = n
+    for kind, n in closed.items():
+        assembly["locked_kinds"][kind]["sequential"]["ClosedForProperty"] = n
+    assembly["locked_tiers"]["sequential"]["ClosedForProperty"] = closed.total()
+
 
 def check_partitions(report):
     assembly = report["assembly"]
@@ -317,6 +334,7 @@ def scoped_tiers(groups, extract):
                              dispatch=dispatch.tiers(funcs.total(), data.get("dispatch", Counter())),
                              primary_debt=data["debt"], MissingBinaryBinding=sites.total()-data["closed"].total(),
                              memory_clobbers_by_category=data["clobbers"],
+                             locked_closed=data.get("locked_closed", Counter()),
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
                              locked_issued=data["locked_issued"],

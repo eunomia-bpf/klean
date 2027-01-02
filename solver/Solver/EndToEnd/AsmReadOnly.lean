@@ -1,6 +1,7 @@
 import Solver.Flow.ReadOnly
 import Solver.Isa.ReadTemplate
 import Solver.EndToEnd.LinkedInline
+import Solver.Isa.Dispatch
 
 /-! Write exclusion across inline assembly that only reads.
 
@@ -330,3 +331,63 @@ theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
   fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
 
 end Solver.EndToEnd.LinkedReadTemplate
+
+/-! An empty template has no distinguished instruction address. Prove its
+effect at *every* cut in the symbol, including a cut after its last byte.
+The receipt uses the entry as a witness, never as an inferred source PC. -/
+namespace Solver.EndToEnd.LinkedBarrier
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Isa.Dispatch.Occurrence
+
+abbrev Binding := LinkedReadTemplate.Binding
+
+def accepts (fn : Solver.Certificate.LinkedArray.Symbol) (k : EnvSpec.Asm.Key) : Bool :=
+  fn.name == k.function.toUTF8.data.toList && k.site.triple.startsWith "x86_64-" &&
+    k.site.isBarrier
+
+def inspect (f : File) (r : Mapping) (x : Binding) : Bool :=
+  x.fn.matches f true && !x.keys.isEmpty && x.keys.all (accepts x.fn) &&
+  x.code.bytes.isEmpty && x.code.pc == x.fn.addr &&
+  decide (r.base ≤ x.fn.addr ∧ x.fn.addr + x.fn.size ≤ r.base + r.len)
+
+def Closed (f : File) (img : Image) (x : Binding) : Prop :=
+  parse f.bytes false = some img ∧ x.fn.matches f true = true ∧
+  x.code.bytes = [] ∧ x.code.pc = x.fn.addr ∧
+  (∃ r : Mapping, r.ok f ∧ r.segment f ∈ img.segments ∧
+    r.base ≤ x.fn.addr ∧ x.fn.addr + x.fn.size ≤ r.base + r.len) ∧
+  ∀ k ∈ x.keys, accepts x.fn k = true ∧
+    SSA.external { callee := .asm k.site.text true, args := [], ret := none } = true ∧
+    ∀ (p : Platform) (hw : MachineSemantics p), BarrierCertificate k hw ∧
+      ∀ pc, x.fn.addr ≤ pc → pc ≤ x.fn.addr + x.fn.size →
+        (∀ prior, fetch (load img prior) pc x.code.bytes.length = x.code.bytes) ∧
+        ∀ (s : MachineState p) (i : CpuId), Steps hw s [] s ∧
+          (CpuRule.machine (Solver.Isa.barrier k.site)).step s (.vis (.fence i .compilerBarrier)) s ∧
+          ∀ t, Steps hw s [] t → t = s
+
+theorem replay {f : File} {img : Image} {r : Mapping} {x : Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : inspect f r x = true) :
+    Closed f img x := by
+  simp only [inspect, Bool.and_eq_true, List.all_eq_true, List.isEmpty_iff,
+    beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨fn, _⟩, all⟩, empty⟩, entry⟩, range⟩ := ok
+  refine ⟨parsed, fn, empty, entry, ⟨r, valid, mem, range⟩, ?_⟩
+  intro k hk
+  have shape := (Bool.and_eq_true_iff.mp (all k hk)).2
+  refine ⟨all k hk, ?_, fun _ hw => ⟨barrierReplay _ shape hw, ?_⟩⟩
+  · simp only [EnvSpec.Asm.Site.isBarrier, Bool.and_eq_true] at shape
+    simp only [SSA.external]
+    grind
+  · intro pc _ _
+    refine ⟨by simp [empty, fetch], fun s i => ⟨.refl _, Solver.Isa.barrier_step _ _ s shape, ?_⟩⟩
+    intro t steps
+    cases steps
+    rfl
+
+theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : xs.all (inspect f r) = true) :
+    ∀ x ∈ xs, Closed f img x :=
+  fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
+
+end Solver.EndToEnd.LinkedBarrier

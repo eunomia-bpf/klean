@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Bringup
+import Solver.EndToEnd.Boot
 
 /-! Two processors started from one ELF64 byte string. The first releases the
 second by writing its program counter. The machine also has an instruction which

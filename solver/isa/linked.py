@@ -396,7 +396,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                     raise ValueError("inconsistent store proposal")
                 writes[key] = detail, chunks
                 continue
-            linear, bounded = kind, detail
+            linear, (bounded, ranks) = kind, detail
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
             name = f"block{len(rows)}"
@@ -406,8 +406,12 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
             extra = {}
             if bounded:
                 bound = f"{name}_bound"
-                checked_theorem(out, bound, f"{module}.Bounded {pc} {chunks}",
-                                f"{name}.bounded" + ("" if linear else " (by decide +kernel)"))
+                if ranks:
+                    argument = f"{name}.rankedBounded (ns := {ranks}) (by decide +kernel)"
+                    extra["ranks"] = ranks
+                else:
+                    argument = f"{name}.bounded" + ("" if linear else " (by decide +kernel)")
+                checked_theorem(out, bound, f"{module}.Bounded {pc} {chunks}", argument)
                 extra.update(bound_theorem=bound, steps=len(parts))
             if linear:
                 selected = f"{name}_selected"
@@ -458,6 +462,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
         steps = [row[field] for row in rows if field in row]
         report[key] = dict(property=prop, largest=max(steps, default=0),
                            tiers=closed_tiers(len(ranges), len(steps)))
+    # Graphs with backward edges whose bound comes from checked ranks.
+    report["step_bound"]["ranked"] = sum("ranks" in row for row in rows)
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

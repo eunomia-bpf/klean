@@ -291,6 +291,73 @@ theorem Good.bounded {s : State p} (ok : Good g s i) (up : forwardTable g = true
   obtain ⟨u, step⟩ := progress good more
   exact ⟨.tau, u, step⟩
 
+abbrev Rank := Val → Nat
+
+def lower (g : Table) (r : Rank) (pc dst : Val) : Bool :=
+  boundary g dst && decide (0 < r dst ∧ r dst < r pc)
+
+def ranks (g : Table) (ns : List Nat) : Rank :=
+  fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
+
+def budget (r : Rank) (s : State p) (i : CpuId) : Nat :=
+  if code s i = [] then 0 else r (cpu s i).rip
+
+/-- Backward edges may lower the rank. RET and direct JMP stay exits.
+Zero omits a node only when no positive node leads to it. -/
+def rankedTable (g : Table) (r : Rank) : Bool :=
+  allNodes g fun pc next a => r pc == 0 || a.successors (lower g r pc) next
+
+def Ranked (g : Table) (r : Rank) (s : State p) (i : CpuId) : Prop :=
+  Good g s i ∧ (code s i ≠ [] → 0 < r (cpu s i).rip)
+
+theorem ranked_step {r : Rank} {s t : State p} {l : Label} (ck : rankedTable g r = true)
+    (ok : Ranked g r s i) (step : (machine p i g true).step s l t) :
+    Ranked g r t i ∧ budget r t i < budget r s i := by
+  have good := (advance ok.1 step).1
+  obtain ⟨_, more, b, a, mem, dec, here, rfl⟩ := checked_step ok.1 step
+  have pos := ok.2 more
+  have checked := List.all_eq_true.mp ck _ mem
+  simp only [dec, beq_iff_eq, Bool.or_eq_true] at checked
+  have below (hd : a.done = false) :=
+    ((Node.retire (ok.1.2.2.2 more).1 here (lower g r (cpu s i).rip)
+      (checked.resolve_left (Nat.ne_of_gt pos))).2 hd).2
+  simp only [lower, Bool.and_eq_true, decide_eq_true_eq] at below
+  refine ⟨⟨good, ?_⟩, ?_⟩ <;>
+    simp only [budget, code_install, cpu_install, ite_eq_right more] <;>
+    cases hd : a.done
+  · exact fun _ => (below hd).2.1
+  · exact fun ne => (ne rfl).elim
+  · simpa only [Bool.false_eq_true, ite_false, ite_eq_right more] using (below hd).2.2
+  · exact pos
+
+theorem rankedRule {r : Rank} (p : Platform) (i : CpuId) (ck : rankedTable g r = true) :
+    Rule (machine p i g true) (machine p i g false) (fun s => Ranked g r s i)
+      (LinkedBlock.frame i) := by
+  intro s l t ok step
+  obtain ⟨_, mem, ram, lifted⟩ := advance ok.1 step
+  exact ⟨(ranked_step ck ok step).1, ⟨mem, ram⟩, lifted⟩
+
+/-- A decreasing rank bounds a graph whose layout is not monotone. -/
+theorem Good.rankedBounded {r : Rank} {s : State p} (ok : Good g s i)
+    (ck : rankedTable g r = true) (pos : 0 < r (cpu s i).rip)
+    (fits : r (cpu s i).rip ≤ g.length) : BoundedFrom g s i := by
+  intro tr t path
+  have start : Ranked g r s i := ⟨ok, fun _ => pos⟩
+  have below : tr.length + budget r t i ≤ budget r s i :=
+    (rankedRule p i ck).ranked (fun u => budget r u i)
+      (fun _ _ _ h step => (ranked_step ck h step).2) start path
+  have entry : budget r s i ≤ g.length := by
+    unfold budget
+    split
+    · exact Nat.zero_le _
+    · exact fits
+  have final := (Steps.invariant_induction (Inv := fun u => Good g u i ∧ u.memory = s.memory)
+    (fun _ _ _ h step => ⟨(advance h.1 step).1, (advance h.1 step).2.2.1.trans h.2⟩)
+    path ⟨ok, rfl⟩)
+  refine ⟨by omega, final.2, fun more => ?_⟩
+  obtain ⟨u, step⟩ := progress final.1 more
+  exact ⟨.tau, u, step⟩
+
 theorem layout_length (pc : Val) (xs : Block) : (layout pc xs).length = xs.length := by
   induction xs generalizing pc <;> simp [layout, *]
 
@@ -341,4 +408,21 @@ theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
   have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
   obtain ⟨count, rest⟩ := ok.bounded up tr t path
   exact ⟨Nat.le_trans count (Nat.le_of_eq (layout_length ..)), rest⟩
+
+/-- The entry rank must be positive and at most the instruction count. -/
+def rankCheck (pc : Nat) (xs : Block) (ns : List Nat) : Bool :=
+  let g := layout (BitVec.ofNat 64 pc) xs
+  let r := ranks g ns
+  rankedTable g r && decide (0 < r (BitVec.ofNat 64 pc) ∧ r (BitVec.ofNat 64 pc) ≤ xs.length)
+
+theorem Receipt.rankedBounded {pc : Nat} {raw : List UInt8} {xs : Block} {ns : List Nat}
+    (receipt : Receipt pc raw xs) (ck : rankCheck pc xs ns = true) : Bounded pc xs := by
+  intro p s i tr t g path
+  simp only [rankCheck, Bool.and_eq_true, decide_eq_true_eq] at ck
+  have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
+  have rip : (cpu (entry s i pc xs) i).rip = BitVec.ofNat 64 pc := by
+    simp only [entry, cpu_install]
+  have count := ok.rankedBounded ck.1 (rip.symm ▸ ck.2.1)
+    (by rw [rip, layout_length]; exact ck.2.2) tr t path
+  exact ⟨Nat.le_trans count.1 (Nat.le_of_eq (layout_length ..)), count.2⟩
 end Solver.EndToEnd.LinkedGraph

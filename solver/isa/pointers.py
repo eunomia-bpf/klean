@@ -138,7 +138,8 @@ def replay(elf, work, ranges, blocks, digest):
                 table, symbol = symbols[pc, block["size"]]
                 row.update(widths=block["widths"], bytes=block["bytes"], exit=block["exit"],
                            table=table, symbol=symbol)
-                if "steps" in block:
+                # Slot bounds and fair exit accept forward graphs only.
+                if "steps" in block and "ranks" not in block:
                     row["steps"] = block["steps"]
             groups[data[0], text[0]].append(row)
     receipts = []

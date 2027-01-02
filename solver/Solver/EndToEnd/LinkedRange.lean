@@ -44,20 +44,12 @@ theorem retire {e : Extent} {g : Table} {a : Node} {n : Nat} {c : Cpu}
     simp only [Node.run, Action.run, Action.op, X86.step, live, Cpu.setRipChecked, canon]
     exact ⟨live, hit⟩
 
-abbrev Rank := Val → Nat
-
-def lower (g : Table) (r : Rank) (pc dst : Val) : Bool :=
-  boundary g dst && decide (0 < r dst ∧ r dst < r pc)
-
 /-- Zero omits a node only when no positive node leads to it. -/
 def checkRanks (e : Extent) (g : Table) (r : Rank) : Bool :=
   (decoded g).all fun (pc, next, op) => op.any fun a =>
     r pc == 0 || successors e (lower g r pc) next a
 
 variable {p : Platform} {i : CpuId} {g : Table} {e : Extent} {r : Rank}
-
-def budget (r : Rank) (s : State p) (i : CpuId) : Nat :=
-  if code s i = [] then 0 else r (cpu s i).rip
 
 def Ready (g : Table) (r : Rank) (s : State p) (i : CpuId) : Prop :=
   LinkedGraph.Good g s i ∧ (code s i ≠ [] → 0 < r (cpu s i).rip)
@@ -114,9 +106,6 @@ theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s 
   intro tr t path
   exact Nat.le_of_add_right_le ((rule p i ck).ranked (fun u => budget r u i)
     (fun _ _ _ h step => (advance ck h step).2.1) ok path)
-
-def ranks (g : Table) (ns : List Nat) : Rank :=
-  fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
 
 structure Row where
   table : Nat

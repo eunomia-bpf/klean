@@ -2,6 +2,7 @@ import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
+import Solver.Certificate.CutpointTV
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
@@ -882,6 +883,26 @@ run_meta do
     ``Solver.Certificate.LinkedValue.issue_of_fetch,
     ``Solver.Certificate.LinkedValue.unique,
     ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.CutpointTV.stable_read,
+    ``Solver.Certificate.CutpointTV.Path.trans,
+    ``Solver.Certificate.CutpointTV.sound,
+    ``Solver.Certificate.CutpointTV.walk_sound,
+    ``Solver.Certificate.CutpointTV.scaled,
+    ``Solver.Certificate.CutpointTV.next_eq,
+    ``Solver.Certificate.CutpointTV.read_sound,
+    ``Solver.Certificate.CutpointTV.sameRegs_eq,
+    ``Solver.Certificate.CutpointTV.frame_trans,
+    ``Solver.Certificate.CutpointTV.round_checked,
+    ``Solver.Certificate.CutpointTV.align,
+    ``Solver.Certificate.CutpointTV.Path.forward_sim,
+    ``Solver.Certificate.CutpointTV.frame_map,
+    ``Solver.Certificate.CutpointTV.mergedByte,
+    ``Solver.Certificate.CutpointTV.decTwo,
+    ``Solver.Certificate.CutpointTV.incDec,
+    ``Solver.Certificate.CutpointTV.incTwo,
+    ``Solver.Certificate.CutpointTV.fourAdd,
+    ``Solver.Certificate.CutpointTV.oneAdd,
+    ``Solver.Certificate.CutpointTV.validate,
     ``Solver.Certificate.Translation.SSA.deterministic,
     ``Solver.Certificate.Translation.SSA.valid,
     ``Solver.Certificate.Translation.SSA.advance_sound,

@@ -777,29 +777,64 @@ def flow_operand(piece, abi, ty=None):
 DEBUG_CALL = re.compile(r"(?:tail )?call void @llvm\.dbg\.(?:value|declare|assign|label)\(")
 
 
-# `[ "tag"(` outside a quoted string opens the operand bundles of a call.
-BUNDLES = re.compile(rf'(\[)\s*(?={QUOTED}\()|{QUOTED}')
+# A `[` outside a quoted string that follows a call's closing paren and
+# opens a quoted tag opens the operand bundles of a call, invoke or callbr.
+BUNDLES = re.compile(rf'({QUOTED})|(\[)')
 
 
 def operand_bundles(text):
-    """`[tag, operands]` for each bundle of a call, invoke or callbr."""
-    start = next((m.end(1) for m in BUNDLES.finditer(text) if m[1]), None)
+    """`[tag, operands]` for each bundle of a call, invoke or callbr.
+
+    Whitespace is allowed between the opening bracket, each tag, its
+    operand list and the separators. A bracket that opens a bundle list
+    but whose contents do not parse as complete bundles is returned as a
+    single residual entry, so the caller fails closed instead of treating
+    the unread tail as absent."""
+    start = None
+    for m in BUNDLES.finditer(text):
+        if m[2] is None:
+            continue
+        rest = text[m.end():].lstrip()
+        if re.match(rf'{QUOTED}(?!\s*\()', rest) is not None:
+            # A quoted tag with no operand list: the list cannot be read
+            # completely, so fail closed rather than drop it.
+            return [["__residual__", [text[m.start():].strip()]]]
+        if re.match(rf'{QUOTED}\s*\(', rest) is not None:
+            start = m.end()
+            break
+    if start is None:
+        return []
+    # Any malformation yields one residual entry carrying the unread tail,
+    # so the caller fails closed instead of treating it as absent.
+    residual = [["__residual__", [text[start:].strip()]]]
     bundles = []
-    head = re.compile(rf"[\s,]*({QUOTED})\(")
-    while start is not None and (m := head.match(text, start)):
+    head = re.compile(rf"[\s,]*({QUOTED})\s*\(")
+    pos = start
+    while True:
+        m = head.match(text, pos)
+        if m is None:
+            return residual
         end = closing_paren(text, m.end())
         if end is None:
-            bundles.append([text[start:].strip(), []])
-            break
+            return residual
         operands = [a.strip() for a in split_top(text[m.end():end]) if a.strip()]
         bundles.append([m[1][1:-1], operands])
-        start = end + 1
-    return bundles
+        pos = end + 1
+        tail = text[pos:].lstrip()
+        if tail.startswith("]"):
+            if text[pos + len(text[pos:]) - len(tail) + 1:].strip():
+                return residual
+            return bundles
+        if tail.startswith(","):
+            pos += len(text[pos:]) - len(tail) + 1
+            continue
+        return residual
 
 
 def with_bundles(ins, text):
     """Keep operand bundles. No consumer models their effects, so the call
-    becomes unsupported; bundles of `llvm.assume` only state facts."""
+    becomes unsupported; bundles of `llvm.assume` only state facts. A
+    residual entry marks a bundle list that did not parse completely."""
     if bundles := operand_bundles(text):
         ins["bundles"] = bundles
         if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":

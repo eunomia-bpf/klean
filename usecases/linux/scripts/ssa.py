@@ -626,12 +626,17 @@ def candidates(work, build, pack, inventory, selectors=None):
             yield row, definition, proposed
 
 
+def shaped_theorem(key):
+    """The constructor of a ranked row's direct certificates."""
+    verified = SHAPED[key]
+    return verified[0].lower() + verified[1:]
+
+
 def certificate(i, name, key, plan, unread=False):
     """State one proposal. With unread operands, quantify over the shape."""
     if unread and key in SHAPED:
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
-        verified = SHAPED[key]
-        theorem = verified[0].lower() + verified[1:]
+        verified, theorem = SHAPED[key], shaped_theorem(key)
         bound = f"[{ranks}] {plan['limit']}"
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.ForShape\n"
                 f"    (fun g => Solver.EndToEnd.StepBound.{verified} g {bound}) {name} :=\n"
@@ -646,7 +651,7 @@ def certificate(i, name, key, plan, unread=False):
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
                 f'[{ranks}] {plan["limit"]} :=\n'
-                "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
+                f"  Solver.EndToEnd.StepBound.{shaped_theorem(key)} (by decide +kernel)\n")
     if key in (LOOPS, RETURNING_LOOPS):
         return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
@@ -797,7 +802,8 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
             result["step_bounds"][row_key][name] = tiers(
                 inventory["functions_extracted"],
                 {c: assembly[key, subset, c] for c in ("checked", "closed")})
-    # Shape statements are counted as checked and not closed; name their theorem.
+    # A ranked row's `theorem` describes its direct receipts only, including when
+    # there are none. Shape statements are checked, not closed, and named below.
     for entry, key in ((result["step_bounds"], "step_bounds"),
                        (result["step_bounds"]["returning_calls"], "returning_step_bounds")):
         entry["block_shape"] = dict(theorem="Solver.EndToEnd.StepBound.forShape",
@@ -806,7 +812,7 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
     result["step_bounds"]["asm_goto"] = row(
         "upper bound on own steps, functions with asm goto; each return and "
         "branch counts once, callee and assembly instructions excluded",
-        "Solver.EndToEnd.StepBound.VerifiedBranching",
+        f"Solver.EndToEnd.StepBound.{shaped_theorem(GOTOS)}",
         "Solver.EndToEnd.StepBound.branching", GOTOS)
     result["step_bounds"]["asm_goto"]["block_shape"] = dict(
         theorem="Solver.EndToEnd.StepBound.forShape", residual=["sourceShape"],

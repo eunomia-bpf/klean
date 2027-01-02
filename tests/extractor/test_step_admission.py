@@ -175,7 +175,11 @@ class StepAdmission(unittest.TestCase):
         store = "  store atomic i32 1, ptr %p seq_cst, align 4\n"
         plain = straight(SCALAR)
         unread = straight(SCALAR, store).replace("@f(", "@g3(")[len(HEADER):]
-        source = plain + unread
+        jump = (f"{HEADER}define void @j(ptr %p) {{\nentry:\n"
+                '  callbr void asm sideeffect "jmp ${0:l}", "!i"() to label %a [label %b]\n'
+                "a:\n  ret void\nb:\n  ret void\n}\n")[len(HEADER):]
+        unread_jump = jump.replace("@j(", "@j4(").replace("entry:\n", "entry:\n" + store)
+        source = plain + unread + jump + unread_jump
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             (work / "ir").mkdir()
@@ -185,9 +189,10 @@ class StepAdmission(unittest.TestCase):
                          sha1(K.canon_fn(fn).encode()).hexdigest()[:16]
                          for fn in K.iter_functions(source)}
             result = ssa.replay(work, None, work / "pack.toml", work / "lock",
-                                dict(function_hashes=inventory, functions_extracted=2),
+                                dict(function_hashes=inventory, functions_extracted=4),
                                 {"unit.ll": {}})
             stream = (work / "step-bounds.jsonl").read_bytes()
+            jumps = (work / "goto-step-bounds.jsonl").read_bytes()
         receipts = {r["name"]: (r.get("form"), r["residual"])
                     for r in map(json.loads, stream.decode().splitlines())}
         self.assertEqual(receipts, {"f": (None, []),
@@ -200,6 +205,18 @@ class StepAdmission(unittest.TestCase):
         self.assertEqual(bounds["tiers"]["ConditionallyMachineVerified"], 2)
         self.assertEqual(bounds["tiers"]["ClosedForProperty"], 1)
         self.assertEqual(bounds["receipts_sha256"], sha256(stream).hexdigest())
+        receipts = {r["name"]: (r.get("form"), r["residual"])
+                    for r in map(json.loads, jumps.decode().splitlines())}
+        self.assertEqual(receipts, {"j": (None, []),
+                                    "j4": ("block_shape", ["sourceShape"])})
+        branching = bounds["asm_goto"]
+        self.assertEqual(branching["theorem"], "Solver.EndToEnd.StepBound.verifiedBranching")
+        self.assertEqual(branching["block_shape"],
+                         dict(theorem="Solver.EndToEnd.StepBound.forShape",
+                              residual=["sourceShape"], checked=1))
+        self.assertEqual(branching["tiers"]["ConditionallyMachineVerified"], 2)
+        self.assertEqual(branching["tiers"]["ClosedForProperty"], 1)
+        self.assertEqual(branching["receipts_sha256"], sha256(jumps).hexdigest())
 
     def test_read_operands_close_the_bound(self):
         [(row, definition, proposed)] = self.ssa_rows(straight(SCALAR))

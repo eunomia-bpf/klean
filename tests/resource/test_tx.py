@@ -491,6 +491,25 @@ example {{F B}} (hf : graph.lookup 0 = some F) (hb : F.blocks[0]? = some B)
         self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
         self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
 
+    def test_immediates_are_signed_at_the_access_width(self):
+        def xadd(value):
+            ptr = "ptr elementtype(i64) @__preempt_count"
+            return (f'  %o = call i64 asm "xaddq $0, %gs:$1", "=r,=*m,0,*m"'
+                    f'({ptr}, i64 {value}, {ptr})\n')
+
+        units = {"f.ll": straight("down", site("addq", 2**64 - 1))
+                 + straight("up", site("subq", 2**64 - 1))
+                 + straight("fetch", xadd(2**64 - 2))
+                 # A 32-bit literal on a 64-bit add is not that literal widened.
+                 + straight("narrow", site("addq", 2**32 - 1).replace("i64 4", "i32 4"))
+                 # The template, not the unused operand, gives the addend.
+                 + straight("fixed", site("addq", 1).replace("$1, %gs", "$$5, %gs"))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"]: (f["req"], f["peak"], f["deltas"])
+                          for f in report["functions"]},
+                         {"down": (1, 0, [-1]), "up": (0, 1, [1]), "fetch": (2, 0, [-2])})
+
     def test_cmpxchg_recognition(self):
         # An unrecognized cmpxchg before a recognized one in the same block
         # must not be silently skipped: the function gets no summary.

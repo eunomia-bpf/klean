@@ -126,25 +126,34 @@ def update(site, selector, bound, flags):
         return []
     values = [re.fullmatch(r"i(\d+) (-?\d+)", o) for o in site["operands"]
               if not any(o.endswith(" @" + name) for name in bound)]
-    if len(values) != 1 or not values[0]:
+    if len(values) != 1 or not values[0] or op not in ("add", "sub", "xadd", "and", "or"):
         return None
     width, value = int(values[0][1]), int(values[0][2])
-    if op in ("add", "sub", "xadd"):
-        value = -value if op == "sub" else value
-        return [("acq" if value > 0 else "rel", abs(value))] if value else []
-    if op not in ("and", "or") or width not in (32, 64):
+    if width not in (32, 64):
         return None
+    # The literal acts on the counter only if the template names it as the
+    # source, and the literal, the access and the memory operand share a width.
     suffix = "q" if width == 64 else "l"
     text = extract.asm_text(site).strip().lower().rstrip(";").strip()
     constraints = site["constraints"].split(",")
-    slots = constraints[:3] == ["=*m", "re", "*m"] and text == f"{op}{suffix} $1, %gs:$0"
-    output = constraints[:4] == ["=r", "=*m", "r", "*m"] and text == f"{op}{suffix} $2, %gs:$1"
+    slots = (constraints[0] == "=*m" and constraints[1:3] in (["re", "*m"], ["ri", "*m"])
+             and text == f"{op}{suffix} $1, %gs:$0")
+    if op == "xadd":
+        # The source is a register, tied to the output.
+        slots = constraints[:4] == ["=r", "=*m", "0", "*m"] and text == f"xadd{suffix} $0, %gs:$1"
+    output = (op in ("and", "or") and constraints[:4] == ["=r", "=*m", "r", "*m"]
+              and text == f"{op}{suffix} $2, %gs:$1")
     args = site["operands"]
     if (not (slots or output) or len(args) != 3 or args[0] != args[2]
             or not re.fullmatch(rf"ptr (?:nonnull )?elementtype\(i{width}\) @" +
                                 re.escape(selector[1]), args[0])):
         return None
-    return [] if flags_only(op, width, value, flags) else None
+    if op in ("and", "or"):
+        return [] if flags_only(op, width, value, flags) else None
+    # LLVM prints an immediate as signed at its width: `i32 4294967295` is -1.
+    value = (value + (1 << width - 1)) % (1 << width) - (1 << width - 1)
+    value = -value if op == "sub" else value
+    return [("acq" if value > 0 else "rel", abs(value))] if value else []
 
 
 def flags_only(op, width, value, flags):

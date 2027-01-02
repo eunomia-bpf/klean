@@ -309,11 +309,20 @@ def test_read_paths():
   %r = select i1 %c, i32 %w, i32 0
   ret i32 %r"""),
     }
+    # An indexed argument must still compare equal to another with the same address.
+    pairs["alias"] = (
+        "mov (%rdi),%ecx; xor %eax,%eax; cmp %rsi,%rdi; sete %al; ret",
+        "mov (%rdi),%ecx; xor %eax,%eax; ret",
+        """%p = getelementptr i8, ptr %x, i64 0
+  %v = load i32, ptr %p
+  %c = icmp eq ptr %p, %y
+  %r = zext i1 %c to i32
+  ret i32 %r""")
     rows = check_pairs({k: ("i32", *v) for k, v in pairs.items()}, "ptr %x, ptr %y")
     assert {r["name"] for r in rows} == set(pairs)
     assert all(r["kind"] == "universal_memory" for r in rows)
     assert tv.report(rows)["universal_branching"] == 1
-    assert tv.report(rows)["universal_setcc"] == 2
+    assert tv.report(rows)["universal_setcc"] == 3
 
 
 def test_scalar_guards_and_frames():

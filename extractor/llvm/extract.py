@@ -838,13 +838,34 @@ def parse_one_insn(text, triple="", *, abi=None):
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
                                 "idx": int(parts[2].strip())}
-        return {"result": result, "op": kw, "raw": s}
+        return {"result": result, "op": kw, "raw": s,
+                **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
         return {"result": result, "op": kw, "raw": s}
     if kw in ("landingpad", "resume", "catchswitch"):
         return {"result": result, "op": kw, "raw": s}
     return {"result": result, "op": "extram", "raw": s[:200]}
+
+
+def aggregate_operands(s, kw):
+    """Read the operands and first index of an aggregate member operation.
+
+    The solver does not track aggregate contents. The operands are kept so
+    that checks on value uses still see them.
+    """
+    parts = [part.strip() for part in split_top(s[len(kw):].strip())]
+    count = 2 if kw == "extractvalue" else 3
+    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
+                                     if not p.startswith("!")):
+        return None
+    values = []
+    for part in parts[:count - 1]:
+        _, end = read_ty(part, 0)
+        values.append(part[end:].strip())
+    if not all(values):
+        return None
+    return {"members": values, "member": int(parts[count - 1])}
 
 
 def balanced(s):
@@ -2034,6 +2055,11 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
     elif op == "insertvalue" and "idx" in ins:
         body = f"Instr.insertvalue {lean_val(ins['v'])} {lean_val(ins.get('insert'))} {ins['idx']}"
+    elif op in ("extractvalue", "insertvalue") and "member" in ins:
+        # An operand that is not a register or global has no use to record.
+        operands = [lean_val(v) if v.startswith(("%", "@")) else "Val.undef"
+                    for v in ins["members"]]
+        body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
     elif op == "call" and assumption(ins):
         # Runs no code. Dropping the condition keeps every defined execution,
         # and a result-free step keeps statement positions.

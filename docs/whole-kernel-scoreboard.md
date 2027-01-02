@@ -24,13 +24,13 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [32 guarded](ssa-counter-return.md) |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
-| [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
+| [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
+| [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
-| [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
-| [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
-| [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
+| [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
+| [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
@@ -581,7 +581,7 @@ NMI or virtualization.
 
 ### Defined branch and switch selectors
 
-[Dispatch.verified](../solver/Solver/EndToEnd/Dispatch.lean) proves that
+[Dispatch.verified](../solver/Solver/Flow/Dispatch.lean) proves that
 whenever the selected CPU reaches a conditional branch or switch with
 no instructions left in the block, the selector evaluates to a word.
 The theorem starts at `Effect.enter` with one word per parameter. It covers
@@ -666,7 +666,7 @@ and its IR map SHA-256 was
 #### Functions that make calls
 
 The hardware machine has no response for an external call.
-[Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
+[Dispatch.verifiedReturning](../solver/Solver/Flow/Dispatch.lean) proves
 the same property with a return step for every direct or indirect external call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
@@ -688,7 +688,7 @@ To check the proposals from the emitted function to the kernel, run
 A certificate lists, per block, the phi results it relies on. Every edge into
 the block, back edges included, must give each of them a definite input, and
 the entry block may list none.
-[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+[Dispatch.verifiedJoins](../solver/Solver/Flow/Dispatch.lean) and its
 returning and call-result forms carry this through execution. An `unreachable`
 terminator has no selector, so its block is admitted. Reaching it is outside
 this property.
@@ -700,7 +700,7 @@ check, so the tables here keep their earlier counts.
 
 #### Selectors over callee results
 
-[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+[Dispatch.verifiedDefinedCalls](../solver/Solver/Flow/Dispatch.lean)
 covers selectors computed from the result of a direct or indirect call to a
 function that is not an LLVM intrinsic. The returning machine accepts any
 register state on return, so no contract over it can promise a word. The
@@ -838,8 +838,8 @@ access a port or hold more than one instruction remain rejected.
 
 ### Write exclusion and access order across returning calls
 
-[ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and
-[AccessOrder.verifiedReturning](../solver/Solver/EndToEnd/AccessOrder.lean)
+[ReadOnly.verifiedReturning](../solver/Solver/Flow/ReadOnly.lean) and
+[AccessOrder.verifiedReturning](../solver/Solver/Flow/AccessOrder.lean)
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
@@ -873,7 +873,7 @@ It emits one SSA definition per candidate and audits a separate theorem for each
 unsupported instruction placeholders are excluded. Each receipt records
 the definition digest, proof inputs and residual categories.
 
-The [control projection](../solver/Solver/EndToEnd/SSA.lean) distinguishes
+The [control projection](../solver/Solver/Flow/SSA.lean) distinguishes
 a step of the selected LLVM CPU from interference, even when the event
 labels coincide. `View.frameLift_sound` lifts each control invariant to
 reachable states. Other CPUs and devices may run between steps.

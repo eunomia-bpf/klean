@@ -96,7 +96,11 @@ class StepAdmission(unittest.TestCase):
                 self.assertIn(key, self.ssa_keys(source(SCALAR)))
             for marker, entry in UNRESOLVED.items():
                 with self.subTest(shape=shape, marker=marker):
-                    self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(source(entry)))
+                    # The loop-free sweep rows open an unread address.
+                    if marker == "unsupported" and shape != "loop":
+                        self.assertIn(key, self.ssa_keys(source(entry)))
+                    else:
+                        self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(source(entry)))
                     for step_only in (False, True):
                         plans, counts = self.forward_plans(source(entry), step_only)
                         self.assertFalse({"StepBound", "CallerBound"} & plans)
@@ -108,13 +112,39 @@ class StepAdmission(unittest.TestCase):
         address = "ptr getelementptr (i32, ptr @g, i64 1)"
         call = straight(SCALAR, f"  call void @h({address})\n") + "declare void @h(ptr)\n"
         self.assertIn("returning_step_bounds", self.ssa_keys(call))
-        # An intrinsic may run inside the model.
+        # An intrinsic may run inside the model, so its operand is opened.
         swap = straight(SCALAR, "  %s = call i64 @llvm.bswap.i64(i64 ptrtoint "
                                 "(ptr getelementptr (i32, ptr @g, i64 1) to i64))\n")
-        self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(swap))
-        # The call does not excuse a later access to the same address.
-        self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(
-            call.replace(SCALAR, "load volatile i32, " + address)))
+        # So is a later access to the address the external call was given.
+        later = call.replace(SCALAR, "load volatile i32, " + address)
+        for source in (swap, later):
+            [(_, definition, _)] = self.ssa_rows(source)
+            self.assertIn("\ndef open_", definition)
+
+    def test_unread_operands_become_parameters(self):
+        address = "ptr getelementptr (i32, ptr @g, i64 1)"
+        for entry in (f"load volatile i32, {address}\n  store i32 1, {address}",
+                      "store ptr @g, ptr %p\n  %x = add i64 0, ptrtoint (ptr @g to i64)"):
+            with self.subTest(entry=entry):
+                rows = self.ssa_rows(straight(entry))
+                [(row, definition, proposed)] = rows
+                closed, _, opened = definition.partition("\ndef open_")
+                self.assertIn('("<open0>", Ty.i 64), ("<open1>", Ty.i 64)', opened)
+                self.assertFalse(K.unresolved(opened))
+                # Other properties keep the definition that stops there.
+                self.assertTrue(K.unresolved(closed))
+                ssa.check([(row, definition, {k: v for k, v in proposed.items()
+                                              if k in ssa.STEP_BOUNDS})])
+
+    def test_unopened_operands_have_no_step_bound(self):
+        # An ordered store is not modelled, whatever its operands are.
+        for entry in ("store atomic i32 1, ptr %p seq_cst, align 4",
+                      "store atomic i32 1, ptr %p release, align 4"):
+            with self.subTest(entry=entry):
+                self.assertFalse(set(ssa.STEP_BOUNDS) & self.ssa_keys(straight(entry)))
+                for step_only in (False, True):
+                    plans, _ = self.forward_plans(straight(entry), step_only)
+                    self.assertFalse({"StepBound", "CallerBound"} & plans)
 
     def test_publication(self):
         self.assertEqual(self.published(latch(SCALAR)), ["StepBound"])

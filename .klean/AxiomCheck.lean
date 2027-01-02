@@ -1369,6 +1369,7 @@ run_meta do
     ``Solver.Certificate.LoopBound.Direct.Local.drop,
     ``Solver.Certificate.LoopBound.Direct.Steps.bound,
     ``Solver.Certificate.LoopBound.Direct.Prefix.bound,
+    ``Solver.Certificate.LoopBound.Direct.resume_word,
     ``Solver.Certificate.LoopBound.Direct.verified,
     ``Solver.Certificate.InductiveBound.Linear.copies_sound,
     ``Solver.Certificate.InductiveBound.Linear.needs_sound,

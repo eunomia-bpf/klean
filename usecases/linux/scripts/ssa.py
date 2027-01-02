@@ -130,9 +130,14 @@ def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
+def has_assembly(fn):
+    return any(i["op"] == "call_asm" for _, ins in fn["blocks"] for i in ins)
+
+
 def step_plan(fn, *, calls=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
-    body = SCALAR | {"store"} | ({"call"} if calls else set())
+    # An assembly statement counts once, like a returning call.
+    body = SCALAR | {"store"} | ({"call", "call_asm"} if calls else set())
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
@@ -155,7 +160,7 @@ def step_plan(fn, *, calls=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if calls_out(fn):
+    if calls_out(fn) or has_assembly(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -281,16 +286,21 @@ def plans(fn):
 
 
 def returning_plans(fn):
-    """Functions with an external call, so no row overlaps its call-free one."""
+    """Functions outside the call-free rows, so no row overlaps its call-free one.
+
+    Only the step bound admits assembly other than blank barriers and read
+    templates: it counts the statement and claims nothing about its effects.
+    """
     result = {}
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1],
+                                               assembly=has_assembly(fn))
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
-    if bound := returning_step_plan(fn):
-        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
     # Only propose an empty ledger across returns. A callee may leave both
     # memory and its own result arbitrary, even for a previously read address.
     if (sources := store_sources(fn, calls=True)) and not sources[1]:
@@ -325,10 +335,12 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # Only the reduced store proof excludes effects inside arbitrary
-            # assembly calls. Every other proposal still requires a barrier,
-            # except read templates of a proposal that checks them.
-            if not marker or (proposed.keys() - {"reduced_stores"} and any(
+            # The step bound and the reduced store proof make no claim about
+            # effects inside arbitrary assembly calls. Every other proposal
+            # still requires a barrier, except read templates of a proposal
+            # that checks them.
+            strict = proposed.keys() - {"reduced_stores", "returning_step_bounds"}
+            if not marker or (strict and any(
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
                     for _, _, i in extract.instructions(fn))):
@@ -404,6 +416,7 @@ def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
              for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES]}
     totals = {k: Counter() for k in paths}
+    assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
         inputs = candidates(work, build, pack, inventory["function_hashes"])
@@ -418,6 +431,9 @@ def replay(work, build, pack, lock, inventory, units):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
+                    if receipt.get("assembly"):
+                        assembly["checked"] += 1
+                        assembly["closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
     result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
@@ -436,6 +452,9 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    # A subset of the returning row. Nothing inside a statement is claimed.
+    result["step_bounds"]["returning_calls"]["inline_assembly"] = tiers(
+        inventory["functions_extracted"], assembly)
     result["read_only"]["read_templates"] = dict(
         property="no RAM or MMIO writes by own steps and recognized read templates; "
                  "callee writes excluded",

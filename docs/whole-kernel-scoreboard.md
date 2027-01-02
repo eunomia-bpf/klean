@@ -720,9 +720,10 @@ access a port or hold more than one instruction remain rejected.
 cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
-evaluator are effects of the caller, so functions containing them are not
-proposed. The sweep reports these rows as `returning_calls`, apart from the
-call-free rows, and skips modules that mention `returns_twice`.
+evaluator are effects of the caller, so these two searches do not propose
+functions containing them, apart from the blank templates below. The sweep
+reports these rows as `returning_calls`, apart from the call-free rows, and
+skips modules that mention `returns_twice`.
 
 A blank assembly template is the exception: it executes no instruction, so
 the search proposes functions whose only assembly is such a barrier. Over the
@@ -734,6 +735,21 @@ A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
+
+### Step bounds across inline assembly
+
+[StepBound.verifiedReturning](../solver/Solver/EndToEnd/StepBound.lean)
+applies to any call without a scalar evaluator, so the step bound search also
+submits functions that contain inline assembly. A statement counts once. The
+bound claims nothing about the instructions inside it, including whether they
+finish, and `callbr` stays excluded. No other claim of this search changes.
+
+A replay over the 16,979 emitted functions of the minimal build had the kernel
+accept **2,742** additional step bounds with no residual premise, and reject
+none. In 197 of them every assembly statement is a blank barrier. The replay
+skipped the inventory identity check of the full sweep, so these are not part
+of the tables above. The sweep reports them within the returning-call row and
+again as `step_bounds.returning_calls.inline_assembly`.
 
 ### Write, progress and order contracts for emitted SSA
 

@@ -1,11 +1,12 @@
 """Negative soundness tests for malformed `indirectbr` spellings the
 other negative suites do not pin: a well-formed `indirectbr` stays an
 `extram` statement but keeps its address and destination list in the
-fingerprint, while a junk destination, a missing bracket, or an empty
-destination list must drop the address and destinations entirely.
-Accepting a malformed list would invent a CFG edge the replay cannot
-follow; dropping a well-formed list would hash two functions that
-jump to different blocks alike."""
+parsed statement, while a junk destination, a missing bracket, or an
+empty destination list must drop the address and destinations
+entirely. Fingerprint retention for well-formed forms is pinned by
+`test_indirectbr.py` via `canon_fn`. Accepting a malformed list would
+invent a CFG edge the replay cannot follow; dropping a well-formed
+list would hash two functions that jump to different blocks alike."""
 
 from io import StringIO
 from pathlib import Path

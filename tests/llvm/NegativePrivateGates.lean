@@ -104,10 +104,8 @@ example : runLocal missingEntry 2 state = none := by decide
 example : runLocal (program [⟨some "a", .binop .add {} 32 (.int 32 1) (.int 32 2)⟩]
     (.ret (some (.reg "a")))) 0 state = none := by decide
 
--- `finish` gives `callbr` and `unreachable` no successor and no
--- result: neither may fall through to a default. A void `ret` still
--- returns word 0, so the rejections are attributable to the terminator.
-example : finish state .void (.callbr ⟨.asm "nop" false, [], none, false⟩ "entry" []) = none := by decide
-example : finish state .void .unreachable = none := by decide
+-- `finish` still dispatches ordinary terminators: a void `ret`
+-- returns word 0 and a plain branch jumps. (`finish` rejection for
+-- `callbr`/`unreachable` is pinned in `NegativeUnmodelledTerms`.)
 example : finish state .void (.ret none) = some (.done (.word 0)) := by rfl
 example : finish state (.i 32) (.br "next") = some (.jump "next") := by rfl

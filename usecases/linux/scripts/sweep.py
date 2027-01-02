@@ -441,8 +441,7 @@ def main():
     verified = machine_replay(work, build, pack, args.lock)
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
-    dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
-    properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    dispatch_report, properties = dispatch.replay(work, build, pack, args.lock, extract, units, with_ssa=True)
     call_trees = callees.replay(work, build, pack, args.lock.resolve(), extract)
     bounded_trees = callees.replay_bounds(work, build, pack, args.lock.resolve(), extract)
     linked = shadow = None

@@ -336,6 +336,8 @@ A positive minimum, when present, is a fact carried across edges. -/
 inductive Direction where
   | up
   | signed (up : Bool)
+  | distance (stop : String)
+  | signedLive (up : Bool)
   | live  -- increasing and known concrete on this edge
   | down (minimum : Nat)
   deriving DecidableEq
@@ -345,16 +347,23 @@ instance (n : Nat) : OfNat Direction n where
   ofNat := if n = 0 then .up else .down n
 
 def Direction.minimum : Direction → Nat
-  | .up | .live | .signed _ => 0
+  | .up | .live | .signedLive _ | .signed _ | .distance _ => 0
   | .down k => k
 
 def Direction.rising : Direction → Bool
-  | .up | .live | .signed _ => true
+  | .up | .live | .signedLive _ | .signed _ | .distance _ => true
   | .down _ => false
 
-def Direction.bias : Direction → Option Bool
-  | .signed positive => some positive
-  | _ => none
+inductive Bias where
+  | plain
+  | signed (up : Bool)
+  | distance (stop : String)
+  deriving DecidableEq
+
+def Direction.bias : Direction → Bias
+  | .signed positive | .signedLive positive => .signed positive
+  | .distance stop => .distance stop
+  | _ => .plain
 
 structure Axis where
   scale : Nat
@@ -399,10 +408,19 @@ def signedRank (w : Nat) (up : Bool) (v : Option Scalar) : Nat :=
     min (2^w) (if up then h - a else h + a + 1).toNat
   | _ => 0
 
+def distanceRank (w : Nat) (a b : Option Scalar) :=
+  match a, b with
+  | some (.word x), some (.word y) =>
+    let i := maskU w x
+    let j := maskU w y
+    min (2^w) (if i < j then j - i else 2^w - i + j)
+  | _, _ => 0
+
 def Point.weight (d : Point) (r : Rt) :=
   match d.dir.bias with
-  | some up => signedRank d.bits up (r.get d.key)
-  | none => d.rank r
+  | .signed up => signedRank d.bits up (r.get d.key)
+  | .distance stop => distanceRank d.bits (r.get d.key) (r.get stop)
+  | .plain => d.rank r
 
 def Point.credit (d : Point) (r : Rt) := d.base + d.scale * d.weight r
 
@@ -414,6 +432,10 @@ theorem peak (d : Point) (r : Rt) : d.credit r ≤ d.peak := by
   unfold Point.weight
   split
   · unfold signedRank
+    split
+    · exact Nat.min_le_left ..
+    · exact Nat.zero_le _
+  · unfold distanceRank
     split
     · exact Nat.min_le_left ..
     · exact Nat.zero_le _
@@ -668,6 +690,10 @@ def forced (st : Stmt) (s : Signal) : List Signal :=
   | ⟨some dst, .binop op _ 1 a b⟩, some (.reg c, side) =>
     if dst == c && (op == .and && side || op == .or && !side)
     then [some (a, side), some (b, side)] else [previous st s]
+  | ⟨some dst, .select cond (.i 1) _ (.int _ 0)⟩, some (.reg c, true) =>
+    if dst == c then [some (cond, true), previous st s] else [previous st s]
+  | ⟨some dst, .select cond (.i 1) (.int _ 1) _⟩, some (.reg c, false) =>
+    if dst == c then [some (cond, false), previous st s] else [previous st s]
   | _, _ => [previous st s]
 
 private theorem forced_words {x y v : Word} {fl : Flags} {side : Bool}
@@ -718,6 +744,31 @@ theorem forced_sound {st : Stmt} {s q : Signal}
       · exact ⟨_, by simp [evalVal, hy, Scalar.concrete], Or.inr both.2⟩
     · simp at mem
       exact mem.symm ▸ previous_sound step seen
+  case _ dst cond a lit c | _ dst cond lit a c =>
+    split at mem
+    · rename_i eq
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+      rcases mem with rfl | rfl
+      case inr => exact previous_sound step seen
+      obtain ⟨v, read, test⟩ := seen
+      obtain rfl := beq_iff_eq.mp eq
+      have exec := step.scalar rfl
+      simp [applyInstr, Option.bind_eq_some_iff] at exec
+      obtain ⟨x, hx, out⟩ := exec
+      cases x with
+      | poison =>
+        simp [Option.bind_eq_some_iff] at out
+        obtain ⟨_, _, rfl⟩ := out
+        simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at read
+      | word x =>
+        refine ⟨x, by simp [evalVal, hx, Scalar.concrete], Or.inl ?_⟩
+        by_cases h : x = 0 <;> simp [h] <;>
+          cases ha : evalScalar r (Ty.i 1).bits a <;> try rename_i y
+        all_goals try cases y
+        all_goals rw [ha] at out; simp [h, evalScalar] at out; subst t; simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self,
+          Scalar.concrete] at read; subst v; exact absurd test (by decide)
+    · simp at mem
+      exact mem.symm ▸ previous_sound step seen
   · simp at mem
     exact mem.symm ▸ previous_sound step seen
 
@@ -730,13 +781,176 @@ private def traceGuard (z : Point) : Nat → List Stmt → Signal → Bool
     window 0 z xs (some c) || (xs[n]?).any fun st =>
       st.result != some z.key && (forced st (some c)).any (traceGuard z n (xs.take n))
 
+/-- Backward concrete-word demands from the branch and actual addresses.
+No fact is assumed about a load's payload. -/
+def registers : Val → List String
+  | .reg k => [k]
+  | _ => []
+
+def strictInputs : Instr → List String
+  | .gep _ base steps => registers base ++ steps.flatMap (fun step => registers step.value)
+  | .binop _ _ _ a b | .icmp _ _ a b => registers a ++ registers b
+  | .trunc _ _ v _ | .zext _ _ v _ | .sext _ _ v | .select v .. => registers v
+  | _ => []
+
+def addressInputs : Instr → List String
+  | .load _ ptr _ | .store _ ptr _ _ => registers ptr
+  | _ => []
+
+def needs (s : Signal) : List Stmt → List String
+  | [] => match s with | some (v, _) => registers v | none => []
+  | st :: rest =>
+    let live := needs s rest
+    let args := if st.result.any (live.contains ·) then strictInputs st.body else []
+    addressInputs st.body ++ args ++ live.filter (fun k => st.result != some k)
+
+def Concrete (r : Rt) (k : String) := ∃ x, r.get k = some (.word x)
+
+private theorem read_reg {v : Val} {w x : Nat} (ok : evalScalar r w v = some (.word x))
+    (mem : src ∈ registers v) : Concrete r src := by
+  cases v <;> simp [registers] at mem
+  subst src
+  exact ⟨_, ok⟩
+
+private theorem val_reg {v : Val} {w x : Nat} (ok : evalVal r w v = some x)
+    (mem : src ∈ registers v) : Concrete r src := by
+  simp only [evalVal, Option.bind_eq_some_iff] at ok
+  obtain ⟨a, eq, val⟩ := ok
+  cases a <;> try contradiction
+  exact read_reg eq mem
+
+private theorem indices {steps : List GepStep} {vs : List Scalar}
+    (eval : steps.mapM (fun step => evalScalar r step.ty.bits step.value) = some vs)
+    (good : vs.contains .poison ≠ true)
+    (mem : src ∈ steps.flatMap (fun step => registers step.value)) : Concrete r src := by
+  induction steps generalizing vs with
+  | nil => contradiction
+  | cons step rest ih =>
+    simp only [List.mapM_cons, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at eval
+    obtain ⟨v, read, tail, run, rfl⟩ := eval
+    simp only [List.flatMap_cons, List.mem_append] at mem
+    cases v with
+    | poison => exact (good rfl).elim
+    | word _ => exact mem.elim (read_reg read) (ih run good)
+
+private theorem operands {i : Instr} {v : Word}
+    (run : applyInstr r (some dst) i = some t) (out : t.get dst = some (.word v))
+    (mem : src ∈ strictInputs i) : Concrete r src := by
+  unfold strictInputs at mem
+  split at mem <;> try contradiction
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+    obtain ⟨a, ha, vs, hv, step⟩ := run
+    split at step
+    · cases Option.some.inj step
+      simp [Rt.bindResult, Loop.get_set_self] at out
+    rename_i good
+    cases a with
+    | poison => exact (good rfl).elim
+    | word _ => exact (List.mem_append.mp mem).elim (read_reg ha) (indices hv good)
+  · rename_i op fl w a b
+    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at run
+    obtain ⟨x, hx, y, hy, res, eq, rfl⟩ := run
+    simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at out
+    subst res
+    cases x <;> cases y
+    · exact (List.mem_append.mp mem).elim (read_reg hx) (read_reg hy)
+    all_goals cases op <;> simp [evalBinary, deferred] at eq <;> split at eq <;> contradiction
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+    obtain ⟨x, hx, y, hy, eq⟩ := run
+    cases x <;> cases y
+    · exact (List.mem_append.mp mem).elim (read_reg hx) (read_reg hy)
+    all_goals cases Option.some.inj eq; simp [Rt.bindResult, Loop.get_set_self] at out
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at run
+    obtain ⟨x, hx, rfl⟩ := run
+    cases x
+    · exact read_reg hx mem
+    simp [Rt.bindResult, Loop.get_set_self, evalTrunc] at out
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at run
+    obtain ⟨x, hx, rfl⟩ := run
+    cases x
+    · exact read_reg hx mem
+    simp [Rt.bindResult, Loop.get_set_self, evalZext, Scalar.map] at out
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at run
+    obtain ⟨x, hx, rfl⟩ := run
+    cases x
+    · exact read_reg hx mem
+    simp [Rt.bindResult, Loop.get_set_self, Scalar.map] at out
+  · simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+    obtain ⟨x, hx, eq⟩ := run
+    cases x
+    · exact read_reg hx mem
+    simp [Option.bind_eq_some_iff] at eq
+    obtain ⟨_, _, _, _, rfl⟩ := eq
+    simp [Rt.bindResult, Loop.get_set_self] at out
+
+theorem needs_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
+    (mem : src ∈ needs s xs) : Concrete r src := by
+  induction run generalizing src with
+  | nil =>
+    cases s with
+    | none => contradiction
+    | some c => exact val_reg seen.choose_spec.1 mem
+  | @cons r a t st rest move _ ih =>
+    simp only [needs, List.mem_append, List.mem_filter, bne_iff_ne] at mem
+    rcases mem with (addr | args) | ⟨later, ne⟩
+    · have h := move.address
+      unfold addressInputs at addr
+      split at addr <;> try contradiction
+      all_goals rw [show st.body = _ by assumption] at h; exact val_reg h.choose_spec addr
+    · split at args <;> try contradiction
+      rename_i yes
+      simp only [Option.any_eq_true, List.contains_iff_mem] at yes
+      obtain ⟨k, name, live⟩ := yes
+      obtain ⟨x, get⟩ := ih seen live
+      have inside : internal r st.body = true := by
+        unfold strictInputs at args
+        split at args <;> try contradiction
+        all_goals rw [show st.body = _ by assumption]; rfl
+      have exec := move.scalar inside
+      rw [name] at exec
+      exact operands exec get args
+    · obtain ⟨x, get⟩ := ih seen later
+      exact ⟨x, (move.frame src ne).symm.trans get⟩
+
+def demanded (key : String) (s : Signal) : List Stmt → Bool
+  | [] => false
+  | st :: rest => (st.result == some key && kept key rest && (needs s rest).contains key) ||
+      demanded key s rest
+
+theorem demanded_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
+    (ok : demanded src s xs = true) : Concrete t src := by
+  induction run with
+  | nil => contradiction
+  | cons _ rest ih =>
+    simp only [demanded, Bool.or_eq_true, Bool.and_eq_true, List.contains_iff_mem] at ok
+    rcases ok with ⟨⟨_, keep⟩, use⟩ | tail
+    · obtain ⟨v, get⟩ := needs_sound rest seen use
+      exact ⟨v, (kept_sound rest keep).trans get⟩
+    exact ih seen tail
+
 def guarded (z : Point) (xs : List Stmt) (s : Signal) :=
-  traceGuard z xs.length xs s
+  traceGuard z xs.length xs s || (z.dir.minimum == 0 &&
+    (demanded z.key s xs || (kept z.key xs && (needs s xs).contains z.key)))
 
 theorem guarded_sound {s : Signal} (run : Run r xs t) (seen : Seen t s)
     (ok : guarded z xs s = true) :
     (∃ x, t.get z.key = some (.word x)) ∧ z.dir.minimum ≤ z.value t := by
   unfold guarded at ok
+  rw [Bool.or_eq_true] at ok
+  rcases ok with ok | demand
+  case inr =>
+    obtain ⟨zero, need⟩ := Bool.and_eq_true_iff.mp demand
+    refine ⟨?_, by simp [beq_iff_eq.mp zero]⟩
+    simp only [Bool.or_eq_true, Bool.and_eq_true] at need
+    rcases need with found | ⟨stable, use⟩
+    · exact demanded_sound run seen found
+    obtain ⟨v, get⟩ := needs_sound run seen (List.contains_iff_mem.mp use)
+    exact ⟨v, (kept_sound run stable).trans get⟩
   generalize len : xs.length = n at ok
   induction n generalizing xs s t with
   | zero => contradiction
@@ -766,6 +980,7 @@ def progress (op : BinOp) (fl : Flags) (w k y : Nat) : Bool :=
             else decide (2^w ≤ k + v)
   | .sub => decide (0 < v ∧ v ≤ k)
   | .lshr => decide (0 < k ∧ 0 < v)
+  | .udiv => decide (0 < k ∧ 1 < v)
   | _ => false
 
 /-- A defined increment cannot wrap under nuw. For a decrement, the
@@ -818,6 +1033,17 @@ theorem progress_sound {op : BinOp} {fl : Flags} {w k x y v : Nat}
       (Nat.one_lt_two_pow (Nat.ne_of_gt stride.2))
     rw [ite_eq_right (Nat.ne_of_gt stride.1)]
     exact Nat.lt_of_le_of_lt (Nat.mod_le ..) drop
+
+  · have stride : 0 < k ∧ 1 < y % 2^w := of_decide_eq_true ok
+    have nz : y % 2^w ≠ 0 := by omega
+    simp only [evalBinary, evalBinop, BitVec.toNat_ofNat] at run
+    by_cases exactDiv : (fl.exact && x % 2^w % (y % 2^w) != 0) = true
+    · simp [nz, exactDiv] at run
+    simp [nz, exactDiv] at run
+    subst v
+    rw [ite_eq_right (Nat.ne_of_gt stride.1)]
+    exact Nat.lt_of_le_of_lt (Nat.mod_le ..)
+      (Nat.div_lt_self (Nat.lt_of_lt_of_le stride.1 bound) stride.2)
 
 def isReg (key : String) : Val → Bool
   | .reg k => k == key
@@ -922,7 +1148,7 @@ theorem advances_sound (run : Run (r.arrive d.pred) xs t)
     · rename_i eq
       simp only [eq, ↓reduceIte] at le ⊢
       exact Nat.lt_of_le_of_lt le h
-  | poison => cases op <;> simp [progress, evalBinary, deferred] at move bin
+  | poison => cases op <;> simp [progress, evalBinary, deferred, signedDivision] at move bin
 
 
 /-- Use the offset projection of the same incoming pointer as the GEP.
@@ -967,10 +1193,14 @@ private theorem gepStep {a b : Rt} {key ptr : String} {elem : Ty} {x y : Nat}
   cases addr : gepOf a.mem elem x a steps <;> rw [addr] at op <;> cases op
   exact ⟨_, rfl, Loop.get_set_self ..⟩
 
-def Point.allowed (d : Point) (r : Rt) :=
-  d.dir.minimum ≤ d.value r ∧ (d.dir = .live → d.value r < 2^d.bits)
+def Direction.requiresWord : Direction → Bool
+  | .live | .signedLive _ => true
+  | _ => false
 
-def initialDir (dir : Direction) := dir.minimum == 0 && decide (dir ≠ .live)
+def Point.allowed (d : Point) (r : Rt) :=
+  d.dir.minimum ≤ d.value r ∧ (d.dir.requiresWord = true → d.value r < 2^d.bits)
+
+def initialDir (dir : Direction) := dir.minimum == 0 && decide (dir.requiresWord ≠ true)
 
 private theorem initial_sound (ok : initialDir d.dir = true) : d.allowed r := by
   simp only [initialDir, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
@@ -1008,7 +1238,7 @@ theorem pointerStep_sound {s : Signal} (run : Run (r.arrive d.pred) xs t) (seen 
   obtain ⟨q, addr, result⟩ := gepStep (y := mask ty.bits n) (step'.scalar rfl)
     ((copies_sound pre' cp).trans read) rfl
   have drop := pointer_drop addr pos space
-  refine ⟨by simp [Point.allowed, ← direction, zero, Direction.minimum], ?_⟩
+  refine ⟨by simp [Point.allowed, ← direction, zero, Direction.minimum, Direction.requiresWord], ?_⟩
   have dst : t.get z.key = some (.word q) := (kept_sound post' keep).trans result
   simp only [Point.rank, ← direction, zero, Direction.rising, ↓reduceIte, Point.value, ← bits, size, read, dst]
   exact drop
@@ -1070,7 +1300,7 @@ theorem beforeStep_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
   split
   · rename_i up
     rcases test with (live | ⟨h, _⟩) | ⟨cp, guard⟩
-    · exact Nat.sub_pos_of_lt (bound.2 live)
+    · exact Nat.sub_pos_of_lt (bound.2 (by rw [live]; rfl))
     · simp [prior, up, Direction.minimum] at h
     · obtain ⟨v, read⟩ := (guarded_sound run seen guard).1
       have hx := (copies_sound run cp).symm.trans read
@@ -1145,24 +1375,23 @@ def signedStep (up : Bool) (d z : Point) (xs : List Stmt) (s : Signal) :=
   match xs[d.update]? with
   | some ⟨some key, .binop .add fl w (.reg src) (.int _ c)⟩ =>
     let step := signedOf d.bits (maskU d.bits (mask d.bits c))
-    fl.nsw && width w == d.bits && decide (0 < d.bits) &&
+    initialDir z.dir && fl.nsw && width w == d.bits && decide (0 < d.bits) &&
       decide (if up then 0 < step else step < 0) &&
       copies d.pred d.key src (xs.take d.update) && key == z.key &&
       kept key (xs.drop (d.update+1)) &&
-      (guarded z xs s || (copies d.pred d.key src xs && guarded {d with key := src} xs s))
+      (d.dir.requiresWord || guarded z xs s || (copies d.pred d.key src xs && guarded {d with key := src} xs s))
   | _ => false
 
 theorem signedStep_sound {s : Signal} {up : Bool} (run : Run (r.arrive d.pred) xs t)
-    (seen : Seen t s) (ok : signedStep up d z xs s = true)
-    (bits : d.bits = z.bits) (left : d.dir.bias = some up) (right : z.dir.bias = some up) :
+    (bound : d.allowed r) (seen : Seen t s) (ok : signedStep up d z xs s = true)
+    (bits : d.bits = z.bits) (left : d.dir.bias = .signed up) (right : z.dir.bias = .signed up) :
     z.allowed t ∧ z.weight t < d.weight r := by
   unfold signedStep at ok
   split at ok <;> try contradiction
   rename_i key fl w src lit c hit
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨nsw, size⟩, hw⟩, sign⟩, cp⟩, rfl⟩, keep⟩, guard⟩ := ok
-  refine ⟨initial_sound (by cases h : z.dir <;> simp [h, Direction.bias, initialDir,
-    Direction.minimum] at right ⊢), ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨initial, nsw⟩, size⟩, hw⟩, sign⟩, cp⟩, rfl⟩, keep⟩, guard⟩ := ok
+  refine ⟨initial_sound initial, ?_⟩
   obtain ⟨a, b, pre, step, post⟩ := atStep run hit
   have exec := step.scalar rfl
   simp only [applyInstr, ← width.eq_def, size, evalScalar, copies_sound pre cp,
@@ -1173,12 +1402,122 @@ theorem signedStep_sound {s : Signal} {up : Bool} (run : Run (r.arrive d.pred) x
   cases v with
   | word x => exact signed_drop hw nsw sign bin
   | poison =>
-    rcases guard with out | ⟨copy, old⟩
+    rcases guard with (live | out) | ⟨copy, old⟩
+    · have le := bound.2 live
+      cases h : d.dir <;> simp [Point.value, h, read, Direction.bias, Direction.rising] at left le
     · obtain ⟨_, get⟩ := (guarded_sound run seen out).1
       simp [evalBinary, deferred] at bin
       subst y; simp [dst] at get
     · obtain ⟨_, get⟩ := (guarded_sound run seen old).1
       simp [copies_sound run copy, read] at get
+
+/-- If the new word has not hit the invariant endpoint, its positive
+modular distance is smaller, including the transition from max to zero. -/
+theorem distance_drop {x y v c w : Nat} {fl : Flags}
+    (one : maskU w c = 1) (ne : maskU w v ≠ maskU w y)
+    (run : evalBinary .add fl w (.word x) (.word c) = some (.word v)) :
+    distanceRank w (some (.word v)) (some (.word y)) <
+      distanceRank w (some (.word x)) (some (.word y)) := by
+  simp only [evalBinary, deferred, evalBinop, BitVec.toNat_ofNat, maskU] at run
+  split at run
+  · simp at run
+  split at run <;> simp at run
+  subst v
+  simp only [distanceRank, maskU, Word, Nat.mod_mod] at ne one ⊢
+  rw [Nat.add_mod, one] at ne ⊢
+  have hx := Nat.mod_lt x (Nat.two_pow_pos w)
+  have hy := Nat.mod_lt y (Nat.two_pow_pos w)
+  by_cases h : x % 2^w + 1 < 2^w
+  · rw [Nat.mod_eq_of_lt h] at ne ⊢
+    by_cases e : x % 2^w < y % 2^w <;> simp only [e, ↓reduceIte] <;> split <;> omega
+  · have eq : x % 2^w + 1 = 2^w := by omega
+    rw [eq, Nat.mod_self] at ne ⊢
+    by_cases e : x % 2^w < y % 2^w <;> simp only [e, ↓reduceIte] <;> split <;> omega
+
+def misses (stop : String) (z : Point) (xs : List Stmt) (s : Signal) :=
+  match xs[xs.length-1]?, s with
+  | some ⟨some flag, .icmp q (.int w) (.reg key) (.reg rhs)⟩, some (.reg c, side) =>
+    flag == c && flag != key && flag != rhs && width w == z.bits &&
+      key == z.key && rhs == stop && (match q with | .eq => !side | .ne => side | _ => false)
+  | _, _ => false
+
+private theorem misses_sound {s : Signal} {stop : String} (run : Run r xs t)
+    (seen : Seen t s) (ok : misses stop z xs s = true) :
+    ∃ x y, t.get z.key = some (.word x) ∧ t.get stop = some (.word y) ∧
+      maskU z.bits x ≠ maskU z.bits y := by
+  unfold misses at ok
+  split at ok <;> try contradiction
+  rename_i flag q w key rhs c side hit
+  simp only [Bool.and_eq_true, beq_iff_eq, bne_iff_ne] at ok
+  obtain ⟨⟨⟨⟨⟨⟨rfl, nk⟩, nr⟩, bits⟩, rfl⟩, rfl⟩, cmp⟩ := ok
+  obtain ⟨a, b, _, mid, tail⟩ := atStep run hit
+  rw [List.drop_eq_nil_of_le (by omega)] at tail
+  cases tail
+  obtain ⟨v, eval, same⟩ := seen
+  have exec := mid.scalar rfl
+  simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, evalScalar] at exec
+  obtain ⟨x, read, y, arg, result⟩ := exec
+  cases x <;> cases y <;> simp at result <;> subst t <;>
+    simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at eval
+  subst v
+  refine ⟨_, _, (mid.frame _ (by simpa using nk)).trans read,
+    (mid.frame _ (by simpa using nr)).trans arg, ?_⟩
+  rw [← bits]
+  intro eq
+  cases q <;> cases side <;> try contradiction
+  all_goals simp [width] at eq same <;> simp [eq] at same
+
+def distanceStep (stop : String) (d z : Point) (xs : List Stmt) (s : Signal) :=
+  match xs[d.update]? with
+  | some ⟨some key, .binop .add _ w (.reg src) (.int _ c)⟩ =>
+    width w == d.bits && maskU d.bits (mask d.bits c) == 1 &&
+      copies d.pred d.key src (xs.take d.update) && key == z.key &&
+      kept key (xs.drop (d.update+1)) && misses stop z xs s
+  | _ => false
+
+theorem distanceStep_sound {s : Signal} {stop : String} (run : Run (r.arrive d.pred) xs t)
+    (seen : Seen t s) (ok : distanceStep stop d z xs s = true)
+    (bits : d.bits = z.bits) (left : d.dir.bias = .distance stop)
+    (right : z.dir.bias = .distance stop) (stable : kept stop xs = true) :
+    z.allowed t ∧ z.weight t < d.weight r := by
+  unfold distanceStep at ok
+  split at ok <;> try contradiction
+  rename_i key fl w src lit c hit
+  simp only [Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨size, one⟩, cp⟩, rfl⟩, keep⟩, guard⟩ := ok
+  obtain ⟨v, y, dst, stopVal, ne⟩ := misses_sound run seen guard
+  refine ⟨initial_sound (by cases h : z.dir <;> simp [h, Direction.bias, initialDir,
+    Direction.minimum, Direction.requiresWord] at right ⊢), ?_⟩
+  obtain ⟨a, b, pre, step, post⟩ := atStep run hit
+  have exec := step.scalar rfl
+  simp only [applyInstr, ← width.eq_def, size, evalScalar, copies_sound pre cp,
+    Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at exec
+  obtain ⟨x, read, _, rfl, out, bin, rfl⟩ := exec
+  have h := (kept_sound post keep).symm.trans dst
+  simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at h
+  subst out
+  have old : r.get stop = some (.word y) := (kept_sound run stable).symm.trans stopVal
+  simp only [Point.weight, left, right, ← bits, read, dst, old, stopVal]
+  cases x with
+  | word x => exact distance_drop one (bits.symm ▸ ne) bin
+  | poison => simp [evalBinary, deferred] at bin
+
+def Bias.stable (bias : Bias) (xs : List Stmt) : Bool :=
+  match bias with
+  | .distance stop => kept stop xs
+  | _ => true
+
+private theorem sameWeight (run : Run (r.arrive p) xs t)
+    (bits : d.bits = z.bits) (floor : d.dir.rising = z.dir.rising)
+    (bias : d.dir.bias = z.dir.bias) (stable : d.dir.bias.stable xs = true)
+    (cp : t.get z.key = r.get d.key) : z.weight t = d.weight r := by
+  simp only [Point.weight, Point.rank, Point.value, cp, ← bits, ← floor, ← bias]
+  cases h : d.dir.bias <;> try rfl
+  rw [h] at stable
+  have same := kept_sound run stable
+  dsimp only
+  rw [same]
+  rfl
 
 /-- Every edge pays the whole block. A reset pays the worst case of
 the next component, a copy spends fixed credit, and a strict step can
@@ -1187,13 +1526,14 @@ def pays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   let cost := xs.length + 1
   (decide (cost + z.peak ≤ d.base) && (initialDir z.dir || guarded z xs s)) ||
     (d.bits == z.bits && d.dir.rising == z.dir.rising && d.scale == z.scale &&
-      d.dir.bias == z.dir.bias &&
+      d.dir.bias == z.dir.bias && d.dir.bias.stable xs &&
       ((decide (cost + z.base ≤ d.base) && copies d.pred d.key z.key xs &&
          (decide (z.dir = d.dir) || guarded z xs s)) ||
        (decide (cost + z.base ≤ d.base + d.scale) &&
          match d.dir.bias with
-         | some up => signedStep up d z xs s
-         | none => (decide (d.dir = z.dir) &&
+         | .signed up => signedStep up d z xs s
+         | .distance stop => distanceStep stop d z xs s
+         | .plain => (decide (d.dir = z.dir) &&
            ((decide (d.dir ≠ .down 0) && guarded z xs s && advances d z xs) || pointerStep d z xs s))
            || beforeStep d z xs s)))
 
@@ -1201,7 +1541,7 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     (bound : d.allowed r) (seen : Seen t s) (ok : pays d z xs s = true) :
     z.allowed t ∧ xs.length + 1 + z.credit t ≤ d.credit r := by
   simp only [pays, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-  rcases ok with ⟨cost, init⟩ | ⟨⟨⟨⟨bits, floor⟩, scale⟩, bias⟩, step⟩
+  rcases ok with ⟨cost, init⟩ | ⟨⟨⟨⟨⟨bits, floor⟩, scale⟩, bias⟩, stable⟩, step⟩
   · refine ⟨?_, ?_⟩
     · rcases init with eq | guard
       · exact initial_sound eq
@@ -1213,7 +1553,7 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     · have same : z.value t = d.value r := by
         simp only [Point.value, copies_sound run copy, bits, floor]
       have rank : z.weight t = d.weight r := by
-        simp only [Point.weight, Point.rank, same, bits, floor, bias, copies_sound run copy]
+        exact sameWeight run bits floor bias stable (copies_sound run copy)
       refine ⟨?_, by simp only [Point.credit, rank, scale]; omega⟩
       rcases init with le | guard
       · simpa only [Point.allowed, same, le, bits] using bound
@@ -1221,7 +1561,10 @@ theorem pays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     · have strict : z.allowed t ∧ z.weight t < d.weight r := by
         split at move
         · rename_i up hit
-          exact signedStep_sound run seen move bits hit (bias.symm.trans hit)
+          exact signedStep_sound run bound seen move bits hit (bias.symm.trans hit)
+        · rename_i stop hit
+          rw [hit] at stable
+          exact distanceStep_sound run seen move bits hit (bias.symm.trans hit) stable
         rename_i hit
         simp only [Point.weight, ← bias, hit]
         simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at move
@@ -1255,17 +1598,18 @@ theorem maximum (d : Point) (r : Rt) : d.total r ≤ d.maximum := by
 
 def lexPays (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   (d.outer.isNone && z.outer.isNone && pays d z xs s) ||
-  (decide (d.outer = z.outer) && kept (d.major 0).key xs && pays d z xs s) ||
+  (decide (d.outer = z.outer) && kept (d.major 0).key xs &&
+    (d.major 0).dir.bias.stable xs && pays d z xs s) ||
   ((initialDir z.dir || guarded z xs s) && pays (d.major d.base) (z.major z.peak) xs s)
 
 theorem lexPays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     (bound : d.valid r) (seen : Seen t s) (ok : lexPays d z xs s = true) :
     z.valid t ∧ xs.length + 1 + z.total t ≤ d.total r := by
   simp only [lexPays, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, Option.isNone_iff_eq_none] at ok
-  rcases ok with ((⟨⟨hd, hz⟩, pay⟩ | ⟨⟨eq, keep⟩, pay⟩) | ⟨init, pay⟩)
+  rcases ok with ((⟨⟨hd, hz⟩, pay⟩ | ⟨⟨⟨eq, keep⟩, stable⟩, pay⟩) | ⟨init, pay⟩)
   · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
     refine ⟨⟨low, ?_⟩, ?_⟩
-    · simp [Point.allowed, Point.major, hz, Direction.minimum]
+    · simp [Point.allowed, Point.major, hz, Direction.minimum, Direction.requiresWord]
     · simpa only [Point.total, Point.major, hd, hz, Option.getD, Point.credit,
         Nat.zero_mul, Nat.add_zero] using le
   · obtain ⟨low, le⟩ := pays_sound run bound.1 seen pay
@@ -1276,9 +1620,9 @@ theorem lexPays_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
     have rank : (z.major (z.credit t)).weight t = (d.major (d.credit r)).weight r := by
       change (z.major 0).weight t = (d.major 0).weight r
       have h : t.get (d.major 0).key = r.get (d.major 0).key := kept_sound (r := r.arrive d.pred) run keep
-      simp only [Point.weight, Point.rank, same]
-      simp only [Point.major, ← eq] at h ⊢
-      rw [h]; rfl
+      apply sameWeight run _ _ _ stable
+      · simpa only [Point.major, ← eq] using h
+      all_goals simp only [Point.major, eq]
     refine ⟨⟨low, by unfold Point.allowed; rw [same]; simpa only [Point.allowed, Point.major, eq] using bound.2⟩, ?_⟩
     change xs.length + 1 + (z.credit t + (z.major 0).scale * (z.major (z.credit t)).weight t) ≤
       d.credit r + (d.major 0).scale * (d.major (d.credit r)).weight r
@@ -1718,4 +2062,175 @@ theorem verified {limit : Nat} (ok : check fn w limit = true) :
 end Walk
 
 end Linear
+
+namespace Sentinel
+
+/-- A private byte span with its first zero at displacement n. The GEP
+executes even on exit, so its destination must also be admitted. -/
+def successor (x : Word) := ptrOf (blockOf x) (ofsOf x + 1)
+
+def byte (m : Mem) (priv : List Nat) (x : Word) : Option Nat :=
+  if (blockOf x != 0 && priv.contains (blockOf x)) ∧ ofsOf x + 1 < 2^64 ∧
+      gepOf m (.i 8) x { mem := m } [⟨.i 64, .int 64 1⟩] = some (successor x) ∧
+      m.hasPoison (blockOf x) (ofsOf x) 1 = false
+  then (m.loadLE (blockOf x) (ofsOf x) 1).map (maskU 8) else none
+
+def terminated (m : Mem) (priv : List Nat) (x : Word) : Nat → Bool
+  | 0 => byte m priv x == some 0
+  | n+1 => (byte m priv x).any (· != 0) && terminated m priv (successor x) n
+
+structure Plan where
+  head : String
+  exit : String
+  base : String
+  cur : String
+  val : String
+  test : String
+  inc : String
+
+def Plan.block (w : Plan) : Block :=
+  ⟨w.head, [
+    ⟨some w.cur, .phi .ptr [(.reg w.base, "entry"), (.reg w.inc, w.head)]⟩,
+    ⟨some w.val, .load (.i 8) (.reg w.cur) 0⟩,
+    ⟨some w.test, .icmp .eq 8 (.reg w.val) (.int 8 0)⟩,
+    ⟨some w.inc, .gep (.i 8) (.reg w.cur) [⟨.i 64, .int 64 1⟩]⟩],
+    .cbr (.reg w.test) w.exit w.head⟩
+
+variable {fn : Fn} {w : Plan} {x v : Word} {r : Rt}
+
+private theorem readByte (h : byte r.mem r.privateBlocks x = some v) :
+    (blockOf x != 0 && r.privateBlocks.contains (blockOf x)) = true ∧
+    (∃ a, r.mem.loadLE (blockOf x) (ofsOf x) 1 = some a ∧
+      r.mem.hasPoison (blockOf x) (ofsOf x) 1 = false ∧ maskU 8 a = v) ∧
+    ∀ t : Rt, gepOf r.mem (.i 8) x t [⟨.i 64, .int 64 1⟩] = some (successor x) := by
+  unfold byte at h
+  split at h <;> try contradiction
+  rename_i valid
+  obtain ⟨priv, lt, ok, clean⟩ := valid
+  obtain ⟨a, get, eq⟩ := Option.map_eq_some_iff.mp h
+  refine ⟨priv, ⟨a, get, clean, eq⟩, fun t => ?_⟩
+  rw [Address.gepOf_eq] at ok ⊢
+  exact ok
+
+def Incoming (w : Plan) (r : Rt) (x : Word) : Prop :=
+  (r.pred = "entry" ∧ r.phiSource.get w.base = some (.word x)) ∨
+  (r.pred = w.head ∧ r.phiSource.get w.inc = some (.word x))
+
+def Plan.fresh (w : Plan) :=
+  w.head ≠ "entry" ∧ w.cur ≠ w.val ∧ w.cur ≠ w.test ∧ w.test ≠ w.inc
+
+private theorem advanceByte {src dst : String} {q y : Word} {steps : List GepStep}
+    (addr : r.get src = some (.word x))
+    (indices : (steps.mapM fun i => evalScalar r i.ty.bits i.value) = some [.word y])
+    (step : gepOf r.mem (.i 8) x r steps = some q) :
+    applyInstr r (some dst) (.gep (.i 8) (.reg src) steps) =
+      some (r.set dst (.word q)) := by
+  simp only [applyInstr, show evalScalar r 64 (.reg src) = some (.word x) from addr,
+    indices, Option.bind_eq_bind, Option.bind_some]
+  have good : ([Scalar.word y].contains .poison) = false := rfl
+  simp [good, show (Scalar.word x == Scalar.poison) = false from rfl, Scalar.concrete, step, Rt.bindResult]
+
+private theorem iteration
+    (lookup : fn.blocks.find? (·.label == w.head) = some w.block)
+    (fresh : w.fresh) (input : Incoming w r x)
+    (h : byte r.mem r.privateBlocks x = some v) :
+    ∃ t, Loop.visit fn w.head r = some (.goto (if v = 0 then w.exit else w.head) t) ∧
+      Incoming w t (successor x) ∧ t.mem = r.mem ∧ t.privateBlocks = r.privateBlocks := by
+  obtain ⟨priv, ⟨a, get, clean, rfl⟩, gep⟩ := readByte h
+  obtain ⟨ne, cv, ct, ti⟩ := fresh
+  let u := { r.set w.cur (.word x) with phiRegs := some r.phiSource.regs }
+  let b := u.set w.val (.word (maskU 8 a))
+  let c := b.set w.test (.word (if maskU 8 a = 0 then 1 else 0))
+  let d := c.set w.inc (.word (successor x))
+  have phi : applyInstr r (some w.cur)
+      (.phi .ptr [(.reg w.base, "entry"), (.reg w.inc, w.head)]) = some u := by
+    rcases input with ⟨p, val⟩ | ⟨p, val⟩ <;>
+      simp [applyInstr, p, Ne.symm ne, evalScalar, val, u, Rt.bindResult]
+  have cur : u.get w.cur = some (.word x) := Loop.get_set_self r w.cur (.word x)
+  have localPtr : privatePtr u (.reg w.cur) = true := by
+    simp only [privatePtr, evalVal, evalScalar, cur, Option.bind_some, Scalar.concrete]
+    exact priv
+  have load : applyInstr u (some w.val) (.load (.i 8) (.reg w.cur) 0) = some b := by
+    change u.mem.loadLE (blockOf x) (ofsOf x) (typeSize (.i 8)) = some a at get
+    change u.mem.hasPoison (blockOf x) (ofsOf x) (typeSize (.i 8)) = false at clean
+    simp only [applyInstr, evalVal, evalScalar, cur, Scalar.concrete, Option.bind_eq_bind,
+      Option.bind_some, get, clean, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  have cmp : applyInstr b (some w.test) (.icmp .eq 8 (.reg w.val) (.int 8 0)) = some c := by
+    have value : b.get w.val = some (.word (maskU 8 a)) := Loop.get_set_self ..
+    simp only [applyInstr, evalScalar, value, Option.bind_eq_bind, Option.bind_some]
+    change some (b.set w.test (.word (if (maskU 8 (maskU 8 a) == 0) then 1 else 0))) = _
+    simp [c, maskU]
+    rfl
+  have addr : c.get w.cur = some (.word x) := by
+    exact (Loop.get_set_ne _ _ ct).trans ((Loop.get_set_ne _ _ cv).trans cur)
+  have inc : applyInstr c (some w.inc) (.gep (.i 8) (.reg w.cur) [⟨.i 64, .int 64 1⟩]) =
+      some d := by
+    apply advanceByte (q := successor x) (y := mask 64 1) addr rfl
+    rw [show c.mem = r.mem from rfl]
+    exact gep c
+  have run : runInternal r w.block.body = some d := by
+    simp only [Plan.block, runInternal, internal, localPtr, guard, phi, load, cmp, inc,
+      Option.bind_eq_bind, Option.bind_some, Option.pure_def, ↓reduceIte]
+  refine ⟨d.arrive w.head, ?_, Or.inr ⟨rfl, Loop.get_set_self c w.inc (.word (successor x))⟩, rfl, rfl⟩
+  rw [Loop.visit_body lookup rfl run]
+  have cond : d.get w.test = some (.word (if maskU 8 a = 0 then 1 else 0)) :=
+    (Loop.get_set_ne c (.word (successor x)) ti).trans (Loop.get_set_self ..)
+  by_cases zero : maskU 8 a = 0 <;>
+    simp [Plan.block, finish, evalVal, evalScalar, cond, zero, Scalar.concrete]
+
+private theorem walk {n : Nat}
+    (lookup : fn.blocks.find? (·.label == w.head) = some w.block)
+    (fresh : w.fresh) (input : Incoming w r x)
+    (layout : terminated r.mem r.privateBlocks x n = true) :
+    ∃ t, Loop.Reaches fn w.head r w.exit t ∧
+      ∀ fuel, runLocalFrame fn (fuel + n + 1) r w.head = runLocalFrame fn fuel t w.exit := by
+  induction n generalizing r x with
+  | zero =>
+    have z := beq_iff_eq.mp (show (byte r.mem r.privateBlocks x == some 0) = true from layout)
+    obtain ⟨t, visit, _⟩ := iteration lookup fresh input z
+    rw [ite_eq_left rfl] at visit
+    exact ⟨t, .edge visit, fun fuel => by rw [Loop.run_succ, visit]; rfl⟩
+  | succ n ih =>
+    simp only [terminated, Bool.and_eq_true, Option.any_eq_true, bne_iff_ne] at layout
+    obtain ⟨⟨v, read, ne⟩, rest⟩ := layout
+    obtain ⟨t, visit, next, mem, priv⟩ := iteration lookup fresh input read
+    rw [ite_eq_right ne] at visit
+    rw [← mem, ← priv] at rest
+    obtain ⟨u, path, replay⟩ := ih next rest
+    exact ⟨u, .step visit path, fun fuel => by rw [Loop.run_succ, visit]; exact replay fuel⟩
+
+/-- The private evaluator actually reaches the exit. Exactly one entry
+visit and n+1 loop visits precede the arbitrary exit continuation. -/
+def Verified (fn : Fn) (head exit : String) :=
+  head ≠ exit ∧ ∀ x r n, terminated r.mem r.privateBlocks x n = true →
+    ∃ t, Loop.Reaches fn "entry" (entryState fn [x] r) exit t ∧
+      ∀ fuel, runLocalFrame fn (fuel + n + 2) (entryState fn [x] r) "entry" =
+        runLocalFrame fn fuel t exit
+
+theorem verified
+    (arg : fn.params = [(w.base, .ptr)])
+    (entry : fn.blocks.find? (·.label == "entry") = some ⟨"entry", [], .br w.head⟩)
+    (lookup : fn.blocks.find? (·.label == w.head) = some w.block)
+    (fresh : w.fresh) (distinct : w.head ≠ w.exit) : Verified fn w.head w.exit := by
+  refine ⟨distinct, fun x r n layout => ?_⟩
+  let a := entryState fn [x] r
+  have visit : Loop.visit fn "entry" a = some (.goto w.head (a.arrive "entry")) := by
+    rw [Loop.visit_body entry rfl (show runInternal a [] = some a from rfl)]
+    rfl
+  have input : Incoming w (a.arrive "entry") x := by
+    left
+    simp [a, entryState, Rt.arrive, Rt.phiSource, Rt.get, arg]
+  obtain ⟨t, path, replay⟩ := walk lookup fresh input (n := n) layout
+  refine ⟨t, .step visit path, fun fuel => ?_⟩
+  rw [Loop.run_succ, visit]
+  exact replay fuel
+
+end Sentinel
+
+theorem Linear.directEntry {fn : Fn} {a : Linear.Plan} {limit : Nat}
+    (ok : Linear.tableOK fn a limit = true) : LoopBound.Direct.Entry fn limit := by
+  obtain ⟨b, hit, init⟩ := Linear.tableWithin ok
+  exact fun args rt => ⟨_, by simp [enter, hit], init args rt⟩
+
 end Solver.Certificate.InductiveBound

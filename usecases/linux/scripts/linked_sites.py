@@ -3,7 +3,9 @@ import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import groupby
+from multiprocessing.pool import ThreadPool
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -89,6 +91,33 @@ def write_family(site):
             return "lock_" + m[1], mask
 
 
+def atomic_family(site):
+    """Group tied SSA addresses by operation and machine width, never by IR order."""
+    args = site["operands"]
+    if (not site["triple"].startswith("x86_64-") or site["flags"] != ["sideeffect"]
+            or site["callbr"] or site["successors"] or not args):
+        return None
+    text = site["text"]
+    m = re.fullmatch(r"lock (inc|dec|cmpxchg|xadd)([lq]) (.+)", text)
+    bit = re.fullmatch(r"lock  (bts|btr)q  \$2, \$0", text)
+    if not m and not bit:
+        return None
+    op, width = m.groups()[:2] if m else (bit[1], "q")
+    ty = "i" + str(discharge.SIZES[width])
+    if not re.fullmatch(r"ptr (?:nonnull )?elementtype\(" + ty + r"\) %[-\w.$]+", args[0]):
+        return None
+    if bit:
+        if (len(args) != 3 or args[2] != args[0] or not re.fullmatch(r"i64 (0|[1-9]\d*)", args[1])
+                or int(args[1][4:]) >= 64):
+            return None
+        return "lock_" + op, width, int(args[1][4:])
+    tied = 3 if op == "cmpxchg" and m[3] == "$2, $1" else 2 if op in ("xadd", "cmpxchg") else 1
+    if (len(args) != {"inc": 2, "dec": 2, "xadd": 3, "cmpxchg": 4}[op]
+            or args[tied] != args[0]):
+        return None
+    return "lock_" + op, width
+
+
 def candidates(work):
     """Group by machine operands within one unambiguous source definition."""
     extract = json.loads((work / "extract.json").read_text())
@@ -104,7 +133,8 @@ def candidates(work):
                 raise ValueError("assembly identity mismatch")
             name = site["function"]
             family = (discharge.BARRIER if ssa.linked_barrier(site) else
-                      discharge.segment_family(site) or read_family(site) or write_family(site))
+                      discharge.segment_family(site) or read_family(site) or write_family(site)
+                      or atomic_family(site))
             if family and units[name] == [site["source"]] and instructions.direct(site, row):
                 groups[name, family].append((site, row["site_sha256"]))
     for key, group in groups.items():
@@ -119,6 +149,10 @@ def candidates(work):
         # A register or pointer input may have a different SSA name at
         # each occurrence. The theorem covers every key at every PC.
         allocated = isinstance(key[1], tuple) or getattr(key[1], "op", None) == "store"
+        # Each atomic allocation checks every complete contract in the group.
+        if isinstance(key[1], tuple) and key[1][0].startswith("lock_") and key[1][1] in ("l", "q"):
+            yield key, group
+            continue
         if all(s == dict(sites[0], block=s["block"], index=s["index"], result=s["result"],
                          operands=s["operands"] if allocated else sites[0]["operands"])
                for s in sites):
@@ -142,6 +176,9 @@ def instructions_by_operand(path):
     pattern = re.compile(r"(mov|inc[wlq]|dec[wlq])\s+%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?(?:,%(\w+))?")
     mask = re.compile(r"lock (or|and)b\s+\$(0x[0-9a-f]+),(-?0x[0-9a-f]+)?"
                       r"\(%(\w+)(?:,%(\w+),([1248]))?\)")
+    atomic = re.compile(r"lock (?:(inc|dec)([lq])\s+|(xadd|cmpxchg)\s+%(\w+),|"
+                        r"(bts|btr)q\s+\$(0x[0-9a-f]+),)(?:-?0x[0-9a-f]+)?"
+                        r"\(%(\w+)(?:,%(\w+),[1248])?\)")
     store = re.compile(r"mov\s+%(\w+),%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?")
     scan = re.compile(r"(bsr|bsf|tzcnt|lzcnt|popcnt)\s+%(\w+),%(\w+)")
     bt = re.compile(r"bt\s+%(\w+),[^%]*\(.*\)")
@@ -152,6 +189,20 @@ def instructions_by_operand(path):
             if len(parts) < 3 or not parts[0].endswith(":"):
                 continue
             text = parts[2].partition("#")[0].strip()
+            if m := atomic.fullmatch(text):
+                unary, width, exchange, src, bit, imm, base, index = m.groups()
+                if base == "rip":
+                    continue
+                if exchange:
+                    if src not in regs or (exchange == "xadd" and regs[src][1] in (base, index)):
+                        continue
+                    key = ("lock_" + exchange, regs[src][0])
+                elif bit:
+                    key = ("lock_" + bit, "q", int(imm, 16))
+                else:
+                    key = ("lock_" + unary, width)
+                hits[key].append((int(parts[0][:-1], 16), list(bytes.fromhex(parts[1]))))
+                continue
             if m := mask.fullmatch(text):
                 op, imm, disp, base, index, scale = m.groups()
                 if base in regs and (index is None or index in regs):
@@ -210,7 +261,7 @@ def proposals(elf, selected):
                            width=0, bytes=[], multiplicity=len(group), block=site["block"],
                            index=site["index"]), [s for s, _ in group]
             continue
-        if isinstance(family, tuple) and family[0].startswith("lock_"):
+        if isinstance(family, tuple) and family[0] in ("lock_or", "lock_and"):
             op, mask = family
             pool = hits[op, mask % 256]
             matches = [(pc, raw, ea) for pc, raw, ea in pool
@@ -284,16 +335,54 @@ def replay(work, binary):
     proposed = list(proposals(elf, dict(candidates(work))))
     counts = Counter(row["pc"] for row, _ in proposed if row["bytes"])
     image = translated.compile_image(binary, work, header, segments)
-    proof = work / "InlineReplay.lean"
-    rows = []
-    closed = set()
+    rows, closed, proofs = [], set(), []
+    # Keep all keys for one family together. Address uniqueness is global,
+    # including across proof files. Avoid retaining the full environment in Lean.
+    groups = []
+    size = 0
+
+    def emit():
+        suffix = str(len(proofs)) if proofs else ""
+        proof = work / f"InlineReplay{suffix}.lean"
+        emit_groups(proof, groups, header, segments, counts, rows, closed)
+        proofs.append(proof)
+
+    for sites, group in groupby(proposed, key=lambda pair: pair[1]):
+        if size >= 512:
+            emit()
+            groups.clear()
+            size = 0
+        groups.append((sites, list(group)))
+        size += len(sites)
+    emit()
+    env = dict(os.environ)
+    env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
+
+    def check(path):
+        subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", path],
+                       cwd=ROOT, env=env, check=True)
+
+    with ThreadPool(min(2, len(proofs))) as pool:
+        pool.map(check, proofs, chunksize=1)
+    digests = [linked.digest(p) for p in proofs]
+    if len(closed) != len(rows) or binary.read_bytes() != elf.data:
+        raise ValueError("duplicate site or changed executable")
+    receipts = work / "inline-linked.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(elf_sha256=sha256(elf.data).hexdigest(), image_sha256=linked.digest(image),
+                replay_sha256=digests[0] if len(digests) == 1 else sha256("".join(digests).encode()).hexdigest(),
+                proof_files=digests, receipts_sha256=linked.digest(receipts),
+                by_instruction=Counter(row["instruction"] for row in rows), sites=len(rows)), closed
+
+
+def emit_groups(proof, groups, header, segments, counts, rows, closed):
+    first = len(rows)
     with proof.open("w") as out:
         print("import ElfData\nimport Solver.EndToEnd.AsmReadOnly\nimport Solver.AxiomGate",
               "open Solver.EndToEnd.LinkedInline", "set_option maxHeartbeats 4000000",
               "set_option maxRecDepth 8192", sep="\n", file=out)
         batches = defaultdict(list)
-        for sites, group in groupby(proposed, key=lambda pair: pair[1]):
-            items = list(group)
+        for sites, items in groups:
             barrier = items[0][0]["instruction"] == "barrier"
             mapped = [(row, translated.executable(segments, row["pc"],
                        row["function"]["size"] if barrier else len(row["bytes"]))) for row, _ in items]
@@ -307,16 +396,18 @@ def replay(work, binary):
                     slot = len(rows)
                     ns = ("Solver.EndToEnd.LinkedBarrier." if barrier else
                           "Solver.EndToEnd.LinkedMask." if "mask" in row else
+                          "Solver.EndToEnd.LinkedAtomic." if row["instruction"].startswith("lock_") else
                           "" if "operand" in row else "Solver.EndToEnd.LinkedReadTemplate.")
                     print(f"def binding{slot} : {ns}Binding := {literal(row, name)}", file=out)
                     batches[j, ns].append(slot)
+                row["proof"] = proof.name
                 row["binding"] = f"binding{slot}"
                 rows.append(row)
                 closed.add(json.dumps(site, sort_keys=True))
         theorems = {}
         for (j, ns), slots in batches.items():
-            for offset in range(0, len(slots), 32):
-                batch = slots[offset:offset+32]
+            for offset in range(0, len(slots), 8):
+                batch = slots[offset:offset+8]
                 name = f"batch{batch[0]}"
                 members = ", ".join(f"binding{i}" for i in batch)
                 print(f"def {name} : List {ns}Binding := [{members}]",
@@ -326,16 +417,183 @@ def replay(work, binary):
                       'throwError "inline audit failed"', sep="\n", file=out)
                 for i in batch:
                     theorems[f"binding{i}"] = name + "Ok"
-        for row in rows:
+        for row in rows[first:]:
             row["theorem"] = theorems[row["binding"]]
+
+
+def scalar_family(site):
+    """Canonical operands only. Metadata directives have no instruction bytes."""
+    if (not site["triple"].startswith("x86_64-") or site["callbr"] or site["successors"]
+            or not site["result"] or site["kind"] != "unknown"):
+        return None
+    cc = ["dirflag", "fpsr", "flags"]
+    tail = ",~{dirflag},~{fpsr},~{flags}"
+    text = discharge.asm_text(site)
+    args, ty, form = site["operands"], site["signature"], site["constraints"]
+    name = r"%[-\w.$]+"
+    if text == "test $3, $3\n\trepe cmpsb":
+        if (site["flags"] == ["sideeffect"] and site["clobbers"] == ["memory", *cc]
+                and form == "={@ccnz},={di},={si},={cx},1,2,3,~{memory}" + tail
+                and ty == "{ i8, ptr, ptr, i64 }" and len(args) == 3
+                and all(re.fullmatch(t + " " + name, v) for t, v in zip(("ptr", "ptr", "i64"), args))):
+            return "compare", [("testq %rcx, %rcx", ".testCount")]
+        return None
+    if site["flags"] or site["clobbers"] != cc:
+        return None
+    if (ty in ("i32", "i64") and form == "=r,0" + tail and len(args) == 1
+            and re.fullmatch(ty + " " + name, args[0])):
+        m = re.fullmatch(r'(shrl|and) \$\$(0x[0-9a-f]+|[0-9]+),\s*\$\{0:k\}\n1:\n'
+                         r'\.pushsection runtime_(shift|mask)_\w+,"a"\n\t'
+                         r'\.long 1b - ([14]) - \.\n\.popsection', text)
+        if m:
+            value = int(m[2], 16 if m[2].startswith("0x") else 10)
+            if m[1] == "shrl" and m.groups()[2:] == ("shift", "1") and 1 < value < 32:
+                return "shift", [(f"shrl ${value}, %eax", f".shr .rax {value}")]
+            if m[1] == "and" and m.groups()[2:] == ("mask", "4") and 128 <= value < 2**31:
+                return "mask", [(f"andl ${value}, %eax", f".mask .rax {value}")]
+    if ty != "i64" or not args or not re.fullmatch("i64 " + name, args[-1]):
+        return None
+    # ADD, a sequence of ADCs, then fold the final carry into the sum.
+    lines = text.split("\n\t")
+    n = len(lines) - 1
+    regs = ["rdi", "rsi", "rcx", "rdx", "rbx"]
+    if not 1 <= n <= len(regs) or lines[-1] != "adcq $$0,$0":
+        return None
+    if (form == "=r" + ",*m" * n + ",0" + tail and len(args) == n + 1
+            and all(re.fullmatch(r"ptr (?:readonly )?elementtype\(i64\) " + name, v) for v in args[:-1])):
+        sources = [(f"${i+1}", regs[i], 0) for i in range(n)]
+    elif (form == "=r,r,*m,0" + tail and len(args) == 3 and re.fullmatch("ptr " + name, args[0])
+          and args[1] == f"ptr elementtype([{8*n} x i8]) {args[0][4:]}"):
+        sources = [(f"{i}*8($1)", regs[0], i*8) for i in range(n)]
+    else:
+        return None
+    parts = []
+    for i, (token, reg, disp) in enumerate(sources):
+        op = "adcq" if i else "addq"
+        if lines[i] != f"{op} {token},$0":
+            return None
+        parts.append((f"{op} {disp or ''}(%{reg}), %rax",
+                      f".sum {str(bool(i)).lower()} .rax (.mem {{ base := some .{reg}, disp := {disp} }})"))
+    return "carry", [*parts, ("adcq $0, %rax", ".sum true .rax (.imm 0)")]
+
+
+def check_scalar(work, cases):
+    """Check exact canonical bytes and sequential effects before issuing local credit."""
+    proof = work / "ScalarReplay.lean"
+    with proof.open("w") as out:
+        print("import Solver.Isa.ScalarTemplate\nimport Solver.Binary.Decode\nimport Solver.AxiomGate",
+              "open Solver.Isa.ScalarTemplate Solver.Binary Klean.Isa.IsaDischarge X86", sep="\n", file=out)
+        for (family, parts), name in cases.items():
+            code, raw = [], []
+            for asm, op in parts:
+                data = discharge.encode(discharge.Case("x86_64", asm), "llvm-mc")
+                raw.append(list(data))
+                code.append(f"({op}, {len(data)})")
+            print(f"def {name} : Code := [{', '.join(code)}]",
+                  f"theorem {name}Ok : ({raw} : List (List UInt8)).map decode = "
+                  f"({name}.map instr).map (some ∘ Insn.user) ∧ "
+                  f"x86 ({name}.map instr) (result {name}) :=",
+                  f"  ⟨by decide +kernel, checked _ (by decide +kernel)⟩",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}Ok do "
+                  'throwError "scalar proof failed"', sep="\n", file=out)
+            if family == "compare":
+                data = discharge.encode(discharge.Case("x86_64", "rep cmpsb %es:(%rdi), (%rsi)"), "llvm-mc")
+                if data != bytes([0xf3, 0xa6]) or raw != [[0x48, 0x85, 0xc9]]:
+                    raise ValueError("unexpected comparison encoding")
+                print("run_cmd for n in [``compare_checked, ``compare_finishes] do",
+                      '  unless Klean.constantOk (← Lean.getEnv) n do throwError "comparison proof failed"',
+                      sep="\n", file=out)
     translated.check_proof(work, proof)
-    if len(closed) != len(rows) or binary.read_bytes() != elf.data:
-        raise ValueError("duplicate site or changed executable")
-    receipts = work / "inline-linked.jsonl"
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    return dict(elf_sha256=sha256(elf.data).hexdigest(), image_sha256=linked.digest(image),
-                replay_sha256=linked.digest(proof), receipts_sha256=linked.digest(receipts),
-                by_instruction=Counter(row["instruction"] for row in rows), sites=len(rows)), closed
+    return linked.digest(proof)
+
+
+# First matching responsibility. Check exception records before their
+# payloads and indirect transfers before ordinary control flow.
+RESPONSIBILITIES = (
+    ("exception-fixup", r"__ex_table"),
+    ("indirect-transfer", r"\b(?:call|ljmp|lcall)\w*\s+\*"),
+    ("stack-switch", r"movq\s+\S+,\s*%rsp"),
+    ("alternative-exchange", r"\bxchg[lq]\b"),
+    ("string-transfer", r"\b(?:movs[bwlq]|stos[bwlq]|cmps[bwlq])\b"),
+    ("cache-tlb", r"\b(?:wbinvd|clflush\w*|prefetch\w*|invpcid|movnti)\b"),
+    ("interrupt-flags", r"\b(?:cli|sti|pushfq?|popfq?|iretq?|int3)\b"),
+    ("control-msr", r"\b(?:rdmsr|wrmsr|cpuid|xsetbv)\b|%cr\d"),
+    ("io-port", r"\b(?:in|out)s?[bwl]\b"),
+    ("segment-descriptor", r"%(?:fs|gs|ds|es|ss|cs)\b|\b(?:verw|lar|lsl|l[ig]dtl|ltr|lldt|sldt)\b"),
+    ("fp-vector-state", r"\b(?:fn\w+|fxsaveq?|ldmxcsr|xrstor\w*)\b|0xc4, 0xe2, 0x78, 0x49"),
+    ("power-wait", r"\b(?:monitorx?|mwaitx?|pause)\b|0x66, 0x0f, 0xae, 0xf1"),
+    ("call-branch", r"\b(?:callq?|jmp|jz|je)\b"),
+    ("text-layout", r"^\.p2align\b"),
+    ("runtime-immediate", r"\.pushsection runtime_"),
+    ("integer-arithmetic", r"\b(?:mull|divl|addq|adcq|btsl)\b"),
+    ("register-transfer", r"^(?:mov|lea)\s"),
+    ("operand-tie", r"^$"),
+    ("crypto-instruction", r"0xf3,0x0f,0xa6,0xd0"),
+)
+
+
+def responsibility(site):
+    text = discharge.asm_text(site).strip().lower()
+    return next((label for label, pattern in RESPONSIBILITIES if re.search(pattern, text)),
+                "unclassified")
+
+
+def refine_local(work, assembly, units):
+    """Refine the checked sweep in memory. Keep the input mapping intact."""
+    cases, proved, residual = {}, [], []
+    after = set()
+    with (work / "sites.jsonl").open() as raw, (work / "asm-index.jsonl").open() as index:
+        for line, mapped in zip(raw, index, strict=True):
+            site, row = json.loads(line), json.loads(mapped)
+            fn = site["source"], site["function"]
+            later = fn in after
+            if site["callbr"]:
+                after.add(fn)
+            if row["category"] != discharge.TCB:
+                continue
+            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
+            if sha256(key).hexdigest() != row["site_sha256"]:
+                raise ValueError("local contract changed since extraction")
+            scope = units[site["source"]]
+            if case := scalar_family(site):
+                family, parts = case
+                name = cases.setdefault((family, tuple(parts)), f"localCode{len(cases)}")
+                proved.append((row, scope, later, family, name))
+            else:
+                label = responsibility(site)
+                scope.setdefault("responsibilities", Counter())[label] += 1
+                residual.append(dict(row, responsibility=label))
+    if len(residual) + len(proved) != assembly["counts"][discharge.TCB]:
+        raise ValueError("inconsistent local inventory")
+    if cases:
+        assembly["scalar_replay_sha256"] = check_scalar(work, cases)
+    receipts = []
+    for row, scope, later, family, name in proved:
+        categories = [assembly["counts"], scope["assembly"]]
+        debts = [assembly["primary_debt"], scope["debt"]]
+        if row["compiler_barrier"]:
+            categories.append(scope["clobbers"])
+        if later:
+            categories.extend([assembly["after_first_callbr_counts"], scope["later"]])
+            debts.extend([assembly["callbr_partition"]["after_first_debt"], scope["later_debt"]])
+        else:
+            categories.append(assembly["through_first_callbr_counts"])
+        for counts in categories:
+            counts[discharge.TCB] -= 1
+            counts["x86lean"] += 1
+        for debt in debts:
+            debt[row["debt"]] -= 1
+        part = "after_first" if later else "through_first"
+        assembly["callbr_partition"][part]["LocallyCertified"] += 1
+        assembly["tiers"]["LocallyCertified"] += 1
+        receipts.append(dict(site_sha256=row["site_sha256"], family=family, theorem=name + "Ok"))
+    assembly["scalar_receipts"] = receipts
+    if (assembly["counts"][discharge.TCB] != len(residual)
+            or assembly["primary_debt"].total() != len(residual)
+            or assembly["tiers"]["LocallyCertified"] + len(residual) != assembly["sites"]):
+        raise ValueError("local certificates and remaining contracts do not partition the inputs")
+    assembly["responsibilities"] = Counter(row["responsibility"] for row in residual)
+    (work / "inline-residual.jsonl").write_text("".join(json.dumps(row) + "\n" for row in residual))
 
 
 if __name__ == "__main__":
@@ -351,7 +609,13 @@ if __name__ == "__main__":
     extract = json.loads((work / "extract.json").read_text())
     asm = json.loads((work / "asm.json").read_text())
     assembly = sweep.ledger(work, extract, asm, units, None, binary)
+    refine_local(work, assembly, units)
     report = dict(assembly=assembly, scopes=sweep.scoped_tiers(groups, extract))
+    for name, group in groups.items():
+        taxonomy = group.get("responsibilities", Counter())
+        if taxonomy.total() != group["assembly"][discharge.TCB]:
+            raise ValueError(f"inconsistent residual inventory in {name}")
+        report["scopes"][name]["responsibilities"] = taxonomy
     sweep.check_partitions(report)
     sweep.check_locked(report, extract)
     (work / "inline-summary.json").write_text(json.dumps(report, indent=2) + "\n")

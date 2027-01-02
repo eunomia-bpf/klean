@@ -139,7 +139,7 @@ def store_sources(initial, definitions):
             return keys
 
 
-def solve(fn, *, loop_visits=0, calls=False):
+def solve(fn, *, loop_visits=0, calls=False, product=None, step_only=False):
     """With calls, only a ranked StepBound is proposed, for the returning-call machine."""
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -181,6 +181,29 @@ def solve(fn, *, loop_visits=0, calls=False):
             return {"CallerBound": plan}
         return {}
 
+    if calls or step_only:
+        # The sweep already has entry states indexed by incoming edge.
+        # Use their reachable blocks instead of running the separate
+        # word/write analysis, which serves other properties. Narrowing
+        # can omit infeasible edges, so complete the static CFG as needed.
+        if not cycles(graph):
+            return {}
+        product = product or reduced_product.ReducedProduct(fn)
+        reached = {dst for _, dst in product.step_cuts or ()} or {"entry"}
+        if reached != blocks.keys():
+            todo = list(reached)
+            while todo:
+                new = graph[todo.pop()] - reached
+                reached.update(new)
+                todo.extend(new)
+            if reached != blocks.keys():
+                return {}
+        ranked = inductive_bound(fn, blocks, graph, product)
+        plan = ranked[0] if ranked else linear_bound(fn, blocks, graph)
+        if not plan and not calls:
+            plan = pointer_bound(blocks)
+        return {"StepBound": plan} if plan else {}
+
     entry = State(frozenset(v for v in fn["pnames"] if v.startswith("%")))
     incoming = {"entry": entry}
     pending = deque(incoming)
@@ -208,14 +231,6 @@ def solve(fn, *, loop_visits=0, calls=False):
             selectors &= bool(known(out.words, term.get("cond", term.get("v"))))
 
     plans = {}
-    if calls:
-        # The row checkers read no facts about call results.
-        cfg = [(b, lengths[b], graph[b]) for b in blocks]
-        if scc_summary.rank_blocks(cfg, [], {}):
-            return {}
-        ranked = inductive_bound(fn, blocks, graph)
-        plan = ranked[0] if ranked else linear_bound(fn, blocks, graph)
-        return {"StepBound": plan} if plan else {}
     if not ops["call"] and selectors and (ops["cbr"] or ops["switch"]) and not ops["unreachable"]:
         plans["Dispatch"] = [(b, sorted(v[1:] for v in incoming[b].words))
                              for b in blocks if incoming[b].words]
@@ -232,7 +247,7 @@ def solve(fn, *, loop_visits=0, calls=False):
     cfg = [(b, lengths[b], graph[b]) for b in blocks]
     if bound := scc_summary.rank_blocks(cfg, [], {}):
         plans["StepBound"] = bound
-    elif ranked := inductive_bound(fn, blocks, graph):
+    elif ranked := inductive_bound(fn, blocks, graph, product):
         plans["StepBound"], cuts = ranked
         # Reuse the same fixed point when its weaker entry assumptions
         # also suffice for Dispatch. Otherwise search with the full arity.
@@ -291,7 +306,7 @@ def split_points(label, body, slot, env, key):
         span = reduced_product.Span(span.lo, hi)
 
 
-def inductive_bound(fn, blocks, graph):
+def inductive_bound(fn, blocks, graph, product=None):
     """One indexed row per incoming edge. Rank the residual DAG with
     the same cost calculation as static StepBound, paying once per band."""
     slot = fn.get("entry_slot")
@@ -308,10 +323,7 @@ def inductive_bound(fn, blocks, graph):
         return None
 
     # Unlike selector safety the step contract allows short argument lists.
-    first = blocks["entry"][0]
-    strict = (first["op"] in reduced_product.SCALAR | {"icmp", "trunc"}
-              and first.get("lhs", first.get("v", "")).startswith("%"))
-    cuts = reduced_product.infer(fn, selectors=False, parameters=fn["pnames"][:1] if strict else ())
+    cuts = (product or reduced_product.ReducedProduct(fn)).step_cuts
     if not cuts:
         return None
     ranks = {}
@@ -371,6 +383,7 @@ class CounterLoop:
     unchecked: frozenset = frozenset()
     live: frozenset = frozenset()
     signed: bool | None = None
+    stop: str | None = None
 
 
 def updates(body, test, side):
@@ -394,7 +407,7 @@ def updates(body, test, side):
                     and int(end) % (1 << 64) + delta <= 1 << 64)):
                 yield pos, op["base"], op["result"], 64, 0
             continue
-        if op["op"] not in ("add", "sub", "lshr"):
+        if op["op"] not in ("add", "sub", "lshr", "udiv"):
             continue
         result = op["result"]
         floor = reduced_product.counter_floor(op, test, side)
@@ -453,9 +466,35 @@ def continuing_tests(body, members):
             keys.update((ins["lhs"], ins["rhs"]))
         elif ins["op"] == "select":
             if side and ins["f"] == "false":
-                keys.add(ins["t"])
+                keys.update((ins["cond"], ins["t"]))
             elif not side and ins["t"] == "true":
-                keys.add(ins["f"])
+                keys.update((ins["cond"], ins["f"]))
+
+
+def demanded_words(body):
+    """Values forced by executed addresses and the branch, never by a
+    load result or an unselected arm. The certificate checks each use."""
+    live = {body[-1]["cond"]} if body[-1]["op"] == "cbr" else set()
+    forced = set()
+    for i in reversed(body[:-1]):
+        op, dst = i["op"], i.get("result")
+        if dst in live:
+            forced.add(dst)
+            live.remove(dst)
+            if op == "gep" and i["steps"]:
+                live.add(i["base"])
+                live.update(v for _, v in i["steps"])
+            elif op in BINARY | {"shl", "lshr", "ashr", "udiv"}:
+                live.update((i["lhs"], i["rhs"]))
+            elif op in ("trunc", "sext", "zext"):
+                live.add(i["v"])
+            elif op == "select":
+                live.add(i["cond"])
+        if op in ("load", "store"):
+            addr = re.search(r", ptr (%[-\w.$]+)(?:,|$)", i["raw"])
+            if addr:
+                live.add(addr[1])
+    return forced | live
 
 
 def counter_loops(component, blocks, graph, slot):
@@ -502,8 +541,29 @@ def counter_loops(component, blocks, graph, slot):
                     yield CounterLoop(targets, latch, src[1:], result[1:], int(op["ty"][1:]),
                                       0, pos, scale, carried, signed=up)
 
+        # A stable equality endpoint gives modular distance. A stride
+        # other than one could skip it on every revolution.
+        for test, side in tests[latch]:
+            stop = test["rhs"]
+            if (test is not body[-2] or not stop.startswith("%")
+                    or (test["pred"], side) not in (("eq", False), ("ne", True))
+                    or any(i.get("result") == stop for b in members for i in blocks[b])):
+                continue
+            for pos, op in enumerate(body[:-2]):
+                if (op["op"] != "add" or op["rhs"] != "1" or op["ty"] != test["ty"]
+                        or op["result"] != test["lhs"]):
+                    continue
+                src, result = op["lhs"], op["result"]
+                join = phis.get((src, result))
+                if join is None:
+                    continue
+                carried = until(targets, join, members, graph)
+                if join in carried and (latch == join or latch not in carried):
+                    yield CounterLoop(targets, latch, src[1:], result[1:], int(op["ty"][1:]),
+                                      0, pos, scale, carried, stop=stop[1:])
+
         for pos, op in enumerate(body[:-1]):
-            if op["op"] not in ("add", "sub", "lshr"):
+            if op["op"] not in ("add", "sub", "lshr", "udiv"):
                 continue
             src, result = op["lhs"], op["result"]
             join = phis.get((src, result))
@@ -525,6 +585,30 @@ def counter_loops(component, blocks, graph, slot):
                                   floor, pos, scale, carried,
                                   unchecked if floor else frozenset(),
                                   frozenset() if floor else members - unchecked)
+
+            if (op["op"] != "add" or not op["rhs"].lstrip("-").isdigit()
+                    or not op["ty"].startswith("i") or not op["ty"][1:].isdigit()):
+                continue
+            width = int(op["ty"][1:])
+            step = int(op["rhs"]) % (1 << width)
+            if not step:
+                continue
+            flags = op.get("flags", {})
+            if not flags.get("nuw") and not flags.get("nsw"):
+                continue
+            signed = None if flags.get("nuw") else step < 1 << (width - 1)
+            if {src, result} & demanded_words(body):
+                yield CounterLoop(targets, latch, src[1:], result[1:], width, 0, pos,
+                                  scale, carried, signed=signed)
+            else:
+                for guard in sorted(members - {latch}):
+                    key = result if guard in carried - {join} else src
+                    if key not in demanded_words(blocks[guard]):
+                        continue
+                    unchecked = until(targets, guard, members, graph)
+                    if latch not in unchecked:
+                        yield CounterLoop(targets, latch, src[1:], result[1:], width, 0, pos,
+                                          scale, carried, live=members - unchecked, signed=signed)
 
 
 def regions(component, blocks, graph, slot):
@@ -550,7 +634,7 @@ def regions(component, blocks, graph, slot):
             return [(replace(loop, scale=loop.scale + extra), members), *inner]
 
 
-def linear_bound(fn, blocks, graph):
+def linear_bound(fn, blocks, graph, *, acyclic=False):
     """Price incoming edges in the residual DAG. The first traversal
     of each region pays to initiate the invariant at its back edge."""
     areas, major = {}, set()
@@ -561,7 +645,7 @@ def linear_bound(fn, blocks, graph):
         if len(group) > 1:
             major.add(group[0][0])
         areas.update(group)
-    if not areas:
+    if not areas and not acyclic:
         return None
 
     # At most two active ranks. A back edge activates its own axis.
@@ -609,8 +693,10 @@ def linear_bound(fn, blocks, graph):
             direction = "(.down 0)" if label in loop.unchecked else str(loop.floor)
             if loop.signed is not None:
                 direction = f"(.signed {str(loop.signed).lower()})"
+            if loop.stop is not None:
+                direction = f"(.distance {json.dumps(loop.stop)})"
             if label in loop.live:
-                direction = ".live"
+                direction = ".live" if loop.signed is None else f"(.signedLive {str(loop.signed).lower()})"
             axis = f"{loop.scale}, {json.dumps(key)}, {loop.bits}, {direction}, {loop.update}"
             if loop in major:
                 outer = f"some ⟨{axis}⟩"
@@ -750,14 +836,14 @@ def statement(i, fn, key, plan, *, returns=False):
 
 
 def search(fn, *, loop_visits=0):
-    plans = solve(fn, loop_visits=loop_visits)
+    product = reduced_product.ReducedProduct(fn)
+    plans = solve(fn, loop_visits=loop_visits, product=product)
     # A join can lose the predecessor required to interpret a parallel
     # phi copy. Retry those selectors with per-edge word intervals.
     if "Dispatch" not in plans and any(
             body and body[-1]["op"] in ("cbr", "switch") for _, body in fn["blocks"]):
-        cuts = reduced_product.infer(fn)
-        if cuts is not None:
-            plans["Dispatch"] = {"cuts": reduced_product.certificate(cuts)}
+        if plan := product.project(selectors=True):
+            plans["Dispatch"] = plan
     return plans
 
 
@@ -778,9 +864,69 @@ def local_cycles(fn):
     return levels
 
 
+def sentinel_plan(fn):
+    """One private byte load controls a unit-stride self edge."""
+    if fn["ptypes"] != ["ptr"]:
+        return None
+    blocks = dict(fn["blocks"])
+    entry = blocks.get("entry", [])
+    if len(entry) != 1 or entry[0]["op"] != "br":
+        return None
+    head, = reduced_product.successors(entry[0])
+    body = blocks.get(head, [])
+    if [i["op"] for i in body] != ["phi", "load", "icmp", "gep", "cbr"]:
+        return None
+    phi, load, test, step, term = body
+    cur, val, flag, inc = (i["result"] for i in body[:-1])
+    base, = fn["pnames"]
+    exit_label, back = reduced_product.successors(term)
+    if (len({cur, val, flag, inc}) != 4 or head == "entry" or back != head or exit_label == head
+            or exit_label not in blocks or blocks[exit_label][-1]["op"] != "ret"
+            or phi["ty"] != "ptr" or phi["incoming"] != [
+                (base, fn.get("entry_slot") or "%entry"), (inc, "%" + head)]
+            or not re.fullmatch(r"load i8, ptr " + re.escape(cur) + r"(, align 1)?", load["raw"])
+            or test["pred"] != "eq" or test["ty"] != "i8" or test.get("samesign")
+            or (test["lhs"], test["rhs"]) != (val, "0") or term["cond"] != flag
+            or step["elem"] != "i8" or step["base"] != cur or step["steps"] != [("i64", "1")]):
+        return None
+    fields = [head, exit_label, *(v[1:] for v in (base, cur, val, flag, inc))]
+    return dict(head=head, exit=exit_label, rows="⟨" + ", ".join(map(json.dumps, fields)) + "⟩")
+
+
+def direct_plan(fn, caller, definitions):
+    """Bind all external sites to a single in-unit definition. Require an
+    actual call in a cyclic component and an independent internal budget."""
+    graph = {l: edges(body[-1]) for l, body in fn["blocks"]}
+    cyclic_blocks = set().union(*cycles(graph))
+    sites = [(l, i.get("callee")) for l, body in fn["blocks"] for i in body
+             if i["op"] == "call" and "checked" not in i and not intrinsic(i)]
+    names = {name for _, name in sites}
+    if len(names) != 1 or not any(l in cyclic_blocks for l, _ in sites):
+        return None
+    leaf = definitions.get(names.pop())
+    if not leaf or leaf is fn or cyclic(leaf):
+        return None
+    ranked = solve(leaf).get("StepBound")
+    if not isinstance(ranked, tuple):
+        return None
+    code = reduced_product.declaration(leaf)
+    if any(s in code for s in ("Instr.extram", extract.UNSUPPORTED, extract.UNSIZED)):
+        return None
+    blocks = dict(leaf["blocks"])
+    graph = {l: edges(body[-1]) for l, body in blocks.items()}
+    plan = linear_bound(leaf, blocks, graph, acyclic=True)
+    if not plan:
+        return None
+    return code, dict(callee=leaf["name"], calleeLimit=plan["limit"], rows=plan["rows"],
+                      callee_sha256=sha256(code.encode()).hexdigest(),
+                      limit=caller["limit"] * (plan["limit"] + 2))
+
+
 def candidates(work, build, counts, loop_visits=0, *, step_only=False):
     for unit, path in cache.inputs(work, build):
-        for fn in extract.iter_functions(path.read_text()):
+        functions = list(extract.iter_functions(path.read_text()))
+        definitions = {f["name"]: f for f in functions}
+        for fn in functions:
             counts["total"] += 1
             is_loop = step_only and cyclic(fn)
             if is_loop:
@@ -796,6 +942,8 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                     plan = solve(fn, calls=True).get("StepBound")
                     if plan:
                         plans["CallerBound"] = dict(plan, returning=True)
+                if is_loop and not plans and (scan := sentinel_plan(fn)):
+                    plans["Sentinel"] = scan
                 if "CallerBound" in plans:
                     levels = local_cycles(fn)
                     if levels is not None:
@@ -819,8 +967,12 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
                 plans = {k: v for k, v in plans.items() if k in ("StepBound", "CallerBound", "Dispatch")}
                 if not plans:
                     continue
-            yield definition, dict(unit=unit, name=fn["name"], plans=plans,
-                                   ssa_sha256=sha256(definition.encode()).hexdigest())
+            identity = sha256(definition.encode()).hexdigest()
+            caller = plans.get("CallerBound")
+            if caller and not caller.get("returning") and (pair := direct_plan(fn, caller, definitions)):
+                code, plans["Transitive"] = pair
+                definition += "\n" + code
+            yield definition, dict(unit=unit, name=fn["name"], plans=plans, ssa_sha256=identity)
 
 
 def loop_bounds(batch):
@@ -873,7 +1025,24 @@ def replay(work, build, output, *, loop_visits=None, step_only=False):
                 code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
                 name = f"Input{i}.fn_{extract.lean_symbol(row['name'])}"
                 for key, plan in row["plans"].items():
-                    code.append(statement(n, name, key, plan))
+                    if key == "Sentinel":
+                        ns = "Solver.Certificate.InductiveBound.Sentinel"
+                        code.append(f"theorem cert_{n} : {ns}.Verified {name} "
+                                    f"{json.dumps(plan['head'])} {json.dumps(plan['exit'])} := "
+                                    f"{ns}.verified (w := {plan['rows']}) rfl rfl rfl "
+                                    "⟨by decide, by decide, by decide, by decide⟩ (by decide)\n")
+                    elif key == "Transitive":
+                        ns = "Solver.Certificate.LoopBound.Direct"
+                        leaf = f"Input{i}.fn_{extract.lean_symbol(plan['callee'])}"
+                        code.append(f"theorem cert_{n} : {ns}.Verified {name} {leaf} {plan['limit']} := "
+                                    f"{ns}.verified (cost := {plan['calleeLimit']}) cert_{caller_id} "
+                                    "(by decide +kernel) (by decide +kernel) "
+                                    "(Solver.Certificate.InductiveBound.Linear.directEntry "
+                                    f"(a := {plan['rows']}) (by decide +kernel))\n")
+                    else:
+                        if key == "CallerBound":
+                            caller_id = n
+                        code.append(statement(n, name, key, plan))
                     n += 1
                     if key == "CallerBound" and "localCycles" in plan:
                         ns = "Solver.Certificate.LoopBound"
@@ -911,7 +1080,7 @@ def replay(work, build, output, *, loop_visits=None, step_only=False):
                                Internal=counts["Internal"], Responding=counts["CallerBound"],
                                Nested=counts["nested"])
         for field in ("Direct", "Returning", "NestedInternal", "NestedDirect", "NestedReturning",
-                      "OutsideOnly", "NestedOutsideOnly", "PointerDistance"):
+                      "OutsideOnly", "NestedOutsideOnly", "PointerDistance", "Sentinel", "Transitive"):
             result["Loops"][field] = counts[field]
     output.write_text(json.dumps(result, indent=2) + "\n")
     return result

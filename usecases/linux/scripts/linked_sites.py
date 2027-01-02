@@ -1,4 +1,4 @@
-"""Replay inline reads and segment updates at instruction entry in a linked ELF."""
+"""Replay inline reads, barriers and memory updates at instruction entry in a linked ELF."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -17,6 +17,7 @@ import linked
 import linked_array
 import translated
 import instructions
+import ssa
 from extract import lean_site
 
 
@@ -58,6 +59,36 @@ def read_family(site):
         return op, width
 
 
+def write_family(site):
+    """Only a tied byte location with a constant mask, or a named segment store."""
+    if (not site["triple"].startswith("x86_64-") or site["callbr"] or site["successors"]
+            or site["signature"] != "void" or site["result"] is not None):
+        return None
+    args = site["operands"]
+    cc = ["dirflag", "fpsr", "flags"]
+    tail = ",~{dirflag},~{fpsr},~{flags}"
+    if m := re.fullmatch(r"movq \$1, %(fs|gs):\$0", site["text"]):
+        if (site["flags"] in ([], ["sideeffect"]) and site["clobbers"] == cc
+                and site["constraints"] == "=*m,re" + tail and len(args) == 2
+                and re.fullmatch(r"i64 %[\w.$-]+", args[1])
+                and (obj := re.fullmatch(r"ptr nonnull elementtype\(i64\) @([\w.$]+)", args[0]))):
+            return discharge.SegmentFamily("store", "q", m[1], obj[1])
+        return None
+    m = re.fullmatch(r"lock (or|and)b \$\{1:b\},\$0", site["text"])
+    if not m or site["kind"] != "x86LockRmw" or site["flags"] != ["sideeffect"]:
+        return None
+    if m[1] == "or":
+        cc.insert(0, "memory")
+        tail = ",~{memory}" + tail
+    if (site["constraints"] == "=*m,iq,*m" + tail and site["clobbers"] == cc
+            and len(args) == 3 and args[0] == args[2]
+            and re.fullmatch(r"ptr (?:nonnull )?elementtype\(i8\) %[\w.$-]+", args[0])
+            and re.fullmatch(r"i32 -?[0-9]+", args[1])):
+        mask = int(args[1][4:])
+        if -(1 << 31) <= mask < 1 << 31 and args[1] == f"i32 {mask}":
+            return "lock_" + m[1], mask
+
+
 def candidates(work):
     """Group by machine operands within one unambiguous source definition."""
     extract = json.loads((work / "extract.json").read_text())
@@ -72,7 +103,8 @@ def candidates(work):
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
                 raise ValueError("assembly identity mismatch")
             name = site["function"]
-            family = discharge.segment_family(site) or read_family(site)
+            family = (discharge.BARRIER if ssa.linked_barrier(site) else
+                      discharge.segment_family(site) or read_family(site) or write_family(site))
             if family and units[name] == [site["source"]] and instructions.direct(site, row):
                 groups[name, family].append((site, row["site_sha256"]))
     for key, group in groups.items():
@@ -86,9 +118,9 @@ def candidates(work):
             continue
         # A register or pointer input may have a different SSA name at
         # each occurrence. The theorem covers every key at every PC.
-        reads = isinstance(key[1], tuple)
+        allocated = isinstance(key[1], tuple) or getattr(key[1], "op", None) == "store"
         if all(s == dict(sites[0], block=s["block"], index=s["index"], result=s["result"],
-                         operands=s["operands"] if reads else sites[0]["operands"])
+                         operands=s["operands"] if allocated else sites[0]["operands"])
                for s in sites):
             yield key, group
 
@@ -108,6 +140,9 @@ def instructions_by_operand(path):
     regs = dict(registers())
     hits = defaultdict(list)
     pattern = re.compile(r"(mov|inc[wlq]|dec[wlq])\s+%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?(?:,%(\w+))?")
+    mask = re.compile(r"lock (or|and)b\s+\$(0x[0-9a-f]+),(-?0x[0-9a-f]+)?"
+                      r"\(%(\w+)(?:,%(\w+),([1248]))?\)")
+    store = re.compile(r"mov\s+%(\w+),%(fs|gs):(-?0x[0-9a-f]+)(\(%rip\))?")
     scan = re.compile(r"(bsr|bsf|tzcnt|lzcnt|popcnt)\s+%(\w+),%(\w+)")
     bt = re.compile(r"bt\s+%(\w+),[^%]*\(.*\)")
     lea = re.compile(r"lea\s+0x0\(%rip\),%(\w+)")
@@ -117,6 +152,21 @@ def instructions_by_operand(path):
             if len(parts) < 3 or not parts[0].endswith(":"):
                 continue
             text = parts[2].partition("#")[0].strip()
+            if m := mask.fullmatch(text):
+                op, imm, disp, base, index, scale = m.groups()
+                if base in regs and (index is None or index in regs):
+                    ea = dict(base=base, index_reg=index, scale=int(scale or 1),
+                              disp=int(disp or "0", 16) % (1 << 64))
+                    hits["lock_" + op, int(imm, 16)].append(
+                        (int(parts[0][:-1], 16), list(bytes.fromhex(parts[1])), ea))
+                continue
+            if m := store.fullmatch(text):
+                src, seg, disp, relative = m.groups()
+                if src in regs and regs[src][0] == "q":
+                    pc, raw = int(parts[0][:-1], 16), list(bytes.fromhex(parts[1]))
+                    addr = (int(disp, 16) + (pc + len(raw) if relative else 0)) % (1 << 64)
+                    hits["store", "q", seg, addr].append((pc, raw, src, bool(relative)))
+                continue
             if m := scan.fullmatch(text):
                 op, src, dst = m.groups()
                 if src in regs and dst in regs and regs[src][0] == regs[dst][0]:
@@ -152,6 +202,24 @@ def proposals(elf, selected):
     for (name, family), group in selected.items():
         fn = symbols.get(name)
         if not fn:
+            continue
+        if family == discharge.BARRIER:
+            # All zero-width cuts may coincide, including with real instructions.
+            for site, digest in group:
+                yield dict(site_sha256=digest, pc=fn["addr"], function=fn, instruction="barrier",
+                           width=0, bytes=[], multiplicity=len(group), block=site["block"],
+                           index=site["index"]), [s for s, _ in group]
+            continue
+        if isinstance(family, tuple) and family[0].startswith("lock_"):
+            op, mask = family
+            pool = hits[op, mask % 256]
+            matches = [(pc, raw, ea) for pc, raw, ea in pool
+                       if fn["addr"] <= pc and pc + len(raw) <= fn["addr"] + fn["size"]]
+            if len(matches) == len(group) and len({pc for pc, _, _ in matches}) == len(group):
+                for (pc, raw, ea), (site, digest) in zip(matches, group, strict=True):
+                    yield dict(site_sha256=digest, pc=pc, function=fn, instruction=op,
+                               width=8, bytes=raw, multiplicity=len(group), mask=mask, **ea,
+                               block=site["block"], index=site["index"]), [s for s, _ in group]
             continue
         if isinstance(family, tuple):
             start = fn["addr"]
@@ -189,9 +257,16 @@ def key_literal(site):
 
 
 def literal(row, keys):
+    if "mask" in row:
+        idx = "some ." + row["index_reg"] if row["index_reg"] else "none"
+        return (f"⟨{keys}, {linked_array.literal(row['function'])}, ⟨{row['pc']}, {row['bytes']}⟩, "
+                f".{row['base']}, {idx}, .s{row['scale']}, {row['disp']}, "
+                f"{str(row['instruction'] == 'lock_or').lower()}, {row['mask']}⟩")
     if "operand" not in row:
         return f"⟨{keys}, {linked_array.literal(row['function'])}, ⟨{row['pc']}, {row['bytes']}⟩⟩"
-    family = ".mov ." + row["register"] if row["instruction"] == "mov" else "." + row["instruction"]
+    family = "." + row["instruction"]
+    if row["register"]:
+        family += " ." + row["register"]
     size = {8: "b", 16: "w", 32: "d", 64: "q"}[row["width"]]
     return (f"⟨{keys}, {linked_array.literal(row['function'])}, {linked_array.literal(row['operand'])}, "
             f"{json.dumps(row['operand']['name'])}, .{row['segment']}, .{size}, {family}, "
@@ -207,7 +282,7 @@ def replay(work, binary):
         raise ValueError("unsupported ELF load map")
     header, segments, _ = layout
     proposed = list(proposals(elf, dict(candidates(work))))
-    counts = Counter(row["pc"] for row, _ in proposed)
+    counts = Counter(row["pc"] for row, _ in proposed if row["bytes"])
     image = translated.compile_image(binary, work, header, segments)
     proof = work / "InlineReplay.lean"
     rows = []
@@ -219,20 +294,26 @@ def replay(work, binary):
         batches = defaultdict(list)
         for sites, group in groupby(proposed, key=lambda pair: pair[1]):
             items = list(group)
-            mapped = [(row, translated.executable(segments, row["pc"], len(row["bytes"])))
-                      for row, _ in items]
-            if any(j is None or counts[row["pc"]] != 1 for row, j in mapped):
+            barrier = items[0][0]["instruction"] == "barrier"
+            mapped = [(row, translated.executable(segments, row["pc"],
+                       row["function"]["size"] if barrier else len(row["bytes"]))) for row, _ in items]
+            if any(j is None or (not barrier and counts[row["pc"]] != 1) for row, j in mapped):
                 continue
             name = f"sites{len(rows)}"
             print(f"def {name} : List EnvSpec.Asm.Key := [",
                   ",\n".join(map(key_literal, sites)), "]", sep="\n", file=out)
-            for (row, j), site in zip(mapped, sites, strict=True):
-                slot = len(rows)
-                ns = "" if "operand" in row else "Solver.EndToEnd.LinkedReadTemplate."
-                print(f"def binding{slot} : {ns}Binding := {literal(row, name)}", file=out)
-                batches[j, ns].append(slot)
+            for n, ((row, j), site) in enumerate(zip(mapped, sites, strict=True)):
+                if not barrier or n == 0:
+                    slot = len(rows)
+                    ns = ("Solver.EndToEnd.LinkedBarrier." if barrier else
+                          "Solver.EndToEnd.LinkedMask." if "mask" in row else
+                          "" if "operand" in row else "Solver.EndToEnd.LinkedReadTemplate.")
+                    print(f"def binding{slot} : {ns}Binding := {literal(row, name)}", file=out)
+                    batches[j, ns].append(slot)
+                row["binding"] = f"binding{slot}"
                 rows.append(row)
                 closed.add(json.dumps(site, sort_keys=True))
+        theorems = {}
         for (j, ns), slots in batches.items():
             for offset in range(0, len(slots), 32):
                 batch = slots[offset:offset+32]
@@ -244,7 +325,9 @@ def replay(work, binary):
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}Ok do "
                       'throwError "inline audit failed"', sep="\n", file=out)
                 for i in batch:
-                    rows[i].update(theorem=name + "Ok", binding=f"binding{i}")
+                    theorems[f"binding{i}"] = name + "Ok"
+        for row in rows:
+            row["theorem"] = theorems[row["binding"]]
     translated.check_proof(work, proof)
     if len(closed) != len(rows) or binary.read_bytes() != elf.data:
         raise ValueError("duplicate site or changed executable")
@@ -252,7 +335,7 @@ def replay(work, binary):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     return dict(elf_sha256=sha256(elf.data).hexdigest(), image_sha256=linked.digest(image),
                 replay_sha256=linked.digest(proof), receipts_sha256=linked.digest(receipts),
-                sites=len(rows)), closed
+                by_instruction=Counter(row["instruction"] for row in rows), sites=len(rows)), closed
 
 
 if __name__ == "__main__":

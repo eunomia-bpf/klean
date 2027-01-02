@@ -1,7 +1,9 @@
 import Lean
+import Solver.Resource
+import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 
-open Lean Solver.Certificate Solver.EndToEnd
+open Lean Solver.Certificate Solver.EndToEnd Solver.Resource
 
 /-- Breadth-first search over proof bodies only. A type, import, or
 registration in the axiom audit cannot introduce a witness edge. -/
@@ -23,8 +25,19 @@ private def witness (env : Environment) (root target : Name) : Elab.Command.Comm
 
 run_cmd do
   let env ← getEnv
-  for root in [``LinkedCounter.closed, ``LinkedCounter.Fast.replay] do
-    for target in [``Iris.BI.sep_mono_left, ``UPred.bupd_ownM_update, ``MoverLogic.thread_effect_reducible,
-                   ``MoverLogic.right_commute_state] do
+  let ownership := [``Iris.BI.sep_mono_left, ``UPred.bupd_ownM_update]
+  let moves := [``MoverLogic.thread_effect_reducible, ``MoverLogic.right_commute_state]
+  let machine := [``Solver.Core.Reachable.invariant_induction]
+  -- Check both the machine lift and the property-specific proof it uses.
+  for (root, targets) in [
+      (``LinkedCounter.closed, ownership ++ moves),
+      (``LinkedCounter.Fast.replay, ownership ++ moves),
+      (``PreemptionClosure.replay, ownership ++ machine),
+      (``Solver.Resource.verified, ``Solver.Resource.sound :: machine),
+      (``verifiedNet, ``soundNet :: machine),
+      (``Correlated.verified_correlated, ``Correlated.sound_correlated :: machine),
+      (``Nested.verified, ``Nested.sound :: machine),
+      (``Shared.verified, ``Shared.sound_shared :: machine)] do
+    for target in targets do
       let path ← witness env root target
       IO.println (String.intercalate " -> " (path.map toString))

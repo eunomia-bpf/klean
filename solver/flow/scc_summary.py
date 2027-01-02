@@ -1416,6 +1416,12 @@ def render_relocations(rows, paths):
     lines = ["namespace SlotReplay", "open Solver.Binary.Artifact Solver.CallGraph.Relocation",
              f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}",
              f"noncomputable def linked : File := load_map% {json.dumps(str(image.resolve()))}"]
+    # Reads come from extraction alone, before any relocation is matched.
+    reads = [f'⟨{i}, {ordinal}, [' +
+             ", ".join(f'({list(table.encode())}, {offset})' for table, offset in site["slots"]) + ']⟩'
+             for i, row in enumerate(rows) for ordinal, site in enumerate(row["sites"])
+             if site.get("relocations")]
+    lines.append(f'def reads : List Read := [{", ".join(reads)}]')
     count = 0
     for i, row in enumerate(rows):
         for ordinal, site in enumerate(row["sites"]):
@@ -1430,7 +1436,7 @@ def render_relocations(rows, paths):
                                f', {r["ph"]}, {r["file_offset"]}⟩')
             key = f'{i}_{ordinal}'
             lines.append(f'def column{key} : Column := ⟨{i}, {ordinal}, [{", ".join(entries)}]⟩')
-            lines.append(f'theorem bound{key} : column{key}.Bound graph obj linked :=\n'
+            lines.append(f'theorem bound{key} : column{key}.Bound graph reads obj linked :=\n'
                          f'  Column.bound (by decide +kernel)')
             count += 1
     lines.append("end SlotReplay")

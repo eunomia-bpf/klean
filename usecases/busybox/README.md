@@ -367,9 +367,11 @@ Lean checks the following facts for this invocation.
 
 The machine result assumes the application reaches the installed function
 with that buffer and the library forwards its arguments. A successful
-read fixes the count and proves that every source byte resolves. The
-translated user steps preserve physical RAM and the TLB, so the same
-bytes reach the stub. Lean checks the return address against the captured
+read fixes the count and proves that every source byte resolves. Every
+byte which a translated user step adds to the virtual store is also
+written to physical RAM through the user view, and a store into a
+write-protected frame has no successor. Bytes stored before the stub are
+therefore the bytes the copy reads. Lean checks the return address against the captured
 write PC and verifies its canonicality. The translated entry
 block, physical copy, synchronous device execution and SYSRET share RAM at
 their boundaries.
@@ -379,30 +381,37 @@ The 21 pushes build the frame and the exit pops it, switches to the second
 stack and reloads the user's RSI, RDI and RSP. Their bytes, the two GS
 exchanges and the padding before SYSRETQ match the loaded kernel image.
 Every register except RAX therefore has its value from the trap. The
-generated proof also exhibits a kernel state which meets the premise below.
+generated proof also exhibits a quiet kernel state for the handler premise.
 
-That premise does not constrain any kernel execution. The body state it names
-is existential, so once one state meeting the frame obligation exists,
-`FullWrite.Handled` is equivalent to assuming the register file at SYSRETQ
-(`FullWrite.Handled.iff_ready`). The replayed entry and exit show that such a
-register file is consistent with the decoded frame. They do not show that the
-kernel produces it, and the count of open execution premises is unchanged.
+Lean then replays the decoded fast path between the save and the test:
+`do_syscall_64`, the compare tree in `x64_sys_call`, `__x64_sys_write`, and
+the exit work back to the test instruction. It checks that the service
+receives the caller's three arguments, that the returned count is stored
+in the saved RAX slot, that the other saved slots and the callee-saved
+registers survive, and that the success byte is nonzero. On this path the
+kernel does not read the saved original RAX: the number arrives in RSI.
+Changing the result offset or the success byte in a copy of the image
+makes the certificate fail.
 
-The client side has two limits of its own. This build has no applet which
-writes to standard output without first calling `xmalloc`: `echo` allocates
-even without arguments. The replayed user steps also store only into the
-virtual store, while the copied bytes are read from physical memory, so no
-theorem about the present machine can derive the payload from those stores.
-
-The handler body between those two sequences is not executed. It must
-return with the same frame pointer and a nonzero success byte, leave the
-saved slots alone and write the copy count into the RAX slot. It must also
-connect the sites and route the bytes. The kernel data and GS base are
-arbitrary, subject to the disjointness of the entry words from the frame.
-The image is the unpatched ELF file. Under those premises the caller reads
-all 12 bytes and receives 12 in RAX. Given a continuation
+The write service and the user-mode exit preparation are not executed.
+Each is assumed to return under the calling convention, the service with
+the copy count. The task words read on this path are assumed quiet, the
+saved trap flag clear and the return address in user range. STI, CLI and
+the GS exchanges only advance the instruction pointer or stay outside the
+model. The image is the unpatched ELF file. Under those premises the
+caller reads all 12 bytes and receives 12 in RAX. Given a continuation
 that compares that count with the request and reaches the exit stub, the
 next trap carries status zero. Runtime loading, the intervening control
-paths, coherence of stack operands, actual device readiness, physical
-delivery and process termination remain open. The host trace supplies no
-evidence of UART traffic.
+paths, the application code which fills the buffer, actual device
+readiness, physical delivery and process termination remain open. The
+host trace supplies no evidence of UART traffic.
+
+The handler premise of the certificate names existential kernel states. Once one quiet state exists,
+`FullWrite.Handled` is equivalent to assuming the register file at SYSRETQ
+(`FullWrite.Handled.iff_ready`). The replay shows that this register file is
+what the decoded fast path computes under the two contracts above. It does
+not show that a kernel execution takes that path.
+
+The client side has a limit of its own. This build has no applet which
+writes to standard output without first calling `xmalloc`: `echo` allocates
+even without arguments, so the buffer contents remain a premise.

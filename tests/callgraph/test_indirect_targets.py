@@ -447,6 +447,8 @@ entry:
 target datalayout = "e-p:64:64"
 @ops = internal constant [3 x ptr] [ptr @left, ptr @right, ptr @left]
 @alt = internal constant [2 x ptr] [ptr @right, ptr @right]
+@twin = internal constant [2 x ptr] [ptr @right, ptr @right]
+@spare = internal constant [1 x ptr] [ptr @left]
 define internal i32 @left() {
 entry:
   ret i32 1
@@ -463,7 +465,10 @@ entry:
   %q = getelementptr [2 x ptr], ptr @alt, i64 0, i64 %i
   %g = load ptr, ptr %q
   %w = call i32 %g()
-  ret i32 %w
+  %r = getelementptr [2 x ptr], ptr @twin, i64 0, i64 %i
+  %h = load ptr, ptr %r
+  %x = call i32 %h()
+  ret i32 %x
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -474,7 +479,7 @@ entry:
             subprocess.run(["ld", "-e", "caller", "-o", image, obj], check=True)
             report, stats = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image,
                                           "--out-lean", replay, replay=True)
-            self.assertEqual(stats["relocated_sites"], 2)
+            self.assertEqual(stats["relocated_sites"], 3)
             caller = next(r for r in report["rows"] if r["name"] == "caller")
             first = caller["sites"][0]["relocations"][0]
             self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
@@ -497,7 +502,27 @@ entry:
                     changed[offset:offset + width] = value.to_bytes(width, "little")
                     obj.write_bytes(changed)
                     self.assertNotEqual(check().returncode, 0)
+            # The section's last record belongs to @spare, which no column
+            # names. Move only its r_offset onto the first record's slot.
+            with self.subTest("second record"):
+                changed = bytearray(original)
+                size, = struct.unpack_from("<Q", original, header + 32)
+                spare = start + size - 24
+                self.assertEqual(size // 24, 8)
+                changed[spare:spare + 8] = original[record:record + 8]
+                obj.write_bytes(changed)
+                self.assertNotEqual(check().returncode, 0)
             obj.write_bytes(original)
+            # The twin table has equal targets; only its identity differs.
+            with self.subTest("other table"):
+                lines = code.splitlines()
+                caller_index = report["rows"].index(caller)
+                alt, twin = (next(n for n, line in enumerate(lines) if line.startswith(
+                    f"def column{caller_index}_{k} : Column")) for k in (1, 2))
+                lines[alt] = lines[twin].replace(f"column{caller_index}_2", f"column{caller_index}_1").replace(
+                    f"⟨{caller_index}, 2, [", f"⟨{caller_index}, 1, [")
+                replay.write_text("\n".join(lines))
+                self.assertNotEqual(check().returncode, 0)
             key = f": Column := ⟨{report['rows'].index(caller)}, 0, ["
             self.assertIn(key, code)
             replay.write_text(code.replace(key, key.replace(", 0, [", ", 1, [")))

@@ -637,3 +637,22 @@ private def needArg : Fn :=
 #guard (runEntry needArg 5 [] = none)
 -- The same function with its argument returns the increment.
 #guard (runEntry needArg 5 [4] = some 5)
+
+-- `switch` dispatch masks both the selector and each case value to 64 bits,
+-- so an out-of-range case still matches, a negative case matches the masked
+-- selector, and the first duplicate case wins; a non-matching selector falls
+-- through to the default. A `switch` on `undef` is already pinned above to
+-- take the default, so only the masking and order pins remain here.
+#guard (match finish empty (.i 32) (.switch (.int 64 2) "d" [⟨1, "one"⟩, ⟨2, "two"⟩]) with
+  | some (.jump "two") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 2) "d" [⟨2^64 + 2, "big"⟩]) with
+  | some (.jump "big") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 (-1)) "d" [⟨-1, "neg"⟩]) with
+  | some (.jump "neg") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 1) "d" [⟨1, "first"⟩, ⟨1, "second"⟩]) with
+  | some (.jump "first") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 3) "d" [⟨1, "one"⟩]) with
+  | some (.jump "d") => true | _ => false)
+-- A poison selector has no successor, as pinned above; a `switch` whose
+-- selector is an unbound register rejects rather than taking the default.
+#guard (finish empty (.i 32) (.switch (.reg "missing") "d" [⟨1, "one"⟩])).isNone

@@ -718,7 +718,27 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
-        return {"result": result, "op": "alloca", "raw": s}
+        ins = {"result": result, "op": "alloca", "raw": s}
+        # Resolve the element stride and constant count now, while the
+        # module data layout is available. An alloca the layout cannot
+        # size, or whose count is not a constant, carries no usable
+        # pointer: `emit_insn` then gives it no result.
+        body = s[len(kw):].strip()
+        if body.startswith("inalloca "):
+            body = body[len("inalloca "):]
+        elem, end = read_ty(body, 0)
+        if abi is not None and abi.available and elem:
+            layout = abi.layout(elem)
+            rest = body[end:].strip()
+            count = "i64 1"
+            if rest.startswith(","):
+                piece = strip_attrs(split_top(rest[1:])[0])
+                count = piece if re.fullmatch(r"i[1-9]\d* \d+", piece) else None
+            if layout is not None and layout["size_bits"] % 8 == 0 and count:
+                ins["elem"] = elem
+                ins["stride_bytes"] = layout["size_bits"] // 8
+                ins["count"] = count
+        return ins
     if kw == "getelementptr":
         # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
         body = s[len("getelementptr"):].strip()
@@ -1681,6 +1701,11 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
+    if op == "alloca":
+        if "stride_bytes" in ins:
+            return (f"{norm(ins.get('result'))} = alloca {ins.get('elem')} "
+                    f"stride={ins['stride_bytes']} count={ins.get('count')}")
+        return f"{norm(ins.get('result'))} = ?:alloca"
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -1727,7 +1752,7 @@ def canon_insn(ins, norm):
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
     if op == "alloca":
-        return f"{ins['result']} = alloca {ins.get('raw')}"
+        return f"{ins.get('result')} = ?:alloca"
     if op in ("load", "store"):
         return f"{ins['result']} = {op} {ins.get('raw')}"
     if op in ("extractvalue", "insertvalue"):
@@ -1999,11 +2024,13 @@ def emit_insn(ins, entry_slot=None):
             operands = "i64", "undef", "undef"
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
-    elif op == "alloca":
-        raw = ins.get("raw", "")
-        m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)
-        ty = m.group(1) if m else "i8"
-        body = f"Instr.alloca {lean_ty(ty)} none"
+    elif op == "alloca" and "stride_bytes" in ins:
+        # The evaluator scales the count by the element stride, so emit
+        # the allocation as a byte array of that stride. An unresolved
+        # alloca falls through to `extram` below: no usable pointer.
+        bits, value = ins["count"].split()
+        body = (f"Instr.alloca (Ty.arr {ins['stride_bytes']} (Ty.i 8)) "
+                f"(some (Val.int {iw(bits)} {value}))")
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"

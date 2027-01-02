@@ -155,6 +155,7 @@ jobs:
         run: |
           python3 tests/summary/check.py
           python3 tests/extractor/test_constant_operand.py
+          python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py

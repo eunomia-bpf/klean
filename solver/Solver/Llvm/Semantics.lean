@@ -261,6 +261,26 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
 def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
   (evalScalar r bits v).bind Scalar.concrete
 
+/-- The word a branch or switch reads: the operand at the terminator's width.
+Registers and arguments are held unmasked, so this masks them as literals are. -/
+def controlWord (r : Rt) (bits : Nat) (v : Val) : Option Word :=
+  (evalVal r bits v).map (maskU bits)
+
+/- A comparison or overflow bit is already within the i1 width. Generated
+branch proofs rely on `simp` to drop the mask from such a guard. -/
+@[simp] theorem boolWord_mod_two (p : Prop) [Decidable p] :
+    (if p then 1 else 0 : Nat) % 2 = if p then 1 else 0 := by
+  split <;> rfl
+
+@[simp] theorem boolToNat_mod_two (b : Bool) : b.toNat % 2 = b.toNat := by
+  cases b <;> rfl
+
+/-- A word already within the width is read as it is. -/
+theorem controlWord_of_lt {r : Rt} {bits : Nat} {v : Val} {x : Word}
+    (run : evalVal r bits v = some x) (small : x < 2 ^ bits) :
+    controlWord r bits v = some x := by
+  simp [controlWord, run, maskU, Nat.mod_eq_of_lt small]
+
 /-- Resolve an integer index value: a constant keeps its signed value; a
 register is read from the state at the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
@@ -1060,8 +1080,8 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         -- Keep the choice inside the word for symbolic conditions. A missing
         -- or poisoned unchosen operand must not affect the selected value.
         match evalScalar r ty.bits t, evalScalar r ty.bits f with
-        | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
-        | a, b => return bind (← if cv != 0 then a else b)
+        | some (.word a), some (.word b) => return bind (.word (if maskU 1 cv != 0 then a else b))
+        | a, b => return bind (← if maskU 1 cv != 0 then a else b)
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .ptrtoint tw v => return bind (← evalPtrtoint tw (← evalScalar r 64 v))
@@ -1209,9 +1229,9 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
   | .br t => return .jump t
-  | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
+  | .cbr c t e => return .jump (if (← controlWord r 1 c) != 0 then t else e)
   | .switch v d cases =>
-      let w ← evalVal r 64 v
+      let w ← controlWord r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
   -- The template chooses the destination and may have effects. Neither is
   -- modeled here, so the fallthrough label is not a sound default.

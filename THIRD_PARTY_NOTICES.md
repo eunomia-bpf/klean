@@ -1,6 +1,6 @@
 # Third-Party Notices and Licenses
 
-`eunomia-bpf/leancc` is licensed under the **Apache License, Version 2.0**
+`eunomia-bpf/leancc` is licensed under the **MIT License**
 (see [`LICENSE`](LICENSE)). This file documents all third-party libraries
 linked via Lake or vendored directly under `solver/Solver/ThirdParty/`,
 including exact provenance, copyright notices, modification summaries, and
@@ -54,7 +54,7 @@ SOFTWARE.
 [Upstream source](https://github.com/mit-pdos/xv6iris/tree/5cb9df992c45829f6210b3e4176962d7b7a4c408/MachCSL)
 at commit `5cb9df992c45829f6210b3e4176962d7b7a4c408` (MIT).
 
-The two files in `solver/Solver/ThirdParty/MachCSL/` include provenance
+The three files in `solver/Solver/ThirdParty/MachCSL/` include provenance
 headers and retain the upstream namespace.
 
 - `OwnAllocSame.lean` allocates two resources at one fresh name in distinct
@@ -64,6 +64,16 @@ headers and retain the upstream namespace.
 - `KApply.lean` retains the three BI proofs for applying a rule with two
   spatial hypotheses. The tactic implementation and its commentary are
   omitted.
+- `BvLemmas.lean` retains the core `BitVec` / `Nat` facts that use only
+  `decide`, `simp`, `omega` and `BitVec` lemmas: zero-extension of a
+  16-bit word to 32 bits, sign/zero-extension immediates, the sign-bit
+  rule for non-negative 32-bit words, the byte-difference identity,
+  `toInt` of a small `ofNat`, and injectivity of adding a small count
+  to a 64-bit word. Two upstream lemmas proved only with `bv_decide`
+  (`va_aligned`, `add_sext_4056`) are omitted so the file uses no
+  `bv_decide`; the upstream `Std.Tactic.BVDecide` import is likewise
+  omitted. `zext32_toNat` is consumed by
+  `Solver.Machine.Arch.X86.Broadcast.Request.count_eq`.
 
 ```text
 MIT License
@@ -108,7 +118,7 @@ These libraries remain separate external packages fetched by Lake under
 | `exporter/` | optional OCaml/Rocq exporter; mixed LGPL-2.1-or-later and Apache-2.0 per file header |
 | `tools/`, etc. | Apache-2.0 |
 
-Leancc code is Apache-2.0 and links against `verifier/` and `compcert-port/` as
+Leancc code is MIT-licensed and links against `verifier/` and `compcert-port/` as
 separate Lake modules without relicensing them.
 
 ### 2. bpflean (`eunomia-bpf/bpflean`)
@@ -135,7 +145,7 @@ separate Lake modules without relicensing them.
 - **Imported modules**: `EDSL.ELF.Format`, `EDSL.ELF.Loader`, `EDSL.Concurrency.TSOWord`, `EDSL.Concurrency.C23Atomic.OrderCoherence`, `EDSL.Concurrency.C23Atomic.ReleaseSequence`, `EDSL.Concurrency.C23Atomic.Check.Soundness`, `EDSL.Concurrency.Linearizability`, and `EDSL.WordMath.Popcount` (including their upstream transitive imports). Other upstream modules are not imported.
 - **Modifications**: None. The upstream modules are used unmodified as a Lake dependency; the checked theorems in `.klean/AxiomCheck.lean` are audited against the standard axioms only.
 
-Licensed under the Apache License, Version 2.0 (see repository root [`LICENSE`](LICENSE)).
+Licensed under the Apache License, Version 2.0 (see upstream repository).
 
 ### 6. Iris-Lean v4.35.0, Batteries and Qq
 

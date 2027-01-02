@@ -201,20 +201,33 @@ def has_assembly(fn):
     return any(i["op"] == "call_asm" for _, ins in fn["blocks"] for i in ins)
 
 
+def assembly_classes(fn):
+    """Receipt fields: any assembly statement, and any whose template is not blank."""
+    return dict(assembly=has_assembly(fn),
+                nonblank_assembly=any(i["op"] == "call_asm" and not barrier(i)
+                                      for _, ins in fn["blocks"] for i in ins))
+
+
 def resumable(ins):
     """Mirror StepBound.AsmGoto: an inline-assembly `callbr` without outputs."""
     return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
 
 
-def step_plan(fn, *, calls=False, gotos=False):
-    """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
+def step_plan(fn, *, calls=False, assembly=False, gotos=False):
+    """Propose longest-path budgets for scalar CFGs.
+
+    `calls` admits returning calls and `assembly` admits body assembly
+    statements; `intrinsic` and `lowered` instructions are always admitted.
+    """
     # An assembly statement counts once, like a returning call.
-    body = SCALAR | {"store"} | ({"call", "call_asm"} if calls else set())
+    body = (SCALAR | {"store"} | ({"call"} if calls else set())
+            | ({"call_asm"} if assembly else set()))
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
         if not ins or any(
-                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
+                i["op"] not in body and not intrinsic(i) and not modelled(i)
+                and not (calls and barrier(i)) for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
@@ -235,12 +248,16 @@ def step_plan(fn, *, calls=False, gotos=False):
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
     if calls_out(fn) or has_assembly(fn):
-        return step_plan(fn, calls=True)
+        return step_plan(fn, calls=True, assembly=True)
     return None
 
 
 def goto_step_plan(fn):
-    """Only functions with an `asm goto`, which no other step-bound search admits."""
+    """Only functions with an `asm goto`, which no other step-bound search admits.
+
+    The branching row's replay guard rejects non-blank body assembly, so such
+    mixed functions stay unproposed here.
+    """
     if any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins):
         return step_plan(fn, calls=True, gotos=True)
     return None
@@ -259,13 +276,6 @@ def loop_step_plan(fn):
     plan = forward.solve(fn).get("StepBound")
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     return plan if isinstance(plan, dict) else None
-
-
-def returning_loop_step_plan(fn):
-    """Loops in functions with calls or assembly statements, on the returning machine."""
-    if not (calls_out(fn) or has_assembly(fn)):
-        return None
-    return forward.solve(fn, calls=True).get("StepBound")
 
 
 def store_sources(fn, *, calls=False):
@@ -404,9 +414,9 @@ def returning_plans(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1],
-                                               assembly=has_assembly(fn))
+                                               **assembly_classes(fn))
     elif loop := returning_loop_step_plan(fn):
-        result[RETURNING_LOOPS] = dict(loop, assembly=has_assembly(fn))
+        result[RETURNING_LOOPS] = dict(loop, **assembly_classes(fn))
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
@@ -558,9 +568,10 @@ def replay(work, build, pack, lock, inventory, units):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
-                    if receipt.get("assembly"):
-                        assembly[key, "checked"] += 1
-                        assembly[key, "closed"] += not receipt["residual"]
+                    for subset in ("assembly", "nonblank_assembly"):
+                        if receipt.get(subset):
+                            assembly[key, subset, "checked"] += 1
+                            assembly[key, subset, "closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
     result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
@@ -595,9 +606,11 @@ def replay(work, build, pack, lock, inventory, units):
     # Subsets of the two returning rows. Nothing inside a statement is claimed.
     for row, key in (("returning_calls", "returning_step_bounds"),
                      ("returning_loops", RETURNING_LOOPS)):
-        result["step_bounds"][row]["inline_assembly"] = tiers(
-            inventory["functions_extracted"],
-            {c: assembly[key, c] for c in ("checked", "closed")})
+        for name, subset in (("inline_assembly", "assembly"),
+                             ("nonblank_assembly", "nonblank_assembly")):
+            result["step_bounds"][row][name] = tiers(
+                inventory["functions_extracted"],
+                {c: assembly[key, subset, c] for c in ("checked", "closed")})
     result["step_bounds"]["asm_goto"] = dict(
         property="upper bound on own steps, functions with asm goto; each return and "
                  "branch counts once, callee and assembly instructions excluded",

@@ -182,3 +182,44 @@ example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 2] [0] 1)) (.leaf 1 goodL
 example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 1] [0] 1)) (.leaf 1 goodLock)) = true := by decide
 -- A `need` after writing a constant of zero is rejected.
 example : check (.fork 1 (.leaf 0 (setFn [.set 0, .need] [0] 0)) (.leaf 1 goodLock)) = false := by decide
+
+/-- Zero-amount locks, `checkNet`'s rejection of `save`/`set`, and the
+`ofTrace`/`run`/`Tx` boundary values: an `acq 0` or `rel 0` is the identity,
+so only a summary that invents a delta for it is rejected; `checkNet` never
+reads saved or constant outcomes, so any `save`, `restore` or `set` function
+is rejected there even when `check` accepts it. -/
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.acq 0] [0])) (.leaf 1 goodLock)) = true := by decide
+example : check (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.rel 0] [0])) (.leaf 1 goodLock)) = true := by decide
+-- An `acq 0` claiming a nonzero return delta is rejected.
+example : check (.fork 1 (.leaf 0 (line ⟨0, 1, [1], []⟩ [.acq 0] [0])) (.leaf 1 goodLock)) = false := by decide
+-- `checkNet` rejects a save/restore function outright.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [0], []⟩ [.save, .restore] [0])) (.leaf 1 goodLock)) = false := by decide
+-- `checkNet` rejects a `set` function outright.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 0, [], [0]⟩ [.set 0] [0])) (.leaf 1 goodLock)) = false := by decide
+-- `checkNet` rejects a callee with a constant outcome.
+example : checkNet (.fork 1 (.leaf 0 (line ⟨0, 1, [0], []⟩ [.acq 1, .call 1, .rel 1] [0]))
+  (.leaf 1 (line ⟨0, 0, [0], [1]⟩ [.set 1] [0]))) = false := by decide
+-- `Nested.admits` admits a balanced function at its own key.
+example : Nested.admits (.fork 1 (.leaf 0 goodLock) (.leaf 1 goodLock)) 1 = true := by decide
+-- `Nested.balanced` ignores the peak but not a constant outcome.
+example : Nested.balanced ⟨0, 5, [], []⟩ = true := by decide
+example : Nested.balanced ⟨0, 0, [], [1]⟩ = false := by decide
+-- `ofTrace` of a lone acquisition: no requirement, net +1, peak 1.
+example : (Solver.Resource.ofTrace [true]).req = 0 := by decide
+example : (Solver.Resource.ofTrace [true]).delta = 1 := by decide
+example : (Solver.Resource.ofTrace [true]).peak = 1 := by decide
+-- `run` from a nonzero starting count, and two releases from zero.
+example : run 2 [false] = some 1 := by decide
+example : run 0 [false, false] = none := by decide
+/-- `set` tamperings continued: a written constant above the claimed peak,
+a successor that forgets the saved height, and a second restore after the
+save was consumed must be rejected. -/
+-- Writing 2 while claiming peak 1 is rejected by `fits`.
+example : check (.fork 1 (.leaf 0 (setFn [.set 2] [2] 1)) (.leaf 1 goodLock)) = false := by decide
+-- Writing 2 and claiming peak 2 with the matching constant is accepted.
+example : check (.fork 1 (.leaf 0 (setFn [.set 2] [2] 2)) (.leaf 1 goodLock)) = true := by decide
+-- A restore keeps the saved height, so a second restore after a save is accepted.
+example : check (.fork 1 (.leaf 0 (saveFn [.save, .restore, .restore] [] true [0] [])) (.leaf 1 goodLock)) = true := by decide
+-- A successor that lists the plain height but no marked saved height is rejected.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
+    ⟨[.restore], [], true, [1], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide

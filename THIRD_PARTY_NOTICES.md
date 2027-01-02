@@ -54,7 +54,7 @@ SOFTWARE.
 [Upstream source](https://github.com/mit-pdos/xv6iris/tree/5cb9df992c45829f6210b3e4176962d7b7a4c408/MachCSL)
 at commit `5cb9df992c45829f6210b3e4176962d7b7a4c408` (MIT).
 
-The two files in `solver/Solver/ThirdParty/MachCSL/` include provenance
+The three files in `solver/Solver/ThirdParty/MachCSL/` include provenance
 headers and retain the upstream namespace.
 
 - `OwnAllocSame.lean` allocates two resources at one fresh name in distinct
@@ -64,6 +64,16 @@ headers and retain the upstream namespace.
 - `KApply.lean` retains the three BI proofs for applying a rule with two
   spatial hypotheses. The tactic implementation and its commentary are
   omitted.
+- `BvLemmas.lean` retains the core `BitVec` / `Nat` facts that use only
+  `decide`, `simp`, `omega` and `BitVec` lemmas: zero-extension of a
+  16-bit word to 32 bits, sign/zero-extension immediates, the sign-bit
+  rule for non-negative 32-bit words, the byte-difference identity,
+  `toInt` of a small `ofNat`, and injectivity of adding a small count
+  to a 64-bit word. Two upstream lemmas proved only with `bv_decide`
+  (`va_aligned`, `add_sext_4056`) are omitted so the file uses no
+  `bv_decide`; the upstream `Std.Tactic.BVDecide` import is likewise
+  omitted. `zext32_toNat` is consumed by
+  `Solver.Machine.Arch.X86.Broadcast.Request.count_eq`.
 
 ```text
 MIT License

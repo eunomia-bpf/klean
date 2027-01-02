@@ -958,12 +958,30 @@ def memCall (c : Call) : Option String :=
   | .fn n => if isMemName n then some n else none
   | _ => none
 
-/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
+/-- A literal operand records its declared width. Other operands do not, so
+the extractor checks their types. -/
+def Val.literalFits (width : Nat) : Val → Bool
+  | .int bits _ => bits == width
+  | _ => true
+
+/-- An integer literal is never a pointer operand. -/
+def Val.literalPointer : Val → Bool
+  | .int .. => false
+  | _ => true
+
+/-- The literal operands of a memory intrinsic agree with its overload. -/
+def MemIntrinsic.literalsFit (op : MemIntrinsic) (w : Nat) (dst src len volatile : Val) : Bool :=
+  dst.literalPointer && (if op = .set then src.literalFits 8 else src.literalPointer) &&
+    len.literalFits w && volatile.literalFits 1
+
+/-- Memory after a memory intrinsic. Literal operands must have the overload's
+types. Pointers, length and volatile flag must be
 defined. A zero length accesses nothing. `memcpy` ranges must be equal or
 disjoint; `memmove` has no such condition. -/
 def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let (op, w) ← MemIntrinsic.parse name
   let [dst, src, len, volatile] := args | none
+  guard (op.literalsFit w dst src len volatile)
   let d ← evalVal r 64 dst
   let n ← evalVal r w len
   let v ← evalVal r 1 volatile
@@ -1089,10 +1107,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
-  | .alloca elem count =>
+  | .alloca elem count bits =>
       let n ← match count with
-        | some c => evalVal r 64 c
+        | some c => (evalVal r bits c).map (maskU bits)
         | none => some 1
+      -- A block offset has 64 bits: a larger extent has no pointer encoding.
+      guard (allocSize elem * n < 2 ^ 64)
       let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>

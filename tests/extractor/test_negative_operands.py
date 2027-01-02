@@ -53,7 +53,7 @@ class NegativeAllocaCounts(unittest.TestCase):
                       emit("%p = alloca i32, i64 2"))
         self.assertIn("Instr.alloca (Ty.i 32) (some (Val.reg \"n\"))",
                       emit("%p = alloca i32, i64 %n"))
-        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 -1))",
+        self.assertIn("Instr.alloca (Ty.i 32) (some (Val.int 64 (-1)))",
                       emit("%p = alloca i32, i64 -1"))
 
     def test_alloca_poison_or_undef_count_is_extram(self):

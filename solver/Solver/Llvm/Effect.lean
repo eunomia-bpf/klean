@@ -246,7 +246,7 @@ theorem mem_frame {r t : Rt} {name : Option String} {c : Call}
     obtain ⟨_, mem, write, rfl⟩ := applyInstr_mem bytes scalar step
     change mem.cell b i = r.mem.cell b i
     simp only [applyMem, args, Option.bind_eq_bind, Option.bind_eq_some_iff] at write
-    obtain ⟨⟨op, w⟩, parsed, d, dest, count, _, _, _, _, _, write⟩ := write
+    obtain ⟨⟨op, w⟩, parsed, _, _, d, dest, count, _, _, _, _, _, write⟩ := write
     have target : privatePtr r dst = true := by
       rw [parsed] at owned
       cases op <;> simp_all

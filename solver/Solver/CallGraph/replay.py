@@ -25,47 +25,58 @@ def static_slots(units, ambiguous):
     selected address and preservation across every step, including interference.
     """
     definitions, types = {}, defaultdict(dict)
+
+    def identity(symbol):
+        return extract.global_name(symbol[1:])
+
+    ambiguous = {identity(name) for name in ambiguous}
     for unit, text in units.items():
         for m, tokens in indirect._globals(text):
             name, _, kind, item = m.groups()
-            if kind != "global" or name in ambiguous or tokens & (
+            key = identity(name)
+            if kind != "global" or key in ambiguous or tokens & (
                     indirect.LOCAL_LINKAGES | {"thread_local", "externally_initialized", "addrspace"}):
                 continue
             if "external" in tokens:
-                types[name][unit] = extract.read_ty(item, 0)[0]
+                types[key][unit] = extract.read_ty(item, 0)[0]
             elif "ptr @" in item and "dso_local" in tokens and not tokens & indirect.INTERPOSABLE_LINKAGES:
-                definitions[name] = (unit, m[0])
-                types[name][unit] = extract.read_ty(item, 0)[0]
+                definitions[key] = (unit, name, m[0])
+                types[key][unit] = extract.read_ty(item, 0)[0]
 
     # Only exact, constant byte addresses are accepted. A reference in
     # another initializer, a call argument or a computed address escapes.
     writes = defaultdict(list)
-    address = r"(?:getelementptr(?: inbounds)? \(i8, ptr (@[\w.$]+), i64 (\d+)\)|(@[\w.$]+))"
-    load = re.compile(r"  %[\w.$]+ = load [^,]+, ptr " + address + r"(?:,|$)")
+    symbol = "@" + extract.SYMBOL
+    value = "%" + extract.SYMBOL
+    address = rf"(?:getelementptr(?: inbounds)? \(i8, ptr ({symbol}), i64 (\d+)\)|({symbol}))"
+    load = re.compile(rf"  {value} = load [^,]+, ptr " + address + r"(?:,|$)")
     store = re.compile(r"  store (ptr|i8|i16|i32|i64) [^,]+, ptr " + address + r"(?:,|$)")
-    reference = re.compile(r"@[\w.$]+")
+    definition = re.compile(rf"({symbol}) = ")
+    anchor = re.compile(rf"^({symbol}) = (?:internal|private) global ptr ({symbol}),", re.M)
     for unit, text in units.items():
         # A private address anchor referenced only by llvm.compiler.used
         # cannot be read by any instruction in the module.
-        anchors = set()
-        for match in re.finditer(r"^(@[\w.$]+) = (?:internal|private) global ptr (@[\w.$]+),", text, re.M):
-            if match[2] in definitions:
-                anchors.add(match[1])
-        if anchors:
-            for line in text.splitlines():
-                if "@" in line and not line.startswith(("@llvm.compiler.used = ", "!")):
-                    anchors.difference_update(reference.findall(line.partition(" = ")[2] if line.startswith("@") else line))
+        anchors = {identity(match[1]) for match in anchor.finditer(text)
+                   if identity(match[2]) in definitions}
+        # (defined name or None, the rest of the line after it)
+        lines = []
         for line in text.splitlines():
             if "@" not in line or line.startswith("!"):
                 continue
-            if anchors and line.startswith("@") and line.partition(" = ")[0] in anchors:
+            head = definition.match(line)
+            lines.append((identity(head[1]) if head else None, head.end() if head else 0, line))
+        for head, body, line in lines:
+            if anchors and not line.startswith("@llvm.compiler.used = "):
+                anchors.difference_update(identity(hit[1]) for hit in extract.global_references(line[body:]))
+        for head, body, line in lines:
+            if head in anchors:
                 continue
-            for hit in reference.finditer(line):
-                name = hit[0]
+            for hit in extract.global_references(line):
+                name = identity(hit[1])
                 if name not in definitions:
                     continue
                 if unit in types[name]:
-                    if hit.start() == 0 and line.startswith(name + " = "):
+                    if hit.start() == 0 and head == name:
                         continue
                     read = load.match(line)
                     if read and hit.start() in (read.start(1), read.start(3)):
@@ -87,7 +98,7 @@ def static_slots(units, ambiguous):
             schemas[unit] = indirect.target_layout(text), schema, layout
         return schemas[unit]
 
-    for name, (source, line) in definitions.items():
+    for key_name, (source, name, line) in definitions.items():
         roots, slots, _ = indirect.initializers(line, {name[1:]})
         if not slots:
             continue
@@ -98,12 +109,12 @@ def static_slots(units, ambiguous):
         module = scc.digest(units[source])
         for key, slot in slots.items():
             off = indirect.slot_offset(layout, roots, key)
-            if off is None or any(pos < off + 8 and off < pos + size for pos, size in writes[name]):
+            if off is None or any(pos < off + 8 and off < pos + size for pos, size in writes[key_name]):
                 continue
             target, = slot.initial
             ref = indirect.ImportedTarget(source, name, module, target)
             entries[key] = indirect.Targets.single(ref, key)
-        for unit, ty in types[name].items():
+        for unit, ty in types[key_name].items():
             other, dst, _ = schema(unit)
             if entries and abi == other and indirect._same_types(roots[name], ty, src, dst):
                 imports[unit].append((name, ty, entries))
@@ -149,7 +160,8 @@ def ranked_plan(fn, cfg, previous):
         return previous
 
     calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
-    if not calls or any(i.get("indirect") for _, _, i in extract.instructions(fn)):
+    if not calls or len({b for b, _ in calls}) != len(calls) or any(
+            i.get("indirect") for _, _, i in extract.instructions(fn)):
         return None
     for label, body in blocks.items():
         term = body[-1]
@@ -239,7 +251,7 @@ def render(rows, components, bodies, ranked):
     """Check the graph and the two closure properties against the same definitions."""
     quiet = scc.read_only_plan(rows, components, bodies)
     plans = scc.step_plan(rows, components, {i: body[1] for i, body in bodies.items()})
-    chosen = sorted(set(quiet) | plans.keys() | ranked.keys())
+    chosen = sorted(set(quiet) | plans.keys() | ranked.keys() | set(scc.slot_targets(rows, bodies)))
     header = scc.render(rows)
     yield "GraphProof", header
     prior = "GraphProof"
@@ -285,7 +297,18 @@ def property_modules(name, prior, proof):
             prior, batch, weight = module, [], 0
 
 
-def linked_proofs(rows, elf):
+def replay_modules(rows, components, bodies, ranked, elf):
+    """Slot receipts import the definitions that the property proofs use."""
+    inputs = "GraphProof"
+    for name, code in render(rows, components, bodies, ranked):
+        if name.startswith("Inputs"):
+            inputs = name
+        yield name, code
+    if elf:
+        yield from linked_proofs(rows, elf, inputs)
+
+
+def linked_proofs(rows, elf, inputs):
     """Reuse one ordered-section proof across all columns touching it."""
     import struct
 
@@ -328,10 +351,11 @@ def linked_proofs(rows, elf):
         yield f"Offsets{sec}", "import Images\n" + prelude + "\n".join(lines) + "\nend SlotReplay\n"
     del raw
     imports = "".join(f"import Offsets{sec}\n" for sec in sorted(ordered))
-    lines = ["import GraphProof\nimport Images\n" + imports + prelude]
+    lines = [f"import {inputs}\nimport Images\n" + imports + prelude]
     reads = [f'⟨{i}, {k}, [' + ", ".join(f'({list(name.encode())}, {off})' for name, off in site["slots"])
              + ']⟩' for i, k, site in columns]
     lines.append(f'def reads : List Read := [{", ".join(reads)}]')
+    lines.append(scc.render_targets(rows))
     for i, k, site in columns:
         entries, checks = [], []
         for (table, off), j, r in zip(site["slots"], site["initial"], site["relocations"], strict=True):
@@ -346,7 +370,7 @@ def linked_proofs(rows, elf):
         key = f"{i}_{k}"
         lines.append(f'def column{key} : Column := ⟨{i}, {k}, [{", ".join(entries)}]⟩')
         checks = "\n    ".join(checks) + "rfl" + ")" * len(checks)
-        lines.append(f"theorem bound{key} : column{key}.Bound graph reads obj linked :=\n"
+        lines.append(f"theorem bound{key} : column{key}.Bound graph targets reads obj linked :=\n"
                      f"  Column.bound (Bool.and_eq_true_iff.mpr ⟨by decide +kernel,\n    {checks}⟩)")
     yield "SlotProof", "\n".join(lines) + "\nend SlotReplay\n"
 
@@ -371,7 +395,6 @@ def report(rows, components, ranked):
 def main():
     import os
     import tempfile
-    from itertools import chain
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
@@ -384,9 +407,7 @@ def main():
     del units
     if not rows:
         parser.error("no definitions in input")
-    modules = render(rows, components, bodies, ranked)
-    if args.slot_elf:
-        modules = chain(modules, linked_proofs(rows, args.slot_elf))
+    modules = replay_modules(rows, components, bodies, ranked, args.slot_elf)
     with tempfile.TemporaryDirectory() as tmp:
         output = (args.out_dir or Path(tmp)).resolve()
         output.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "solver/isa"))
@@ -206,7 +207,10 @@ join:
         # A no-wrap violation has no scalar witness at the maximum input.
         assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
         assert tv.report(rows, population) == dict(
-            population, universal_const=3, universal_symbolic=18, universal_branching=4,
+            population, unmatched_entries=0, ineligible_matches=5,
+            without_receipt=population["eligible_candidates"] - 26,
+            universal_spills=1, universal_writes=0, universal_direct_calls=0, universal_tail_transfers=0,
+            universal_const=3, universal_symbolic=18, universal_branching=4,
             universal_memory=3, universal_setcc=1, universal_void=0,
             universal_total=24, sample_only=2, contract_transfers=24,
             receipts=29, body_universal_const=0, body_universal_symbolic=0,
@@ -241,12 +245,17 @@ join:
         assert list(tv.validate(image, work, work)) == []
 
 
-def check_pairs(pairs, args):
-    assembly, ir = [], []
+def check_pairs(pairs, args, targets=(), layout=None, eligible=None):
+    assembly, ir = [], [f'target datalayout = "{layout}"\n'] if layout else []
+    for name in targets:
+        assembly.append(f".globl {name}\n.type {name},@function\n{name}: ret\n.size {name},1\n")
+        ir.append(f"declare i32 @{name}(i32)\n")
     for name, (ty, good, bad, term) in pairs.items():
         for sym, code in ((name, good), (name + "_bad", bad)):
             assembly.append(f".globl {sym}\n.type {sym},@function\n{sym}: {code}\n.size {sym}, .-{sym}\n")
             ir.append(f"define {ty} @{sym}({args}) {{\nentry:\n  {term}\n}}\n")
+    # Keep the last multi-byte branch inside the disassembler's offset table.
+    assembly.append("nop\n")
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
         work = Path(tmp)
         image = work / "guards"
@@ -256,8 +265,19 @@ def check_pairs(pairs, args):
         (work / "input.ll").write_text("".join(ir))
         population = {}
         rows = list(tv.validate(image, work, work, population))
-        assert population["eligible_candidates"] == 2 * len(pairs)
+        assert population["eligible_candidates"] == (2 * len(pairs) if eligible is None else eligible)
         return rows
+
+
+def test_index_width():
+    # A 32-bit index wraps in the low word, where -1(%rdi) borrows from the high one.
+    pairs = {"displaced": ("i32", "mov -1(%rdi),%eax; ret", "mov -2(%rdi),%eax; ret",
+                           """%p = getelementptr i8, ptr %x, i64 -1
+  %v = load i32, ptr %p
+  ret i32 %v""")}
+    wide = check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:64")
+    assert [(r["name"], r["kind"]) for r in wide] == [("displaced", "universal_memory")]
+    assert check_pairs(pairs, "ptr %x", layout="e-p:64:64:64:32", eligible=0) == []
 
 
 def test_read_paths():
@@ -300,11 +320,20 @@ def test_read_paths():
   %r = select i1 %c, i32 %w, i32 0
   ret i32 %r"""),
     }
+    # An indexed argument must still compare equal to another with the same address.
+    pairs["alias"] = (
+        "mov (%rdi),%ecx; xor %eax,%eax; cmp %rsi,%rdi; sete %al; ret",
+        "mov (%rdi),%ecx; xor %eax,%eax; ret",
+        """%p = getelementptr i8, ptr %x, i64 0
+  %v = load i32, ptr %p
+  %c = icmp eq ptr %p, %y
+  %r = zext i1 %c to i32
+  ret i32 %r""")
     rows = check_pairs({k: ("i32", *v) for k, v in pairs.items()}, "ptr %x, ptr %y")
     assert {r["name"] for r in rows} == set(pairs)
     assert all(r["kind"] == "universal_memory" for r in rows)
     assert tv.report(rows)["universal_branching"] == 1
-    assert tv.report(rows)["universal_setcc"] == 2
+    assert tv.report(rows)["universal_setcc"] == 3
 
 
 def test_scalar_guards_and_frames():
@@ -344,6 +373,7 @@ def test_result_ranges():
     }, "i32 %x")
     assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
         ("wrap", "universal_symbolic", (2**32 - 1, 2))]
+
     # noundef must not hide a result range: a return of 1 satisfies [0,2),
     # a return of 2 earns neither a universal nor a sample receipt, with
     # and without noundef.
@@ -357,6 +387,7 @@ def test_result_ranges():
     assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
         ("noundef_ok", "universal_constant", (0, 2)),
         ("plain_ok", "universal_constant", (0, 2))]
+
 
 def test_nonnull_pointer_result():
     # A nonnull result promise is not established by zero-returning bytes.
@@ -382,12 +413,18 @@ def test_nonnull_pointer_result():
         assert projections["nonnull"]["body_only"] and projections["nonnull"]["nonnull_result"]
         population = {}
         rows = list(tv.validate(image, work, work, population))
-        assert population["eligible_candidates"] == 1
+        assert population["eligible_candidates"] == 2
         assert [(r["name"], r["kind"]) for r in rows] == [("plain", "universal_constant")]
         totals = tv.report(rows, population)
         assert totals["universal_const"] == 1 and totals["universal_total"] == 1
         assert totals["sample_only"] == 0 and totals["contract_transfers"] == 1
         assert totals["body_universal_total"] == 0 and totals["body_receipts"] == 0
+
+    rows = check_pairs({
+        "valid_address": ("noundef nonnull ptr", "mov $16,%eax; ret", "xor %eax,%eax; ret",
+                          "ret ptr inttoptr (i64 16 to ptr)"),
+    }, "ptr %x")
+    assert [(r["name"], r["bounds"]) for r in rows] == [("valid_address", (1, 0))]
 
 
 def test_report_partitions_body_only():
@@ -406,15 +443,63 @@ def test_report_partitions_body_only():
     assert totals["universal_total"] == 2 and totals["sample_only"] == 1
     assert totals["body_universal_total"] == 2 and totals["body_sample_only"] == 1
     assert totals["body_universal_const"] == 2 and totals["body_receipts"] == 3
+    # A one-shot iterator must give the identical report: the partition is a
+    # single traversal, not two passes over the input.
+    assert tv.report(iter(receipts)) == totals
+    assert totals["receipts"] + totals["body_receipts"] == len(receipts)
+
+
+def test_stores():
+    source = """%q = getelementptr i8, ptr %x, i64 8
+  store i64 %y, ptr %q, align 8
+  ret void"""
+    good = "mov %rsi,8(%rdi); ret"
+    cases = {
+        "field": ("void", good, "mov %rsi,16(%rdi); ret", source),
+        "width": ("void", good, "mov %esi,8(%rdi); ret", source),
+        "payload": ("void", good, "mov %rdi,8(%rdi); ret", source),
+        "zero": ("void", "movb $0,(%rdi); ret", "movb $1,(%rdi); ret",
+                 "store i8 0, ptr %x\n  ret void"),
+    }
+    rows = check_pairs(cases, "ptr %x, i64 %y")
+    assert {r["name"] for r in rows} == set(cases)
+    assert tv.report(rows)["universal_writes"] == len(cases)
+
+
+def test_calls():
+    source = """%r = call i32 @helper(i32 %x)
+  ret i32 %r"""
+    guarded = """%c = icmp eq i32 %x, 0
+  br i1 %c, label %end, label %go
+go:
+  %r = call i32 @helper(i32 %x)
+  br label %end
+end:
+  ret void"""
+    cases = {
+        "direct": ("i32", "call helper; ret", "call neighbor; ret", source),
+        "result": ("i32", "call helper; ret", "call helper; xor %eax,%eax; ret", source),
+        "argument": ("i32", "call helper; ret", "xor %edi,%edi; call helper; ret", source),
+        "saved": ("i32", "push %rbx; call helper; pop %rbx; ret",
+                  "push %rbx; call helper; nop; ret", source),
+        "forward": ("i32", "jmp helper", "jmp neighbor", source),
+        "conditional": ("void", "test %edi,%edi; je 1f; jmp helper; 1: ret",
+                        "test %edi,%edi; jne 1f; jmp helper; 1: ret", guarded),
+        "loadarg": ("i32", "mov (%rsi),%edi; jmp helper", "mov 4(%rsi),%edi; jmp helper",
+                    "%v = load i32, ptr %p\n  " + source.replace("%x", "%v")),
+    }
+    rows = check_pairs(cases, "i32 %x, ptr %p", targets=("helper", "neighbor"))
+    assert {r["name"] for r in rows} == set(cases)
+    counts = tv.report(rows)
+    assert counts["universal_direct_calls"] == 4
+    assert counts["universal_tail_transfers"] == 3
+    assert counts["universal_branching"] == counts["universal_spills"] == 1
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in globals().items()
+                              if name.startswith("test_"))
 
 
 if __name__ == "__main__":
-    test_unique_pairs()
-    test_prevailing()
-    test_positional_abi()
-    test_translation()
-    test_read_paths()
-    test_scalar_guards_and_frames()
-    test_result_ranges()
-    test_nonnull_pointer_result()
-    test_report_partitions_body_only()
+    unittest.main()

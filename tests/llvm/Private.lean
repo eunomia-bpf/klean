@@ -94,6 +94,21 @@ example : (runInternal owner [⟨none, .call (fill "a" 4)⟩, ⟨none, .call (co
     (fun t => (t.mem.loadLE 2 0 4, t.mem.loadLE 3 0 4)) =
     some (some 0x07070707, three.loadLE 3 0 4) := rfl
 
+private def overlap : Rt :=
+  { owner with regs := [("a", .word (ptrOf 1 0)), ("a1", .word (ptrOf 1 1)),
+      ("a2", .word (ptrOf 1 2))] }
+
+private def put (dst : String) (v : Int) : Call :=
+  ⟨.fn "llvm.memset.p0.i64", [.reg dst, .int 8 v, .int 64 2, .int 1 0], none, false⟩
+
+private def move : Call :=
+  ⟨.fn "llvm.memmove.p0.p0.i64", [.reg "a1", .reg "a", .int 64 3, .int 1 0], none, false⟩
+
+/-- An overlapping `memmove` runs locally and copies the bytes held before the
+call: `[1,1,2,2]` becomes `[1,1,1,2]`. -/
+example : (runInternal overlap [⟨none, .call (put "a" 1)⟩, ⟨none, .call (put "a2" 2)⟩,
+    ⟨none, .call move⟩]).map (fun t => t.mem.loadLE 1 0 4) = some (some 0x02010101) := rfl
+
 private def at_ (c : Call) : Frame :=
   ⟨{ name := "f", params := [], ret := .void, blocks := [] },
     ⟨"entry", [⟨none, .call c⟩], .ret none⟩, owner⟩

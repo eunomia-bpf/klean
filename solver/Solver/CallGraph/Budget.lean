@@ -62,7 +62,7 @@ def stmtOK (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :=
   | .call a =>
     let js := b.targets a
     let compatible := r.sites.any fun site => ReadOnly.matchesSite js site && checkSite g r site
-    localCall a || ((!js.isEmpty && compatible) &&
+    localCall a || ((memCall a).isNone && (!js.isEmpty && compatible) &&
       js.all fun j => (g.lookup j).any fun dest => decide (dest.rank < r.rank) &&
         (code.lookup j).any fun callee => match a.callee with
           | .fn name => callee.fn.name == name && js.length == 1
@@ -356,7 +356,7 @@ private theorem dispatch (ok : checkPart g code code = true)
   obtain ⟨b, r, found, _, _, _, here⟩ := cur
   have eq : js = b.targets a := by simp [js, ReadOnly.choices, Code.lookup_image, found]
   simp only [blockOK, call, List.all_cons, Bool.and_eq_true, stmtOK, ext, Bool.false_or] at here
-  obtain ⟨⟨nonempty, _⟩, all⟩ := here.2.1
+  obtain ⟨⟨_, nonempty, _⟩, all⟩ := here.2.1
   refine ⟨by simpa [eq] using nonempty, fun j target => ?_⟩
   have hit := List.all_eq_true.mp all j (eq ▸ target)
   simp only [Option.any_eq_true, Bool.and_eq_true] at hit

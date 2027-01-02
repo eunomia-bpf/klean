@@ -42,7 +42,7 @@ def matchesSite (js : List Nat) : Site → Bool
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>
-    localCall a ||
+    localCall a || (memCall a).isNone &&
     let js := choices img i a
     r.sites.any (matchesSite js) && js.all fun j =>
       (img.lookup j).any fun b => match a.callee with
@@ -93,7 +93,7 @@ theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
     choices img i a ≠ [] ∧ ∀ j ∈ choices img i a,
       ∃ b target, img.lookup j = some b ∧ g.lookup j = some target ∧ .write ∉ target.effects := by
   simp only [accepts, external, Bool.false_or] at site
-  obtain ⟨existsSite, bodies⟩ := Bool.and_eq_true_iff.mp site
+  obtain ⟨existsSite, bodies⟩ := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp site).2
   obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp existsSite
   cases s with
   | unknown => contradiction

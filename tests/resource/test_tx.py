@@ -464,6 +464,16 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual({f["name"]: (f["req"], f["peak"]) for f in report["functions"]},
                          {"up": (0, 1), "down": (1, 0)})
 
+    def test_add_width_must_match_operand(self):
+        # A 32-bit add on a 64-bit operand drops the carry the graph predicts.
+        units = {"f.ll": straight("unit", INC) + straight("short_inc", site("incl"))
+                 + straight("short_add", site("addl", 1)) + straight("short_sub", site("subl", 1))
+                 + straight("short_xadd", site("xaddl", 1))}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual([f["name"] for f in report["functions"]], ["unit"])
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+
     def test_cmpxchg_recognition(self):
         # An unrecognized cmpxchg before a recognized one in the same block
         # must not be silently skipped: the function gets no summary.

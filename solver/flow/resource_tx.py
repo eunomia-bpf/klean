@@ -43,8 +43,10 @@ Acquire and release actions are projections of a whole-word add onto the bits
 outside the flag mask. An instruction whose counter bits are not a low field of
 its access width leaves no summary. The projection also needs every height to
 stay within that field: for a summarized function entered at count B, this is
-`B + peak <= counter_limit`, the narrowest field among the accepted adds. The
-replayed theorem does not state this premise about the machine word.
+`B + peak <= counter_limit`, the narrowest field among the accepted adds.
+`replayWord` states the summary on a word of that width under this premise. The
+other replayed theorems count without a width, and net-only summaries claim no
+peak, so neither states it about the machine word.
 
 Under the same conditions on its result, a compare-and-exchange which writes
 `(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
@@ -169,9 +171,15 @@ def counter_field(width, flags):
 
 def site_field(site, name, flags):
     """`counter_field` at the narrowest access this instruction makes to `name`."""
-    widths = [int(m[1]) for o in site["operands"] if names_global(o, name)
-              and (m := re.search(r"elementtype\(i(\d+)\)", o))]
-    return counter_field(min(widths), flags) if widths else None
+    # The mnemonic gives the access width; the memory operand must agree.
+    text = extract.asm_text(site).strip().lower()
+    suffix = re.match(r"(?:inc|dec|add|sub|xadd)([lq])\s", text)
+    if not suffix:
+        return None
+    width = {"l": 32, "q": 64}[suffix[1]]
+    types = {m[1] for o in site["operands"] if names_global(o, name)
+             and (m := re.search(r"elementtype\(i(\d+)\)", o))}
+    return counter_field(width, flags) if types == {str(width)} else None
 
 
 def parameter_add(site, selector, fn, defs, bound):
@@ -1022,6 +1030,11 @@ def handler(row):
     return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas) and not consts
 
 
+def field_width(rows):
+    """Bits of the narrowest field among the accepted adds, or None."""
+    return min((r["field"].bit_length() for r in rows if "field" in r), default=None)
+
+
 def render(rows, keys, roots, net={}):
     def outcome(fact):
         return f"({fact[0]}, {str(fact[1]).lower()})"
@@ -1076,16 +1089,24 @@ def render(rows, keys, roots, net={}):
   exact sound checked found first (by omega) run"""]
         audit.append(f"root{k}")
     splits = ",\n".join(copied(i) for i in order if "split" in rows[i])
+    # Adds project only while the count stays in the field, so the word-level
+    # receipt states that headroom as a premise on each function's peak.
+    width, word = field_width(rows), []
+    if width:
+        word = [f"theorem replayWord (f : Nat) : Word.Verified graph {width} f := "
+                f"Word.replay checked {width} f"]
+        audit.append("replayWord")
     source = "\n".join(["""import Solver.Resource.FlowLift
 import Solver.Resource.Correlated
 import Solver.Resource.Nested
 import Solver.Resource.Net
+import Solver.Resource.Word
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        "theorem replay (f : Nat) : Verified graph f := verified checked f", *word,
         f"def splits : List Correlated.Split := [{splits}]",
         "theorem splitsChecked : Correlated.checkSplits graph splits = true := by decide +kernel",
         "theorem replayCorrelated (f : Nat) : Correlated.CorrelatedVerified graph splits f :=\n"
@@ -1253,8 +1274,8 @@ def main():
     active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
-        # Entry counts B with B + peak at most this keep every add in the field.
-        counter_limit=min((r["field"] for r in rows if "field" in r), default=None),
+        # `replayWord` needs B + peak at most this for an entry count B.
+        counter_limit=(1 << width) - 1 if (width := field_width(rows)) else None,
         split=sum("split" in r for r in certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),

@@ -39,9 +39,6 @@ def matchesSite (js : List Nat) : Site → Bool
   | .unknown .. => false
   | .known _ t => t.updates.isEmpty && t.initial == js
 
-/-- A call that needs no callee: a scalar intrinsic or a lifetime marker. -/
-def localCall (c : Call) : Bool := (scalarCall c).isSome || (lifetimeMarker c).isSome
-
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>

@@ -9,7 +9,7 @@ namespace Solver.CallGraph.Budget
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware Solver.EndToEnd.SSA
 open Solver.EndToEnd.StepBound (Ranks credit)
-open ReadOnly (localCall mark)
+open ReadOnly (mark)
 
 structure Entry extends ReadOnly.Body where
   ranks : Ranks

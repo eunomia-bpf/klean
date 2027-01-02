@@ -49,13 +49,13 @@ theorem loadAt {prior : X86.Mem} {entry pc : Nat}
 structure Resolved (program : ReadOnly.Image) (g : Graph) (caller : Nat)
     (call : Call) (k j : Nat) : Prop where
   selected : (ReadOnly.choices program caller call)[k]? = some j
-  external : ReadOnly.localCall call = false
+  external : Effect.localCall call = false
   callee : ∃ b target, program.lookup j = some b ∧ g.lookup j = some target ∧
     .write ∉ target.effects
 
 theorem resolve {prior : X86.Mem} {entry pc : Nat} {r : Solver.CallGraph.Row} {name}
     (graph : check g = true) (row : g.lookup caller = some r) (quiet : .write ∉ r.effects)
-    (external : ReadOnly.localCall call = false)
+    (external : Effect.localCall call = false)
     (site : ReadOnly.accepts program caller r ⟨name, .call call⟩ = true)
     (receipts : ∀ r ∈ rows, Receipt file img r)
     (ordered : matchesImport program caller call slot rows = true)
@@ -123,7 +123,7 @@ theorem budgetAt {prior : X86.Mem} {entry pc : Nat} {code : Code}
     (run : Reachable (ReadOnly.machine code.image p d bind c) root s)
     (here : (s.cpus c).control = .running f)
     (next : f.block.body = ⟨name, .call call⟩ :: rest)
-    (external : ReadOnly.localCall call = false)
+    (external : Effect.localCall call = false)
     (args : List Word) (rt after : Rt) :
     Budgeted code bind c s f rest call ((pointer (slot k)).load u.memory 0) args rt after := by
   let j := (pointer (slot k)).load u.memory 0

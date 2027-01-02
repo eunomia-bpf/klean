@@ -190,19 +190,18 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
     import forward
 
     def prepare(fn, row, layout):
-        imports, internal, markers = [], [], False
+        imports, internal = [], []
         for site in row["sites"]:
             ins = fn["blocks"][site["block"]][1][site["index"]]
-            marker = forward.lifetime_marker(ins)
-            markers |= marker
-            if ins["op"] == "call" and ("checked" in ins or marker or forward.intrinsic(ins)):
+            if ins["op"] == "call" and ("checked" in ins or forward.lifetime_marker(ins) or
+                                        forward.intrinsic(ins)):
                 internal.append({k: site[k] for k in ("operand", "block", "index")})
             else:
                 imports.append(site)
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
         body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
-        row.update(sites=imports, scalar_sites=internal, markers=markers, body=body,
+        row.update(sites=imports, scalar_sites=internal, body=body,
                    callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
@@ -663,9 +662,7 @@ def discharged(rows, indices):
 
 
 def baseline(row, key):
-    # The leaf step bound runs every call itself, which a marker is not.
-    return not row["sites"] and (not row["markers"] if key == "step_bound"
-                                 else not row["scalar_sites"])
+    return not row["sites"] and (key == "step_bound" or not row["scalar_sites"])
 
 
 def coverage(rows, components, indices, uses, plans=None):

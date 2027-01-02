@@ -159,9 +159,14 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : valid goal g code b 
       split
       · cases i <;> simp only [scan, Bool.and_eq_true] at suffix
         case call =>
-          simp only [internal] at localStep
-          rw [ite_eq_left localStep] at suffix
-          exact cont suffix after _
+          rename_i a _
+          cases sc : (scalarCall a).isSome
+          · have marker : (lifetimeMarker a).isSome = true := by
+              simpa [internal, Effect.localCall, sc] using localStep
+            simp only [sc, marker, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at suffix
+            exact cont suffix.2 after _
+          · rw [ite_eq_left sc] at suffix
+            exact cont suffix after _
         all_goals first
           | contradiction
           | exact cont suffix after _
@@ -339,7 +344,7 @@ private theorem transfer (ok : checkPart goal g code code = true)
     rw [pc] at cur
     obtain ⟨r, phase, _, _, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at missing
-    simp only [ReadOnly.localCall, Bool.or_eq_false_iff] at ext
+    simp only [Effect.localCall, Bool.or_eq_false_iff] at ext
     simp [scan, call, ext.1, ext.2, accepts, importOK, missing] at here
   | @invoke f name a rest j body args rt u after pc call ext target callee entry =>
     rw [pc] at cur
@@ -347,7 +352,7 @@ private theorem transfer (ok : checkPart goal g code code = true)
     simp [ReadOnly.choices, Code.lookup_image, found] at target
     rw [Code.lookup_image, Option.map_eq_some_iff] at callee
     obtain ⟨dest, hit, rfl⟩ := callee
-    simp only [ReadOnly.localCall, Bool.or_eq_false_iff] at ext
+    simp only [Effect.localCall, Bool.or_eq_false_iff] at ext
     simp only [call, scan, ext.1, ext.2, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at here
     have allowed := here.1
     simp only [accepts, importOK, Bool.and_eq_true] at allowed

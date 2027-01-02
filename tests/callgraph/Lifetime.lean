@@ -1,9 +1,11 @@
 import Solver.CallGraph.Budget
+import Solver.Certificate.Cutpoint
 import Solver.CallGraph.Memory
 
 /-! A lifetime marker is a local step of the call graph machine: it needs no
 callee binding and no dispatch site. -/
 open Solver.CallGraph Klean.Llvm
+open Klean.Llvm.Effect (Frame)
 
 namespace CallGraphLifetime
 
@@ -42,5 +44,17 @@ example : Memory.checkPart .defined graph (memory none) (memory none) = true := 
 -- No register source claim spans a marker.
 example : Memory.checkPart .defined graph (memory (some ["p"])) (memory (some ["p"])) = false := by
   decide +kernel
+
+-- The leaf step bound runs both markers itself.
+example : Solver.Certificate.Cutpoint.Ranked (body marked) [] 3 :=
+  Solver.Certificate.Cutpoint.ranked (by decide +kernel)
+example : Solver.Certificate.Cutpoint.internalBody (body "llvm.memset.p0.i64") = false := by
+  decide +kernel
+
+private def hardware : Frame := ⟨body marked, ⟨"entry", [call marked], .ret none⟩, { mem := Mem.empty }⟩
+
+-- A marker is a step of the frame, not a call awaiting a callee.
+example : Effect.internal hardware.rt (call marked).body = true := by decide +kernel
+example : Effect.internal hardware.rt (call "llvm.memset.p0.i64").body = false := by decide +kernel
 
 end CallGraphLifetime

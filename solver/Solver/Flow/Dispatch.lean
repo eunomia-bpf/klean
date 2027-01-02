@@ -53,7 +53,7 @@ private theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r
 
 /-- A call that only a callee can resume. Intrinsics and assembly are effects
 of the caller, so no callee contract covers their results. -/
-def answered (a : Call) : Bool := (scalarCall a).isNone && SSA.external a
+def answered (a : Call) : Bool := !localCall a && SSA.external a
 
 def produces (xs : Names) (reads : Bool) (i : Instr) (results : Bool := false) : Bool :=
   match i with
@@ -207,7 +207,9 @@ private theorem result {i : Instr} {n : String}
   case load => exact load _ _ _ rfl
   case call a =>
     cases sc : scalarCall a with
-    | none => simp [internal, sc] at inside
+    | none =>
+      have marker : (lifetimeMarker a).isSome = true := by simpa [internal, localCall, sc] using inside
+      simp [sc, answered, localCall, marker] at ok
     | some _ => exact scalarResult (reads := reads) h (by simpa [produces, sc] using ok) step
   case binop op fl w a b =>
     let m := if w == 0 then 32 else w
@@ -433,7 +435,7 @@ private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : L
     (ok : blockOK slice facts reads xs f.block results joins fn.blocks = true)
     (wait : pending (incoming joins f.block.label) f.rt f.block.body)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
-    (external : (scalarCall a).isSome = false)
+    (external : localCall a = false)
     (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m)
     (answer : results = true → answered a = true → ∀ n, name = some n →
       ∃ v, t.get n = some (.word v)) :
@@ -445,7 +447,7 @@ private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : L
     | none =>
       simp only [produces, sc, Bool.and_eq_true] at good
       exact answer good.1 good.2 n eq
-    | some _ => simp [sc] at external
+    | some _ => simp [localCall, sc] at external
   · intro _ _ f' g n ty ptr a' rest' _ hx _ hb
     cases hx
     rw [body] at hb
@@ -694,11 +696,10 @@ private theorem frame {s u : Hardware.System p d} {l : Label}
         have called : callStep results (.running f) y := by
           intro _ _ f' g n a rest hx _ body ext
           cases hx
-          simp only [answered, Bool.and_eq_true, Option.isNone_iff_eq_none] at ext
+          simp only [answered, Bool.and_eq_true, Bool.not_eq_true'] at ext
           unfold next at move
           rw [body] at move
-          simp only [internal, ext.1, Option.isSome_none, Bool.false_eq_true,
-            ↓reduceIte] at move
+          simp only [internal, ext.1, Bool.false_eq_true, ↓reduceIte] at move
           split at move <;> cases move
         intro load
         simp only [setControl, ↓reduceIte] at load ⊢
@@ -800,7 +801,7 @@ inductive CallReturn (c : CpuId) :
       (rest : List Stmt) (t : Rt)
       (pc : (s.cpus c).control = .running f)
       (body : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : localCall a = false)
       (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
       CallReturn c s .tau (setControl u c (Effect.resume f rest t))
 
@@ -964,7 +965,7 @@ theorem answering_answers (init : Hardware.System p d) :
 theorem answering_returns {s : Hardware.System p d} {f : Frame} {name : Option String}
     {a : Call} {rest : List Stmt} (pc : (s.cpus c).control = .running f)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
-    (external : (scalarCall a).isSome = false) :
+    (external : localCall a = false) :
     ∃ u, (answering p d b c).step s .tau u := by
   refine ⟨setControl s c (Effect.resume f rest (f.rt.bindResult name (.word 0))),
     .inr (.resume s s f name a rest _ pc body external ?_), ?_⟩

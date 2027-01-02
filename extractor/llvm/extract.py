@@ -695,6 +695,18 @@ def resolve_alloca_ty(ty, types, active=frozenset()):
     return ty
 
 
+def has_nested_name(ty, types, nested=False, active=frozenset()):
+    """Whether an array or record reaches another named type."""
+    if ty in types:
+        return nested or (ty not in active and
+                          has_nested_name(types[ty], types, False, active | {ty}))
+    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
+        return has_nested_name(m[2], types, True, active)
+    if ty.startswith("{") and ty.endswith("}"):
+        return any(has_nested_name(f.strip(), types, True, active) for f in split_top(ty[1:-1]))
+    return False
+
+
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
 
 
@@ -1845,7 +1857,10 @@ def iter_functions(text, *, asm_rules=None):
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "alloca" and "ty" in ins:
-                        ins["ty"] = resolve_alloca_ty(ins["ty"], module_types)
+                        source = ins["ty"]
+                        ins["ty"] = resolve_alloca_ty(source, module_types)
+                        if not alloca_extent_agrees(source, ins["ty"], module_types, abi):
+                            ins["unsupported_alloca_layout"] = True
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
@@ -1940,7 +1955,8 @@ def canon_insn(ins):
         return (f"{ins['result']} = alloca {ins.get('ty')}"
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
-                + (f", align {ins['align']}" if ins.get("align") else ""))
+                + (f", align {ins['align']}" if ins.get("align") else "")
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -2046,6 +2062,25 @@ def lean_alloca_ty(x):
         parts = [lean_alloca_ty(f) for f in fields]
         return f"(Ty.agg [{', '.join(parts)}])" if parts and all(parts) else None
     return None
+
+
+# The fixed layout of `Solver.Llvm.allocSize`, written as an LLVM data layout.
+MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
+
+
+def alloca_extent_agrees(source, resolved, types, abi):
+    """Whether the model gives an allocation element the module's stride.
+
+    Without a usable module layout there is no source stride to compare, so
+    named types nested in an array or record stay unresolved.
+    """
+    if lean_alloca_ty(resolved) is None:
+        return True  # Already unresolved at emission.
+    if not abi.available:
+        return not has_nested_name(source, types)
+    actual = abi.layout(resolved)
+    modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)
+    return bool(actual and modeled and actual["size_bits"] == modeled["size_bits"])
 
 
 # LLVM names cannot spell this register, so reading it has no result.
@@ -2316,7 +2351,7 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None:
+        if elem is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'

@@ -18,6 +18,12 @@ namespace Klean.Llvm.Poison
 /-- `Below a b`: `b` is at least as defined as `a`. -/
 def Below (a b : Scalar) : Prop := a = .poison ∨ a = b
 
+/-- The equality refinement of defined values, observed through Option.
+Using the concrete projection here also covers tagged addresses without narrowing. -/
+theorem below_iff_concrete (a b : Scalar) :
+    Below a b ↔ ∀ x, a.concrete = some x → b.concrete = some x := by
+  cases a <;> cases b <;> simp [Below, Scalar.concrete, eq_comm]
+
 theorem Below.refl (a : Scalar) : Below a a := .inr rfl
 
 theorem Below.poison (b : Scalar) : Below .poison b := .inl rfl

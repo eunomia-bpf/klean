@@ -15,9 +15,12 @@ Checks, in one pass:
 64-hex values are SHA-256 digests and 40-hex values are full upstream
 ids; both are provenance metadata only and are never resolved locally.
 Without ``--check-git`` git is not consulted at all, so the check is
-safe on shallow clones and outside a checkout.
+safe on shallow clones and outside a checkout. ``--require-git-ok``
+implies ``--check-git`` and fails whenever the git status is not
+``ok`` (for example, skipped on a shallow clone), so CI can require
+verifiable history instead of accepting a skipped check.
 
-Usage: python3 scripts/check_scoreboard.py [--json] [--check-git] [path]
+Usage: python3 scripts/check_scoreboard.py [--json] [--check-git] [--require-git-ok] [path]
 Exit status is 0 when the scoreboard is consistent, 1 otherwise.
 """
 import argparse
@@ -211,8 +214,12 @@ def check_git(path, shas):
     return "ok", []
 
 
-def check_scoreboard(path, check_git_flag=False):
-    """Run all checks; return a JSON-serialisable report dict."""
+def check_scoreboard(path, check_git_flag=False, require_git_ok=False):
+    """Run all checks; return a JSON-serialisable report dict.
+
+    With ``require_git_ok``, a git status other than ``ok`` (such as
+    ``skipped`` on a shallow clone) is itself an error.
+    """
     path = Path(path)
     try:
         text = path.read_text(encoding="utf-8")
@@ -228,6 +235,9 @@ def check_scoreboard(path, check_git_flag=False):
     if check_git_flag:
         git["status"], git_errors = check_git(path, git["shas"])
         errors += git_errors
+    if require_git_ok and git["status"] != "ok":
+        errors.append(f"git check status is {git['status']!r}, expected 'ok' "
+                      "(full history required)")
     return {"path": str(path), "ok": not errors, "rows": len(rows),
             "links": links, "errors": errors, "warnings": [],
             "git": git}
@@ -243,9 +253,14 @@ def main(argv=None):
     parser.add_argument("--check-git", action="store_true",
                         help="also verify abbreviated commit ids in git history "
                              "(skipped on shallow clones / outside a repo)")
+    parser.add_argument("--require-git-ok", action="store_true",
+                        help="implies --check-git and fail unless the git "
+                             "status is 'ok' (a shallow/offline skip fails)")
     args = parser.parse_args(argv)
 
-    report = check_scoreboard(args.path, check_git_flag=args.check_git)
+    report = check_scoreboard(args.path,
+                              check_git_flag=args.check_git or args.require_git_ok,
+                              require_git_ok=args.require_git_ok)
     if args.json:
         print(json.dumps(report, indent=2))
     else:

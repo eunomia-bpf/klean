@@ -524,6 +524,12 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
         | exact Or.inl rfl
         | exact Or.inr ⟨_, rfl⟩
         | exact Or.inl (bound _ _)
+  | insertvalue src insert idx =>
+    apply keep
+    intro u hu
+    simp only [applyInstr, Option.bind_eq_bind] at hu
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp hu
+    exact Or.inl (Rt.insertPair_mem ht)
   | _ =>
     apply keep
     simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]

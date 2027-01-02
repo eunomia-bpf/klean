@@ -49,13 +49,13 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
           fi
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+            curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
+            curl --retry 5 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
@@ -76,7 +76,7 @@ jobs:
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
-          python3 -m unittest tests.scripts.test_check_generic_only
+          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -194,6 +194,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
+          lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

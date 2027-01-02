@@ -133,6 +133,101 @@ theorem Rt.project_setPair (r : Rt) (name : String) (v : Scalar × Scalar) :
     (r.setPair name v).project (.reg name) 1 = some v.2 := by
   simp [setPair, project]
 
+/-- Replace one field of the 2-field pair held under `src` (a `.reg` name)
+with `v`, keeping the other field. The result is stored under `name` when
+given, else under `src`. Returns `none` when `src` is not a stored pair or
+`idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
+def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option String) :
+    Option Rt := do
+  let .reg srcName := src | failure
+  let (_, x, y) ← r.pairs.find? (fun e => e.1 == srcName)
+  let pair ← match idx with
+    | 0 => some (v, y)
+    | 1 => some (x, v)
+    | _ => none
+  match name with
+  | some n => return r.setPair n pair
+  | none => return r.setPair srcName pair
+
+private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {idx : Nat}
+    {name : Option String} {n : String} {x y : Scalar}
+    (hfind : r.pairs.find? (fun e => e.1 == srcName) = some (n, x, y)) :
+    r.insertPair (.reg srcName) v idx name =
+      match idx, name with
+      | 0, some n' => some (r.setPair n' (v, y))
+      | 0, none => some (r.setPair srcName (v, y))
+      | 1, some n' => some (r.setPair n' (x, v))
+      | 1, none => some (r.setPair srcName (x, v))
+      | _, _ => none := by
+  unfold Rt.insertPair
+  simp only [hfind]
+  cases idx with
+  | zero => cases name <;> rfl
+  | succ k => cases k with
+    | zero => cases name <;> rfl
+    | succ _ => rfl
+
+private theorem insertPair_preserves {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t)
+    {f : Rt → α} (hf : ∀ n : String, ∀ w : Scalar × Scalar,
+      f (r.setPair n w) = f r) :
+    f t = f r := by
+  cases src with
+  | reg n =>
+    cases hfind : r.pairs.find? (fun e => e.1 == n) with
+    | none => simp [Rt.insertPair, hfind] at h
+    | some e =>
+      obtain ⟨n', x, y⟩ := e
+      rw [insertPair_eq_setPair hfind] at h
+      cases idx with
+      | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+      | succ k => cases k with
+        | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+        | succ _ => simp at h
+  | _ => simp [Rt.insertPair] at h
+
+theorem Rt.insertPair_mem {r : Rt} {src : Val} {v : Scalar} {idx : Nat} {name : Option String}
+    {t : Rt} (h : r.insertPair src v idx name = some t) : t.mem = r.mem :=
+  insertPair_preserves h (fun n w => by cases name : n <;> rfl)
+
+theorem Rt.insertPair_regs {r : Rt} {src : Val} {v : Scalar} {idx : Nat} {name : Option String}
+    {t : Rt} (h : r.insertPair src v idx name = some t) : t.regs = r.regs :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_privateBlocks {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t) : t.privateBlocks = r.privateBlocks :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_globalAddr {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t) : t.globalAddr = r.globalAddr :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_project (r : Rt) (srcName : String) (v : Scalar) {idx : Nat}
+    (hidx : idx < 2)
+    (h : (r.pairs.find? (fun e => e.1 == srcName)).isSome) :
+    ∃ t, r.insertPair (.reg srcName) v idx (some srcName) = some t ∧
+      t.project (.reg srcName) idx = some v := by
+  obtain ⟨⟨n, x, y⟩, hfind⟩ := Option.isSome_iff_exists.mp h
+  have hname : n = srcName := beq_iff_eq.mp
+    (List.find?_some (p := fun e : String × Scalar × Scalar => e.1 == srcName)
+      (a := (n, x, y)) hfind)
+  rw [hname] at hfind
+  cases idx with
+  | zero =>
+    refine ⟨r.setPair srcName (v, y), ?_, ?_⟩
+    · simp [insertPair, hfind]
+    · exact (Rt.project_setPair r srcName (v, y)).1
+  | succ k =>
+    cases k with
+    | zero =>
+      refine ⟨r.setPair srcName (x, v), ?_, ?_⟩
+      · simp [insertPair, hfind]
+      · exact (Rt.project_setPair r srcName (x, v)).2
+    | succ _ => omega
+
 def Rt.bindResult (r : Rt) (name : Option String) (v : Scalar) : Rt :=
   match name with
   | some n => r.set n v
@@ -915,7 +1010,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue .. | .extram .. =>
+  | .insertvalue src insert idx =>
+      return ← r.insertPair src (← evalScalar r 64 insert) idx name
+  | .extram .. =>
       -- Unsupported operations may write memory or compute any value.
       none
 
@@ -957,12 +1054,19 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   match term with
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
-  | .br t | .callbr _ t _ => return .jump t
+  | .br t => return .jump t
   | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
   | .switch v d cases =>
       let w ← evalVal r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
+  -- The template chooses the destination and may have effects. Neither is
+  -- modeled here, so the fallthrough label is not a sound default.
+  | .callbr .. => failure
   | .unreachable => failure
+
+/-- An unmodeled assembly branch cannot produce a successor or a result. -/
+theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t f : String) :
+    finish r ret (.callbr c t f) = none := rfl
 
 def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with

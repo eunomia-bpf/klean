@@ -553,8 +553,11 @@ transfer succeeds.
 Admission requires [canonical fetch spans](../solver/Solver/Isa/FetchSpan.lean)
 for the CALL and each continuation instruction, and a canonical next address
 after each instruction other than RET or JMP. The same rule applies to the
-straight-line store ranges and stack allocations. The minimal image's
-continuation ledger is unchanged by this requirement.
+straight-line store ranges and stack allocations. The 1,300/845 counts
+below are pre-rebase results: the final linked sweep at this head was not
+rerun, so the receipt and ledger digests are not yet confirmed for the
+canonical-fetch-span requirement. Rerun the minimal linked sweep at this
+head to confirm them before citing as current.
 
 The sweep found 163 sites outside sized functions, 33,805 without a
 straight path to a supported exit inside the symbol and 1,042 without a
@@ -866,8 +869,8 @@ which this file maps without execute permission.
 
 Both the MOV and the entry instruction must occupy canonical addresses, and
 the address after the MOV must be canonical. A proposed site that fails this
-is counted as `noncanonical_fetch`. The minimal image has none and keeps
-845 receipts.
+is counted as `noncanonical_fetch`. The minimal image has none and kept
+845 receipts in the pre-rebase sweep (not rerun at this head; see above).
 
 For **845 sites naming 509 distinct entries**, Lean checks the function
 symbol, the instruction bytes and the first instruction at the entry against

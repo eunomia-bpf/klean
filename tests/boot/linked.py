@@ -318,6 +318,35 @@ function callee
         for family in ("writes", "continuation_writes"):
             closed = report[family]["tiers"]["ClosedForProperty"]
             assert closed == count, (name, family, report[family])
+    # Kernel-level negatives for the write/continuation boundary, beyond
+    # proposer receipt counts: fetchable rejects a store crossing the hole
+    # and a fallthrough whose next RIP is noncanonical, while admitting the
+    # same shapes at canonical addresses and final RET/JMP at the boundary.
+    # `Continuation.check` funnels through `inspectBody` -> `fetchable`
+    # (`LinkedWrites.lean:348-349, 603-606`), so these decide checks cover
+    # the conjuncts the proposer filters in `solver/isa/Linked.lean:88`.
+    span = work / "FetchSpan.lean"
+    span.write_text("import Solver.EndToEnd.LinkedWrites\n"
+                    "open Solver.Isa.FetchSpan Solver.Binary "
+                    "Solver.EndToEnd.LinkedWrites\n"
+                    "private def checked (pc : Nat) (body : Control.Body) : "
+                    "Option Bool := (lift (layout pc body)).map fetchable\n"
+                    "private def nop : List UInt8 := [0x90]\n"
+                    "private def store : List UInt8 := [0x89, 0x07]\n"
+                    "private def ret : List UInt8 := [0xc3]\n"
+                    "private def jmp : List UInt8 := [0xe9, 0, 0, 0, 0]\n"
+                    "example : checked 0x7fffffffffff [store, ret] = some false "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7ffffffffffd [nop, nop, nop] = some false "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7fffffffffff [ret] = some true "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7ffffffffffb [jmp] = some true "
+                    ":= by decide +kernel\n"
+                    "example : checked 0xffff800000000000 [store, ret] = some true "
+                    ":= by decide +kernel\n")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", span],
+                   cwd=ROOT, check=True)
 
 
 def check_addresses(work):

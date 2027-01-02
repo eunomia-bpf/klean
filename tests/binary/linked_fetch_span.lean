@@ -25,5 +25,24 @@ example : checked 0x7fffffffffff [nop, store, ret] = some false := by decide +ke
 example : checked 0x7fffffffffff [ret] = some true := by decide +kernel
 example : checked 0x7fffffffffff [nop] = some false := by decide +kernel
 example : checked 0x7ffffffffffd [store, ret] = some true := by decide +kernel
+-- A CALL of five bytes starting on the last low-canonical byte fetches one
+example : occupied 0x7ffffffffffb 5 = true := by decide +kernel
+example : occupied 0x7ffffffffffc 5 = false := by decide +kernel
+-- A CALL starting in the hole returns to the first high-canonical byte:
+-- the return is canonical but the fetch is not.
+example : occupied 0xffff7ffffffffffb 5 = false := by decide +kernel
+example : canonical (BitVec.ofNat 64 (0xffff7ffffffffffb + 5)) = true := by decide +kernel
+-- The allocation boundary: the first high-canonical byte fetches cleanly,
+-- and a store ending exactly there may be followed by RET.
+example : checked 0xffff800000000000 [store, ret] = some true := by decide +kernel
+example : checked 0xffff800000000000 [nop, store, ret] = some true := by decide +kernel
+-- A final JMP may end at the boundary; one byte earlier it crosses it.
+private def jmp : List UInt8 := [0xe9, 0, 0, 0, 0]
+example : checked 0x7ffffffffffb [jmp] = some true := by decide +kernel
+example : checked 0x7ffffffffffc [jmp] = some false := by decide +kernel
+-- A low-canonical fallthrough into the hole is rejected: the third NOP
+-- ends at the first noncanonical address.
+example : checked 0x7ffffffffffd [nop, nop] = some true := by decide +kernel
+example : checked 0x7ffffffffffd [nop, nop, nop] = some false := by decide +kernel
 -- The store crosses the boundary.
 example : checked 0x7fffffffffff [store, ret] = some false := by decide +kernel

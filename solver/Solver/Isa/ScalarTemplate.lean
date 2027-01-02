@@ -9,12 +9,20 @@ inductive Part where
   | shr (dst : GPR) (count : BitVec 8)
   | mask (dst : GPR) (value : Val)
   | sum (carry : Bool) (dst : GPR) (src : Operand)
+  | move (dst src : GPR)
+  | here
+  | transfer (exchange : Bool)
   | testCount
 
 def Part.op : Part → Op
   | .shr dst n => .shift .shr .d (.reg dst) (.imm8 n)
   | .mask dst v => .bin .and .d (.reg dst) (.imm v)
   | .sum carry dst src => .bin (if carry then .adc else .add) .q (.reg dst) src
+  | .move dst src => .mov .q (.reg dst) (.reg src)
+  | .here => .lea .q .rax { ripRel := true }
+  | .transfer exchange =>
+    let dst := Operand.mem { base := some .rdi }
+    if exchange then .xchg .d dst (.reg .rax) else .mov .d dst (.reg .rax)
   | .testCount => .bin .test .q (.reg .rcx) (.reg .rcx)
 
 def Part.apply (len : Nat) (s : Cpu) : Part → Cpu
@@ -38,6 +46,12 @@ def Part.apply (len : Nat) (s : Cpu) : Part → Cpu
     let v := if carry then Flags.adcResult .q a b s.flags.cf else Flags.addResult .q a b
     let f := if carry then Flags.adc .q a b s.flags.cf s.flags else Flags.add .q a b s.flags
     ((s.setFlags f).setReg .q dst v).advance len
+  | .move dst src => (s.setReg .q dst (s.getReg .q src)).advance len
+  | .here => (s.setReg .q .rax (s.rip + BitVec.ofNat 64 len)).advance len
+  | .transfer exchange =>
+    let a := s.regs.get .rdi
+    let t := s.writeMem .d a (s.getReg .d .rax)
+    (if exchange then t.setReg .d .rax (s.readMem .d a) else t).advance len
   | .testCount =>
     let n := s.getReg .q .rcx
     let (af, t) := s.undefBit
@@ -57,6 +71,14 @@ theorem Part.checked (part : Part) (len : Nat) (legal : part.op.lockIllegal = fa
   | shr dst count =>
     simp [op, apply, step, live, Cpu.readOperand, Cpu.writeOperand, Cpu.setRip, Cpu.advance]
     split <;> exact ⟨rfl, live⟩
+  | move | here =>
+    refine ⟨?_, live⟩ <;>
+      simp [op, apply, step, live, wellFormed2, Operand.isMem, Cpu.readOperand,
+        Cpu.writeOperand, Cpu.setRip, Cpu.advance, Ea.offset]
+  | transfer exchange =>
+    cases exchange <;> refine ⟨?_, live⟩ <;>
+      simp [op, apply, step, live, wellFormed2, Operand.isMem, Operand.isImm, Cpu.readOperand,
+        Cpu.writeOperand, Cpu.setRip, Cpu.advance, Ea.offset] <;> rfl
   | mask | testCount =>
     refine ⟨?_, live⟩ <;>
       simp [op, apply, step, live, wellFormed2, Operand.isMem, Cpu.readOperand,
@@ -146,5 +168,161 @@ theorem compare_finishes (s : Cpu) (live : s.stopped = false) :
   rw [show run (⟨Part.testCount.op, 3⟩ :: List.replicate n repeatCmp) s =
     run (List.replicate n repeatCmp) (run [⟨Part.testCount.op, 3⟩] s) from rfl, eq]
   exact ⟨hn.1.trans (by change s.rip + 3 + 2 = _; rw [BitVec.add_assoc]; rfl), hn.2⟩
+
+/-! Canonical 16-bit code with a 32-bit address override. Use the low
+EDI offset and the *loaded* segment base. DS and visible selectors are
+explicit inputs because the long-mode CPU lacks them. This is the local
+linear effect on a permitted, non-wrapping access. It neither loads a
+descriptor nor establishes segment permissions or address translation. -/
+structure Segments where
+  dsBase : Val
+  ds : BitVec 16
+  fs : BitVec 16
+  gs : BitVec 16
+
+inductive Selector where
+  | ds | fs | gs
+  deriving DecidableEq
+
+def Selector.value (v : Segments) : Selector → BitVec 16
+  | .ds => v.ds
+  | .fs => v.fs
+  | .gs => v.gs
+
+inductive ShortOp where
+  | load (seg : Seg) (width : Size)
+  | store
+  | save (which : Selector)
+  | setBit (index : UInt8)
+  | pause
+  deriving DecidableEq
+
+/-- Canonical ModRM 07 selects AL/AX/EAX and [EDI]. Segment stores
+use /3, /4, /5 and immediate BTS uses /5. Reject unused bytes. -/
+def shortDecode : List UInt8 → Option ShortOp
+  | [0x64, 0x67, 0x8a, 7] => some (.load .fs .b)
+  | [0x64, 0x67, 0x8b, 7] => some (.load .fs .w)
+  | [0x64, 0x67, 0x66, 0x8b, 7] => some (.load .fs .d)
+  | [0x65, 0x67, 0x66, 0x8b, 7] => some (.load .gs .d)
+  | [0x64, 0x67, 0x66, 0x89, 7] => some .store
+  | [0x67, 0x8c, 0x1f] => some (.save .ds)
+  | [0x67, 0x8c, 0x27] => some (.save .fs)
+  | [0x67, 0x8c, 0x2f] => some (.save .gs)
+  | [0x67, 0x66, 0x0f, 0xba, 0x2f, i] => if i < 32 then some (.setBit i) else none
+  | [0xf3, 0x90] => some .pause
+  | _ => none
+
+def ShortOp.lower (v : Segments) (c : Cpu) : ShortOp → Op
+  | .load seg sz => .mov sz (.reg .rax) (.mem { seg := some seg, disp := c.getReg .d .rdi })
+  | .store => .mov .d (.mem { seg := some .fs, disp := c.getReg .d .rdi }) (.reg .rax)
+  | .save sel => .mov .w (.mem { disp := v.dsBase + c.getReg .d .rdi })
+      (.imm ((sel.value v).setWidth 64))
+  | .setBit i => .bit .bts .d (.mem { disp := v.dsBase + c.getReg .d .rdi })
+      (.imm (BitVec.ofNat 64 i.toNat))
+  | .pause => .hintop .pause
+
+def ShortOp.apply (v : Segments) (c : Cpu) (k : ShortOp) : Cpu :=
+  let off := c.getReg .d .rdi
+  match k with
+  | .load seg sz => c.setReg sz .rax (c.readMem sz (c.segBase (some seg) + off))
+  | .store => c.writeMem .d (c.fsBase + off) (c.getReg .d .rax)
+  | .save sel => c.writeMem .w (v.dsBase + off) (Value.trunc .w ((sel.value v).setWidth 64))
+  | .setBit i =>
+    let a := v.dsBase + off
+    let old := c.readMem .d a
+    let n := (Value.trunc .d (BitVec.ofNat 64 i.toNat)).toNat % 32
+    let (pf, t) := c.undefBit
+    let (af, t) := t.undefBit
+    let (sf, t) := t.undefBit
+    let (ofl, t) := t.undefBit
+    let t := t.setFlags { c.flags with cf := old.getLsbD n, pf, af, sf, «of» := ofl }
+    t.writeMem .d a (Value.trunc .d (old ||| (BitVec.ofNat 64 1 <<< n)))
+  | .pause => c
+
+theorem short_checked (k : ShortOp) (bs : List UInt8) (ok : shortDecode bs = some k) :
+    shortDecode bs = some k ∧ ∀ (v : Segments) (c : Cpu), c.stopped = false →
+      step ⟨k.lower v c, bs.length⟩ c = (k.apply v c).advance bs.length ∧
+      ((k.apply v c).advance bs.length).stopped = false := by
+  refine ⟨ok, ?_⟩
+  intro v c live
+  cases k <;> refine ⟨?_, live⟩ <;>
+    simp [ShortOp.lower, ShortOp.apply, step, live, Cpu.readOperand, Cpu.writeOperand,
+      Operand.isMem, wellFormed2, Cpu.advance, Cpu.setRip, Cpu.undefBit,
+      Ea.addr_eq_segBase_add, Ea.offset, Cpu.segBase] <;> rfl
+
+/-- Canonical executable alignment uses one 90 byte per padding byte.
+At an aligned cut the list is empty. -/
+def padding (pc power : Nat) := (2^power - pc % 2^power) % 2^power
+
+theorem aligned (pc power : Nat) :
+    padding pc power < 2^power ∧ (pc + padding pc power) % 2^power = 0 := by
+  have pos : 0 < 2^power := Nat.two_pow_pos _
+  refine ⟨Nat.mod_lt _ pos, ?_⟩
+  unfold padding
+  rw [Nat.add_mod, Nat.add_mod_mod, Nat.add_mod_mod, Nat.add_sub_of_le (Nat.le_of_lt (Nat.mod_lt pc pos)),
+    Nat.mod_self]
+
+theorem nop_run (n : Nat) :
+    x86 (List.replicate n ⟨.nop none, 1⟩) (fun c => c.advance n) := by
+  induction n with
+  | zero => intro c h; exact ⟨by simp [Cpu.advance], h⟩
+  | succ n ih =>
+    intro c h
+    rw [List.replicate_succ, X86.run_cons, show step ⟨.nop none, 1⟩ c = c.advance 1 by
+      simp [step, h, Cpu.advance, Cpu.setRip], (ih (c.advance 1) h).1]
+    refine ⟨?_, h⟩
+    simp [Cpu.advance, BitVec.add_assoc, Nat.add_comm n 1, BitVec.ofNat_add]
+
+/-- Both register and memory allocations of an empty tied template
+require the input already in the output location. There is no store. -/
+theorem tied (c : Cpu) (r : GPR) (a v : Val) :
+    run [] c = c ∧
+    (c.getReg .q r = v → (run [] c).getReg .q r = v) ∧
+    (c.readMem .q a = v → (run [] c).readMem .q a = v) :=
+  ⟨rfl, id, id⟩
+
+/-- REP MOVSB reads before writing, including for overlapping ranges.
+The counter, both pointers and the restart PC are visible after each byte. -/
+def copyByte (c : Cpu) : Cpu :=
+  let n := c.regs.get .rcx
+  if n == 0 then c.advance 2 else
+    let src := c.regs.get .rsi
+    let dst := c.regs.get .rdi
+    let delta : Val := if c.flags.df then 0 - 1 else 1
+    let t := c.writeMem .b dst (c.readMem .b src)
+    ((t.setReg .q .rsi (src + delta)).setReg .q .rdi (dst + delta)).setReg .q .rcx (n - 1)
+
+def repeatMove : Instr := ⟨.repstrop .rep .movs .b, 2⟩
+
+theorem copy_checked : x86 [repeatMove] copyByte := by
+  apply x86_one
+  intro c live
+  have valid : repApplies .rep .movs = true := rfl
+  by_cases h : c.regs.get .rcx = 0#64 <;>
+    simp [copyByte, repeatMove, step, live, valid, RepPrefix.terminates,
+      stringIter, h, Cpu.advance, Cpu.setRip] <;> first | exact ⟨rfl, live⟩ | exact live
+
+theorem copy_finishes (n : Nat) (c : Cpu) (live : c.stopped = false)
+    (count : (c.regs.get .rcx).toNat = n) :
+    let t := run (List.replicate (n+1) repeatMove) c
+    t.rip = c.rip + 2 ∧ t.regs.get .rcx = 0 ∧ t.stopped = false := by
+  induction n generalizing c with
+  | zero =>
+    have hz : c.regs.get .rcx = 0#64 := BitVec.eq_of_toNat_eq count
+    simp only [List.replicate_succ, List.replicate_zero]
+    rw [(copy_checked c live).1, copyByte, ite_eq_left (by simp [hz])]
+    exact ⟨rfl, hz, live⟩
+  | succ n ih =>
+    have le : (1 : Val) ≤ c.regs.get .rcx := BitVec.le_def.mpr (by simp [count])
+    have nz : c.regs.get .rcx ≠ 0#64 := by intro eq; simp [eq] at count
+    have dec : ((copyByte c).regs.get .rcx).toNat = n := by
+      simp [copyByte, nz]
+      change (c.regs.get .rcx - 1).toNat = n
+      rw [BitVec.toNat_sub_of_le le, count]
+      rfl
+    have pc : (copyByte c).rip = c.rip := by simp [copyByte, nz]
+    rw [List.replicate_succ, show run (repeatMove :: List.replicate (n+1) repeatMove) c =
+      run (List.replicate (n+1) repeatMove) (run [repeatMove] c) from rfl, (copy_checked c live).1]
+    simpa only [pc] using ih (copyByte c) (copy_checked c live).2 dec
 
 end Solver.Isa.ScalarTemplate

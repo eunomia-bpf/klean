@@ -474,3 +474,74 @@ private def nuwCount : Fn :=
       ⟨"body", [⟨some "next", .binop .add { nuw := true } 32 (.reg "i") (.int 32 1)⟩], .br "head"⟩ else b }
 example : runEntry nuwCount 10 [3] = some 3 := by decide
 example : runEntry nuwCount 10 [4294967295] = none := by decide
+
+-- `checked` with width zero is rejected outright instead of wrapping at a
+-- default width, and a `checked` with a poison operand poisons both fields.
+#guard (applyInstr empty (some "p") (.checked .add false 0 (.int 8 1) (.int 8 1))).isNone
+#guard (match applyInstr empty (some "p") (.checked .add false 8 .poison (.int 8 1)) with
+  | some st => st.pairs == [("p", (.poison, .poison))] | none => false)
+#guard (match applyInstr empty (some "p") (.checked .mul true 8 (.int 8 16) (.int 8 16)) with
+  | some st => st.pairs == [("p", (.word 0, .word 1))] | none => false)
+#guard (match applyInstr empty (some "p") (.checked .mul true 8 (.int 8 3) (.int 8 4)) with
+  | some st => st.pairs == [("p", (.word 12, .word 0))] | none => false)
+
+-- A tracked pair is rejected when read through a non-register source or a
+-- second, unbound register, instead of falling back to an arbitrary word.
+private def paired : Rt :=
+  ({ empty with pairs := [("p", (.word 7, .word 1))] } : Rt)
+#guard (match applyInstr paired (some "v") (.extractvalue (.int 32 0) 0) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (match applyInstr paired (some "v") (.extractvalue (.reg "q") 0) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (match applyInstr paired (some "v") (.extractvalue (.reg "p") 0) with
+  | some st => st.get "v" == some (.word 7) | none => false)
+#guard (match applyInstr paired (some "v") (.extractvalue (.reg "p") 2) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+
+-- Inserting into a pair with an index above 1, or into a non-register
+-- source, leaves the pair untracked and consumes a choice witness.
+#guard (match applyInstr paired (some "u") (.insertvalue (.reg "p") (.int 32 42) 2) with
+  | some st => st.get "u" == some (.word 0) ∧ st.pairs == [("p", (.word 7, .word 1))] | none => false)
+#guard (match applyInstr paired (some "u") (.insertvalue (.int 32 0) (.int 32 42) 0) with
+  | some st => st.get "u" == some (.word 0) | none => false)
+
+-- An `icmp samesign` comparison of values with different sign bits is
+-- poison where the unflagged comparison gives a bit; with equal sign bits
+-- the flag agrees with the unflagged comparison.
+private def signState (x y : Nat) : Rt :=
+  ({ empty with regs := [("x", .word x), ("y", .word y)] } : Rt)
+#guard (match applyInstr (signState 127 128) (some "c") (.icmpSameSign .ult 8 (.reg "x") (.reg "y")) with
+  | some st => st.get "c" == some .poison | none => false)
+#guard (match applyInstr (signState 127 128) (some "c") (.icmp .ult 8 (.reg "x") (.reg "y")) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+#guard (match applyInstr (signState 1 2) (some "c") (.icmpSameSign .slt 8 (.reg "x") (.reg "y")) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+#guard (match applyInstr (signState 200 130) (some "c") (.icmpSameSign .sgt 8 (.reg "x") (.reg "y")) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+#guard (match applyInstr (signState 1 200) (some "c") (.icmpSameSign .sgt 8 (.reg "x") (.reg "y")) with
+  | some st => st.get "c" == some .poison | none => false)
+#guard (match applyInstr (signState 1 2) (some "c") (.icmpSameSign .ult 8 .poison (.reg "y")) with
+  | some st => st.get "c" == some .poison | none => false)
+
+-- A `gep` from a null base with a non-zero offset is rejected, and an
+-- aggregate field index above the field count is rejected, instead of
+-- manufacturing an address.
+#guard (applyInstr empty (some "q") (.gep (.i 8) .null [⟨.i 64, .int 64 1⟩])).isNone
+#guard (applyInstr empty (some "q") (.gep (.agg [.i 64, .i 8]) (.int 64 0)
+  [⟨.i 64, .int 64 0⟩, ⟨.i 64, .int 64 5⟩])).isNone
+#guard (applyInstr empty (some "q") (.gep (.agg [.i 64, .i 8]) (.int 64 0)
+  [⟨.i 64, .int 64 0⟩, ⟨.i 64, .int 64 (-1)⟩])).isNone
+
+-- A `va_list`-writing intrinsic is rejected instead of falling through to
+-- the external-call oracle, and a memory intrinsic with an unrecognised
+-- width or operand count is rejected rather than treated as void.
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.va_start.p0.i64", [(.int 32 0), (.int 64 0)], some (.i 64), false⟩)).isNone
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.va_copy.p0.p0", [(.int 32 0), (.int 32 0)], some (.i 64), false⟩)).isNone
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.memset.p0.i128", [(.int 64 0), (.int 8 0), (.int 64 0), (.int 1 0)], none, false⟩)).isNone
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.memcpy.p0.p0.i64", [(.int 64 0), (.int 64 0), (.int 64 0)], none, false⟩)).isNone
+
+-- An unbound or poison `alloca` count is rejected instead of allocating
+-- with a guessed size, while a zero count binds a fresh (empty) block.
+#guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.reg "missing")))).isNone
+#guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 0)))).isSome
+#guard (applyInstr empty (some "p") (.alloca (.i 32) (some .poison))).isNone

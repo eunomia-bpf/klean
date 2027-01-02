@@ -140,3 +140,45 @@ after an acquisition raised it. -/
 example : run 0 [true, false, false] = none := by decide
 example : run 0 [true, true, false, false] = some 0 := by decide
 example : run 1 [false, true, false] = some 0 := by decide
+
+/-- `save`/`restore` tamperings: a restore without a save, a restore that
+claims the pre-save height after an acquisition, or a successor block that
+forgets the save, must be rejected. -/
+private def saveFn (acts : List Act) (succ : List Nat) (ret : Bool) (heights : List Int)
+    (marked : List (Int × Int)) : Fn :=
+  ⟨⟨0, 1, [0], []⟩, [⟨acts, succ, ret, heights, marked, []⟩]⟩
+
+-- A restore that never saved is rejected.
+example : check (.fork 1 (.leaf 0 (saveFn [.restore] [] true [0] [])) (.leaf 1 goodLock)) = false := by decide
+-- The untampered save/restore pair is accepted, so the rejections are the tamper.
+example : check (.fork 1 (.leaf 0 (saveFn [.save, .restore] [] true [0] [])) (.leaf 1 goodLock)) = true := by decide
+-- Acquiring after the save and claiming the acquire as the outcome is
+-- rejected: the restore returns to the saved height, not the acquired one.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [1], []⟩,
+    [⟨[.save, .acq 1, .restore], [], true, [0], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide
+example : check (.fork 1 (.leaf 0 (saveFn [.save, .acq 1, .restore] [] true [0] [])) (.leaf 1 goodLock)) = true := by decide
+-- A successor block that lists only plain heights forgets the save: rejected.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
+    ⟨[.restore], [], true, [1], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide
+-- A successor that claims the wrong saved height is rejected.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
+    ⟨[.restore], [], true, [], [(1, 1)], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide
+-- A marked successor with the right saved height is accepted.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
+    ⟨[.restore], [], true, [], [(1, 0)], []⟩]⟩) (.leaf 1 goodLock)) = true := by decide
+
+/-- `set` tamperings: claiming a constant outcome that is not the written
+constant, or releasing more than the written constant, must be rejected. -/
+private def setFn (acts : List Act) (consts : List Nat) (peak : Nat) : Fn :=
+  ⟨⟨0, peak, [], consts⟩, [⟨acts, [], true, [0], [], []⟩]⟩
+
+-- Writing one and claiming a different constant is rejected.
+example : check (.fork 1 (.leaf 0 (setFn [.set 1] [2] 1)) (.leaf 1 goodLock)) = false := by decide
+-- Writing one and claiming a net delta instead of the constant is rejected.
+example : check (.fork 1 (.leaf 0 (⟨⟨0, 1, [1], []⟩, [⟨[.set 1], [], true, [0], [], []⟩]⟩ : Fn)) (.leaf 1 goodLock)) = false := by decide
+-- Releasing two from a written constant of one is rejected.
+example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 2] [0] 1)) (.leaf 1 goodLock)) = false := by decide
+-- Releasing the written constant and reporting the resulting constant is accepted.
+example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 1] [0] 1)) (.leaf 1 goodLock)) = true := by decide
+-- A `need` after writing a constant of zero is rejected.
+example : check (.fork 1 (.leaf 0 (setFn [.set 0, .need] [0] 0)) (.leaf 1 goodLock)) = false := by decide

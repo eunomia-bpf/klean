@@ -181,6 +181,7 @@ jobs:
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_negative.py
+          python3 tests/extractor/test_negative_aggregates.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

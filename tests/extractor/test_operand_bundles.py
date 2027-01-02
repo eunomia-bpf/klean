@@ -1,0 +1,76 @@
+"""Operand bundles are part of a function's identity and make its call unsupported."""
+
+from io import StringIO
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+for part in ("usecases/linux/scripts", "solver/flow", "extractor/llvm"):
+    sys.path.insert(0, str(ROOT / part))
+import ssa
+import extract as K
+
+
+def parse(bundle="", call="call void @observe()"):
+    fn, = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
+                     "define i32 @spill(ptr %p) {\nentry:\n"
+                     "  %x = alloca i32, align 4\n"
+                     "  %v = load i32, ptr %p, align 4\n"
+                     f"  {call}{bundle}\n"
+                     "  store volatile i32 %v, ptr %x, align 4\n"
+                     "  ret i32 %v\n}\n")
+    return fn
+
+
+BUNDLE = ' [ "unknown"(ptr %x) ]'
+
+
+def proposals(fn):
+    return ssa.private_plans(fn, ssa.plans(fn) | ssa.returning_plans(fn), False)
+
+
+def definition(fn):
+    out = StringIO()
+    K.emit_lean_fn(out, fn)
+    return out.getvalue().partition("\ndef asmSites_")[0]
+
+
+def call_of(fn):
+    return fn["blocks"][0][1][2]
+
+
+class OperandBundles(unittest.TestCase):
+    def test_bundle_changes_identity(self):
+        texts = [K.canon_fn(parse(b)) for b in
+                 ("", BUNDLE, ' [ "unknown"(ptr %p) ]', ' [ "other"(ptr %x) ]')]
+        self.assertEqual(4, len(set(texts)))
+
+    def test_bundle_syntax(self):
+        fn = parse(' #3 [ "deopt"(i32 1, ptr %x), "a]b"() ], !dbg !4')
+        self.assertEqual([["deopt", ["i32 1", "ptr %x"]], ["a]b", []]], call_of(fn)["bundles"])
+        self.assertEqual("call", call_of(fn)["call_op"])
+        for text in ('call void @f([2 x i8] c"[ \\22")', 'call void @"[ \\22a\\22("()'):
+            self.assertNotIn("bundles", K.parse_one_insn(text), text)
+
+    def test_assume_bundle_stays_a_step(self):
+        fn = parse(call="call void @llvm.assume(i1 true)", bundle=' [ "align"(ptr %p, i64 4) ]')
+        self.assertEqual("call", call_of(fn)["op"])
+        self.assertNotIn("Instr.extram", definition(fn))
+        self.assertNotEqual(K.canon_fn(fn), K.canon_fn(parse(call="call void @llvm.assume(i1 true)")))
+
+    def test_bundled_call_gets_no_receipt(self):
+        control, bundled = parse(), parse(BUNDLE)
+        plans = proposals(control)
+        self.assertEqual({"private_returning_read_only"}, set(plans))
+        ssa.check([(dict(name="spill"), definition(control), plans)])
+        self.assertIn("Instr.extram", definition(bundled))
+        self.assertEqual({}, proposals(bundled))
+        # Replaying the unbundled control's proposal on the bundled body fails.
+        with self.assertRaises(subprocess.CalledProcessError):
+            ssa.check([(dict(name="spill"), definition(bundled), plans)])
+
+
+if __name__ == "__main__":
+    unittest.main()

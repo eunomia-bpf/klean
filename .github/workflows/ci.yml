@@ -222,6 +222,8 @@ jobs:
           lake env lean -DwarningAsError=true tests/llvm/NegativePhiEdge.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePtrCompare.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativePhiSource.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativePhiEdge.lean
+          lake env lean -DwarningAsError=true tests/llvm/NegativeGlobAddr.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeVoid.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
@@ -269,6 +271,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/NegativeDangling.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeHeightBounds.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeLockOrder.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeCallReq.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeRestoreEdges.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeSet.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeSplits.lean

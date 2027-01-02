@@ -206,6 +206,9 @@ def straight_template(ins):
     # Other escapes, quotes and block comments could hide a line break or `#`.
     if any(mark in text for mark in ("\\", "/*", '"', "'")):
         return False
+    # LLVM dialect alternatives select one arm at lowering; both are present.
+    if any(mark in text for mark in ("$(", "$|", "$)")):
+        return False
     locked = False
     for line in text.split("\n"):
         for part in line.split("#", 1)[0].split(";"):
@@ -888,8 +891,6 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
-    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
-        code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     if any(PRIVATE.keys() & proposed.keys() for _, _, proposed in batch):

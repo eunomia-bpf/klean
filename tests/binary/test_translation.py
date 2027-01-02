@@ -341,6 +341,19 @@ def test_result_ranges():
     }, "i32 %x")
     assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
         ("wrap", "universal_symbolic", (2**32 - 1, 2))]
+    # noundef must not hide a result range: a return of 1 satisfies [0,2),
+    # a return of 2 earns neither a universal nor a sample receipt, with
+    # and without noundef.
+    ok_term, bad_term = "  ret i32 1", "  ret i32 2"
+    rows = check_pairs({
+        "noundef_ok": ("noundef range(i32 0, 2) i32", "mov $1,%eax; ret", "mov $2,%eax; ret", ok_term),
+        "noundef_bad": ("noundef range(i32 0, 2) i32", "mov $2,%eax; ret", "mov $1,%eax; ret", bad_term),
+        "plain_ok": ("range(i32 0, 2) i32", "mov $1,%eax; ret", "mov $2,%eax; ret", ok_term),
+        "plain_bad": ("range(i32 0, 2) i32", "mov $2,%eax; ret", "mov $1,%eax; ret", bad_term),
+    }, "")
+    assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
+        ("noundef_ok", "universal_constant", (0, 2)),
+        ("plain_ok", "universal_constant", (0, 2))]
 
 
 if __name__ == "__main__":

@@ -119,6 +119,13 @@ def result_range(fn):
     lo, hi = int(match[2]) % modulus, int(match[3]) % modulus
     return (lo, hi) if lo != hi else None
 
+def has_result_range(fn):
+    """True when the return type carries a range, regardless of noundef."""
+    head = fn["header"]
+    return (re.search(r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0])
+            is not None and fn["ret"] == "i" + re.search(
+                r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0]).group(1))
+
 
 def plain_reads(fn):
     """Straight-line scalar reads, excluding volatile, atomic and constant expressions."""
@@ -234,8 +241,8 @@ def body_candidates(elf, ir, loads, population=None):
         annotated = any(
             ins.get("attachments") for _, block in fn["blocks"] for ins in block if ins["op"] == "load")
         signature = poisonable_signature(fn)
-        interval = result_range(fn) if signature and not annotated else None
-        yield dict(name=name, body_only=signature or annotated, result_range=interval,
+        interval = result_range(fn) if not annotated else None
+        yield dict(name=name, body_only=signature or annotated or has_result_range(fn), result_range=interval,
                    unit=unit, pc=pc, size=size, segment=segment, table=table,
                    literal=literal, void=void, compare="icmp" in ops, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,

@@ -224,6 +224,131 @@ def check_continuations(work):
         rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+def check_noncanonical(work):
+    """Images linked across the noncanonical hole. Only fetches that the
+    processor can perform receive address, write and continuation receipts."""
+    source, elf, out = work / "edge.S", work / "edge", work / "edges"
+    source.write_text("""
+.macro function name
+.globl \\name
+.type \\name,@function
+\\name:
+.endm
+.section .edge,"ax"
+function good
+    ret
+.size good,.-good
+.org 0x10
+function site
+    movabsq $good,%rax
+    movabsq $outside,%rcx
+    ret
+.size site,.-site
+.org 0x40
+function kept
+    nop; movl %eax,(%rdi); ret
+.size kept,.-kept
+.org 0xf6
+function falls
+    movabsq $good,%rax
+.size falls,.-falls
+function beyond
+    movabsq $good,%rax
+    ret
+.size beyond,.-beyond
+.org 0x110
+function outside
+    ret
+.size outside,.-outside
+.section .cross,"ax"
+function cross
+    nop; movl %eax,(%rdi); ret
+.size cross,.-cross
+.section .resume,"ax"
+function caller
+    call callee
+    movl %eax,(%rdi); ret
+.size caller,.-caller
+function callee
+    ret
+.size callee,.-callee
+""")
+    # `beyond` starts at 2^47. `cross` starts on the last low-canonical byte.
+    # The CALL in `caller` starts below 2^64 - 2^47 and returns to it.
+    for name, sections in [("edge", {"edge": 0x7fffffffff00}),
+                           ("cross", {"cross": 0x7fffffffffff, "resume": 0xffff7ffffffffffb}),
+                           ("control", {"cross": 0x7ffffffffff0, "resume": 0xffff800000000000})]:
+        binary = work / name
+        keep = work / f"{name}-part.S"
+        text = source.read_text()
+        parts = text.split(".section ")
+        keep.write_text(parts[0] + "".join(
+            ".section " + part for part in parts[1:] if part.split(",")[0][1:] in sections))
+        entry = "good" if name == "edge" else "callee"
+        subprocess.run(["clang", "-nostdlib", "-no-pie", f"-Wl,-e,{entry}",
+                        *(f"-Wl,--section-start=.{s}={a:#x}" for s, a in sections.items()),
+                        keep, "-o", binary], check=True)
+    moves = json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--addresses", work / "edge", "--work-dir", work / "moves_edge"],
+        cwd=ROOT, text=True))["addresses"]
+    assert moves["tiers"]["ClosedForProperty"] == 1, moves
+    assert moves["missed"] == {"noncanonical_fetch": 3}, moves
+    row, = map(json.loads, (work / "moves_edge/addresses.jsonl").read_text().splitlines())
+    assert row["symbols"] == ["good"] and row["site"] == "0x7fffffffff10"
+    # The kernel rejects each excluded site even if the proposer offers it.
+    proof = (work / "moves_edge/Addresses.lean").read_text()
+    good = f"⟨{int(row['site'], 16)}, {list(bytes.fromhex(row['bytes']))}, .rax,"
+    assert proof.count(good) == 1
+    for site in (0x7ffffffffff6, 0x800000000000):
+        bad = work / "BadSite.lean"
+        bad.write_text(proof.replace(good, good.replace(str(int(row["site"], 16)), str(site))))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    report = json.loads(subprocess.check_output(
+        [SOLVE, "linked", work / "edge", "--work-dir", out], cwd=ROOT, text=True))
+    writes = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
+    assert [r["symbols"] for r in writes] == [["kept"]], writes
+
+    # The same code receives both receipts once it is away from the boundary.
+    for name, count in [("cross", 0), ("control", 1)]:
+        report = json.loads(subprocess.check_output(
+            [SOLVE, "linked", work / name, "--work-dir", work / f"{name}_out"],
+            cwd=ROOT, text=True))
+        for family in ("writes", "continuation_writes"):
+            closed = report[family]["tiers"]["ClosedForProperty"]
+            assert closed == count, (name, family, report[family])
+    # Kernel-level negatives for the write/continuation boundary, beyond
+    # proposer receipt counts: fetchable rejects a store crossing the hole
+    # and a fallthrough whose next RIP is noncanonical, while admitting the
+    # same shapes at canonical addresses and final RET/JMP at the boundary.
+    # `Continuation.check` funnels through `inspectBody` -> `fetchable`
+    # (`LinkedWrites.lean:348-349, 603-606`), so these decide checks cover
+    # the conjuncts the proposer filters in `solver/isa/Linked.lean:88`.
+    span = work / "FetchSpan.lean"
+    span.write_text("import Solver.EndToEnd.LinkedWrites\n"
+                    "open Solver.Isa.FetchSpan Solver.Binary "
+                    "Solver.EndToEnd.LinkedWrites\n"
+                    "private def checked (pc : Nat) (body : Control.Body) : "
+                    "Option Bool := (lift (layout pc body)).map fetchable\n"
+                    "private def nop : List UInt8 := [0x90]\n"
+                    "private def store : List UInt8 := [0x89, 0x07]\n"
+                    "private def ret : List UInt8 := [0xc3]\n"
+                    "private def jmp : List UInt8 := [0xe9, 0, 0, 0, 0]\n"
+                    "example : checked 0x7fffffffffff [store, ret] = some false "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7ffffffffffd [nop, nop, nop] = some false "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7fffffffffff [ret] = some true "
+                    ":= by decide +kernel\n"
+                    "example : checked 0x7ffffffffffb [jmp] = some true "
+                    ":= by decide +kernel\n"
+                    "example : checked 0xffff800000000000 [store, ret] = some true "
+                    ":= by decide +kernel\n")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", span],
+                   cwd=ROOT, check=True)
+
+
 def check_addresses(work):
     source, elf, out = work / "addresses.S", work / "addresses", work / "moves"
     source.write_text(""".text
@@ -286,6 +411,7 @@ def main():
         work = Path(tmp)
         check_continuations(work)
         check_addresses(work)
+        check_noncanonical(work)
         check_range_bounds(work)
         check_halt_windows(work)
         elf = work / "image"

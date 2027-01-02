@@ -401,6 +401,7 @@ run_meta do
     ``Solver.EndToEnd.LinkedPointer.Receipt.slotExit,
     ``Solver.EndToEnd.LinkedPointer.batchExits,
     ``Solver.EndToEnd.LinkedPointer.loads_exact,
+    ``Solver.Isa.FetchSpan.occupied_byte,
     ``Solver.EndToEnd.LinkedPointer.addressBatch,
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.Binary.LinkedCfg.retire_iff,

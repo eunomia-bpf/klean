@@ -1,5 +1,6 @@
 import Solver.Certificate.LoadMap
 import Solver.Certificate.LinkedGraph
+import Solver.Isa.FetchSpan
 import Solver.Binary.LinkedTable
 
 /-! Absolute pointers and their destinations share a sequential x86-64 store.
@@ -343,6 +344,9 @@ def inspectAddress (f : File) (source text : Mapping) (r : AddressRow) : Bool :=
   decide (source.base ≤ r.site ∧ r.site + r.code.length ≤ source.base + source.len ∧
     text.base ≤ r.pc ∧ r.pc + r.first.length ≤ text.base + text.len ∧
     r.first.length ≤ r.extent ∧ 0 < r.extent) &&
+  Solver.Isa.FetchSpan.occupied r.site r.code.length &&
+  canonical (BitVec.ofNat 64 (r.site + r.code.length)) &&
+  Solver.Isa.FetchSpan.occupied r.pc r.first.length &&
   f.function r.table r.symbol r.pc r.extent &&
   (f.slice (source.off + (r.site - source.base)) r.code.length).map UInt8.toBitVec == r.code &&
   (f.slice (text.off + (r.pc - text.base)) r.first.length).map UInt8.toBitVec == r.first &&
@@ -416,6 +420,9 @@ def AddressReceipt (f : File) (img : Image) (r : AddressRow) : Prop :=
   parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
   0 < r.extent ∧ Executable img r.site r.code.length ∧ Executable img r.pc r.first.length ∧
   decode r.code = some (.mov .q r.reg (.imm (BitVec.ofNat 64 r.pc))) ∧
+  Solver.Isa.FetchSpan.occupied r.site r.code.length = true ∧
+  canonical (BitVec.ofNat 64 (r.site + r.code.length)) = true ∧
+  Solver.Isa.FetchSpan.occupied r.pc r.first.length = true ∧
   ∀ prior, let m := store img prior
     Loaded img (mirror m) ∧
     ∀ (p : Platform) (s : State p) (i : CpuId), Transfers (addressStart m r s i) i r
@@ -429,13 +436,14 @@ theorem addressBatch {f : File} {img : Image} {source text : Mapping} {rows : Li
   intro r hr
   have h := List.all_eq_true.mp ok r hr
   simp only [inspectAddress, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨sl, sh, tl, th, within, sized⟩, sym⟩, here⟩, there⟩, mov⟩, next⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨sl, sh, tl, th, within, sized⟩, source_fetch⟩, successor⟩, entry_fetch⟩,
+    sym⟩, here⟩, there⟩, mov⟩, next⟩ := h
   have dec := loads_exact mov
   have exec (g : Mapping) (valid : g.ok f) (mem : g.segment f ∈ img.segments) (a n : Nat)
       (lo : g.base ≤ a) (hi : a + n ≤ g.base + g.len) : Executable img a n :=
     ⟨_, mem, rfl, lo, Nat.le_trans hi (Nat.add_le_add_left valid.2 _)⟩
   refine ⟨parsed, sym, sized, exec source sv sm _ _ sl sh, exec text tv tm _ _ tl th, dec,
-    fun prior => ?_⟩
+    source_fetch, successor, entry_fetch, fun prior => ?_⟩
   have loaded := store_loaded (parse_check parsed) prior
   refine ⟨loaded, fun _ s i => transfers s i dec ?_ ?_ next⟩
   · rw [fetch_slice sv sm loaded sl sh, here]

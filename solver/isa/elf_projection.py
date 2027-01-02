@@ -40,9 +40,9 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedCopy
+import Solver.Certificate.LinkedImage
 import Solver.Certificate.LinkedFrame
-import Solver.Certificate.LinkedValue
+import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
 set_option maxRecDepth 100000
@@ -410,7 +410,7 @@ def pair(report, work, build):
 
     count = 0
     for batch in cache.shards(candidates(), 16):
-        code = ["import Solver.Certificate.LinkedRead\nopen Klean.Llvm\n"
+        code = ["import Solver.Certificate.LinkedFlow\nopen Klean.Llvm\n"
                 "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"]
         for i, (row, unit, name, definition) in enumerate(batch):
             code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")

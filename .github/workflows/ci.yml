@@ -198,6 +198,7 @@ jobs:
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_returns.py
           python3 tests/extractor/test_negative_calls.py
+          python3 tests/extractor/test_forward.py
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean

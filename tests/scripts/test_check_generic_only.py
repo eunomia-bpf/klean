@@ -23,14 +23,10 @@ _spec = importlib.util.spec_from_file_location(
 check_generic_only = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_generic_only)
 
-BAD_KW = re.compile(
-    r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
-    r'unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
-
-
 def flagged(lines):
+    # Exercise the production detector itself, not a copy of its pattern.
     return [lineno for lineno, code in check_generic_only.lean_code_lines(lines)
-            if BAD_KW.search(code)]
+            if check_generic_only.bad_kw.search(code)]
 
 
 class LayerTest(unittest.TestCase):
@@ -142,6 +138,29 @@ class LeanCodeLinesTest(unittest.TestCase):
     def test_forbidden_words_in_strings_and_comments_are_not_code(self):
         self.assertEqual(flagged(['def s := "sorry"', "def ok := 1"]), [])
         self.assertEqual(flagged(["partial def f := 1"]), [1])
+
+    def test_axiom_and_opaque_after_declaration_modifiers(self):
+        # A declaration keyword following Lean modifiers (`private`,
+        # `protected`, `noncomputable`, ...) is still a declaration.
+        self.assertEqual(flagged(["axiom f : True"]), [1])
+        self.assertEqual(flagged(["opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["private axiom f : True"]), [1])
+        self.assertEqual(flagged(["private opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["protected axiom f : True"]), [1])
+        self.assertEqual(flagged(["noncomputable opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["private noncomputable opaque f : Nat := 0"]), [1])
+        self.assertEqual(flagged(["  private axiom f : True"]), [1])
+
+    def test_axiom_and_opaque_in_comments_and_strings_are_not_code(self):
+        self.assertEqual(flagged(["-- private axiom f : True"]), [])
+        self.assertEqual(flagged(["/- private opaque f : Nat := 0 -/"]), [])
+        self.assertEqual(flagged(['def s := "private axiom f : True"']), [])
+        self.assertEqual(flagged(['def s := "private opaque f : Nat := 0"']), [])
+        # Genuine declarations on later lines are still reported, at their
+        # own line numbers.
+        self.assertEqual(flagged(["-- private axiom f : True",
+                                  "private axiom g : True"]), [2])
+        self.assertEqual(flagged(['def s := "opaque"', "private opaque g : Nat := 0"]), [2])
 
 
 class KeepStringsTest(unittest.TestCase):

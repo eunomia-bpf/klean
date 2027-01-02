@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 for part in ("usecases/linux/scripts", "solver/flow", "extractor/llvm"):
     sys.path.insert(0, str(ROOT / part))
+import dispatch
 import forward
 import ssa
 import extract as K
@@ -76,6 +77,23 @@ class Assume(unittest.TestCase):
         self.assertIn('Instr.extram "unsupported assumption"', definition(fn))
         self.assertFalse(forward.intrinsic(fn["blocks"][0][1][1]))
         self.assertNotIn("read_only", ssa.plans(fn))
+
+    def test_dispatch_declines_unsupported(self):
+        for condition, bundle, admitted in (("%c", "", True), ("true", "", True),
+                                            ("true", BUNDLE, False), ("1", "", False),
+                                            ("0", "", False)):
+            with self.subTest(condition=condition, bundle=bundle):
+                fn, = K.parse_ll("define void @run(i64 %x) {\nentry:\n"
+                                 "  %c = icmp ult i64 %x, 8\n"
+                                 f"  call void @llvm.assume(i1 {condition}){bundle}\n"
+                                 "  br i1 %c, label %a, label %b\n"
+                                 "a:\n  ret void\nb:\n  ret void\n}\n")
+                self.assertEqual(admitted, forward.intrinsic(fn["blocks"][0][1][1]))
+                item = dispatch.candidate("unit.c", fn, False)
+                self.assertEqual(admitted, item is not None)
+                if item is not None:
+                    dispatch.flow_cache.run_lean(dispatch.certificates([item]), 1,
+                                                 dispatch.flow_cache.MEMORY_MIB)
 
     def test_other_intrinsics_stay_calls(self):
         self.assertIn('Callee.fn "llvm.other"', definition(parse("llvm.other")))

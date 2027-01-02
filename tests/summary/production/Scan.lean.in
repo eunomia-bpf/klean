@@ -1,0 +1,5 @@
+
+private theorem consRun {r t u : Rt} {key : Option String} {inst : Instr} {rest : List Stmt}
+    (step : applyInstr r key inst = some t) (localOk : internal r inst = true)
+    (tail : runInternal t rest = some u) : runInternal r (⟨key, inst⟩ :: rest) = some u := by
+  simp [runInternal, step, localOk, guard, tail]

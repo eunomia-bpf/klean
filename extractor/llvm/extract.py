@@ -402,6 +402,18 @@ def asm_text(site):
                   lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
+def asm_decoded_ok(text):
+    """True when decoded assembly uses only assembler-safe bytes.
+
+    Clang's assembler accepts only space, tab, newline and carriage return
+    as whitespace; any other decoded control byte (for example U+00A0 from
+    ``\\A0``) or byte above ``\\x7e`` is rejected. Both ``asm_kind`` and
+    ``asm_selector`` must see the same verdict, or a malformed template can
+    still be specialized by pack rules after the ISA recognizer refused it.
+    """
+    return all(ord(c) < 0x7f and (c >= " " or c in "\t\n\r") for c in text)
+
+
 def asm_global_rules(table):
     """Map exact printed LLVM global names (without @) to counter roles."""
     if not isinstance(table, dict) or not table:
@@ -420,7 +432,10 @@ def asm_selector(site):
     if (site["kind"] != "unknown" or site["triple"].partition("-")[0] != "x86_64"
             or "inteldialect" in site["flags"]):
         return fallback
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return fallback
+    text = text.strip().lower().rstrip(";").strip()
     if "%gs:" not in text:
         return fallback
     # Template slots count register outputs and labels. LLVM call arguments
@@ -462,7 +477,10 @@ def asm_kind(site):
     if (not asm_text(site).strip() and "memory" in site["clobbers"]
             and "sideeffect" in site["flags"]):
         return "emptyMemoryClobber"
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return "unknown"
+    text = text.strip().lower().rstrip(";").strip()
     if arch == "x86_64":
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:
@@ -1043,11 +1061,24 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
-        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        # getelementptr [inbounds] [nuw] [nusw] [inrange(lo, hi)] elemty,
+        # base, idx...  Flags may appear in any order and more than one
+        # may be present, and `inrange` carries its bounds in parens, so
+        # strip leading flag tokens repeatedly.  Only an `inrange` with
+        # integer bounds is a flag; any other spelling falls through to
+        # the element-type check below and degrades as an unrecognised
+        # type instead of being silently accepted.
         body = s[len("getelementptr"):].strip()
-        for f in ("inbounds", "nuw", "nusw", "inrange"):
-            if body.startswith(f + " "):
-                body = body[len(f) + 1:].strip()
+        while True:
+            m = re.match(r"(?:inbounds|nuw|nusw)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            m = re.match(r"inrange\(\s*-?\d+\s*,\s*-?\d+\s*\)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            break
         parts = split_top(body)
         # A gep needs an element type, a base and at least one index, and
         # every index needs a value; a step-less gep is not a pointer
@@ -1107,12 +1138,16 @@ def parse_one_insn(text, triple="", *, abi=None):
         # not be dropped and trailing tokens must not shift the target.
         if len(split_top(after)) != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
-        if not mto:
+        # The separator is the only `to` outside quotes and brackets; a
+        # quoted name or a constant expression may spell another inside.
+        words = split_top(after.replace("\t", " "), " ")
+        if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v = flow_operand(mto.group(1), abi, ty1)
-        ty2, k = read_ty(mto.group(2), 0)
-        if not ty2 or mto.group(2)[k:].strip():
+        at = words.index("to")
+        operand, target = " ".join(words[:at]).strip(), " ".join(words[at + 1:]).strip()
+        v = flow_operand(operand, abi, ty1)
+        ty2, k = read_ty(target, 0)
+        if not operand or not ty2 or target[k:].strip():
             return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
@@ -1347,29 +1382,39 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     last_src = None
 
     def place(t):
-        """Open an implicit block if needed and number this instruction."""
+        """Open an implicit block if needed and number this instruction.
+
+        Returns the result name of a value that the text leaves unnamed.
+        Calls keep none: a discarded call result is not transported.
+        """
         nonlocal slot, ended
         head = INSTRUCTION.match(t.strip())
         if not head:
             return
         result, op, rest = head.groups()
+        implicit = None
         if not blocks or ended:
             blocks.append((str(slot) if blocks else "entry", []))
             slot += 1
         if result is None:
             if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
                 slot += 1
+                if op not in ("call", "invoke", "callbr"):
+                    implicit = f"%{slot - 1}"
         elif result.isdigit():
             slot = int(result) + 1
         ended = op in TERMINATORS
+        return implicit
 
     def push_insn(t):
         nonlocal last_src
         last_src = t
-        place(t)
+        implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
+        if implicit is not None:
+            ins["result"] = implicit
         if ins.get("indirect") and callees and "!callees" in t:
             refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
             if len(refs) == 1 and refs[0] in callees:
@@ -1391,6 +1436,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 # separate instruction. `place` already numbered it.
                 joined = last_src + "\n" + st
                 if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    reparsed["result"] = prev["result"]
                     blocks[-1][1][-1] = reparsed
                     last_src = joined
                     consumed = True

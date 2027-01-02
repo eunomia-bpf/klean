@@ -30,6 +30,13 @@ class AsmTest(unittest.TestCase):
             ("lock decl $0", "x86LockRmw"), ("lock orb ${1:b},$0", "x86LockRmw"),
             ("xaddl $0, $1", "unknown"), ("cli; sti", "unknown"),
             (r"lock xaddq $0,$1\0Asti", "unknown"), ("# cli", "unknown"),
+            # Decoded non-ASCII/control bytes are rejected by Clang's
+            # assembler even though Unicode strip()/\\s would match them.
+            (r"\A0cli", "unknown"), (r"cli\A0", "unknown"),
+            (r"lock\A0addl $$1,(%rax)", "unknown"), (r"lock\01addl $$1,(%rax)", "unknown"),
+            (r"lock\0Aaddl $$1,(%rax)", "x86LockRmw"),
+            (r"\09cli", "x86Cli"), (r"\0Acli", "x86Cli"),
+            (r"lock\09addl $$1,(%rax)", "x86LockRmw"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template), expected)
@@ -98,6 +105,21 @@ class AsmTest(unittest.TestCase):
             self.assertEqual(classify(line), "preempt" + op.capitalize())
         read = '%r = call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr @depth)'
         self.assertEqual(classify(read), "preemptRead")
+
+        # A decoded non-ASCII separator is rejected by Clang's assembler, so
+        # the pack selector must not specialize it even though asm_kind is
+        # already unknown; the tab control keeps its counter kind.
+        inc = (f'call void asm "incq %gs:$0", "=*m,*m"'
+               '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+        malformed = inc.replace("incq ", r"incq\A0")
+        self.assertEqual(classify(malformed), "unknown")
+        self.assertEqual(classify(inc.replace("incq ", r"incq\09")), "preemptInc")
+        self.assertEqual(classify(inc.replace("incq ", r"incq\01")), "unknown")
+        rules = K.asm_global_rules({"depth": "preempt"})
+        ir = f'target triple = "{X86}"\ndefine void @f() {{\n  {malformed}\n  ret void\n}}\n'
+        bad, = K.asm_sites(next(iter(K.iter_functions(ir, asm_rules=rules))))
+        self.assertIn(r"\A0", bad["text"])
+        self.assertEqual(bad["kind"], "unknown")
 
         self.assertEqual(K.parse_one_insn(read, X86)["site"]["kind"], "unknown")
         self.assertEqual(classify(read, target=ARM), "unknown")

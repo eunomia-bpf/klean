@@ -38,7 +38,9 @@ def cross_tab(historical, pairs):
         caller, leaf = key(pair["caller"]), key(pair["targets"][0])
         joined.append(dict(pairIndex=index, caller=list(caller), callee=list(leaf),
                            callerRole=role(caller), calleeRole=role(leaf),
-                           siteWitness=bool(pair["witness"])))
+                           cyclicSite=pair["cyclicSite"], siteWitness=bool(pair["witness"]),
+                           fromEntry=bool((pair["witness"] or {}).get("fromEntry")),
+                           completed=bool((pair["witness"] or {}).get("completed"))))
     def match(ids, field):
         return [r["pairIndex"] for r in joined if tuple(r[field]) in ids]
     rows = []
@@ -74,6 +76,18 @@ def table(rows):
     return groups
 
 
+def executions(pairs):
+    cyclic = [p for p in pairs if p["cyclicSite"]]
+    reached = [p for p in pairs if (p["witness"] or {}).get("fromEntry")]
+    completed = [p for p in reached if p["witness"].get("completed")]
+    return dict(pairs=len(cyclic), witnessed=sum(bool(p["witness"]) for p in cyclic),
+                callerBodies=len(pairs), fromEntry=len(reached),
+                cyclicFromEntry=sum(p["cyclicSite"] for p in reached),
+                matchedArguments=sum(p["witness"]["fromEntry"]["matchedArguments"] for p in reached),
+                repeatedVisits=sum(len(p["witness"].get("repeated", {}).get("prefixes", [])) for p in reached),
+                completed=len(completed), cyclicCompleted=sum(p["cyclicSite"] for p in completed))
+
+
 def report(output, prior, historical, path):
     checked = list(lines(output / "checked.jsonl"))
     verified = {key(r): r for r in checked}
@@ -86,7 +100,9 @@ def report(output, prior, historical, path):
     for row in inventory:
         k = key(row)
         if k in verified:
-            row.update(verified[k], status="checked")
+            plan, = verified[k]["plans"].values()
+            graph = "recurrence" if plan["induction"] else "acyclic"
+            row.update(verified[k], status="checked", pricingGraph=graph)
         else:
             row.update(status="replay open" if k in proposed else "no certificate")
         rows.append(row)
@@ -118,11 +134,16 @@ def report(output, prior, historical, path):
         return next(iter(r["plans"].values()))
     def totals(select):
         return table(r for r in verified.values() if select(plan(r)))["all"]
+    def transfers(p):
+        return p.get("byteLoops") or p.get("moveLoops")
     stats = dict(loopVisits=0, inventory=read(output / "counts.json"),
                  bounds=table(rows), priorReplay=len(retention),
                  identicalInternal=sum(t["currentSameInternal"] for t in retention),
-                 byteTransfers=totals(lambda p: p.get("byteLoops")),
-                 unlowered=totals(lambda p: not p.get("byteLoops")),
+                 byteTransfers=totals(transfers),
+                 moveTransfers=totals(lambda p: p.get("moveLoops")),
+                 unlowered=totals(lambda p: not transfers(p)),
+                 explicitAddresses=totals(lambda p: p.get("explicitAddresses")),
+                 edgePricing=totals(lambda p: p.get("edgePricing")),
                  invariantOnly=totals(lambda p: "flow" in p and not p["induction"]),
                  invariantWithRank=totals(lambda p: "flow" in p and p["induction"]),
                  ranked=totals(lambda p: p["induction"]),
@@ -130,10 +151,13 @@ def report(output, prior, historical, path):
                  completion=sum(not h.get("exitOnly") for h in heaps),
                  generalCompletion=sum(h["general"] and not h.get("exitOnly") for h in heaps),
                  exitOnly=sum(bool(h.get("exitOnly")) for h in heaps),
-                 pairs=len(pairs), witnessed=sum(bool(p["witness"]) for p in pairs),
+                 mutableTraversal=sum(bool(h.get("traversal")) for h in heaps),
+                 **executions(pairs),
                  historicalRoots=cross["roots"],
                  rootMatches=sum(bool(r["rootAsCaller"]) for r in cross["historicalRows"]),
-                 reuse=len(reuse), sharedStepRows=sum(r["step"]["ranking"] == "ascending" for r in reuse))
+                 reuse=len(reuse), sharedStepRows=sum(bool(r["step"]["rows"]) for r in reuse),
+                 sharedLoopRows=sum(r["step"]["ranking"] == "ascending" for r in reuse))
+    assert stats["ranked"]["expanded"] + stats["invariantOnly"]["expanded"] == len(verified)
     save(HERE / "summary.json", stats)
     save(path, dict(summary=stats, cyclic=rows, prior=retention, heap=heaps, pairs=pairs,
                     directCrossTab=cross, reducedProduct=reuse))

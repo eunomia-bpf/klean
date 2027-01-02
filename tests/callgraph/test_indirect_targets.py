@@ -567,10 +567,15 @@ install:
             subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
             result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
             self.assertEqual(stats["elf_bound_sites"], 1)
-            self.assertEqual(stats["indirect_properties"]["installed"]["read_only"], 1)
+            self.assertEqual(stats["resolved_indirect"], 0)
+            installed = stats["indirect_properties"]["installed"]
+            self.assertEqual(installed["ownership"], 1)
+            for metric in ("read_only", "step_bound", "caller_read_only", "caller_step_bound"):
+                self.assertEqual(installed[metric], 0, metric)
             site, = result["identities"]["indirect"]["sites"]
             self.assertEqual(site["targets"], [0, 1])
             self.assertEqual(site["family"], "install+8")
+            self.assertTrue(site["closed_footprint"])
             self.assertTrue(site["own_steps"])
             self.assertTrue(site["write_frame"])
             records = result["rows"][site["row"]]["sites"][0]["installation"]["records"]
@@ -601,18 +606,64 @@ install:
                     self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
             check(proof)
+            # Both choices must be in the checked import closure.
+            self.assertIn("Footprint.Spec := ⟨[0, 1], [], []⟩", proof)
+            check(proof.replace("Footprint.Spec := ⟨[0, 1]", "Footprint.Spec := ⟨[0]"), "Footprint.check")
             receiver = 'args := [(Val.reg "p")]'
             self.assertEqual(proof.count(receiver), 1)
             check(proof.replace(receiver, 'args := [(Val.reg "slot")]'), "Use.check")
             arm = 'Val.glob "right"'
             self.assertIn(arm, proof)
             check(proof.replace(arm, 'Val.glob "left"'), "Installation.check")
-            changed = bytearray(image.read_bytes())
+            original = image.read_bytes()
+            changed = bytearray(original)
             changed[records[1]["file_offset"]] ^= 1
             image.write_bytes(changed)
             check(proof, "Installation.check")
             rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
             self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
+            image.write_bytes(original)
+
+            # The installer's bytes and the receiver syntax still match in each
+            # caller below, but none establishes what the load observes.
+            uninstalled = """
+define void @root(ptr %p) {
+entry:
+  call void @invoke(ptr %p)
+  ret void
+}
+"""
+            other_receiver = """
+define void @root(ptr %a, ptr %b) {
+entry:
+  call void @install(ptr %a, i1 true)
+  call void @invoke(ptr %b)
+  ret void
+}
+"""
+            overwritten = """
+define void @root(ptr %p, ptr %q) {
+entry:
+  call void @install(ptr %p, i1 true)
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %q, ptr %slot
+  call void @invoke(ptr %p)
+  ret void
+}
+"""
+            for root in (uninstalled, other_receiver, overwritten):
+                with self.subTest(root=root):
+                    result, stats = self._run_scc({"a.ll": ir + root}, "--snapshot", "--slot-elf",
+                                                  obj, image, replay=True)
+                    self.assertEqual(stats["resolved_indirect"], 0)
+                    rows = {r["name"]: r for r in result["rows"]}
+                    site, = rows["invoke"]["sites"]
+                    self.assertIn("installation", site)
+                    self.assertTrue(site["needs_ownership"])
+                    self.assertIn("write", rows["invoke"]["effects"])
+                    for name in ("invoke", "root"):
+                        self.assertNotIn("read_only", rows[name])
+                        self.assertNotIn("step_bound", rows[name])
 
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"

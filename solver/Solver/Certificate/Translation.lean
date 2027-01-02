@@ -363,30 +363,37 @@ theorem closed {file f pc xs fuel a ns v} (link : Installed file f pc xs)
       (dst := a.readMem .q (a.regs.get .rsp)) (n := fuel) _ (Solver.Binary.Control.bound_chunks (raw before)) rfl
     simpa [SSA.control, SSA.set, Effect.setControl, initial, arch, widths, Ty.bits] using run
 
+private theorem align_steps {source : MachineSemantics (Effect.platform port)} {w s z u t n}
+    (steps : Steps machine s (List.replicate (n+1) .tau) z) (last : widths z = [])
+    (empty : SSA.result u = none) (final : agree w z t) (path : (silent source).step u .tau t) :
+    Alignment machine source (agree w) (fun _ _ _ => True) s u := by
+  induction n generalizing s with
+  | zero =>
+    cases steps with
+    | step edge rest =>
+      cases rest
+      refine .move ?_ trivial edge (unique edge) path (.done final ?_)
+      · change issue _ = some _ at edge
+        cases h : widths s <;> simp [issue, h, agree, output, empty] at edge ⊢
+      · intro l b step
+        change issue z = some (l,b) at step
+        simp [issue, last] at step
+  | succ n ih =>
+    rw [List.replicate_succ] at steps
+    cases steps with
+    | step edge rest =>
+      refine .move ?_ trivial edge (unique edge) ⟨rfl, 0, .refl _⟩ (ih rest)
+      change issue _ = some _ at edge
+      cases h : widths s <;> simp [issue, h, agree, output, empty] at edge ⊢
+
 /-- Straight-line constant returns need no concrete data-state sample.
 Keep the SSA entry until the final instruction, then match its RET. -/
 theorem align_return {src : MachineSemantics (Effect.platform port)} {w s z u t n}
     (run : Run s (List.replicate (n+1) .tau) z)
     (before : SSA.result u = none) (after : agree w z t)
     (path : (silent src).step u .tau t) :
-    Alignment machine src (agree w) (fun _ _ _ => True) s u := by
-  induction n generalizing s with
-  | zero =>
-    cases run with
-    | next edge _ tail =>
-      cases tail with
-      | done last =>
-        refine .move ?_ trivial edge (unique edge) path (.done after ?_)
-        · cases h : widths s <;> simp [issue, h, agree, output, before] at edge ⊢
-        · intro l b step
-          change issue z = some (l,b) at step
-          simp [issue, last] at step
-  | succ n ih =>
-    rw [List.replicate_succ] at run
-    cases run with
-    | next edge _ tail =>
-      refine .move ?_ trivial edge (unique edge) ⟨rfl, 0, .refl _⟩ (ih tail)
-      cases h : widths s <;> simp [issue, h, agree, output, before] at edge ⊢
+    Alignment machine src (agree w) (fun _ _ _ => True) s u :=
+  align_steps run.steps run.terminal before after path
 
 def Constant (file : File) (f : Fn) (pc : Nat) (xs : Chunks) (v : Nat) : Prop :=
   Installed file f pc xs ∧
@@ -581,8 +588,8 @@ def guarded (f : Effect.Frame) : Option (Bool × Control × Control) :=
     | _, _, _ => none
   | _ => none
 
-theorem guarded_sound {f : Effect.Frame} {c t e} (ok : guarded f = some (c,t,e)) :
-    Effect.next SSA.resolve f = .tau (if c then t else e) := by
+theorem guarded_sound {f : Effect.Frame} {c t e} (ok : guarded f = some (c,t,e)) (r : Effect.Resolve := SSA.resolve) :
+    Effect.next r f = .tau (if c then t else e) := by
   unfold guarded at ok
   split at ok <;> try contradiction
   · next dst op w lhs rhs rest body =>
@@ -946,6 +953,10 @@ theorem inRange_iff (lo hi v : Nat) :
   unfold inRange
   split <;> constructor <;> grind
 
+theorem nonnull_iff (v : Nat) : inRange 1 0 v ↔ v ≠ 0 := by
+  rw [inRange_iff]
+  split <;> omega
+
 def bounded (bounds : Option (Nat × Nat)) (v : Nat) (p : Prop) : Prop :=
   match bounds with
   | none => p
@@ -1069,7 +1080,8 @@ def linked (file : File) (f : Fn) (obj : Option Object) : Bool :=
       | .load _ (.reg _) _ => true
       | .binop _ _ _ x y | .icmp _ _ x y | .icmpSameSign _ _ x y => value x && value y
       | .select c _ x y => value c && value x && value y
-      | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .freeze _ v => value v
+      | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .freeze _ v
+      | .ptrtoint _ v => value v
       | .gep _ (.reg _) steps => steps.all fun step => value step.value
       | _ => false
 
@@ -1097,6 +1109,19 @@ def request (f : Effect.Frame) : Effect.Outcome :=
         else Effect.next resolve f
       | none => Effect.next resolve f
     else Effect.next resolve f
+  | ⟨_, .store ty ptr val _⟩ :: rest =>
+    if f.rt.privateBlocks.isEmpty then
+      match evalVal f.rt 64 ptr, evalScalar f.rt ty.bits val with
+      | some p, some (.word x) =>
+        let n := typeSize ty
+        if 0 < n && n ≤ 8 then
+          .vis (.store .normal p.toUInt64 n (maskU ty.bits x).toUInt64 .none) fun
+            | .unit => Effect.resume f rest f.rt
+            | .faulted why => .faulted why
+            | _ => .faulted "expected unit"
+        else Effect.next resolve f
+      | _, _ => Effect.next resolve f
+    else Effect.next resolve f
   | _ => Effect.next resolve f
 
 theorem request_eq (f : Effect.Frame) : request f = Effect.next resolve f := by
@@ -1115,6 +1140,21 @@ theorem request_eq (f : Effect.Frame) : request f = Effect.next resolve f := by
           have external : Effect.internal f.rt (.load ty ptr align) = false := by
             cases ty <;> simp [Effect.internal, shared]
           simp [Effect.next, body, external, Effect.access, shared, val, width, resolve, guard]
+          <;> first | rfl | (funext v; cases v <;> rfl)
+
+  next dst ty ptr val align rest body =>
+    split <;> try rfl
+    next empty =>
+      split <;> try rfl
+      next p x addr value =>
+        dsimp only
+        split <;> try rfl
+        next width =>
+          have shared : Effect.privatePtr f.rt ptr = false := by
+            simp [Effect.privatePtr, addr, List.isEmpty_iff.mp empty]
+          have external : Effect.internal f.rt (.store ty ptr val align) = false := by
+            cases ty <;> simp [Effect.internal, shared]
+          simp [Effect.next, body, external, Effect.access, shared, addr, value, width, resolve, guard]
           <;> first | rfl | (funext v; cases v <;> rfl)
 
 /-- The external block packs the entire flat address into the offset.
@@ -1532,6 +1572,587 @@ theorem sound {file f pc xs fuel g x} (link : Installed file f pc xs)
 
 end Spill
 
+namespace Modular
+
+/-- Argument widths accompany the extracted call, whose arguments are untyped.
+The binding is checked in the caller's own ELF symbol table. -/
+structure Target where
+  name : String
+  pc : Nat
+  size : Nat
+  table : Nat
+  slot : Nat
+  widths : List Nat
+  direct : Bool
+  optional : Bool
+  spill : Bool
+
+inductive Action where
+  | skip
+  | store (z : X86.Size) (p x : X86.Val)
+  | invoke (dst : Target) (entry : X86.Cpu)
+
+def argsMatch (r : Rt) (a : X86.Cpu) : Nat → List Nat → List Val → Prop
+  | _, [], [] => True
+  | i, w :: ws, v :: vs =>
+    match evalVal r w v with
+    | some x => maskU w x = maskU w (argument a i) ∧ argsMatch r a (i+1) ws vs
+    | none => False
+  | _, _, _ => False
+
+def matchesCall (f : Effect.Frame) (d : Target) (a : X86.Cpu) : Prop :=
+  match f.block.body with
+  | ⟨_, .call c⟩ :: _ => argsMatch f.rt a 0 d.widths c.args
+  | _ => False
+
+def handle (m : X86.Mem) (post : X86.Cpu) : Effect.Handler port := fun s _ req res l t =>
+  l = .tau ∧ t = s ∧
+  res = (match req with
+    | .load .normal p n .none => Load.reply m p n
+    | .store .normal .. => .unit
+    | .call _ => .word (UInt64.ofBitVec (post.regs.get .rax))
+    | _ => .faulted "unsupported effect")
+
+def src (m : X86.Mem) (post : X86.Cpu) := Effect.machine port Load.resolve (handle m post) 0
+
+theorem deterministic (m post) (a : SSA.State) (l : Label) (b : SSA.State)
+    (k : Label) (c : SSA.State) (x : (src m post).step a l b) (y : (src m post).step a k c) : b = c := by
+  cases x <;> cases y <;> simp_all [handle] <;> grind
+
+def event (act : Action) (f : Effect.Frame) (req : EffectRequest) : Prop :=
+  match act, req with
+  | .store z p x, .store .normal q n v .none =>
+    q.toBitVec.toNat = p.toNat ∧ n = z.bytes ∧ v.toBitVec.toNat = x.toNat
+  | .invoke d a, .call name => name = d.name ∧ matchesCall f d a
+  | _, _ => False
+
+def pending : Action → Bool
+  | .skip => false
+  | _ => true
+
+/-- Exactly one pending effect must occur. Reads see the entry bytes and
+are permitted only before the effect. -/
+def trace (a post : X86.Cpu) (act : Action) (k : Nat → Prop) : Nat → Bool → Control → Prop
+  | fuel+1, need, .running f =>
+    match f.block.body, f.block.term with
+    | [], .cbr c t e =>
+      match evalVal f.rt 1 c with
+      | some v => fork (v != 0) (trace a post act k fuel need (jump f t))
+          (trace a post act k fuel need (jump f e))
+      | none => False
+    | _, _ =>
+      match guarded f with
+      | some (c, t, e) => fork c (trace a post act k fuel need t) (trace a post act k fuel need e)
+      | none =>
+        (Load.readStep a f).1 ∧
+        match (Load.readStep a f).2 with
+        | .tau y => trace a post act k fuel need y
+        | .vis (.load .normal p n .none) cont =>
+          need = pending act ∧ trace a post act k fuel need (cont (Load.reply a.mem p n))
+        | .vis (.store .normal p n v .none) cont =>
+          need = true ∧ event act f (.store .normal p n v .none) ∧
+            trace a post act k fuel false (cont .unit)
+        | .vis (.call name) cont =>
+          if need then event act f (.call name) ∧
+            trace a post act k fuel false (cont (.word (UInt64.ofBitVec (post.regs.get .rax)))) else False
+        | .ret (.word v) => if need then False else k v
+        | _ => False
+  | _, _, _ => False
+
+def Visits (m : X86.Mem) (post : X86.Cpu) (act : Action) (u : SSA.State) : Prop :=
+  ∃ s f req cont, Reachable (src m post) u s ∧ SSA.control s = .running f ∧
+    Effect.next Load.resolve f = .vis req cont ∧ event act f req
+
+theorem trace_sound {a post act k fuel need x} (ok : trace a post act k fuel need x)
+    (u : SSA.State) (ctrl : SSA.control u = x) :
+    (need = true → Visits a.mem post act u) ∧
+    ∃ v t, k v ∧ SSA.control t = .halted (.word v) ∧ (silent (src a.mem post)).step u .tau t := by
+  induction fuel generalizing need x u with
+  | zero => contradiction
+  | succ fuel ih =>
+    cases x with
+    | halted | faulted => contradiction
+    | running f =>
+      have follow (y) (edge : (src a.mem post).step u .tau (SSA.set u y))
+          (rest : trace a post act k fuel need y) :
+          (need = true → Visits a.mem post act u) ∧
+          ∃ v t, k v ∧ SSA.control t = .halted (.word v) ∧ (silent (src a.mem post)).step u .tau t := by
+        obtain ⟨seen, v, t, good, halt, _, n, path⟩ := ih rest (SSA.set u y)
+          (by simp [SSA.control, SSA.set, Effect.setControl])
+        refine ⟨fun h => ?_, v, t, good, halt, rfl, n+1, by
+          rw [List.replicate_succ]; exact .step edge path⟩
+        obtain ⟨s, b, req, cont, ⟨_, run⟩, more⟩ := seen h
+        exact ⟨s, b, req, cont, ⟨_, .step edge run⟩, more⟩
+      have consume (req cont res) (hit : Effect.next Load.resolve f = .vis req cont)
+          (visit : event act f req) (reply : handle a.mem post u 0 req res .tau u)
+          (rest : trace a post act k fuel false (cont res)) :
+          (need = true → Visits a.mem post act u) ∧
+          ∃ v t, k v ∧ SSA.control t = .halted (.word v) ∧ (silent (src a.mem post)).step u .tau t := by
+        obtain ⟨_, v, t, good, halt, _, n, path⟩ := ih rest (SSA.set u (cont res))
+          (by simp [SSA.control, SSA.set, Effect.setControl])
+        refine ⟨fun _ => ⟨u, f, req, cont, .refl _, ctrl, hit, visit⟩, v, t, good, halt, rfl, n+1, ?_⟩
+        rw [List.replicate_succ]
+        exact .step (.vis u u f _ cont _ _ ctrl hit reply) path
+      rw [trace] at ok
+      split at ok
+      · next c t e body term =>
+        split at ok
+        · next v val =>
+          have go (label) (eq : (if v != 0 then t else e) = label)
+              (rest : trace a post act k fuel need (jump f label)) :
+              Effect.next Load.resolve f = .tau (jump f label) := by
+            simp at eq
+            simp [Effect.next, body, term, Effect.localTerm, finish, val, eq, jump]
+            unfold jump at rest
+            split at rest <;> rename_i hit <;> rw [hit] <;> first | rfl | (cases fuel <;> contradiction)
+          cases h : v != 0
+          · exact follow _ (.tau u f _ ctrl (go e (by simp [h]) (ok.2 h))) (ok.2 h)
+          · exact follow _ (.tau u f _ ctrl (go t (by simp [h]) (ok.1 h))) (ok.1 h)
+        · contradiction
+      · split at ok
+        · next c t e hit =>
+          have step := guarded_sound hit Load.resolve
+          cases h : c
+          · exact follow _ (.tau u f _ ctrl (by simpa [h] using step)) (ok.2 h)
+          · exact follow _ (.tau u f _ ctrl (by simpa [h] using step)) (ok.1 h)
+        · obtain ⟨valid, rest⟩ := ok
+          rw [Load.readStep_eq valid] at rest
+          split at rest
+          · next y h => exact follow y (.tau u f y ctrl h) rest
+          · next p n cont h => exact follow _ (.vis u u f _ cont _ _ ctrl h ⟨rfl, rfl, rfl⟩) rest.2
+          · next p n v cont h => exact consume _ _ .unit h rest.2.1 ⟨rfl, rfl, rfl⟩ rest.2.2
+          · next name cont h =>
+            split at rest <;> try contradiction
+            exact consume _ _ _ h rest.1 ⟨rfl, rfl, rfl⟩ rest.2
+          · next v h =>
+            split at rest <;> try contradiction
+            exact ⟨by intro; contradiction, v, _, rest, by
+              simp [SSA.control, Effect.setControl], rfl, 1, Steps.single (.ret u f (.word v) ctrl h)⟩
+          · contradiction
+
+/-- A finite sequence of fetched instructions, independent of the
+continuation's instruction lengths. -/
+def Segment (mem : PhysicalMemory) (a b : X86.Cpu) (ns : List Nat) : Prop :=
+  ∀ (s : System) rest, s.memory = mem → (arch s).isa = a → widths s = ns ++ rest →
+    ∃ t, Steps machine s (List.replicate ns.length .tau) t ∧
+      t.memory = mem ∧ (arch t).isa = b ∧ widths t = rest
+
+theorem Segment.refl (mem a) : Segment mem a a [] :=
+  fun s _ h e l => ⟨s, .refl _, h, e, l⟩
+
+theorem Segment.trans {mem a b c ns ks} (p : Segment mem a b ns) (q : Segment mem b c ks) :
+    Segment mem a c (ns ++ ks) := by
+  intro s rest h e l
+  rw [List.append_assoc] at l
+  obtain ⟨t, run, h', e', l'⟩ := p s _ h e l
+  obtain ⟨z, steps, last⟩ := q t _ h' e' l'
+  exact ⟨z, by rw [List.length_append, ← List.replicate_append_replicate]; exact run.trans steps, last⟩
+
+theorem fetched {mem g code i} {a : X86.Cpu}
+    (lift : Solver.Binary.lift code = some g) (bound : Bound code mem)
+    (live : a.stopped = false) (hit : (a.rip.toNat, .user i) ∈ g) :
+    ∃ n, Segment mem a (machineStep i a) [n] := by
+  obtain ⟨block, member, rip, dec⟩ := (Solver.Binary.lift_exact lift _ _).mp hit
+  have bytes := bound block member
+  rw [rip] at bytes
+  refine ⟨block.bytes.length, ?_⟩
+  rintro s ns memory rfl lens
+  have edge := issue_of_fetch (s := s) (ns := ns) lens live (memory ▸ bytes) dec (.inl (by simp))
+  exact ⟨_, Steps.single edge, memory, machineStep_eq i _ live |>.symm, rfl⟩
+
+def sp (a : X86.Cpu) := a.regs.get .rsp
+def dst (a : X86.Cpu) := a.readMem .q (sp a)
+
+/-- Only the ABI-preserved register used in the suffix and the stack and
+instruction pointers are restored. Every other field is arbitrary. -/
+def resume (post a : X86.Cpu) (pc : X86.Val) : X86.Cpu :=
+  { post with
+    rip := pc, ms := none,
+    regs := (post.regs.set .rsp (sp a + 8)).set .rbx (a.regs.get .rbx) }
+
+/-- The callee executes a nonempty trace from the actual transfer target.
+RAX supplies the SSA response. The caller's return slot must survive. -/
+def Callee (mem : PhysicalMemory) (entry out : X86.Cpu) : Prop :=
+  ∃ n ns, Segment mem entry out (n :: ns) ∧ out.rip = dst entry ∧ sp out = sp entry + 8
+
+def Frame (a b : X86.Cpu) := LinkedStack.preserves (sp a) 16 a.mem b.mem
+
+theorem frame_push {a b : X86.Cpu} (h : Frame a b) (v : X86.Val)
+    (slot : sp b = sp a ∨ sp b = sp a - 8) :
+    LinkedStack.preserves (sp a) 16 a.mem (b.mem.writeSize .q (sp b - 8) v) := by
+  have keep (off : X86.Val) (ok : LinkedStack.writable 16 [] .q off = true) :
+      LinkedStack.preserves (sp a) 16 a.mem (b.mem.writeSize .q (sp a + off) v) :=
+    fun x hx => ((LinkedStack.spill (base := sp a) (m := b.mem) v ok
+      (by simp [LinkedStack.intact])).1 x hx).trans (h x hx)
+  rcases slot with eq | eq
+  · rw [eq, BitVec.sub_eq_add_neg]
+    exact keep (-8) (by decide +kernel)
+  · rw [eq, BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_assoc]
+    exact keep (-8 + -8) (by decide +kernel)
+
+def Outside (z : X86.Size) (p : X86.Val) (m t : X86.Mem) : Prop :=
+  ∀ q, q ∉ X86.Mem.span z p → t.read q = m.read q
+
+theorem write_frame (m : X86.Mem) (z : X86.Size) (p v : X86.Val) :
+    Outside z p m (m.writeSize z p v) := by
+  intro q miss
+  apply Solver.Binary.Transfer.frame 1 ⟨.fill, z, false, p, 0, v⟩ m
+  simpa [Solver.Binary.Transfer.writes] using miss
+
+def Separate (a : X86.Cpu) (z : X86.Size) (p : X86.Val) :=
+  ∀ q ∈ X86.Mem.span .q (sp a), q ∉ X86.Mem.span z p
+
+theorem saved {a : X86.Cpu} {z p v} (sep : Separate a z p) :
+    (a.mem.writeSize z p v).readSize .q (sp a) = dst a := by
+  apply X86.Mem.readN_congr
+  intro i hi
+  exact write_frame _ _ _ _ _ (sep _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩))
+
+/-- The transfer point is after MOV or CALL, at the tail target, or
+immediately before RET on the branch that bypassed the call. -/
+structure Cut where
+  cpu : X86.Cpu
+  act : Action
+  back : Option X86.Val
+
+def landing (d : Option Target) (a : X86.Cpu) (pushed : Bool)
+    (back : Option X86.Val) (k : Cut → Prop) : Prop :=
+  match d with
+  | none => False
+  | some t => t.direct = back.isSome ∧ t.spill = pushed ∧ a.rip.toNat = t.pc ∧
+    k ⟨a, .invoke t a, back⟩
+
+def bypass (d : Option Target) (a : X86.Cpu) (k : Cut → Prop) : Prop :=
+  match d with
+  | some t => t.optional = true ∧ k ⟨a, .skip, none⟩
+  | none => False
+
+def walk (g : Solver.Binary.Graph) (d : Option Target) (start : X86.Cpu)
+    (k : Cut → Prop) : Nat → Bool → X86.Cpu → Prop
+  | 0, _, _ => False
+  | n+1, pushed, a =>
+    match g.find? (fun b => b.1 == a.rip.toNat) with
+    | none => sp a = sp start ∧ landing d a pushed none k
+    | some b =>
+      match b.2 with
+      | .user i =>
+        let pc := BitVec.ofNat 64 b.1 + BitVec.ofNat 64 i.len
+        let c := machineStep i a
+        match i.op with
+        | .ret => bypass d a k
+        | .jcc cc off =>
+          fork (cc.eval a.flags)
+            (X86.canonical (pc + off) = true ∧ walk g d start k n pushed (a.setRip (pc + off)))
+            (walk g d start k n pushed (a.setRip pc))
+        | .push .q x =>
+          sp a = sp start ∧ c.stopped = false ∧
+          c.mem = a.mem.writeSize .q (sp a - 8) (a.readOperand .q pc x) ∧
+          walk g d start k n true c
+        | .jmp (.rel off) =>
+          X86.canonical (pc + off) = true ∧ walk g d start k n pushed (a.setRip (pc + off))
+        | .call (.rel off) =>
+          sp a = (if pushed then sp start - 8 else sp start) ∧ X86.canonical (pc + off) = true ∧
+          landing d ((a.push .q pc).setRip (pc + off)) pushed (some pc) k
+        | .mov z (.mem ea) x =>
+          let p := ea.addr a pc
+          let v := a.readOperand z pc x
+          d.isNone = true ∧ a.mem = start.mem ∧ c.stopped = false ∧
+            c.mem = a.mem.writeSize z p v ∧ k ⟨c, .store z p v, none⟩
+        | _ => c.stopped = false ∧ c.mem = a.mem ∧ walk g d start k n pushed c
+      | _ => False
+
+/-- Dispatch and the entry frame are fixed before choosing any callee
+response. Push the quantifier through both arms of every machine fork. -/
+private theorem all_posts {g d start fuel pushed a} (k : X86.Cpu → Cut → Prop) :
+    (∀ post, walk g d start (k post) fuel pushed a) ↔
+      walk g d start (fun c => ∀ post, k post c) fuel pushed a := by
+  have move (p : Prop) (q : X86.Cpu → Prop) :
+      (∀ post, p → q post) ↔ (p → ∀ post, q post) :=
+    ⟨fun h hp post => h post hp, fun h post hp => h hp post⟩
+  induction fuel generalizing a pushed with
+  | zero => simp [walk]
+  | succ fuel ih =>
+    simp only [walk]
+    cases h : g.find? (fun b => b.1 == a.rip.toNat) with
+    | none => cases d <;> simp [landing, forall_and]
+    | some b =>
+      dsimp only
+      split
+      · split <;> cases d <;> simp [fork, landing, bypass, forall_and, move, ih]
+      · simp
+
+def Called (mem : PhysicalMemory) (start entry : X86.Cpu) (pc : X86.Val) : Prop :=
+  ∃ a ns n off len, Segment mem start a ns ∧ Segment mem a entry [n] ∧
+    entry = X86.step ⟨.call (.rel off), len⟩ a ∧ dst entry = pc
+
+def ValidCut (mem : PhysicalMemory) (d : Option Target) (start : X86.Cpu) (c : Cut) : Prop :=
+  c.cpu.stopped = false ∧ (∃ ns, Segment mem start c.cpu ns) ∧
+  match c.act with
+  | .skip => Frame start c.cpu ∧ ∃ t, d = some t ∧ t.optional = true
+  | .store z p v => d = none ∧ c.cpu.mem = start.mem.writeSize z p v
+  | .invoke t a => d = some t ∧ c.cpu = a ∧ a.rip.toNat = t.pc ∧ Frame start a ∧
+      t.direct = c.back.isSome ∧
+      match c.back with
+      | some pc => Called mem start a pc
+      | none => sp a = sp start
+
+theorem walk_sound {g code mem d start k fuel pushed a ns}
+    (lift : Solver.Binary.lift code = some g) (bound : Bound code mem)
+    (live : a.stopped = false) (pre : Segment mem start a ns)
+    (frame : Frame start a) (ok : walk g d start k fuel pushed a) :
+    ∃ c, ValidCut mem d start c ∧ k c := by
+  induction fuel generalizing a ns pushed with
+  | zero => contradiction
+  | succ fuel ih =>
+    rw [walk] at ok
+    split at ok
+    · obtain ⟨stack, land⟩ := ok
+      cases d with
+      | none => contradiction
+      | some t =>
+        obtain ⟨dir, _, pc, good⟩ := land
+        exact ⟨⟨a, .invoke t a, none⟩, ⟨live, ⟨_, pre⟩, rfl, rfl, pc, frame, dir, stack⟩, good⟩
+    next b hit =>
+      split at ok
+      next i op =>
+        have rip : b.1 = a.rip.toNat := by simpa using List.find?_some hit
+        have member : (b.1, b.2) ∈ g := List.mem_of_find?_eq_some hit
+        rw [op, rip] at member
+        obtain ⟨n, edge⟩ := fetched lift bound live member
+        have next := pre.trans edge
+        dsimp only at ok
+        rw [rip, BitVec.ofNat_toNat, BitVec.setWidth_eq] at ok
+        split at ok
+        · cases d with
+          | none => contradiction
+          | some t => exact ⟨⟨a, .skip, none⟩, ⟨live, ⟨_, pre⟩, frame, t, rfl, ok.1⟩, ok.2⟩
+        · next cc off instr =>
+          rw [machineStep_eq i _ live] at next
+          rcases i with ⟨o, len⟩
+          change o = _ at instr
+          subst o
+          cases h : cc.eval a.flags
+          · have eq : X86.step ⟨.jcc cc off, len⟩ a = a.setRip (a.rip + BitVec.ofNat 64 len) := by
+              simp [X86.step, live, h]
+            rw [eq] at next
+            exact ih (a := a.setRip (a.rip + BitVec.ofNat 64 len)) live next frame (ok.2 h)
+          · obtain ⟨can, rest⟩ := ok.1 h
+            have eq : X86.step ⟨.jcc cc off, len⟩ a = a.setRip (a.rip + BitVec.ofNat 64 len + off) := by
+              simp [X86.step, live, h, X86.Cpu.setRipChecked, can]; rfl
+            rw [eq] at next
+            exact ih (a := a.setRip (a.rip + BitVec.ofNat 64 len + off)) live next frame rest
+        · obtain ⟨spEq, active, data, rest⟩ := ok
+          refine ih active next ?_ rest
+          unfold Frame
+          rw [data]
+          exact frame_push frame _ (.inl spEq)
+        · next off instr =>
+          obtain ⟨can, rest⟩ := ok
+          rw [machineStep_eq i _ live] at next
+          rcases i with ⟨o, len⟩
+          change o = _ at instr
+          subst o
+          have eq : X86.step ⟨.jmp (.rel off), len⟩ a = a.setRip (a.rip + BitVec.ofNat 64 len + off) := by
+            simp [X86.step, live, X86.Cpu.setRipChecked, can]; rfl
+          rw [eq] at next
+          exact ih (a := a.setRip (a.rip + BitVec.ofNat 64 len + off)) live next frame rest
+        · next off instr =>
+          obtain ⟨stack, can, land⟩ := ok
+          cases d with
+          | none => contradiction
+          | some t =>
+            obtain ⟨dir, _, pc, good⟩ := land
+            rcases i with ⟨o, len⟩
+            change o = _ at instr
+            subst o
+            let nr := a.rip + BitVec.ofNat 64 len
+            have eq : X86.step ⟨.call (.rel off), len⟩ a = (a.push .q nr).setRip (nr + off) := by
+              simp [X86.step, live, can, nr]
+            rw [machineStep_eq _ a live, eq] at edge next
+            refine ⟨_, ?_, good⟩
+            refine ⟨live, ⟨_, next⟩, rfl, rfl, pc, ?_, dir, a, ns, n, off, len, pre, edge, eq.symm, ?_⟩
+            · exact frame_push frame nr (by split at stack <;> simp [stack])
+            · exact readBack a.mem (sp a - 8) nr
+        · obtain ⟨empty, same, active, data, good⟩ := ok
+          rw [same] at data
+          refine ⟨_, ?_, good⟩
+          exact ⟨active, ⟨_, next⟩, Option.isNone_iff_eq_none.mp empty, data⟩
+        · obtain ⟨active, same, rest⟩ := ok
+          refine ih active next ?_ rest
+          unfold Frame
+          rw [same]
+          exact frame
+      · contradiction
+
+
+def result (g : Solver.Binary.Graph) (w fuel : Nat) (a post : X86.Cpu) (c : Cut) (v : Nat) : Prop :=
+  match c.act with
+  | .invoke _ b =>
+    match c.back with
+    | some pc => binary g w v (sp a) fuel (resume post b pc)
+    | none => maskU w (post.regs.get .rax).toNat = v
+  | _ => binary g w v (sp a) fuel c.cpu
+
+def Check (f : Fn) (pc : Nat) (xs : Chunks) (d : Option Target) (g : Solver.Binary.Graph)
+    (bounds : Option (Nat × Nat) := none) : Prop :=
+  ∀ cpu post : X86.Cpu,
+    let a := { cpu with ms := none, rip := BitVec.ofNat 64 pc }
+    match Effect.enter f (Load.inputs f a) (Load.runtime none) with
+    | none => False
+    | some x => walk g d a (fun c => trace a post c.act
+        (fun v => bounded bounds v (result g f.ret.bits xs.length a post c v))
+        (f.blocks.foldl (fun n b => n + b.body.length + 1) 0) (pending c.act) x)
+        (xs.length + 1) false a
+
+def linked (file : File) : Option Target → Bool
+  | none => true
+  | some t => file.symbol t.table t.slot t.pc t.size true (some t.name.toUTF8.data.toList)
+
+def Requires (mem : PhysicalMemory) (a post : X86.Cpu) (c : Cut) : Prop :=
+  match c.act with
+  | .skip => True
+  | .store z p _ => Separate a z p
+  | .invoke _ b =>
+    let out := resume post b (c.back.getD (dst a))
+    Callee mem b out ∧ (c.back.isSome = true → out.readMem .q (sp a) = dst a)
+
+def Written (a : X86.Cpu) (act : Action) (z : System) : Prop :=
+  match act with
+  | .store sz p v => (arch z).isa.mem = a.mem.writeSize sz p v ∧ Outside sz p a.mem (arch z).isa.mem
+  | _ => True
+
+def Finished (mem : PhysicalMemory) (a : X86.Cpu) (act : Action) (w v : Nat) : Prop :=
+  ∃ ns : List Nat, 0 < ns.length ∧
+    let s := initial mem a ns
+    ∃ z, Steps machine s (List.replicate ns.length .tau) z ∧
+      widths z = [] ∧ returned (sp a) (dst a) z ∧ output w z = some v ∧ Written a act z
+
+private theorem suffix_run {g code mem a b ns w v fuel act}
+    (lift : Solver.Binary.lift code = some g) (bound : Bound code mem)
+    (pre : Segment mem a b ns) (live : b.stopped = false)
+    (canon : X86.canonical (dst a) = true) (savedPC : b.readMem .q (sp a) = dst a)
+    (ok : binary g w v (sp a) fuel b)
+    (frame : ∀ z, (arch z).isa.mem = b.mem → Written a act z) :
+    Finished mem a act w v := by
+  obtain ⟨ks, pos, _, exec⟩ := binary_sound lift bound live (savedPC.symm ▸ canon) ok
+  obtain ⟨y, steps, memory, cpu, lens⟩ := pre (initial mem a (ns ++ ks)) ks rfl rfl rfl
+  obtain ⟨z, run, ret, out⟩ := exec y memory cpu lens
+  rw [savedPC] at ret
+  have same := (run.prefix_run run.steps).1.2
+  rw [cpu] at same
+  refine ⟨ns ++ ks, by simp; omega, z, ?_, run.terminal, ret, out, frame z same⟩
+  rw [List.length_append, ← List.replicate_append_replicate]
+  exact steps.trans run.steps
+
+/-- Compose an actual callee trace between the fetched transfer and
+the caller suffix. Tail transfer consumes the original return address. -/
+theorem compose {g code mem a post d c w v fuel}
+    (lift : Solver.Binary.lift code = some g) (bound : Bound code mem)
+    (canon : X86.canonical (dst a) = true) (valid : ValidCut mem d a c)
+    (ok : result g w fuel a post c v) (req : Requires mem a post c) :
+    Finished mem a c.act w v := by
+  rcases c with ⟨b, act, back⟩
+  obtain ⟨live, ⟨ns, pre⟩, good⟩ := valid
+  cases act with
+  | skip =>
+    exact suffix_run lift bound pre live canon (LinkedStack.callerWord (by decide) good.1)
+      ok (fun _ _ => trivial)
+  | store z p x =>
+    refine suffix_run lift bound pre live canon ?_ ok ?_
+    · unfold X86.Cpu.readMem
+      rw [good.2]
+      exact saved req
+    · intro y eq
+      have h := eq.trans good.2
+      exact ⟨h, by rw [h]; exact write_frame _ _ _ _⟩
+  | invoke t entry =>
+    obtain ⟨_, eq, _, _, _, tail⟩ := good
+    change b = entry at eq
+    subst b
+    obtain ⟨⟨n, ks, callee, rip, stack⟩, keep⟩ := req
+    have whole := pre.trans callee
+    cases back with
+    | some pc =>
+      exact suffix_run lift bound whole rfl canon (keep rfl) ok (fun _ _ => trivial)
+    | none =>
+      have eq : sp entry = sp a := by
+        -- The tail edge has no private return slot.
+        exact tail
+      obtain ⟨z, path, _, cpu, last⟩ := whole (initial mem a (ns ++ n :: ks)) [] rfl rfl
+        (by simp [initial, widths])
+      refine ⟨ns ++ n :: ks, by simp; omega, z, path, last, ?_, ?_, trivial⟩
+      · unfold returned
+        rw [cpu]
+        exact ⟨rfl, stack.trans (by rw [eq])⟩
+      · simp only [output, last, List.isEmpty_nil, ↓reduceIte, cpu]
+        exact congrArg some ok
+
+/-- Prefix, matched SSA request and result comparison are unconditional.
+A write must miss the caller's return slot. A call requires the concrete
+callee contract for its actual entry and the supplied return state. -/
+def Universal (file : File) (f : Fn) (pc : Nat) (xs : Chunks) (d : Option Target)
+    (bounds : Option (Nat × Nat) := none) : Prop :=
+  Installed file f pc xs ∧ linked file d = true ∧
+  ∃ img, parse file.bytes false = some img ∧
+  ∀ a : X86.Cpu, a.stopped = false → a.rip.toNat = pc →
+    X86.canonical (dst a) = true →
+    LinkedStack.AtEntry f (Load.inputs f a) (Load.runtime none) fun x =>
+      ∀ before u, ∃ c,
+        let mem := load img before
+        let init := SSA.set u x
+        ValidCut mem d a c ∧ ∀ post, (pending c.act = true → Visits a.mem post c.act init) ∧
+        ∃ v,
+        bounded bounds v (∃ t, SSA.control t = .halted (.word v) ∧
+          (silent (src a.mem post)).step init .tau t) ∧
+        (Requires mem a post c → ∃ (ns : List Nat) (z : System),
+          let s := initial mem a ns
+          ObservedReturn (src a.mem post) f.ret.bits v s init ∧
+          Steps machine s (List.replicate ns.length .tau) z ∧ widths z = [] ∧
+          returned (sp a) (dst a) z ∧ Written a c.act z)
+
+theorem sound {file f pc xs d g bounds} (link : Installed file f pc xs)
+    (named : linked file d = true)
+    (lift : Solver.Binary.lift (Solver.Binary.layout pc xs) = some g)
+    (valid : Check f pc xs d g bounds) : Universal file f pc xs d bounds := by
+  obtain ⟨img, parsed, raw⟩ := link.2
+  refine ⟨link, named, img, parsed, fun a live rip canon => ?_⟩
+  have ok := valid a
+  have eq : { a with ms := none, rip := BitVec.ofNat 64 pc } = a := by
+    have run : a.ms = none := by simpa [X86.Cpu.stopped] using live
+    rw [← rip, BitVec.ofNat_toNat, BitVec.setWidth_eq, ← run]
+  dsimp only at ok
+  rw [eq] at ok
+  cases enter : Effect.enter f (Load.inputs f a) (Load.runtime none) with
+  | none => have bad := ok a; rw [enter] at bad; contradiction
+  | some x =>
+    refine ⟨x, enter, fun before u => ?_⟩
+    rw [enter] at ok
+    dsimp only at ok
+    have uniform := (all_posts (g := g) (d := d) (start := a) (a := a)
+      (fuel := xs.length + 1) (pushed := false) (fun post c => trace a post c.act
+        (fun v => bounded bounds v (result g f.ret.bits xs.length a post c v))
+        (f.blocks.foldl (fun n b => n + b.body.length + 1) 0) (pending c.act) x)).mp ok
+    have bound := Solver.Binary.Control.bound_chunks (raw before)
+    obtain ⟨c, cut, checked⟩ := walk_sound lift bound live (.refl _ _) (fun _ _ => rfl) uniform
+    refine ⟨c, cut, fun post => ?_⟩
+    obtain ⟨seen, v, t, good, halt, path⟩ := trace_sound (checked post) (SSA.set u x)
+      (by simp [SSA.control, SSA.set, Effect.setControl])
+    obtain ⟨code, range⟩ := (bounded_iff ..).mp good
+    refine ⟨seen, v, (bounded_iff ..).mpr ⟨⟨t, halt, path⟩, range⟩, fun req => ?_⟩
+    obtain ⟨ns, pos, z, steps, last, ret, out, frame⟩ := compose lift bound canon cut code req
+    refine ⟨ns, z, observed_return ?_ ?_, steps, last, ret, frame⟩
+    · have empty : SSA.result (SSA.set u x) = none := by
+        unfold Effect.enter at enter
+        simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, pure] at enter
+        obtain ⟨_, _, hx⟩ := enter
+        cases hx
+        simp [SSA.result, SSA.control, SSA.set, Effect.setControl]
+      rw [← Nat.sub_add_cancel pos] at steps
+      exact align_steps steps last empty (by simp [agree, out, SSA.result, halt]) path
+    · exact SSA.validFor (deterministic a.mem post) v _ trivial ⟨t, ⟨_, path.2.choose_spec⟩, halt⟩
+
+end Modular
+
 open Lean Meta Elab Tactic
 
 /-- Expose arithmetic on free register projections without unfolding
@@ -1816,14 +2437,17 @@ theorem maskedOr (x y m : Nat) (h : 2^m.log2 = m) :
     (x ||| y) % m = (x % m) ||| (y % m) := by
   rw [← h, Nat.or_mod_two_pow]
 
+theorem restoreStack (x y : X86.Val) : y + (x - y) = x := by
+  rw [BitVec.add_comm, BitVec.sub_add_cancel]
+
 macro "tv_simp" : tactic => `(tactic|
   (simp (config := { failIfUnchanged := false }) only [BitVec.reduceAdd, BitVec.ofNat_toNat, BitVec.setWidth_eq, Load.external_word]
-   <;> simp (config := { failIfUnchanged := false }) only [↓ signedSub, ↓ signedGe, ↓ lowSub, ↓ BitVec.sub_add_cancel, offsetBV, ↓ signExtension, readBack, pointerWord]
+   <;> simp (config := { failIfUnchanged := false }) only [restoreStack, ↓ signedSub, ↓ signedGe, ↓ lowSub, ↓ BitVec.sub_add_cancel, offsetBV, ↓ signExtension, readBack, pointerWord]
    <;> simp (config := { failIfUnchanged := false }) (disch := decide) only [subOffset, xorOnes]
    <;> simp (config := { failIfUnchanged := false }) only [↓ maskBound, arithmeticShift,
      X86.Mem.readSize, X86.Size.bytes, zeroTest, maskU, signBit, extend, signedOf, BitVec.toNat_signExtend,
      BitVec.toNat_setWidth, BitVec.msb_eq_decide, BitVec.toNat_neg, BitVec.toNat_sub, BitVec.toNat_not,
-     BitVec.xor_self, BitVec.and_self, BitVec.zero_and, BitVec.zero_or, BitVec.add_zero,
+     restoreStack, BitVec.xor_self, BitVec.and_self, BitVec.zero_and, BitVec.zero_or, BitVec.add_zero,
      BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.zero_add, BitVec.mul_one, truncNat, BitVec.toNat_and, BitVec.toNat_or,
      BitVec.toNat_xor, BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ushiftRight,
      BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, X86.Size.bits, Nat.mod_mod,
@@ -1920,6 +2544,7 @@ macro "tv_symbolic" : tactic => `(tactic|
         all_goals repeat' split
         all_goals first
           | rfl
+          | (change (_ : X86.Val) = _; exact restoreStack ..)
           | (simp_all [Word, Load.external, ptrOf, lowSub, zeroTest, truncNat, X86.Size.bits, maskU, mask,
                 BitVec.and_self, Nat.and_comm, Nat.or_comm] <;>
                first | omega | exact Nat.lt_of_le_of_lt Nat.and_le_left (by decide))

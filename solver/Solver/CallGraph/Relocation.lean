@@ -9,6 +9,10 @@ table, the relocation type, the referenced symbol and the addend are read from
 the object. No other record applied to that section may overlap the slot.
 The final word is located through an indexed program header.
 
+Both files must name each target as the extracted definition under the same
+graph index does, so an entry cannot pair evidence for one function with a
+call edge to another.
+
 The graph has no table identity, so each receipt also takes the slots that
 extraction saw the site read, and a column must name exactly those.
 This is a static property of the two files. It does not prove which selector
@@ -234,6 +238,14 @@ def Entry.check (obj linked : File) (e : Entry) : Bool :=
   e.relocates obj && e.unique obj && e.placed linked &&
     linked.field e.fileOffset 8 == some e.linkedCode.value
 
+/-- The ELF function name is the UTF-8 name of the extracted definition that
+`targets` selects at the entry's graph index, and that definition has the
+implementation identity of the graph row. -/
+def Entry.named (g : Graph) (targets : ReadOnly.Image) (e : Entry) : Bool :=
+  (g.lookup e.implementation).any fun row =>
+    (targets.lookup e.implementation).any fun b =>
+      row.implementation == b.implementation && b.fn.name.toUTF8.data.toList == e.name
+
 /-- `ordinal` indexes the caller's call sites in extraction order. -/
 structure Column where
   caller : Nat
@@ -261,8 +273,9 @@ def Column.agrees (g : Graph) (rs : List Read) (c : Column) : Bool :=
     (g.lookup c.caller).any fun row => row.sites[c.ordinal]?.any fun site =>
       ReadOnly.matchesSite c.implementations site && checkSite g row site
 
-def Column.check (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Bool :=
-  c.agrees g rs && c.entries.all (Entry.check obj linked)
+def Column.check (g : Graph) (targets : ReadOnly.Image) (rs : List Read) (obj linked : File)
+    (c : Column) : Bool :=
+  c.agrees g rs && c.entries.all (Entry.named g targets) && c.entries.all (Entry.check obj linked)
 
 theorem checkedCons {linked : File} {e : Entry} {es : List Entry}
     (unique : e.unique obj = true)
@@ -272,19 +285,24 @@ theorem checkedCons {linked : File} {e : Entry} {es : List Entry}
     (e :: es).all (Entry.check obj linked) = true := by
   simpa only [List.all_cons, Entry.check, unique, rest, Bool.and_true] using entry
 
-def Column.Bound (g : Graph) (rs : List Read) (obj linked : File) (c : Column) : Prop :=
+def Column.Bound (g : Graph) (targets : ReadOnly.Image) (rs : List Read) (obj linked : File)
+    (c : Column) : Prop :=
   (∃ r ∈ rs, r.caller = c.caller ∧ r.ordinal = c.ordinal ∧ r.slots = c.slots) ∧
   (∃ row site, g.lookup c.caller = some row ∧ row.sites[c.ordinal]? = some site ∧
     ReadOnly.matchesSite c.implementations site = true ∧ checkSite g row site = true) ∧
   ∀ (i : Nat) (e : Entry), c.entries[i]? = some e →
     e.relocates obj = true ∧ e.unique obj = true ∧ e.placed linked = true ∧
     linked.field e.fileOffset 8 = some e.linkedCode.value ∧
-    c.implementations[i]? = some e.implementation
+    c.implementations[i]? = some e.implementation ∧
+    ∃ row body, g.lookup e.implementation = some row ∧
+      targets.lookup e.implementation = some body ∧
+      row.implementation = body.implementation ∧ body.fn.name.toUTF8.data.toList = e.name
 
-theorem Column.bound {g : Graph} {rs : List Read} {obj linked : File} {c : Column}
-    (ok : c.check g rs obj linked = true) : c.Bound g rs obj linked := by
+theorem Column.bound {g : Graph} {targets : ReadOnly.Image} {rs : List Read}
+    {obj linked : File} {c : Column} (ok : c.check g targets rs obj linked = true) :
+    c.Bound g targets rs obj linked := by
   simp only [check, agrees, reads, Bool.and_eq_true] at ok
-  obtain ⟨⟨⟨⟨_, read⟩, _⟩, site⟩, all⟩ := ok
+  obtain ⟨⟨⟨⟨⟨_, read⟩, _⟩, site⟩, names⟩, all⟩ := ok
   refine ⟨?_, ?_, ?_⟩
   · obtain ⟨r, found, same⟩ := (Option.any_eq_true _ _).mp read
     have key := List.find?_some found
@@ -299,6 +317,11 @@ theorem Column.bound {g : Graph} {rs : List Read} {obj linked : File} {c : Colum
   · intro i e hit
     have one := List.all_eq_true.mp all e (List.mem_of_getElem? hit)
     simp only [Entry.check, Bool.and_eq_true, beq_iff_eq] at one
-    exact ⟨one.1.1.1, one.1.1.2, one.1.2, one.2, by simp [implementations, List.getElem?_map, hit]⟩
+    have named := List.all_eq_true.mp names e (List.mem_of_getElem? hit)
+    obtain ⟨row, found, body⟩ := (Option.any_eq_true _ _).mp named
+    obtain ⟨b, selected, same⟩ := (Option.any_eq_true _ _).mp body
+    simp only [Bool.and_eq_true, beq_iff_eq] at same
+    exact ⟨one.1.1.1, one.1.1.2, one.1.2, one.2, by simp [implementations, List.getElem?_map, hit],
+      row, b, found, selected, same.1, same.2⟩
 
 end Solver.CallGraph.Relocation

@@ -178,3 +178,67 @@ entry:
     assert rejected["mutable_memory_whole_certs"] == 0
     assert [r["name"] for r in rejected["functions"] if "private_reader" in r] == ["conditional"]
 print("private reader closure ok")
+
+# A result promise is withheld unless the theorem covers it.
+PROMISES = """
+define ptr @plain() {
+entry:
+  ret ptr null
+}
+define noundef nonnull ptr @attributed() {
+entry:
+  ret ptr null
+}
+define ptr @uses_plain() {
+entry:
+  %p = call ptr @plain()
+  ret ptr %p
+}
+define ptr @promises_plain() {
+entry:
+  %p = call noundef nonnull ptr @plain()
+  ret ptr %p
+}
+define i32 @ranged_metadata() {
+entry:
+  %x = call i32 @zero(), !range !0
+  ret i32 %x
+}
+define noundef i32 @zero() {
+entry:
+  ret i32 0
+}
+define i32 @declared(i32 %x) {
+entry:
+  %n = call i32 @llvm.ctpop.i32(i32 %x)
+  ret i32 %n
+}
+define i32 @narrowed(i32 %x) {
+entry:
+  %n = call range(i32 0, 5) i32 @llvm.ctpop.i32(i32 %x)
+  ret i32 %n
+}
+declare range(i32 0, 33) i32 @llvm.ctpop.i32(i32)
+!0 = !{i32 1, i32 2}
+"""
+with TemporaryDirectory() as tmp:
+    path = Path(tmp) / "promises.ll"
+    path.write_text(PROMISES)
+    report = call_closure.solve([(path.name, path)])
+    status = {r["name"]: r["status"] for r in report["functions"]}
+    assert {n for n, s in status.items() if s == "closed"} == {
+        "plain", "uses_plain", "zero", "declared"}, status
+    assert {n for n, s in status.items() if s == "result-promise"} == {
+        "attributed", "promises_plain", "ranged_metadata", "narrowed"}, status
+    assert report["coverage"]["ClosedForProperty"] == 4, report["coverage"]
+    # A declaration's promise reaches the calls in its unit.
+    declared = call_closure.definitions(
+        "declare nonnull ptr @g()\ndefine ptr @f() {\nentry:\n"
+        "  %p = call ptr @g()\n  ret ptr %p\n}\n")
+    assert dict(declared)["f"]["fn"]["blocks"][0][1][0]["ret_promises"] == ["nonnull"]
+    # The promise is part of replay identity.
+    texts = [call_closure.extract.canon_fn(dict(call_closure.definitions(
+        f"define {attr}ptr @f() {{\nentry:\n  ret ptr null\n}}\n"))["f"]["fn"])
+        for attr in ("", "nonnull ")]
+    assert texts[0] != texts[1]
+print("result promise admission ok")

@@ -312,11 +312,21 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
             elif term["op"] == "switch":
                 # A switch can lower to a sequence of conditional jumps.
                 selector = condition_key(defs, term["v"])
+                # Extract normalizes a literal selector to its unsigned word.
+                # Only the case it names is reachable, else the default.
+                literal = int(term["v"]) if term["v"].isdigit() else None
+                arms = [term["default"], *(dst for _, dst in term["cases"])]
+                if literal is not None:
+                    arms = [next((dst for value, dst in term["cases"]
+                                  if value == literal), term["default"])]
+                arms = [label if label in labels else "%" + label
+                        for label in dict.fromkeys(arms)]
                 for end in range(pos, min(len(events), pos + len(term["cases"]) + 1)):
                     if events[end] not in INVERSE:
                         break
-                    for label in dict.fromkeys([term["default"], *(dst for _, dst in term["cases"])]):
-                        nf = switch_arm(facts, term["default"], term["cases"], label, selector)
+                    for label in arms:
+                        nf = facts if literal is not None else switch_arm(
+                            facts, term["default"], term["cases"], label, selector)
                         if nf is not None:
                             push(label, end + 1, nf)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:

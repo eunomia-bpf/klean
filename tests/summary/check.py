@@ -4,12 +4,145 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
+import forward
 import reduced_product as rp
+import ashr
+import exact_shifts
+import addition
+import bitwise
+import extrema
+import equality_guard
+import exact_division
+import funnel
+import funnel_multiple
+import variable_funnel
+import leading_zeros
+import modular_product
 import guard_bounds
+import signed_guard
+import population
+import signed_remainder
+import constant_quotient
+import signed_product
+import signed_shift
+import reversal
 import subtraction
+import truncation
+import trailing_zeros
+import unsigned_saturation
+import signed_saturation
+import scaling
+import overflow_pair
+
+
+def loop_bounds():
+    text = (HERE / "loops.ll").read_text()
+    batch = []
+    linear = {}
+    for fn in rp.extract.iter_functions(text):
+        plans = forward.search(fn, loop_visits=16)
+        # Linear ranking takes precedence over the bounded walk. Replay both
+        # certificates so a new ranking cannot suppress the exact path tests.
+        step = plans["StepBound"]
+        if step.get("ranking") == "linear":
+            linear[fn["name"]] = step
+            plans["StepBound"] = {"visits": 16}
+        else:
+            assert step == {"visits": 16}
+        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=plans)))
+    assert set(linear) == {"choose_trip_count", "copy_twice", "poison_count"}
+    proposed = forward.loop_bounds(batch)
+    limits = {row["name"]: row["plans"]["StepBound"]["limit"] for _, row in proposed
+              if "StepBound" in row["plans"]}
+    assert limits == {"choose_trip_count": 15, "rotate_switch": 10, "copy_twice": 14, "skip_cycle": 2}
+    # Losing the bound must not discard an independently checked selector.
+    assert any(row["name"] == "optional_spin" and "Dispatch" in row["plans"] for _, row in proposed)
+    ns = "Solver.Certificate.LoopBound"
+    checks = []
+    chunks = [forward.HEADER]
+    for definition, row in batch:
+        chunks.append(definition)
+        name = row["name"]
+        fn = f"fn_{name}"
+        if name in linear:
+            checks.append(forward.statement(len(checks), fn, "StepBound", linear[name]))
+        if name in limits:
+            checks.append(forward.statement(len(checks), fn, "StepBound", row["plans"]["StepBound"]))
+            checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 ≠ some {limits[name]-1} "
+                          ":= by decide +kernel\n")
+        else:
+            checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 = none := by decide +kernel\n")
+
+    # The first arm finishes in three visits. The other arm is still pending.
+    checks.append(f"theorem cert_{len(checks)} : {ns}.bound fn_choose_trip_count 3 = none "
+                  ":= by decide +kernel\n")
+    for i, (name, old, new) in enumerate([
+            ("choose_trip_count", "sub nuw i8 %i, 1", "sub nuw i8 %i, 0"),
+            ("rotate_switch", "i8 2, label %done", "i8 4, label %done"),
+            ("copy_twice", "icmp ult i32 %next, 2", "icmp ult i32 %x, 2"),
+            ("skip_cycle", "br i1 false", "br i1 true"),
+            ("copy_twice", "load i32, ptr %src", "call i32 @unknown(ptr %src)")]):
+        assert old in text
+        changed = next(f for f in rp.extract.iter_functions(text.replace(old, new)) if f["name"] == name)
+        chunks.append(f"namespace Changed{i}\n{rp.declaration(changed)}end Changed{i}\n")
+        checks.append(f"theorem cert_{len(checks)} : {ns}.bound Changed{i}.fn_{name} 16 = none "
+                      ":= by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks + checks), len(checks), rp.cache.MEMORY_MIB)
+    print(f"Checked {len(linear)} linear and {len(limits)} path bounds, "
+          f"{len(checks) - len(limits) - len(linear)} negative cases")
+
+
+def store_payloads():
+    # Only the guarded edge justifies the flagged addition. The call can
+    # return poison, but the saved phi value must survive the return.
+    text = """
+define void @write_loop(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i8 %i, 31
+  br i1 %more, label %body, label %done
+body:
+  %r = call i8 @read_byte()
+  %next = add nuw i8 %i, 1
+  store i8 %next, ptr %p
+  br label %loop
+done:
+  ret void
+}
+"""
+    fn, = rp.extract.iter_functions(text)
+    plan = rp.store_plan(fn)
+    assert plan
+    chunks = [rp.HEADER]
+    call = "call i8 @read_byte()"
+    replies = [call, 'call i8 asm sideeffect "mov $1, $0", "=r,r,~{memory}"(i8 %i)',
+               "call i8 @llvm.expect.i8(i8 %i, i8 0)"]
+    for i, reply in enumerate(replies):
+        caller, = rp.extract.iter_functions(text.replace(call, reply))
+        candidate = rp.store_plan(caller)
+        assert candidate
+        chunks.append(f"namespace Reply{i}\n{rp.declaration(caller)}end Reply{i}\n" +
+                      rp.store_theorem(i, f"Reply{i}.fn_write_loop", candidate))
+
+    result = text.replace("store i8 %next", "store i8 %r")
+    for i, changed in enumerate([
+            *(result.replace(call, reply) for reply in replies),
+            result.replace(call, "load i8, ptr %p"),
+            text.replace("[ %next, %body ]", "[ poison, %body ]"),
+            text.replace("%i, 1", "%i, 255")], len(replies)):
+        bad, = rp.extract.iter_functions(changed)
+        assert rp.store_plan(bad) is None
+        chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"
+                      f"theorem cert_{i} : Reduced.checkPlan Bad{i}.fn_write_loop "
+                      f"(Reduced.storePlan {plan['cuts']}) = false := by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
 
 
 def main():
+    store_payloads()
+    loop_bounds()
     text = (HERE / "selectors.ll").read_text()
     functions = {f["name"]: f for f in rp.extract.iter_functions(text)}
     proofs = {k: rp.infer(v) for k, v in functions.items()}
@@ -32,8 +165,16 @@ def main():
         assert rp.infer(fn) is None
         reject(fn, proofs[name])
 
-    # Widening at a back edge must stabilize without dropping the induction bound.
-    assert proofs["bounded_cycle"]["loop", "loop"]["%next"] == rp.Span(5, 15)
+    # Both 0 & 10 and 5 & 10 are zero, so the back edge fixes %next at 5.
+    stable = proofs["bounded_cycle"]
+    assert stable["loop", "loop"]["%next"] == rp.Span(5, 5)
+    # With mask 7, widening overshoots 12. Narrowing must recover the shift
+    # bound, and the old singleton certificate must fail on the new loop.
+    cycle = next(f for f in rp.extract.iter_functions(text.replace("and i8 %n, 10", "and i8 %n, 7"))
+                 if f["name"] == "bounded_cycle")
+    widened = rp.infer(cycle)
+    assert widened["loop", "loop"]["%next"] == rp.Span(5, 12)
+    reject(cycle, stable)
     loop = proofs["guarded_count"]
     assert loop["loop", "body"]["%i"] == rp.Span(0, 126)
     assert loop["body", "loop"]["%next"] == rp.Span(1, 127)
@@ -63,8 +204,10 @@ def main():
     assert rp.infer(swap) is None
     reject(swap, proofs["swap"])
     rejected = len(chunks) - 1
-    # With overlap, plain OR still supplies a defined word.
-    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.WORD
+    replay(functions["bounded_cycle"], stable, True)
+    replay(cycle, widened, True)
+    # The shared high bit survives an overlapping plain OR.
+    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.Span(8, 11)
     plain = text.replace("or disjoint i8 4, %field", "or i8 4, %field")
     assert plain != text
     for source in (text, plain):
@@ -248,6 +391,8 @@ def calls():
     assert ranks[names["even_step"]] == ranks[names["odd_step"]]
     assert ranks[names["bounded"]] < ranks[names["choose_count"]]
     assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    assert posts[names["quotient"]] == rp.Span(1, 31)
+    assert posts[names["remainder"]] == rp.Span(0, 31)
     for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
         assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
     chunks = [rp.HEADER]
@@ -289,7 +434,16 @@ def calls():
 
     replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
            ("i32 1, %k", "i32 65536, %k"),
-           ("sdiv i32 %shift, -3", "sdiv i32 %shift, -1"))
+           ("sdiv i32 %shift, -3", "sdiv i32 -2147483648, -1"))
+    # The checked callee bounds k by 15, so 1 << k cannot be signed minimum.
+    negated = [fn for source in sources
+               for fn in rp.extract.iter_functions(source.replace("sdiv i32 %shift, -3",
+                                                                  "sdiv i32 %shift, -1"))]
+    root = names["use_count"]
+    assert rp.declaration(negated[root]) != rp.declaration(functions[root])
+    selected = rp.dispatch(root, negated, bindings, posts, plans)
+    assert selected
+    chunks.append(rp.theorem(len(chunks) - 1, negated, selected, ranks))
     replay("recursive_client", ("ret i32 0", "ret i32 poison"))
     replay("use_divisor", ("ret i32 9", "ret i32 0"),
            ("udiv i32", "udiv exact i32"))
@@ -305,14 +459,52 @@ def calls():
     replay("packed_count", ("or disjoint i32 %field, 32", "or disjoint i32 %field, 8"),
            ("or disjoint i32 %field, 32", "or disjoint i32 %field, 64"),
            ("and i32 %x, 15", "and i32 %x, 31"))
+    for callee in ("quotient", "remainder"):
+        root = names["use_" + callee]
+        assert rp.infer(functions[root]) is None
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected and selected[root].dependencies == (names[callee],)
+    replay("use_quotient", ("i32 63, i32 5", "i32 64, i32 5"),
+           ("i32 63, i32 5", "i32 63, i32 4"),
+           ("udiv i32 %n, %d", "udiv exact i32 %n, %d"),
+           ("i32 2, i32 5", "i32 0, i32 5"),
+           ("urem i32 %q, 32", "urem i32 %q, 31"))
+    replay("use_remainder", ("i32 7, i32 32", "i32 7, i32 33"),
+           ("i32 7, i32 32", "i32 0, i32 32"),
+           ("urem i32 %x, %d", "urem i32 poison, %d"))
     rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
-    print(f"Checked {len(chunks)-1-rejected} tables and rejected {rejected} mutations")
+    print(f"Checked {len(chunks)-1-rejected} call certificates and rejected {rejected} mutations")
 
 
 if __name__ == "__main__":
+    ashr.main()
+    exact_shifts.main()
+    addition.main()
+    bitwise.main()
+    extrema.main()
+    equality_guard.main()
+    exact_division.main()
+    funnel.main()
+    funnel_multiple.main()
+    variable_funnel.main()
+    leading_zeros.main()
+    modular_product.main()
     guard_bounds.main()
+    signed_guard.main()
+    population.main()
+    signed_remainder.main()
+    constant_quotient.main()
+    signed_product.main()
+    signed_shift.main()
+    reversal.main()
     subtraction.main()
+    truncation.main()
+    trailing_zeros.main()
+    unsigned_saturation.main()
+    signed_saturation.main()
     main()
+    scaling.main()
     pointers()
     choices()
     calls()
+    overflow_pair.main()

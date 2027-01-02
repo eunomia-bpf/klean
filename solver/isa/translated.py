@@ -191,11 +191,22 @@ def emit_ports(out, loads, ports, receipts):
                              byte_stream=stream))
 
 
+def prefix_report(ranges, receipts):
+    steps = [r["prefix_steps"] for r in receipts if "prefix_steps" in r]
+    return dict(
+        property="Exact TLB contents and remaining steps after each translated linear prefix",
+        unit="distinct nonempty STT_FUNC range",
+        largest=max(steps, default=0),
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
+                   ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
+
+
 def replay(elf, work, ranges, rows, digest, ports, candidates):
     maps = layout(elf.read_bytes())
     counts = Counter()
     counts["no_flat_proof"] = len(ranges) - len(rows)
     receipts = []
+    shared = []
     artifacts = {}
     exchanges = []
     port_artifacts = {}
@@ -204,16 +215,20 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
     elif rows or ports:
         header, loads, slots = maps
         proof = work / "TranslatedReplay.lean"
-        with proof.open("w") as out:
+        interleaved = work / "InterleavedReplay.lean"
+        with proof.open("w") as out, interleaved.open("w") as mixed:
+            print("import ElfData\nimport Solver.EndToEnd.LinkedInterleave\nimport Solver.AxiomGate",
+                  file=mixed)
+            print("open Solver.EndToEnd.LinkedGraph", file=mixed)
             print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
                   file=out)
             print("open Solver.EndToEnd.TranslatedBlock", file=out)
+            print("run_cmd unless Klean.constantOk (← Lean.getEnv) ``prefixes do "
+                  'throwError "translated prefix audit failed"', file=out)
             for row in rows:
-                if row.get("exit") == "conditional_graph":
-                    counts["conditional_graph"] += 1
-                    continue
                 pc, n = int(row["pc"], 16), row["size"]
-                if (pc, n) not in slots:
+                # A shorter alias can have exactly the size of a longer symbol's prefix.
+                if "extent" in row or (pc, n) not in slots:
                     counts["no_executable_symbol"] += 1
                     continue
                 table, slot = slots[pc, n]
@@ -228,6 +243,21 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                 for width in row["widths"]:
                     chunks.append(list(raw[:width]))
                     raw = raw[width:]
+                # Use graph semantics even for straight-line entries. A branch
+                # may revisit any previously fetched instruction after a store.
+                name = f"interleaved{len(shared)}"
+                print(f"theorem {name} : InterleavedReceipt binary {table} {slot} {pc} {n} {chunks} :=",
+                      file=mixed)
+                print(f"  replayInterleaved virtParsed virt{j}Valid virt{j}Mem", file=mixed)
+                print("    " + " ".join(["(by decide +kernel)"] * 4), file=mixed)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "interleaved replay audit failed"', file=mixed)
+                shared.append(dict(pc=row["pc"], size=n, symbols=row["symbols"], exit=row["exit"],
+                                   bytes=row["bytes"], widths=row["widths"], theorem=name,
+                                   offset=start+pc-va, symbol_table=table, slot=slot, residual=[]))
+                if row.get("exit") == "conditional_graph":
+                    counts["conditional_graph"] += 1
+                    continue
                 name = f"translated{len(receipts)}"
                 print(f"theorem {name} : Receipt binary {table} {slot} {pc} {pa} {n} {chunks} :=",
                       file=out)
@@ -236,11 +266,16 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                 print("    " + " ".join(["(by decide +kernel)"] * 4), file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "translated replay audit failed"', file=out)
-                receipts.append(dict(row, theorem=name, physical=hex(pa), offset=start+pc-va,
+                # Runs in this same ELF receipt covers every prefix, including
+                # the final transfer. Its bound is the checked block length.
+                receipts.append(dict(row, theorem=name, prefix_steps=len(chunks),
+                                     physical=hex(pa), offset=start+pc-va,
                                      symbol_table=table, slot=slot))
         source = work / "ElfData.lean"
         if not source.with_suffix(".olean").exists():
             compile_image(elf, work, header, loads)
+        if shared:
+            check_proof(work, interleaved)
         check_proof(work, proof)
         artifacts = dict(image_proof_sha256=digest(source), proof_sha256=digest(proof))
         if ports:
@@ -260,10 +295,24 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
         open_sites={"no_flat_proof": candidates - len(ports), missing: len(ports) - count},
         tiers=dict(Extracted=candidates, LocallyCertified=count,
                    ConditionallyMachineVerified=count, ClosedForProperty=count), **port_artifacts)
+    ledger = work / "interleaved.jsonl"
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in shared))
+    interference = dict(
+        property="Selected CPU write exclusion under interference preserving graph text, "
+                 "RIP, control, liveness and memory coherence",
+        unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(ledger),
+        exits=Counter(row["exit"] for row in shared),
+        open_ranges={k: v for k, v in counts.items() if k != "conditional_graph"},
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(shared),
+                   ConditionallyMachineVerified=len(shared), ClosedForProperty=len(shared)))
+    if shared:
+        interference.update(image_proof_sha256=digest(source), proof_sha256=digest(interleaved))
     path = work / "translated.jsonl"
     path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in receipts))
-    return dict(property="Translated instruction fetch and sequential write exclusion",
+    translated = dict(property="Translated instruction fetch and sequential write exclusion",
                 unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(path),
+                prefixes=prefix_report(ranges, receipts),
                 open_ranges=counts, tiers=dict(Extracted=len(ranges), LocallyCertified=len(receipts),
                                                ConditionallyMachineVerified=len(receipts),
-                                               ClosedForProperty=len(receipts)), **artifacts), port_report
+                                               ClosedForProperty=len(receipts)), **artifacts)
+    return translated, port_report, interference

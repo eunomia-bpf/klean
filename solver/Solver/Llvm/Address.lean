@@ -18,12 +18,12 @@ namespace Klean.Llvm.Address
 index strides over the source element type. -/
 def advance (elem : Ty) (r : Rt) (i : Nat) (cur : Ty) (s : GepStep) : Option (Int × Ty) :=
   (idxVal r s).bind fun v =>
-    if i == 0 then some (v * typeSize elem, elem)
+    if i == 0 then some (v * allocSize elem, elem)
     else match cur with
       | .agg fields =>
         if v ≥ 0 then (fields[v.toNat]?).map fun f => ((fieldOffset cur v.toNat : Int), f)
         else none
-      | .arr _ e => some (v * typeSize e, e)
+      | .arr _ e => some (v * allocSize e, e)
       | _ => none
 
 /-- Total signed displacement of an index list. -/
@@ -192,8 +192,20 @@ theorem defined {blk : Data} {d : Int} {n : Nat}
 
 /-- One index is an array access with the element type as stride. -/
 theorem path_element (elem : Ty) (r : Rt) (s : GepStep) :
-    path elem r 0 elem [s] = (idxVal r s).map fun v => v * (typeSize elem : Int) := by
+    path elem r 0 elem [s] = (idxVal r s).map fun v => v * (allocSize elem : Int) := by
   cases h : idxVal r s <;> simp [path, advance, h]
+
+/-- One register index inside a constant field path. A byte-array source
+element of length `stride` scales the first index, and a second index adds the
+constant displacement. The extractor emits this form. -/
+theorem path_strided (stride : Nat) (r : Rt) (s t : GepStep) {offset : Int}
+    (constant : idxVal r t = some offset) :
+    path (.arr stride (.i 8)) r 0 (.arr stride (.i 8)) [s, t] =
+      (idxVal r s).map fun v => v * (stride : Int) + offset := by
+  have byte : allocSize (.i 8) = 1 := by decide
+  have size : allocSize (.arr stride (.i 8)) = stride := by
+    simp [allocSize, typeSize, typeAlign, layout, layoutAux, tyDepth, alignTo, intAlign]
+  cases h : idxVal r s <;> simp [path, advance, h, constant, byte, size]
 
 private theorem strides {i j : Int} (size : Nat) (ne : i ≠ j) :
     i * size + size ≤ j * size ∨ j * size + size ≤ i * size := by
@@ -204,18 +216,39 @@ private theorem strides {i j : Int} (size : Nat) (ne : i ≠ j) :
   · exact .inl (step _ _ lt)
   · exact .inr (step _ _ gt)
 
+private theorem le_alignTo (x a : Nat) : x ≤ alignTo x a := by
+  unfold alignTo
+  split
+  · exact Nat.le_refl _
+  next ne =>
+    have split := Nat.div_add_mod (x + a - 1) a
+    have rest := Nat.mod_lt (x + a - 1) (Nat.pos_of_ne_zero ne)
+    rw [Nat.mul_comm] at split
+    omega
+
+/-- An access never extends past the element's allocation slot. -/
+theorem typeSize_le_allocSize (t : Ty) : typeSize t ≤ allocSize t :=
+  le_alignTo _ _
+
+/-- Every integer up to `i128` has the x86-64 allocation size: 1, 2, 4 or
+8 bytes up to `i64`, then 16. The access width stays the store size. -/
+theorem integer_allocSize : ∀ w, w < 129 → 0 < w →
+    allocSize (.i w) = (if w ≤ 8 then 1 else if w ≤ 16 then 2 else if w ≤ 32 then 4
+      else if w ≤ 64 then 8 else 16) ∧ typeSize (.i w) = (w + 7) / 8 := by
+  decide
+
 /-- Different indices into one array address disjoint elements, provided
 neither address wraps. The indices may be symbolic and negative. -/
 theorem elements_apart {s t : GepStep} {p : Word} {i j : Int}
     (left : gepOf m elem base r [s] = some p) (right : gepOf m elem base r [t] = some q)
     (hi : idxVal r s = some i) (hj : idxVal r t = some j) (ne : i ≠ j)
-    (wi : 0 ≤ ofsOf base + i * typeSize elem ∧ ofsOf base + i * typeSize elem < 2 ^ 64)
-    (wj : 0 ≤ ofsOf base + j * typeSize elem ∧ ofsOf base + j * typeSize elem < 2 ^ 64) :
-    ofsOf p + typeSize elem ≤ ofsOf q ∨ ofsOf q + typeSize elem ≤ ofsOf p := by
+    (wi : 0 ≤ ofsOf base + i * allocSize elem ∧ ofsOf base + i * allocSize elem < 2 ^ 64)
+    (wj : 0 ≤ ofsOf base + j * allocSize elem ∧ ofsOf base + j * allocSize elem < 2 ^ 64) :
+    ofsOf p + allocSize elem ≤ ofsOf q ∨ ofsOf q + allocSize elem ≤ ofsOf p := by
   have offset : ∀ (s : GepStep) (i : Int) (p : Word), gepOf m elem base r [s] = some p →
       idxVal r s = some i →
-      0 ≤ ofsOf base + i * typeSize elem ∧ ofsOf base + i * typeSize elem < 2 ^ 64 →
-      (ofsOf p : Int) = ofsOf base + i * typeSize elem := by
+      0 ≤ ofsOf base + i * allocSize elem ∧ ofsOf base + i * allocSize elem < 2 ^ 64 →
+      (ofsOf p : Int) = ofsOf base + i * allocSize elem := by
     intro s i p h idx fits
     obtain ⟨d, walked, rfl, _⟩ := result h
     rw [path_element, idx] at walked
@@ -226,22 +259,12 @@ theorem elements_apart {s t : GepStep} {p : Word} {i j : Int}
       have lt := fits.2
       rw [hn, modulus] at lt
       exact Int.ofNat_lt.mp lt
-    change ((mask 64 (ofsOf base + i * typeSize elem) : Nat) : Int) = _
+    change ((mask 64 (ofsOf base + i * allocSize elem) : Nat) : Int) = _
     rw [hn, mask_of_lt small]
   have a := offset s i p left hi wi
   have b := offset t j q right hj wj
-  have := strides (typeSize elem) ne
+  have := strides (allocSize elem) ne
   omega
-
-private theorem le_alignTo (x a : Nat) : x ≤ alignTo x a := by
-  unfold alignTo
-  split
-  · exact Nat.le_refl _
-  next ne =>
-    have split := Nat.div_add_mod (x + a - 1) a
-    have rest := Nat.mod_lt (x + a - 1) (Nat.pos_of_ne_zero ne)
-    rw [Nat.mul_comm] at split
-    omega
 
 private theorem le_fieldOffsetList (t : Ty) : ∀ (fs : List Ty) (i off : Nat),
     off ≤ fieldOffsetList t i fs off := by
@@ -258,7 +281,7 @@ private theorem le_fieldOffsetList (t : Ty) : ∀ (fs : List Ty) (i off : Nat),
 
 private theorem fields_ordered (t : Ty) : ∀ (fs : List Ty) (i j off : Nat) (f : Ty),
     i < j → j < fs.length → fs[i]? = some f →
-    fieldOffsetList t i fs off + typeSize f ≤ fieldOffsetList t j fs off := by
+    fieldOffsetList t i fs off + allocSize f ≤ fieldOffsetList t j fs off := by
   intro fs
   induction fs with
   | nil => intro i j off f _ h; simp at h
@@ -279,7 +302,7 @@ private theorem fields_ordered (t : Ty) : ∀ (fs : List Ty) (i j off : Nat) (f 
 structure layout including padding. -/
 theorem fields_apart {fields : List Ty} {i j : Nat} {f : Ty} (lt : i < j)
     (len : j < fields.length) (field : fields[i]? = some f) :
-    fieldOffset (.agg fields) i + typeSize f ≤ fieldOffset (.agg fields) j :=
+    fieldOffset (.agg fields) i + allocSize f ≤ fieldOffset (.agg fields) j :=
   fields_ordered _ fields i j 0 f lt len field
 
 /-- Replay rule for the instruction, with defined operands. -/

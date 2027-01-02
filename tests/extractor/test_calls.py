@@ -49,6 +49,23 @@ class Calls(unittest.TestCase):
         for text in ("call i32 %cb(i32 1", "call void inttoptr (i64 42 to ptr)"):
             self.assertEqual(extract.parse_one_insn(text)["op"], "extram")
 
+    def test_debug_calls(self):
+        """Debug records before LLVM 19 are calls and must not hide real ones."""
+        import scc_summary
+        ir = '''define i32 @f(ptr %p) {
+  tail call void @llvm.dbg.value(metadata ptr %p, metadata !1, metadata !DIExpression()), !dbg !2
+  %r = tail call i32 @g(ptr %p)
+  call void @llvm.dbg.declare(metadata ptr %p, metadata !1, metadata !DIExpression()), !dbg !2
+  ret i32 %r
+}
+'''
+        fn, = extract.iter_functions(ir)
+        self.assertEqual([i["op"] for _, _, i in extract.instructions(fn)], ["call", "ret"])
+        self.assertEqual(scc_summary.call_info(fn, {}),
+                         [("@g", ["ccc", ["i32", []], ["ptr", []]], False)])
+        for name in ("@llvm.dbg.valueless", "@other.llvm.dbg.value"):
+            self.assertEqual(extract.parse_one_insn(f"call void {name}(ptr %p)")["op"], "call")
+
     def test_invoke(self):
         ir = '''define void @f(ptr %p) {
   invoke void %p(i32 1)

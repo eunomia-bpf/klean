@@ -42,7 +42,7 @@ def check_linked(root):
 .type alias_slot,@function
 read_slot:
 alias_slot:
-    mov 8(%rdi), %rax
+    mov 8(%rdi,%rsi,8), %rax
     ret
 .size read_slot, .-read_slot
 
@@ -74,6 +74,10 @@ call_scan:
 .type outer_scan,@function
 outer_scan:
     sub $24, %rsp
+    movsd (%rdi), %xmm0
+    addsd %xmm1, %xmm0
+    movups %xmm0, 8(%rsp)
+    cvttsd2si %xmm0, %rax
     mov %rsi, 8(%rsp)
     call call_scan
     add $24, %rsp
@@ -115,7 +119,7 @@ unknown_target:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+    source.write_text("long read_slot(long *p, long i) { return p[i + 1]; }\n"
                       "__attribute__((noinline)) unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
                       "__attribute__((noinline)) unsigned call_scan(unsigned char *p, unsigned n) { return scan(p, n); }\n"
@@ -146,8 +150,10 @@ unknown_target:
         assert outer["frame"]["ssa"]["name"] == "outer_scan"
         assert result["frame"]["paired"] == 2
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert result["frame"]["through_return_theorem"] == "Solver.Certificate.LinkedStack.Verified.terminal"
         assert result["frame"]["callee_saved"]["ClosedForProperty"] == 5
         assert outer["frame"]["callee_saved"]
+        assert result["frame"]["simd_graphs"] == 1 and outer["frame"]["has_simd"]
         if not bias:
             original = report.read_bytes()
             assert replay(bias) == result and report.read_bytes() == original
@@ -203,6 +209,27 @@ unknown_target:
         # The last byte now overlaps the incoming return address.
         image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
         assert replay(bias)["LinkedBinaryClosed"] == 4
+        # The high half of a packed spill must miss the saved return word.
+        packed = bytes.fromhex("0f11442408")
+        assert raw.count(packed) == 1
+        image.write_bytes(raw.replace(packed, packed[:-1] + b"\x09"))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 4 and changed["frame"]["simd_graphs"] == 0
+        # Converting to RBX instead of RAX preserves the stack window only.
+        convert = bytes.fromhex("f2480f2cc0")
+        assert raw.count(convert) == 1
+        image.write_bytes(raw.replace(convert, convert[:-1] + b"\xd8"))
+        changed = replay(bias)
+        assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert changed["frame"]["callee_saved"]["ClosedForProperty"] == 4
+        # Leave eight bytes allocated on the outer RET. The saved caller
+        # word is intact but the instruction would pop the wrong slot.
+        cleanup = bytes.fromhex("4883c418")
+        assert raw.count(cleanup) == 1
+        image.write_bytes(raw.replace(cleanup, bytes.fromhex("4883c410")))
+        unbalanced = replay(bias)
+        assert unbalanced["frame"]["through_return"]["ClosedForProperty"] == 4
+        assert "frame" not in next(r for r in unbalanced["entries"] if "outer_scan" in r["symbols"])
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
@@ -221,6 +248,109 @@ unknown_target:
     changed = replay(bias)
     assert changed["frame"]["paired"] == 0
     assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+
+
+def check_copies(root):
+    """An unsized dispatch jumps ahead to an aliased forward entry."""
+    source = root / "copies.s"
+    source.write_text("""
+.text
+.globl choose, stream, alternate
+.type choose,@function
+choose:
+    mov %rdi,%rax
+    sub %rsi,%rax
+    cmp %rdx,%rax
+    jae .Lstream
+    mov %rdx,%rcx
+    lea -1(%rdi,%rdx),%rdi
+    lea -1(%rsi,%rdx),%rsi
+    std
+    rep movsb
+    cld
+    lea 1(%rdi),%rax
+    ret
+.type stream,@function
+.type alternate,@function
+stream:
+alternate:
+.Lstream:
+    mov %rdi,%rax
+    cmp $8,%rdx
+    jb .Lwide
+    test $7,%edi
+    je .Lwide
+.Lalign:
+    movsb
+    dec %rdx
+    test $7,%edi
+    jne .Lalign
+.Lwide:
+    mov %rdx,%rcx
+    shr $3,%rcx
+    rep movsq
+    and $7,%edx
+    je .Lret
+.Lbytes:
+    movsb
+    dec %edx
+    jne .Lbytes
+.Lret:
+    ret
+.size stream, .-stream
+.data
+.quad choose
+""")
+    # A same-named scalar definition cannot earn a read-only pair for a copy.
+    snapshot = root / "copy-ir"
+    snapshot.mkdir()
+    (snapshot / "choose.ll").write_text("define i32 @choose() {\nentry:\n  ret i32 1\n}\n")
+    image, report = root / "copies", root / "copies.json"
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+
+    def replay(bias):
+        subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
+                        "--ssa-dir", snapshot, "--json", report], check=True)
+        return json.loads(report.read_text())
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,choose", source, "-o", image], check=True)
+        result = replay(bias)
+        dispatch, forward = result["entries"]
+        assert forward["symbols"] == ["alternate", "stream"]
+        assert forward["copy"]["kind"] == "forward"
+        assert dispatch["copy"]["kind"] == "move"
+        assert dispatch["copy"]["target"] == forward["runtime_pc"] == forward["address"] + bias
+        assert result["copy"]["forward"]["ClosedForProperty"] == 1
+        assert result["copy"]["move"]["ClosedForProperty"] == 1
+        assert result["LinkedBinaryClosed"] == 2 and result["paired_entries"] == 0
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 2
+        raw = image.read_bytes()
+        if bias:
+            original = report.read_bytes()
+            assert replay(bias) == result and report.read_bytes() == original
+            # The summary must not credit a move with an orphaned target.
+            dispatch["copy"]["target"] += 1
+            report.write_text(json.dumps(result))
+            try:
+                summarize_linked(report, root, image, [])
+            except ValueError as err:
+                assert "missing forward copy target" in str(err)
+            else:
+                raise AssertionError("accepted an unmatched copy target")
+        # Moving the JAE one byte into the target loses just the dispatch.
+        branch = bytes.fromhex(dispatch["copy"]["chunks"][3])
+        assert branch[0] == 0x73 and raw.count(branch) == 1
+        image.write_bytes(raw.replace(branch, bytes([0x73, branch[1] + 1])))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 1
+        assert changed["copy"]["move"]["ClosedForProperty"] == 0
+        # REP STOSQ has the same width but cannot discharge either copy.
+        wide = bytes.fromhex("f348a5")
+        assert raw.count(wide) == 1
+        image.write_bytes(raw.replace(wide, bytes.fromhex("f348ab")))
+        assert replay(bias)["LinkedBinaryClosed"] == 0
 
 
 def check_values(root):
@@ -368,6 +498,7 @@ def main():
         check_build_paths(build)
         check_linked(build)
         check_values(build)
+        check_copies(build)
         work = build / "run"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
                 "-fno-discard-value-names", "-c"]
@@ -398,7 +529,18 @@ def main():
         assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
         assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
+        returning = result["ssa"]["step_bounds"]["returning_calls"]["tiers"]
+        resumed = {r["name"] for r in rows(work / "returning-step-bounds.jsonl")}
+        print("returning-call step bounds", sorted(resumed))
+        assert returning["ClosedForProperty"] == len(resumed) > 0
         limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
+        assert not resumed & limits.keys()
+        for key in ("read_only", "access_order"):
+            stem = key.replace("_", "-")
+            called = {r["name"] for r in rows(work / f"returning-{stem}.jsonl")}
+            print("returning-call", key, sorted(called))
+            assert result["ssa"][key]["returning_calls"]["tiers"]["ClosedForProperty"] == len(called)
+            assert not called & {r["name"] for r in rows(work / f"{stem}.jsonl")}
         assert limits["read_swapped"] == 3 and limits["store_count"] == 4
         assert "paired" not in limits
         for key, prop in result["ssa"].items():

@@ -123,9 +123,30 @@ def issue (s : System) : Option (Label × System) := do
 
 def machine : MachineSemantics port := ⟨fun s l t => issue s = some (l,t)⟩
 
+theorem issue_of_fetch {s : System} {n ns} {bs : List UInt8} {op : Insn}
+    (lens : widths s = n :: ns) (live : (arch s).isa.stopped = false)
+    (code : fetch s.memory (arch s).isa.rip.toNat n = bs)
+    (dec : Solver.Binary.decode bs = some op)
+    (ready : op ≠ .trap ∨ ((arch s).read .efer)[0] = true) :
+    issue s = some ((Solver.Binary.effect op 0 (arch s)).1,
+      put s (Solver.Binary.effect op 0 (arch s)).2 ns) := by
+  simp [issue, lens, live, code, dec, ready, guard]
+
+theorem unique {s t : System} (edge : issue s = some (.tau, t)) :
+    ∀ l z, machine.step s l z → l = .tau ∧ z = t := by
+  intro l z other
+  exact Prod.mk.inj (Option.some.inj (other.symm.trans edge))
+
 def Result.label : Result → Label
   | .enter n _ => .vis (.syscallEnter 0 n)
   | .ret _ | .tail _ => .tau
+
+/-- Map integer and pointer parameters to the six integer argument
+registers and subsequent eight-byte stack slots, skipping the return PC. -/
+def argument (a : X86.Cpu) (i : Nat) : Nat :=
+  match ([.rdi, .rsi, .rdx, .rcx, .r8, .r9] : List X86.GPR)[i]? with
+  | some reg => (a.regs.get reg).toNat
+  | none => (a.readMem .q (a.regs.get .rsp + BitVec.ofNat 64 (8 * (i - 5)))).toNat
 
 def target (a : State) : Val := a.isa.readMem .q (a.isa.regs.get .rsp)
 
@@ -169,6 +190,11 @@ theorem Run.prefix_run {s z tr} (h : Run s tr z) {t ts} (path : Steps machine s 
       obtain ⟨mem, rest, rfl, next⟩ := ih tail
       exact ⟨⟨mem.1.trans frame.1, mem.2.trans frame.2⟩, rest, rfl, next⟩
 
+theorem Run.terminal {s z tr} (run : Run s tr z) : widths z = [] := by
+  induction run with
+  | done last => exact last
+  | next _ _ _ ih => exact ih
+
 def contract (s : System) (tr : Trace) (r : Result) : Contract port where
   pre t := (arch t).isa.stopped = false ∧ r.enabled (arch t)
   post t := same s t ∧ ((widths t = [] ∧ r.post (arch s) (arch t)) ∨
@@ -200,6 +226,17 @@ def Covers (read : Nat → Nat → Option (List UInt8)) (pc : Nat) : Chunks → 
 
 def bytes (s : System) (pc n : Nat) := some (fetch s.memory pc n)
 
+theorem covers_fetch {s : System} {pc : Nat} {xs : Chunks}
+    (h : fetch s.memory pc xs.flatten.length = xs.flatten) : Covers (bytes s) pc xs := by
+  induction xs generalizing pc with
+  | nil => trivial
+  | cons bs xs ih =>
+    rw [List.flatten_cons, List.length_append] at h
+    have split := List.take_append_drop bs.length (fetch s.memory pc (bs.length + xs.flatten.length))
+    rw [fetch_take _ _ _ _ (Nat.le_add_right ..), fetch_drop, Nat.add_sub_cancel_left, h] at split
+    obtain ⟨front, back⟩ := List.append_inj split (fetch_length ..)
+    exact ⟨congrArg some front, ih back⟩
+
 def trace (xs : Chunks) (r : Result) : Trace :=
   List.replicate (xs.length - 1) .tau ++ [r.label]
 
@@ -230,7 +267,7 @@ theorem execute {pc : Nat} {v : Option Val} {xs : Chunks} {s : System} {r : Resu
         issue s = some ((Solver.Binary.effect op 0 (arch s)).1,
           put s (Solver.Binary.effect op 0 (arch s)).2 (rest.map List.length)) := by
       intro ready
-      simp [issue, lens, live, rip, fetched, dec, ready, guard]
+      exact issue_of_fetch lens live (by rw [rip]; exact fetched) dec ready
     cases rest with
     | nil =>
       simp only [List.isEmpty_nil, ↓reduceIte] at ok
@@ -394,11 +431,8 @@ theorem entry {s z : System} {pre : Trace} {n : Nat}
         | user => simp [Solver.Binary.effect, pure] at eq
         | trap =>
           have code := trap_bytes dec
-          have len (pc : Nat) (m : Nat) : (fetch s.memory pc m).length = m := by
-            induction m generalizing pc with
-            | zero => rfl
-            | succ m ih => simp [fetch, ih]
-          have two : k = 2 := by rw [← len (arch s).isa.rip.toNat k, code]; rfl
+          have two : k = 2 := (fetch_length s.memory (arch s).isa.rip.toNat k).symm.trans
+            (congrArg List.length code)
           subst k
           simp [Solver.Binary.effect, pure] at eq
           obtain ⟨rfl, rfl⟩ := eq

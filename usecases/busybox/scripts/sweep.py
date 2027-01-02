@@ -13,6 +13,7 @@ from build import HERE, MUSL, PIN, build_target, digest
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import linked_array
+from elf_projection import copy_entries
 from imports import replay as replay_imports
 
 BIN = ROOT / ".lake/build/bin"
@@ -119,6 +120,7 @@ def linked(image, work, *, pair_build=None):
     closed = {r["address"] for r in entries if r.get("residual") == []
               or r.get("boundary", {}).get("residual") == []
               or r.get("frame", {}).get("residual") == []}
+    closed.update(copy_entries(report, entries))
     frames = [r["frame"] for r in entries if r.get("frame", {}).get("residual") == []]
     for cut, prop in [(False, "through_return"), (True, "syscall_cut")]:
         if sum(f["syscall_cut"] == cut for f in frames) != report["frame"][prop]["ClosedForProperty"]:
@@ -173,14 +175,13 @@ def sweep(root, musl, work, *, trace_echo=False):
     report = dict(release=PIN, musl_release=MUSL, sha256=before, runtime=runtime(image, loader, trace),
                   config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
                   clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
-    report["function_relocations"] = replay_imports(
-        image, loader, work, report["runtime"]["imported_functions"])
     inventory = extract(build, work)
     snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
     report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
     report["linked"] = linked(image, work, pair_build=build)
     report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
-    table = linked_array.replay(image, work / "ir", "applet_main")
+    table, report["function_relocations"] = linked_array.replay_with_imports(
+        image, work / "ir", "applet_main", loader, work, report["runtime"]["imported_functions"])
     if (table["sha256"] != before["busybox"] or table["ir_sha256"] not in snapshot.values()
             or len(table["destinations"]) != len(report["runtime"]["applets"])):
         raise ValueError("dispatch inventory disagrees with the build")
@@ -216,14 +217,25 @@ def summary(report):
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],
         "ReducedProduct": llvm["reduced_product"]["tiers"],
+        "Caller store payloads": llvm["reduced_product"]["defined_stores"]["tiers"],
         "Function relocation to executable definition": report["function_relocations"]["tiers"],
         "Linked pushes": elf["tiers"],
         "Linked stack through return": elf["frame"]["through_return"],
         "Linked stack to syscall": elf["frame"]["syscall_cut"],
         **{f"Linked {k}": elf["boundary"][k] for k in ("ret", "tail", "syscall")},
         "Initial dispatch slots": report["dispatch_table"]["tiers"],
+        "Dispatch slots after function relocations": report["dispatch_table"]["preservation"]["tiers"],
+        "Dispatch code fetch after function relocations": report["dispatch_table"]["code_fetch"]["tiers"],
         **report["sized_ranges"],
     }
+    if fetch := report["function_relocations"].get("code_fetch"):
+        properties["Provider code fetch through installed function slots"] = fetch["tiers"]
+    if memory := report["function_relocations"].get("memory_preservation"):
+        properties["Joint load layout preserved outside import slots"] = memory["tiers"]
+    if joint := report["dispatch_table"].get("installed_fetch"):
+        properties["Dispatch slots in the same memory as installed imports"] = joint["tiers"]
+    if stages := report["function_relocations"].get("partial_fetch"):
+        properties["Function slots at every installation boundary"] = stages["tiers"]
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
     print("Property", *tiers, sep="\t")
     for prop, values in properties.items():

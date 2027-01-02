@@ -28,10 +28,16 @@ It includes a missing release, a syscall interface, an FS-relative load
 and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links nine assembly entries
-as a freestanding executable and a shared object. Changing a loop load
+as a freestanding executable and a shared object. An indexed load
+followed by a return earns a two-step bound. Reversing that load into
+a store removes the proof. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
-A caller spills a quadword and makes a call two levels deep. Moving
-its spill one byte across the return slot loses that frame proof.
+A caller spills a quadword and a 16-byte XMM register before a nested
+call. Moving either spill one byte into the return slot loses that
+frame proof. Redirecting a floating-point conversion from RAX to RBX
+keeps the stack window but loses register restoration.
+Leaving eight bytes allocated at the outer RET also loses the proof,
+even though the saved address is intact.
 The callee saves RBX, clears it, calls the loop and restores RBX.
 Changing its POP destination to RCX keeps all five stack-window
 proofs but loses register restoration for the callee and its caller.
@@ -49,7 +55,9 @@ the syscall number to the first argument keeps the binary observation
 and removes its SSA match. A store or unknown accumulator input blocks
 the binary proof.
 
-The full command checks the archive before unpacking, configures an
+The full command records the archive's SHA-256 as provenance metadata
+only, alongside the pinned value, without blocking unpacking on a
+mismatch, then configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
 `--disable-static`, then builds `lib/libc.so`. Clang's `-MJ` fragments
 and the assembler pipelines from the build log are reconciled with every
@@ -71,7 +79,13 @@ assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
 
-The linked sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
+Binary-only replay at bias `0x400000` closed at least one property
+for **748 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
+The [SIMD stack graphs](#simd-instructions-in-stack-graphs) add 122
+entries to the previous 626, which include the two
+[copy receipts](#copy-receipts-at-runtime-addresses).
+
+The earlier paired sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
 function entry addresses in `.text`, with **501 SSA pairs**. These are
 unions across properties. The unmodified shared object has SHA-256
 `cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
@@ -96,11 +110,22 @@ checked step. The stronger rows below overlap.
 |---|---:|---:|---:|---:|
 | Writes confined to quadword pushes | 1,840 | 219 | 219 | 219 |
 | Data memory unchanged | 1,840 | 187 | 187 | 187 |
-| Data memory unchanged and bounded steps | 1,840 | 74 | 74 | 74 |
+| Data memory unchanged and bounded steps | 1,840 | 141 | 141 | 141 |
 
-The 74 bounded leaves retain the original proof. Of these, 21 take
-one step, 52 take two and one takes three. Graph replay adds 113
-read-only entries and 32 entries allowing pushes. Of those 32, 21
+Replaying the leaf checker on the same ELF retained all 74 earlier
+bounds and added 67, including `isalpha`, `htonl` and `ns_get32`.
+The 141 leaves cover 1,399 instruction bytes and 535 instructions,
+with bounds of 1 to 20 steps including the return. All 67 additions
+also passed read-only graph replay, so the union stays at 187
+read-only entries. Of these, 46 still need graph replay.
+
+The leaf checker tries prefixes of each 15-byte fetch in increasing
+length using the same exact-slice decoder as graph replay. It accepts
+the first decoded instruction only if it is a checked scalar operation
+or a near return. Lean proves that every issued step executes the
+instruction decoded from precisely the consumed bytes at RIP.
+
+Graph replay also covers 32 entries allowing pushes. Of those 32, 21
 have direct calls in the checked graph. Each caller includes its
 callee bytes and the continuation after the call. Both successors
 of a conditional transfer must close. A back edge reuses the invariant
@@ -110,12 +135,14 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
-proofs and execution through a syscall handler remain open. Aliases at
-one address count once.
+and `__unmapself`, plus the jump in `dlsym`. The linked copy replay
+below checks two more entries through return. The full fill routine and
+execution through a syscall handler remain open. Aliases at one address
+count once.
 
-The sweep pairs **147** read-only entries with unambiguous emitted SSA
-definitions, including 69 leaves and 78 graphs. Examples include
+The earlier SSA sweep paired **147** read-only entries with unambiguous
+emitted definitions. Its split of 69 leaves and 78 graphs predates the
+shared decoder. Examples include
 `memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 135 match
 the exact definition digests of the earlier read-only snapshot.
 Each pair proves that a selected CPU step on the SSA side and any
@@ -123,6 +150,36 @@ linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Register restoration and indirect jump
+
+Scanning the complete linked `.text` finds one record restore at
+`0x79260`. The same receipt covers the entire 37-byte `longjmp`
+assembly region, one of 26 nonempty standalone regions. The symbol is
+unsized. This separate property leaves the entry and SSA counts above
+unchanged.
+
+From a running CPU at the first instruction, the proof constructs 11
+sequential steps through the indirect jump. RAX receives the low 32 bits
+of the incoming RSI, zero-extended, with zero replaced by one. RBX, RBP,
+R12 through R15 and RSP receive the seven successive quadwords starting
+at entry RDI. All other general-purpose registers and local data memory
+are unchanged. If the quadword at entry RDI + 56 is canonical, the CPU
+remains running with that RIP. Otherwise the model stops at the jump.
+
+The proof checks the executable mapping and bytes against the complete
+file. It assumes immutable text and uses local ISA data memory. It does
+not establish that a matching save produced the record, that the
+destination is executable, or that execution there resumes a valid C
+continuation. Translation, fault delivery and interference remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --restore "$image" \
+  "$target/text.jsonl" > "$target/Restore.lean"
+lake env lean "$target/Restore.lean"
+```
 
 ### Backward byte copy
 
@@ -162,7 +219,8 @@ the unsigned comparison of `dst - src` with `n`.
 * Otherwise, including `n = 0`, the source must end at or below 2⁶⁴ and
   the jump target must be canonical. Four steps reach the decoded target
   (`0x792ec` here) with data memory, DF and every general-purpose register
-  except RAX unchanged. Execution at the target remains open.
+  except RAX unchanged. This receipt stops at the target. The forward
+  replay below follows the jump through return.
 
 Both receipts use immutable instruction bytes and local ISA data memory.
 They exclude address translation, faults and concurrent interference.
@@ -201,8 +259,88 @@ places no condition on RSI. All bytes outside the destination are unchanged.
 The sequential machine takes `n + 1` steps for REP, including the
 zero-count exit, or `3 * n` for a counted loop with a canonical back
 edge. It reaches the next instruction with the counter zero. The proof
-uses fixed instruction bytes and local ISA data memory. Entry register
-setup, address translation, interference and the enclosing return remain open.
+uses fixed instruction bytes and local ISA data memory.
+
+### Copy receipts at runtime addresses
+
+The `asm --linked` sweep checks two entry contracts through return at the
+selected load bias. It discovers candidates from the first instruction
+of each distinct entry, including zero-sized assembly symbols. The
+search respects the proposed extent and stops at the next entry.
+Lean checks every decoded instruction and branch displacement. The
+dispatch proof includes both bodies and checks the exact runtime
+destination, even when the target appears later in the inventory.
+The proof holds for every accepted layout with those executable
+windows and all relocation values that the layout permits.
+
+The `copy.forward` and `copy.move` tiers in `linked.json` count the
+two properties separately. Each entry's `copy.chunks` lists its
+instruction bytes. A move also records `copy.target`, the runtime PC
+of the forward entry. Both properties contribute to the union by
+entry address. Neither supplies an SSA pair.
+
+On the binary-only run above, `memcpy` at runtime PC `0x4792ec`
+and `memmove` at `0x479320` were the only new entries. Every prior
+receipt was unchanged. LLVM disassembly independently agreed on all
+30 instruction boundaries and 87 bytes. The through-return stack
+count stayed at 254. This run used the following SHA-256 digests.
+
+| Artifact | SHA-256 |
+|---|---|
+| `lib/libc.so` | `99fb308dc35fb7e61312955f6dfe1dc66cbe678a0fa93079e40fd7b06c2d338d` |
+| `linked.json` | `e308a7069053f2afcab0eb0c931c3c6e6053a812f9d67d937b5af49103473ede` |
+
+```sh
+.lake/build/bin/klean-solve asm --linked "$target/build/lib/libc.so" \
+  --load-bias 0x400000 --json linked.json
+```
+
+The copy fixture puts an unsized overlap dispatch before a forward
+copy with two aliases. Both ELF formats yield two distinct entries.
+Moving the conditional jump one byte into the forward body removes
+only the dispatch proof. Changing REP MOVSQ to REP STOSQ removes both.
+A same-named scalar SSA definition earns no pair. The shared-object
+replay checks byte-for-byte report stability and rejects a report
+whose dispatch target no longer matches the forward entry.
+
+### Forward copy and overlap dispatch through return
+
+The separate `--forward` scan also checks the two entries at link addresses.
+The full `.text` scan and a scan of the three string objects in a fresh Clang
+19.1.7 build gave the same theorem statements. This build of musl 1.2.5
+had SHA-256 `c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18`.
+The checker matches decoded instructions independently of names.
+
+* At `0x792ec` (`memcpy`), the 50-byte sequence saves the destination
+  in RAX. If the length is at least eight, it copies up to seven bytes
+  to align the destination. It then copies whole quadwords and uses
+  the low three bits of the remaining length to control the byte loop.
+  The destination may start at or below the source or entirely beyond
+  the source range.
+* At `0x79320` (`memmove`), the 37-byte dispatch sequence accepts
+  arbitrary overlap. Lean verifies the signed jump displacement against
+  the forward entry in the same loaded ELF. The descending path takes
+  `n + 12` steps. The other path takes four steps plus the forward copy.
+
+For length `n`, let `k` be the number of alignment bytes, zero for
+`n < 8`, and let `m = n - k`. The forward entry takes three setup steps
+for a short copy or `5 + 4*k` otherwise. The remaining instructions take
+`6 + floor(m/8) + 3*(m mod 8)` steps, including the REP exit and RET.
+A zero-length copy returns in nine steps without copying any bytes.
+
+Both proofs start with a running CPU, clear DF, RDI and RSI pointing
+to the destination and source, and RDX holding the length. Neither span
+may wrap. The destination must miss all eight saved return bytes and the
+saved PC must be canonical. At return, each destination byte equals its
+original source byte and all other bytes are unchanged. RAX holds the
+original destination, RIP holds the saved PC, RSP advances by eight,
+RCX is zero and DF is clear. Registers other than RAX, RCX, RDX, RDI,
+RSI and RSP are unchanged.
+
+These are sequential executions with immutable instruction bytes and
+local ISA data memory. Address translation, faults, concurrent interference
+and C equivalence remain open. The four fragment proofs remain separate
+from entry coverage.
 
 ```sh
 image="$target/build/lib/libc.so"
@@ -212,7 +350,80 @@ lake env lean --run tests/binary/check.lean --forward "$image" \
 lake env lean "$target/Forward.lean"
 ```
 
+### Saving a continuation through return
+
+The full linked `.text` scan and a separate scan of the 26 nonempty
+assembly regions produced the same receipt for the 43 bytes at
+`0x79288` in `setjmp`. This entry has no function size. It is counted
+separately from the linked frame and SSA totals above.
+
+The proof starts with a running CPU and a canonical return address
+at entry RSP. The 64 bytes at entry RDI must miss all eight bytes of
+that return slot. After 12 sequential steps, the record contains the
+following quadwords from the entry state.
+
+| Offset from RDI | Value |
+|---|---|
+| 0, 8, 16, 24, 32, 40 | RBX, RBP, R12, R13, R14, R15 respectively |
+| 48 | RSP + 8 |
+| 56 | Return address read at RSP |
+
+All other data bytes are unchanged. RET reaches that original address,
+RSP advances by eight and RAX is zero. All general-purpose registers
+except RAX, RDX and RSP retain their entry values. This uses immutable
+instruction bytes and local ISA data memory. Address translation,
+concurrent writes and the validity of a subsequent nonlocal jump
+remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --save "$image" \
+  "$target/text.jsonl" > "$target/Save.lean"
+lake env lean "$target/Save.lean"
+```
+
+### Resuming a saved continuation
+
+The [paired replay](../../solver/Solver/Binary/Resume.lean) found one
+matching pair in the reference ELF. Scanning all of `.text` and scanning
+the 26 nonempty assembly regions separately gave the same pair. The
+two unsized entries still count separately from the frame and SSA totals.
+
+| Property | Extracted pairs | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Restore the saved continuation across a caller trace | 1 | 1 | 1 | 0 |
+
+Under the save premises above, 12 steps from `0x79288` return zero.
+Suppose a subsequent trace on the same byte machine reaches `0x79260`
+on the same running CPU. At that point RDI must point to the original
+record and its eight quadwords must equal their values just after the
+save returned. The trace may change the original return slot, stack
+pointer and saved registers.
+
+Lean then constructs 11 more steps through the indirect jump. RIP and
+RSP equal their values just after the first return. RBX, RBP and R12–R15
+equal their values at save entry. RAX holds the low 32 bits of RSI at
+restore entry, zero-extended and with zero replaced by one. The restore
+leaves local data memory unchanged. The proof joins all three traces and
+checks both instruction sequences against the same loaded ELF.
+
+The caller still owes reachability of the restore and preservation of
+the record. The proof assumes immutable text and local ISA data memory.
+Stack lifetime, address translation, interference and C semantics remain
+open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --resume "$image" \
+  "$target/text.jsonl" > "$target/Resume.lean"
+lake env lean "$target/Resume.lean"
+```
+
 ### Stack windows and nested calls
+
+The earlier paired sweep produced the following counts.
 
 | Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
@@ -234,13 +445,24 @@ Minimum stack requirements and allocation remain open.
 
 The graph key includes the stack offset and all live continuation
 slots. A direct call writes the actual return PC. Every subsequent
-push, call or RSP-relative scalar store must miss every byte of each
-live slot. An inner return must read the saved word at the right RSP.
+push, call or RSP-relative store must miss every byte of each live
+slot. An inner return must read the saved word at the right RSP.
 Both conditional successors are checked. A loop back edge reuses the
 same invariant, including the continuation stack. A return graph
 checks through the outer RET. A graph with a syscall cut stops
 immediately before the fetched `0f 05` on that path. This does not
 establish syscall execution or the behavior of the handler.
+
+For graphs without syscall cuts, `LinkedStack.Verified.terminal` proves
+that a finite execution unable to issue another instruction has either
+stopped on a SIMD instruction or executed the outer RET. At that RET,
+if the word at entry RSP is canonical, the CPU
+is running with RIP equal to that original word and RSP equal to entry
+RSP plus eight. A noncanonical word stops the model with RSP still at
+its entry value. Replay checks the same `peak < 2^63` bound as discovery,
+so the writable window excludes all eight bytes of the caller word
+even across address wraparound. This leaves termination, exception
+delivery and execution at the caller open.
 
 The sweep adds **56 SSA pairs** for the stack-window property,
 including 19 with two or more levels of calls, such as `getenv`,
@@ -250,6 +472,45 @@ imports. Lean checks the transitive bodies for write exclusion and relates each 
 SSA step, including calls and returns, to every linked prefix outside
 the window. The paired theorem compares memory effects. It does not
 establish corresponding call sequences, argument values or results.
+
+### SIMD instructions in stack graphs
+
+On an unmodified Clang 19.1.7 build of musl 1.2.5 at bias `0x400000`,
+SIMD support added **128 stack graphs**. Of these, 107 check through
+the outer return and prove callee-saved register restoration. The other
+21 include a syscall cut. Of the new graphs, 37 contain a direct call.
+The largest, `tanh`, has 558 instruction and context pairs.
+Six entries already had a first-transfer proof, so the union gained
+122 distinct addresses.
+
+The binary-only replay retained all 507 earlier stack graphs. All
+25,281 instruction and context pairs matched LLVM disassembly.
+
+| Property | Earlier graphs | Added with SIMD | Total |
+|---|---:|---:|---:|
+| Stack window through return | 254 | 107 | 361 |
+| Stack window with a syscall cut | 253 | 21 | 274 |
+| Callee-saved registers at outer return | 254 | 107 | 361 |
+
+Replaying the 128 new graphs using instruction lengths from LLVM objdump
+checked all 9,799 instruction and context pairs against the same ELF.
+Its SHA-256 was
+`14c44f8d1245e9b8c857e71de4a00e868e4765f6ab3e3c2cc81b43e7a4ea0a17`.
+
+The stack checker follows the shared decoder's SSE moves, arithmetic,
+comparisons, logical operations and conversions. A move or conversion
+that writes a general-purpose register must preserve RSP. If it writes
+RBX, RBP or R12–R15, the entry value must already be saved for the
+restoration proof. An XMM spill needs a constant displacement from RSP.
+The proof checks both quadwords of a 16-byte spill against the window,
+live return addresses and tracked register saves.
+
+Replay checks the fallthrough path even when an instruction can fault.
+A stop in the ISA model, for example on a misaligned MOVAPS or an
+unmasked floating-point exception, keeps RIP at that instruction and
+retains the call context. The memory guarantee includes the stopping
+step. Register restoration applies only at the outer RET. The proofs
+leave exception delivery, numerical accuracy and termination open.
 
 ### Callee-saved registers
 
@@ -326,7 +587,8 @@ subset. It carries no `number_operand`. Both are counted once under
 three first-transfer counts under `boundary`. The `frame` section
 separates `through_return` and `syscall_cut`. The `callee_saved` tiers
 count a subset of `through_return`. Each frame receipt has a matching
-boolean flag. Frame nodes record the PC, unsigned modular offset
+boolean flag. `frame.simd_graphs` counts the frames marked `has_simd`
+across both exit policies. Frame nodes record the PC, unsigned modular offset
 from entry RSP, live slot offsets
 and return words, and the fetched bytes. The SSA image lists the
 definition digests and symbolic dependency indices.

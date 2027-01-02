@@ -102,6 +102,29 @@ def simulation (p : Platform) {code : List Slice} {g : Graph} (ok : lift code = 
     rintro s l t _ ⟨rfl, bound⟩ h
     exact ⟨t, Steps.single ((step_iff ok bound).mp h), rfl, (text_preserved h).symm ▸ bound⟩
 
+/-- Replay a checked execution without changing labels or instruction counts. -/
+theorem replay_steps {P Q : Platform} {M : MachineSemantics P} {N : MachineSemantics Q}
+    (sim : ForwardSim M N some) {s t : MachineState P} {tr : Trace}
+    (path : Steps M s tr t) {s₂ : MachineState Q} (start : sim.rel s s₂) :
+    ∃ u, Steps N s₂ tr u ∧ sim.rel t u := by
+  have same : mapTrace some tr = tr := by
+    clear path
+    induction tr <;> simp_all only [mapTrace]
+  simpa only [same] using sim.sound_steps path start
+
+/-- Lift a checked transition to every reachable state. The instruction
+port supplies the invariant and the local guarantee, including any
+progress obligation in the postcondition. -/
+theorem checked_execution {P : Platform} {M : MachineSemantics P} {s : MachineState P}
+    {c : Contract P} (init : c.pre s) (post : ∀ u, c.pre u → c.post u)
+    (trace : ∀ tr, c.traceSafe tr)
+    (one : ∀ u l t, c.pre u → M.step u l t → c.pre t ∧ c.guarantee u t) :
+    ContractSatisfied M s c := by
+  have inv := Reachable.invariant_induction (M := M) (Inv := c.pre) init
+    (fun u l t h step => (one u l t h step).1)
+  exact ⟨init, fun u l t reach step => (one u l t (inv u reach) step).2,
+    fun u reach => post u (inv u reach), fun tr _ _ => trace tr⟩
+
 /-- Transfer graph contracts, including trace and step obligations, to fresh fetches. -/
 theorem verified {code : List Slice} {g : Graph} (ok : lift code = some g)
     {s : MachineState (platform p)} (bound : Bound code s.memory)
@@ -110,9 +133,8 @@ theorem verified {code : List Slice} {g : Graph} (ok : lift code = some g)
   have replay : ∀ {tr t}, Steps (machine p (fromBytes code)) s tr t →
       Steps (machine p (fromGraph g)) s tr t ∧ Bound code t.memory := by
     intro tr t h
-    obtain ⟨_, path, rfl, bt⟩ := (simulation p ok).sound_steps h (s₂ := s) ⟨rfl, bound⟩
-    have e : mapTrace some tr = tr := by clear path h; induction tr <;> simp_all [mapTrace]
-    exact ⟨e ▸ path, bt⟩
+    obtain ⟨_, path, rfl, bt⟩ := replay_steps (simulation p ok) h (s₂ := s) ⟨rfl, bound⟩
+    exact ⟨path, bt⟩
   refine ⟨cert.initPre, ?_, ?_, fun tr t h => cert.traceOk tr t (replay h).1⟩
   · rintro u l v ⟨tr, h⟩ step
     exact cert.stepGuar u l v ⟨tr, (replay h).1⟩ ((step_iff ok (replay h).2).mp step)

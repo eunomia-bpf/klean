@@ -1,16 +1,22 @@
 import Solver.Machine.Arch.X86
 
 /-! Successful long-mode instructions whose only effects are on one CPU's
-registers: SERIALIZE, XGETBV, RDRAND, RDSEED, the FS and GS base transfers
-and STR. Values chosen by the processor arrive through an explicit response
-source. Feature support (#UD), virtualization and fault delivery remain
+registers: SERIALIZE, XGETBV, RDRAND, RDSEED, the FS and GS base transfers,
+STR and reads of the data segment selectors. Values chosen by the processor,
+including selectors held outside this state, arrive through an explicit
+response source. Feature support (#UD), virtualization and fault delivery remain
 external. Register operands use the canonical 64-bit encodings with RCX. -/
 namespace Solver.Machine.Arch.X86.PlatformRegister
 open Solver.Core _root_.X86
 
+inductive DataSegment where
+  | es | ds | fs | gs
+  deriving DecidableEq
+
 inductive Op where
   | serialize | xgetbv | rdrand | rdseed
   | rdfsbase | rdgsbase | wrfsbase | wrgsbase | str
+  | readSegment (segment : DataSegment)
   deriving DecidableEq
 
 def Op.bytes : Op → List (BitVec 8)
@@ -23,6 +29,10 @@ def Op.bytes : Op → List (BitVec 8)
   | .wrfsbase => [0xf3, 0x48, 0x0f, 0xae, 0xd1]
   | .wrgsbase => [0xf3, 0x48, 0x0f, 0xae, 0xd9]
   | .str => [0x48, 0x0f, 0x00, 0xc9]
+  | .readSegment .es => [0x8c, 0xc1]
+  | .readSegment .ds => [0x8c, 0xd9]
+  | .readSegment .fs => [0x8c, 0xe1]
+  | .readSegment .gs => [0x8c, 0xe9]
 
 /-- The bits from the top implemented address bit upward agree.
 CR4.LA57 selects 57-bit addresses. -/
@@ -34,7 +44,7 @@ def canonical (a : State) (v : Val) : Bool :=
 CR4 bit 11 is UMIP, bit 16 is FSGSBASE and bit 18 is OSXSAVE. -/
 def ready (op : Op) (a : State) : Bool :=
   !a.isa.stopped && match op with
-    | .serialize | .rdrand | .rdseed => true
+    | .serialize | .rdrand | .rdseed | .readSegment _ => true
     | .xgetbv => (a.cr .cr4)[18]
     | .rdfsbase | .rdgsbase => (a.cr .cr4)[16]
     | .wrfsbase | .wrgsbase => (a.cr .cr4)[16] && canonical a (a.isa.regs.get .rcx)
@@ -49,7 +59,7 @@ abbrev Source := CpuId → State → Op → Reply → Prop
 def accepts (src : Source) (i : CpuId) (op : Op) (a : State) (r : Reply) : Prop :=
   ready op a = true ∧ match op with
     | .rdrand | .rdseed => src i a op r
-    | .xgetbv | .str => r.isSome = true ∧ src i a op r
+    | .xgetbv | .str | .readSegment _ => r.isSome = true ∧ src i a op r
     | _ => r = none
 
 def responses (actual spec : Source) : Assumption where
@@ -83,7 +93,7 @@ private def update (op : Op) (a : State) (r : Reply) : Cpu :=
   | .rdgsbase => a.isa.setReg .q .rcx a.isa.gsBase
   | .wrfsbase => { a.isa with fsBase := a.isa.regs.get .rcx }
   | .wrgsbase => { a.isa with gsBase := a.isa.regs.get .rcx }
-  | .str => a.isa.setReg .q .rcx (selector v)
+  | .str | .readSegment _ => a.isa.setReg .q .rcx (selector v)
 
 def finish (op : Op) (a : State) (r : Reply) : State :=
   retire a ((update op a r).advance op.bytes.length)
@@ -102,7 +112,7 @@ def Registers (op : Op) (a b : State) (r : Reply) : Prop :=
   | .rdgsbase => b.isa.regs = regs.set .rcx a.isa.gsBase
   | .wrfsbase => b.isa.regs = regs ∧ b.isa.fsBase = regs.get .rcx
   | .wrgsbase => b.isa.regs = regs ∧ b.isa.gsBase = regs.get .rcx
-  | .str => b.isa.regs = regs.set .rcx (selector v)
+  | .str | .readSegment _ => b.isa.regs = regs.set .rcx (selector v)
 
 def Result (op : Op) (a b : State) (r : Reply) : Prop :=
   b.isa.rip = a.isa.rip + BitVec.ofNat 64 op.bytes.length ∧

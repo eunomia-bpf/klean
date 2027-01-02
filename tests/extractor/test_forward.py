@@ -22,6 +22,88 @@ entry:
 
 
 class Forward(unittest.TestCase):
+    def test_inductive_bound(self):
+        text = """define i8 @digits(i64 %input) {
+entry:
+  %seed = trunc i64 %input to i8
+  br label %loop
+loop:
+  %i = phi i8 [ %seed, %entry ], [ %q, %loop ]
+  %q = udiv i8 %i, 10
+  %again = icmp ne i8 %q, 0
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i8 %q
+}
+"""
+        def search(source, visits=0):
+            fn, = extract.iter_functions(source)
+            return forward.search(fn, loop_visits=visits)
+
+        plans = search(text)
+        step = plans["StepBound"]
+        self.assertEqual((step["limit"], step["induction"]), (15, 1))
+        self.assertIn('some ("q", [3])', step["rows"])
+        self.assertIn('("q", some ⟨1, 25⟩)', plans["Dispatch"]["cuts"])
+        self.assertEqual(step, search(text, 1)["StepBound"])
+        self.assertIn("induction", search(text.replace("udiv", "lshr").replace(", 10", ", 2"))["StepBound"])
+        for changed in (text.replace(", 10", ", 1"), text.replace("icmp ne", "icmp eq"),
+                        text.replace("udiv", "udiv exact"), text.replace("%q, %loop", "%seed, %loop")):
+            self.assertNotIn("StepBound", search(changed))
+            self.assertEqual(search(changed, 7)["StepBound"], {"visits": 7})
+
+    def test_linear_latch(self):
+        text = """
+  br label %head
+head:
+  %i = phi i8 [ 8, %entry ], [ %next, %body ]
+  br i1 %cond, label %body, label %exit
+body:
+  %next = sub i8 %i, 1
+  %again = icmp ne i8 %next, 0
+  br i1 %again, label %head, label %exit
+exit:
+  ret void"""
+
+        def plan(source, visits=0):
+            return forward.search(function(source), loop_visits=visits).get("StepBound")
+
+        up = text.replace("sub i8", "add nuw i8").replace("ne i8 %next, 0", "ult i8 %next, 20")
+        stride = text.replace("sub i8 %i, 1", "add i8 %i, -4").replace("ne i8 %next, 0", "ugt i8 %next, 3")
+        inverted = text.replace("icmp ne", "icmp eq").replace(
+            "label %head, label %exit", "label %exit, label %head")
+        wrap = up.replace("nuw ", "").replace("%i, 1", "%i, 2").replace("ult i8 %next, 20", "ne i8 %next, 9")
+        for source in (text, up, stride, inverted):
+            step = plan(source)
+            self.assertEqual((step["induction"], step["ranking"]), (1, "linear"))
+            self.assertEqual(step, plan(source, 1))
+            self.assertIn("Linear.verified", forward.statement(0, "fn", "StepBound", step))
+
+        for bad in (text.replace("%next, %body", "%i, %body"),
+                    text.replace("br i1 %again", "br i1 %cond"),
+                    text.replace("icmp ne", "icmp eq"),
+                    text.replace("sub i8 %i, 1", "sub i8 %i, 2"),
+                    wrap, up.replace("br i1 %again", "br i1 %cond"),
+                    up.replace("%i, 1", "%i, 0"), stride.replace("ugt", "uge"),
+                    text.replace("label %head, label %exit", "label %head, label %head")):
+            self.assertIsNone(plan(bad))
+            self.assertEqual(plan(bad, 7), {"visits": 7})
+
+    def test_linear_self_loop(self):
+        text = """
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = add nuw i64 %i, 8
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void"""
+        step = forward.solve(function(text))["StepBound"]
+        self.assertEqual(step["induction"], 1)
+        self.assertIn('"next", 64, 0, 1', step["rows"])
+        self.assertNotIn("StepBound", forward.solve(function(text.replace("nuw ", ""))))
+
     def test_phi_retry(self):
         body = """
   br label %head
@@ -68,6 +150,26 @@ read:
         self.assertNotIn("AccessOrder", plan)
         self.assertEqual(plan["StepBound"][1], 5)
         self.assertNotIn("DefinedStores", forward.solve(function(body.replace("i64 7", "i64 poison"))))
+
+    def test_gep_store_sources_are_not_dispatch_facts(self):
+        body = """
+  br i1 %cond, label %make, label %exit
+write:
+  %v = select i1 %cond, ptr %q, ptr null
+  store ptr %v, ptr %p
+  br label %exit
+make:
+  %q = getelementptr i8, ptr %p, i64 %n
+  br label %write
+exit:
+  ret void"""
+        plan = forward.solve(function(body))
+        self.assertIn("q", plan["DefinedStores"])
+        self.assertIn("v", plan["DefinedStores"])
+        self.assertNotIn("q", dict(plan["Dispatch"])["write"])
+        for operands in ("ptr poison, i64 %n", "ptr %p, i64 poison"):
+            bad = body.replace("ptr %p, i64 %n", operands)
+            self.assertNotIn("DefinedStores", forward.solve(function(bad)))
 
     def test_external_is_not_a_summary(self):
         body = "  %x = call i64 @unknown(i64 %n)\n  ret void"

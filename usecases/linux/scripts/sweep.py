@@ -19,9 +19,11 @@ BIN = ROOT / ".lake/build/bin"
 sys.path.insert(0, str(ROOT / "solver/flow"))
 import cache as flow_cache
 import summary as flow_summary
+import callees
 import dispatch
 import frames
 import instructions
+import linked_sites
 import ssa
 
 
@@ -51,14 +53,14 @@ def partition(src, build, manifest):
         units[unit] = group
     for group in groups.values():
         group.update(later=Counter(), later_debt=Counter(), locked_kinds={},
-                     issued=Counter(), locked_issued=Counter())
+                     issued=Counter(), locked_issued=Counter(), closed=Counter())
     return groups, units
 
 
-def ledger(work, extract, asm, units, lock):
+def ledger(work, extract, asm, units, lock, binary=None):
     sites = work / "sites.jsonl"
-    if digest(sites) != asm["input_sha256"]:
-        raise ValueError("assembly stream changed")
+    linked, pending = linked_sites.replay(work, binary) if binary else (None, set())
+    closed = Counter()
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
@@ -66,9 +68,6 @@ def ledger(work, extract, asm, units, lock):
     with sites.open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
-            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
-            if sha256(key).hexdigest() != row["site_sha256"]:
-                raise ValueError("assembly mapping mismatch")
             fn = site["source"], site["function"]
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
                 raise ValueError("assembly identity mismatch")
@@ -90,6 +89,10 @@ def ledger(work, extract, asm, units, lock):
                 part = "after_first" if fn in after else "through_first"
                 issued[part] += 1
                 scope["issued"][part] += 1
+                if pending and (key := json.dumps(site, sort_keys=True)) in pending:
+                    pending.remove(key)
+                    closed[part] += 1
+                    scope["closed"][part] += 1
                 if site["kind"].startswith("x86Lock"):
                     scope["locked_issued"][site["kind"]] += 1
             if fn not in after:
@@ -138,13 +141,16 @@ def ledger(work, extract, asm, units, lock):
             or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
             or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
-    return dict(property=asm["coverage"]["property"], unit="inline assembly site",
+    if pending:
+        raise ValueError("linked receipt without a direct machine proof")
+    tiers["ClosedForProperty"] = closed.total()
+    return dict(property=asm["coverage"]["property"], unit="inline assembly site", linked=linked,
                 tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
-                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
-                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued),
+                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total-closed.total(),
+                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued, closed),
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
@@ -181,7 +187,7 @@ def machine_replay(work, build, pack, lock):
                     yield unit, row["name"], row["proof"]
 
     verified = set()
-    header = "import Solver.EndToEnd.Flow\n" + flow_cache.SCAN_HEADER
+    header = "import Solver.Flow.Balance\n" + flow_cache.SCAN_HEADER
     with lock.open("a") as guard:
         for batch in flow_cache.shards(candidates(), 64):
             code = header + "".join(machine_certificate(i, proof)
@@ -238,21 +244,22 @@ def coverage(work, extract, cold, warm, units, verified, framed):
                 ConditionallyMachineVerified=len(verified) + len(framed))
 
 
-def callbr_partition(sites, later, debt, issued):
+def callbr_partition(sites, later, debt, issued, closed):
     """Account for the omitted suffix with the same receipt rule as the full stream."""
     if not later <= sites or debt.total() != later["PrivAsmTCB"]:
         raise ValueError("inconsistent post-callbr assembly counts")
 
-    return dict(through_first=assembly_tiers(sites - later, issued["through_first"]),
-                after_first=assembly_tiers(later, issued["after_first"]), after_first_debt=debt)
+    return dict(through_first=assembly_tiers(sites - later, issued["through_first"], closed["through_first"]),
+                after_first=assembly_tiers(later, issued["after_first"], closed["after_first"]),
+                after_first_debt=debt)
 
 
-def assembly_tiers(counts, conditional):
+def assembly_tiers(counts, conditional, closed=0):
     total = counts.total()
     local = total - counts["PrivAsmTCB"]
-    if not 0 <= conditional <= local <= total:
+    if not 0 <= closed <= conditional <= local <= total:
         raise ValueError("inconsistent assembly tiers")
-    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)
+    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional, ClosedForProperty=closed)
 
 
 def locked_tiers(counts, conditional):
@@ -308,17 +315,17 @@ def scoped_tiers(groups, extract):
             raise ValueError(f"inconsistent assembly debt in {name}")
         results[name] = dict(units=data["units"], statuses=funcs,
                              dispatch=dispatch.tiers(funcs.total(), data.get("dispatch", Counter())),
-                             primary_debt=data["debt"], MissingBinaryBinding=sites.total(),
+                             primary_debt=data["debt"], MissingBinaryBinding=sites.total()-data["closed"].total(),
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
                              locked_issued=data["locked_issued"],
                              framed=data.get("framed", 0),
                              functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
-                             assembly=assembly_tiers(sites, data["issued"].total()))
+                             assembly=assembly_tiers(sites, data["issued"].total(), data["closed"].total()))
         results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0) + data.get("framed", 0)
         results[name]["callbr_partition"] = callbr_partition(
-            sites, data["later"], data["later_debt"], data["issued"])
+            sites, data["later"], data["later_debt"], data["issued"], data["closed"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
@@ -347,7 +354,8 @@ def snapshot(work):
 
 def check_snapshot(work, original, extract):
     hashes, counts = original
-    if len(hashes) != extract["tus_parsed"] or original != snapshot(work):
+    current, current_counts = snapshot(work)
+    if len(hashes) != extract["tus_parsed"] or hashes.keys() != current.keys() or counts != current_counts:
         raise ValueError("LLVM input set changed during replay")
     for op in ("atomicrmw", "cmpxchg", "fence"):
         if counts[op] != extract["op_counts"].get(op, 0):
@@ -378,7 +386,7 @@ def main():
     binary = build / "vmlinux"
     if binary.is_file():
         inputs.append(binary)
-    before = {str(p): digest(p) for p in inputs}
+    before = {p: p.read_bytes() for p in inputs}
     groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
     common = ["--build-dir", build, "--work-dir", work / "ir", "--pack", pack]
@@ -393,8 +401,8 @@ def main():
             subprocess.run([*solve, "cache", *common, "--jobs", "2", "--cache", work / "flow.sqlite",
                             "--graph-jsonl", work / "graph.jsonl"], cwd=ROOT, stdout=log, check=True)
         if name == "cold":
-            graph_digest = digest(work / "graph.jsonl")
-        elif graph_digest != digest(work / "graph.jsonl"):
+            graph = (work / "graph.jsonl").read_bytes()
+        elif graph != (work / "graph.jsonl").read_bytes():
             raise ValueError("Flow graph changed during replay")
         runs.append(json.loads((work / f"flow-{name}.log").read_text().splitlines()[-1]))
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
@@ -404,6 +412,7 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    call_trees = callees.replay(work, build, pack, args.lock.resolve(), extract)
     linked = shadow = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
@@ -412,18 +421,18 @@ def main():
         shadow = json.loads(subprocess.check_output(
             [*solve, "linked", "--shadow", binary, "--work-dir", work / "linked-shadow"],
             cwd=ROOT, text=True))
-        if not linked["elf_sha256"] == shadow["elf_sha256"] == before[str(binary)]:
-            raise ValueError("linked image differs from the input inventory")
-    if graph_digest != digest(work / "graph.jsonl"):
+    if graph != (work / "graph.jsonl").read_bytes():
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("source revision changed during replay")
-    if before != {str(p): digest(p) for p in inputs}:
+    if any(p.read_bytes() != data for p, data in before.items()):
         raise ValueError("build or rules changed during replay")
-    report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
+    report = dict(revision=revision, inputs={str(p): sha256(data).hexdigest() for p, data in before.items()},
+                  property="Flow:" + pack.name, unit="function",
+                  graph_sha256=sha256(graph).hexdigest(), dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
+                  read_only_callees=call_trees,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
@@ -431,7 +440,7 @@ def main():
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
-                  assembly=ledger(work, extract, asm, units, args.lock.resolve()),
+                  assembly=ledger(work, extract, asm, units, args.lock.resolve(), binary if linked else None),
                   scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])

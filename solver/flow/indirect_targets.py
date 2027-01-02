@@ -6,7 +6,7 @@ Untracked values mean top, never the empty set. Mutable globals require an
 explicit ownership projection, including entry contents and interference.
 """
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 from summary import digest, extract, flow
@@ -22,13 +22,20 @@ class ImportedTarget:
 
 
 @dataclass(frozen=True)
+class CallbackTarget:
+    """A function address interpreted in the unit supplying the argument."""
+    unit: str
+    name: str
+
+
+@dataclass(frozen=True)
 class Targets:
     """Keep distinct initializer paths even when they name the same function.
 
     A path is (global, index, ...), or () for a bare function reference.
     Set union makes a repeated load of the same slot idempotent at CFG joins.
     """
-    entries: frozenset[tuple[tuple, str | ImportedTarget]]
+    entries: frozenset[tuple[tuple, str | ImportedTarget | CallbackTarget]]
     updates: frozenset = frozenset()
     needs_ownership: bool = False
 
@@ -89,28 +96,51 @@ def _prefix_tokens(prefix):
     return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", prefix))
 
 
-def _public_globals(text):
+def _globals(text):
     for line in text.splitlines():
         if line.startswith("@") and (m := _GLOBAL_DEF_RE.match(line)):
-            tokens = _prefix_tokens(m[2])
-            if not tokens & LOCAL_LINKAGES:
-                yield m, tokens
+            yield m, _prefix_tokens(m[2])
 
 
-def non_local_globals(text):
-    """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    return {m[1] for m, tokens in _public_globals(text) if "external" not in tokens}
+@dataclass
+class FunctionSymbols:
+    """Function imports, competing non-function exports and local alias edges."""
+    declarations: set[tuple[str, str]] = field(default_factory=set)
+    conflicts: set[str] = field(default_factory=set)
+    aliases: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+    def alias_chain(self, unit, name, types):
+        """Follow only exact, local pointer aliases of the requested scalar type."""
+        chain = {}
+        while (unit, name) in self.aliases:
+            ty, target = self.aliases[unit, name]
+            if name in chain or ty != types:
+                return None
+            chain[name] = target
+            name = target
+        return name, chain
 
 
-def _global_index(units):
+def _global_index(units, symbols=None):
     """Collect imports and definitions in one pass, including conflicts with
     aliases, mutable storage and interposable definitions of any type."""
     seen, ambiguous = set(), set()
     declarations, definitions = defaultdict(list), {}
     for unit, text in units:
-        for m, tokens in _public_globals(text):
+        if symbols is not None:
+            for name in re.findall(rf"^declare [^@\n]*@({extract.SYMBOL})\(", text, re.M):
+                symbols.declarations.add((unit, name))
+        for m, tokens in _globals(text):
             name, _, kind, item = m.groups()
+            if tokens & LOCAL_LINKAGES:
+                if symbols is not None and kind == "alias" and tokens <= LOCAL_LINKAGES:
+                    alias = re.fullmatch(rf"(.+ \(.*\)), ptr @({extract.SYMBOL})", item)
+                    if alias:
+                        symbols.aliases[unit, name[1:]] = alias.groups()
+                continue
             if "external" not in tokens:
+                if symbols is not None:
+                    symbols.conflicts.add(name[1:])
                 if name in seen:
                     ambiguous.add(name)
                 seen.add(name)
@@ -174,7 +204,8 @@ def table_imports(units):
     Keep the defining module digest even for a unit containing only data.
     This makes the imported initializer part of the caller's summary cache key.
     """
-    ambiguous, declarations, definitions = _global_index(units.items())
+    symbols = FunctionSymbols()
+    ambiguous, declarations, definitions = _global_index(units.items(), symbols)
     schemas, sources = {}, {}
     imports = defaultdict(list)
 
@@ -189,22 +220,17 @@ def table_imports(units):
         roots, slots, _ = initializers(line, set())
         layout, types = schema(source)
         if source not in sources:
-            # An opaque pointer can also name data. A local data symbol must
-            # never resolve to a public function in a different module.
-            functions = re.findall(rf"^(?:define|declare) [^@\n]*@({extract.SYMBOL})\(",
-                                   units[source], re.M)
-            sources[source] = digest(units[source]), set(functions)
-        module, functions = sources[source]
+            sources[source] = digest(units[source])
+        module = sources[source]
         qualified = {}
         for key, value in slots.items():
             target, = value.initial
-            if target in functions:
-                qualified[key] = Targets.single(ImportedTarget(source, name, module, target), key)
+            qualified[key] = Targets.single(ImportedTarget(source, name, module, target), key)
         for unit, ty in declarations[name]:
             other_layout, other_types = schema(unit)
             if layout == other_layout and _same_types(roots.get(name), ty, types, other_types):
                 imports[unit].append((name, ty, qualified))
-    return ambiguous, imports
+    return ambiguous, imports, symbols
 
 
 def initializers(text, owned, ambiguous=frozenset(), imports=()):
@@ -382,3 +408,211 @@ def points_to(fn, tables):
             incoming[dst] = edge
             pending.append(dst)
     return result
+
+
+def callback_arms(fn, ins, definitions):
+    """Return (value, null replacement) for each incoming SSA alternative.
+
+    For a pointer default idiom, a literal null flowing in through a wrapper
+    selects the other arm. Keep that arm even for a known non-null actual.
+    Other null, poison and missing operands are never function addresses.
+    """
+    if ins.get("ty") != "ptr":
+        return []
+    if ins["op"] == "phi":
+        import forward
+
+        label = next(b for b, _, item in extract.instructions(fn) if item is ins)
+        expected = set()
+        for i, (src, block) in enumerate(fn["blocks"]):
+            if not block or block[-1]["op"] not in forward.TERMS:
+                return []
+            if label in forward.edges(block[-1]):
+                expected.add(fn["entry_slot"] if not i and fn["entry_slot"] else "%" + src)
+        if sorted(expected) != sorted(src for _, src in ins["incoming"]):
+            return []
+        return [(v, None) for v, _ in ins["incoming"]]
+    if ins["op"] != "select":
+        return []
+    a, b = ins["t"], ins["f"]
+    test = definitions.get(ins["cond"], {})
+    if (test.get("op") == "icmp" and test["ty"] == "ptr" and
+            test["pred"] in ("eq", "ne") and test["rhs"] == "null"):
+        default, value = (a, b) if test["pred"] == "eq" else (b, a)
+        if test["lhs"] == value and re.fullmatch(rf"@{extract.SYMBOL}", default):
+            return [(default, None), (value, default)]
+    return [(a, None), (b, None)]
+
+
+def installations(units):
+    """Find null slots with exactly one syntactic installer, never a
+    replacement or publication. Even a matching slot requires a load guard.
+    Reject duplicate names across units instead of merging local objects."""
+    names = {m[1] for text in units.values() for m, tokens in _globals(text)
+             if m[3] == "global" and m[4].split(",")[0] == "ptr null"
+             and tokens & {"internal", "private", "hidden"}}
+    if not names:
+        return {}
+    definitions, stores, loads = {}, {}, defaultdict(set)
+    declarations, rejected = defaultdict(set), set()
+    refs = re.compile(rf"@{extract.SYMBOL}")
+    for unit, text in units.items():
+        for line in text.splitlines():
+            if "@" not in line or line.startswith("!") or line.lstrip().startswith("#"):
+                continue
+            for name in refs.findall(line):
+                if name not in names or name in rejected:
+                    continue
+                lhs = re.escape(name)
+                definition = re.match(rf"^{lhs} = (internal|private|hidden) (?:local_unnamed_addr )?"
+                                      r"global ptr null(?:,|$)", line)
+                if definition and name not in definitions:
+                    definitions[name] = unit, definition[1] == "hidden"
+                elif re.match(rf"^{lhs} = external hidden (?:local_unnamed_addr )?global ptr(?:,|$)", line):
+                    declarations[name].add(unit)
+                elif re.match(rf"\s*%{extract.SYMBOL} = load ptr, ptr {lhs}(?:,|$)", line):
+                    loads[name].add(unit)
+                elif name not in stores and (m := re.match(
+                        rf"\s*store ptr @({extract.SYMBOL}), ptr {lhs}(?:,|$)", line)):
+                    stores[name] = CallbackTarget(unit, m[1])
+                else:
+                    rejected.add(name)
+    result = {}
+    for name in (definitions.keys() & stores.keys() & loads.keys()) - rejected:
+        unit, hidden = definitions[name]
+        uses = loads[name] | {stores[name].unit}
+        external = uses - {unit}
+        if external and (not hidden or not external.issubset(declarations[name])):
+            continue
+        if all(target_layout(units[u]) == target_layout(units[unit]) for u in uses):
+            for u in loads[name]:
+                result[u, name] = stores[name]
+    return result
+
+
+# Search reads the proposed widths once. The final declarations independently
+# reduce the file literal, decode every accepted edge and bind all data reads.
+LINKED_SCAN = r"""
+import Solver.Certificate.LinkedFlow
+open Solver.Binary Solver.Certificate.LinkedFlow
+def main (args : List String) : IO Unit := do
+  let [file, lengths] := args | throw (IO.userError "expected ELF and widths")
+  let raw ← IO.FS.readBinFile file
+  let widths ← IO.FS.readBinFile lengths
+  let mut output := ""
+  for i in [:widths.size] do
+    let n := widths[i]!.toNat - 65
+    if n == 0 then continue
+    let pc := BASE + i
+    let bs := (raw.extract (OFFSET+i) (OFFSET+i+n)).data.toList
+    let some ins := Solver.Binary.decode bs | continue
+    let nr := BitVec.ofNat 64 (pc+n)
+    let target := fun k : X86.Val => (nr+k).toNat
+    let kind := match ins with
+      | .trap => "end"
+      | .user u => match u.op with
+        | .call (.indirect (.mem ea)) =>
+          if ea.ripRel && ea.seg.isNone then s!"slot {target ea.disp}"
+          else match ea.base, ea.index, ea.scale with
+            | some b, some _, .s8 => s!"indexed {b.index.val} {ea.disp.toNat}"
+            | _, _, _ => "unknown"
+        | .lea .q d ea =>
+          if d == X86.GPR.rsp then "end"
+          else if ea.ripRel then s!"base {d.index.val} {target ea.disp}" else "next"
+        | .call (.indirect _) => "unknown"
+        | _ => match classify u.op with
+          | some (.call d) => s!"call {target d}"
+          | some (.branch _ d) => s!"branch {target d}"
+          | some (.jump d) => s!"jump {target d}"
+          | some .ret => "ret"
+          | some (.plain d a) => if decide (d ≠ X86.GPR.rsp) && a.valid then "next" else "end"
+          | _ => "end"
+    output := output ++ s!"{pc} {kind}\n"
+    if output.utf8ByteSize > 8192 then
+      IO.print output
+      output := ""
+  IO.print output
+"""
+
+
+def linked_graph(path, raw, loads, root):
+    """Propose edges and table reads at link addresses."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from solver.isa import elf_projection, pointers
+
+    base, widths = elf_projection.boundaries(path)
+    text = pointers.locate(loads, base, len(widths))
+    if not widths or not text or not text[2] & 1:
+        raise ValueError("expected .text in a file-backed executable segment")
+    segment, offset, _ = text
+    # Stream from an IO entry point. Embedding a multi-megabyte width
+    # string in a metaprogram makes repeated indexing prohibitively slow.
+    with tempfile.TemporaryDirectory(dir=root / ".lake") as tmp:
+        driver, lengths = Path(tmp) / "Scan.lean", Path(tmp) / "widths"
+        driver.write_text(LINKED_SCAN.replace("BASE", str(base)).replace("OFFSET", str(offset)))
+        lengths.write_bytes(widths.encode("ascii"))
+        scan = subprocess.run(["lake", "env", "lean", "-j2", "--run", driver, path, lengths],
+                              text=True, cwd=root, stdout=subprocess.PIPE)
+    if scan.returncode:
+        raise ValueError(scan.stdout[-2048:])
+    edges, calls, decoded, bases, indexed = {}, {}, set(), {}, {}
+    # Object extents and register provenance are search hints only. The
+    # effective address bound remains explicit in every indexed theorem.
+    symbols = subprocess.check_output(["readelf", "-Ws", path], text=True)
+    sizes = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 7 and fields[3] == "OBJECT" and fields[6].isdigit():
+            sizes.setdefault(int(fields[1], 16), set()).add(int(fields[2], 0))
+    for line in scan.stdout.splitlines():
+        address, kind, *operand = line.split()
+        pc = int(address)
+        decoded.add(pc)
+        after = pc + ord(widths[pc - base]) - 65
+        if kind == "base":
+            bases[operand[0]] = int(operand[1])
+            edges[pc] = (after,)
+        elif kind == "next":
+            edges[pc] = (after,)
+        elif kind == "ret":
+            edges[pc] = ()
+        elif kind == "jump":
+            edges[pc] = (int(operand[0]),)
+        elif kind == "branch":
+            edges[pc] = (after, int(operand[0]))
+        elif kind == "call":
+            target = int(operand[0])
+            edges[pc] = (after, target)
+            calls[pc] = (after, target, None, segment)
+        elif kind == "slot":
+            slot = int(operand[0])
+            data = pointers.locate(loads, slot, 8)
+            if data:
+                idx, pos, _ = data
+                calls[pc] = (after, int.from_bytes(raw[pos:pos+8], "little"), slot, idx)
+            else:
+                calls[pc] = None
+        elif kind == "indexed":
+            calls[pc] = None
+            if operand[0] in bases:
+                addr = (bases[operand[0]] + int(operand[1])) % (1 << 64)
+                extents = sizes.get(addr, set())
+                if len(extents) == 1 and (size := next(iter(extents))) and size % 8 == 0:
+                    data = pointers.locate(loads, addr, size)
+                    if data:
+                        idx, pos, _ = data
+                        slots = [(addr+j, int.from_bytes(raw[pos+j:pos+j+8], "little"))
+                                 for j in range(0, size, 8)]
+                        indexed[pc] = after, slots, idx
+        elif kind == "unknown":
+            calls[pc] = None
+        if kind not in ("next", "base"):
+            bases.clear()
+
+    def chunk(pc):
+        i = pc - base
+        return list(raw[offset+i:offset+i+ord(widths[i])-65])
+
+    return segment, decoded, calls, edges, chunk, indexed

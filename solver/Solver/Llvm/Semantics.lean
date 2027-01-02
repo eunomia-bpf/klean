@@ -162,7 +162,7 @@ def idxVal (r : Rt) (s : GepStep) : Option Int :=
   | .null => some 0
   | _ => none
 
-/-- GEP over a composite type: first index scales by `typeSize elem`, later
+/-- GEP over a composite type: first index scales by `allocSize elem`, later
 indices descend into aggregate fields / array elements using the layout.
 Null-base with a non-zero offset and out-of-block offsets are UB. -/
 def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : Option Word :=
@@ -182,12 +182,12 @@ def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : 
         | some vi =>
             -- A field offset is already a displacement, not an element stride.
             let step : Option (Int × Ty) := do
-              if i == 0 then return (vi * typeSize elem, elem)
+              if i == 0 then return (vi * allocSize elem, elem)
               match curObj with
               | .agg fields =>
                 guard (vi ≥ 0)
                 return (fieldOffset curObj vi.toNat, ← fields[vi.toNat]?)
-              | .arr _ e => return (vi * typeSize e, e)
+              | .arr _ e => return (vi * allocSize e, e)
               | _ => failure
             match step with
             | none => none
@@ -449,6 +449,39 @@ def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar
     let v := BitVec.ofNat w x
     return if flag == 1 && v == BitVec.intMin w then .poison else .word v.abs.toNat
   | _, _ => none
+
+/-- With word inputs, a successful evaluation produces a word. The operation
+can still fail to evaluate, for example on an argument list of the wrong length. -/
+def ScalarOp.preservesWords : ScalarOp → Bool
+  | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
+  | _ => false
+
+theorem ScalarOp.word_of_eval {op : ScalarOp} {w : Nat} {xs : List Word} {v : Scalar}
+    (known : op.preservesWords = true) (run : op.eval w (xs.map Scalar.word) = some v) :
+    ∃ x, v = .word x := by
+  cases op with
+  | count k =>
+    cases k <;> try contradiction
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | reverse k =>
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | limit =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+  | funnelShift =>
+    match xs with
+    | [x,y,z] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
+  | abs => contradiction
+  | saturate =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
 
 theorem ScalarOp.propagate (w : Nat) (a b : Scalar) (dir high : Bool) :
     (funnelShift dir).eval w [.poison, a, b] = some .poison ∧
@@ -721,6 +754,11 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- These intrinsics write a `va_list` object. No variadic argument model
+supplies its bytes, so the word evaluator gives no result for them. -/
+def writesVarList (callee : String) : Bool :=
+  callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -776,12 +814,14 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let n ← match count with
         | some c => evalVal r 64 c
         | none => some 1
-      let (mem, b) := r.mem.alloc (typeSize elem * n)
+      let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
       if let some (op, w) := scalarCall c then
         let args ← c.args.mapM (evalScalar r w)
         return bind (← op.eval w args)
+      if let .fn n := c.callee then
+        guard (!writesVarList n)
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
@@ -805,10 +845,15 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue v x _ | .extram _ _ v x =>
-      let a ← evalScalar r 64 v
-      let b ← evalScalar r 64 x
-      return bind (if b == .poison then .poison else a)
+  | .insertvalue .. | .extram .. =>
+      -- Unsupported operations may write memory or compute any value.
+      none
+
+/-- A `va_list` write never continues with the object's earlier bytes. -/
+theorem applyInstr_varList {r : Rt} {name : Option String} {c : Call} {n : String}
+    (scalar : scalarCall c = none) (callee : c.callee = .fn n)
+    (writes : writesVarList n = true) : applyInstr r name (.call c) = none := by
+  simp [applyInstr, scalar, callee, writes, guard, failure]
 
 /-- Even if the result shadows a loop-carried operand, subsequent phis
 read exactly the same predecessor state, including its poison values. -/

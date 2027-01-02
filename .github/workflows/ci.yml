@@ -162,6 +162,7 @@ jobs:
           python3 -m unittest tests/callgraph/test_scc_depth.py
           python3 -m unittest tests/callgraph/test_scc_order.py
           python3 tests/binary/test_linked_array.py
+          python3 tests/binary/test_elf_projection_snapshot.py
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/extractor/test_load_attachments.py

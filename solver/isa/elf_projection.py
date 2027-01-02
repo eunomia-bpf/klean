@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -196,17 +197,27 @@ def boundaries(path):
 
 def replay(path, bias=0):
     path = path.resolve()
-    digest = sha256(path.read_bytes()).hexdigest()
+    # Every consumer reads one private copy of the captured bytes. The caller's
+    # path may change during replay without changing the reported image.
+    raw = path.read_bytes()
+    digest = sha256(raw).hexdigest()
+    with tempfile.TemporaryDirectory() as tmp:
+        image = Path(tmp) / "snapshot.elf"
+        image.write_bytes(raw)
+        return _replay(image, bias, digest)
+
+
+def _replay(image, bias, digest):
     rows = {pc: dict(address=pc, symbols=names, extent=size)
-            for pc, size, names in entries(path)}
+            for pc, size, names in entries(image)}
     if not rows:
         raise ValueError("no defined .text functions")
     pcs = ", ".join(f"({pc}, {row['extent']})" for pc, row in rows.items())
     source = DRIVER.replace("BIAS", str(bias)).replace("ENTRIES", "#[" + pcs + "]")
-    base, widths = boundaries(path)
+    base, widths = boundaries(image)
     source = source.replace("BASE", str(base)).replace("WIDTHS", widths)
     run = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], input=source, cwd=ROOT,
-                         text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
+                         text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(image)))
     if run.returncode:
         raise ValueError(run.stdout[-3000:])
     slots = count = values = frames = copies = None
@@ -295,8 +306,8 @@ def replay(path, bias=0):
             count, values, frames, copies = map(int, value.split())
     if (count != len(closed) or values != len(observed) or frames != len(framed)
             or copies != len(copied) or slots is None
-            or sha256(path.read_bytes()).hexdigest() != digest):
-        raise ValueError("incomplete replay or changed ELF")
+            or sha256(image.read_bytes()).hexdigest() != digest):
+        raise ValueError("incomplete replay or changed snapshot")
 
     def tiers(n):
         return dict(Extracted=len(rows), LocallyCertified=n,

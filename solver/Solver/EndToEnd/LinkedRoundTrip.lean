@@ -2,8 +2,9 @@ import Solver.Certificate.LinkedFlow
 import Solver.EndToEnd.LinkedRange
 
 /-! A direct CALL, a straight-line scalar callee and its RET, followed by the
-first instruction at the resumed address. Instruction bytes come from one
-symbol and one executable segment of the ELF file. The callee may not write
+first instruction at the resumed address. Every instruction fetch
+spans canonical addresses. The bytes come from one executable segment of the
+ELF file and the callee is bound to its symbol. The callee may not write
 memory or RSP, so RET consumes the word that CALL pushed. The statement is
 about the sequential linked machine: no interrupts, faults or other CPUs. -/
 namespace Solver.EndToEnd.LinkedRoundTrip
@@ -37,7 +38,7 @@ def plain (bs : List UInt8) : Bool :=
 def checkBody (g : Code) : Nat → List (List UInt8) → Bool
   | _, [] => false
   | pc, bs :: rest =>
-    g.lookup (pc, true) == some bs && plain bs &&
+    g.lookup (pc, true) == some bs && plain bs && span pc bs.length &&
       match decode bs with
       | some (.plain d i) =>
         i.valid && decide (d ≠ .rsp) && decide (pc + bs.length < 2^64) &&
@@ -48,6 +49,7 @@ def checkBody (g : Code) : Nat → List (List UInt8) → Bool
 def Site.check (x : Site) : Bool :=
   x.code.lookup (x.pc, false) == some x.call && decide (x.next < 2^64) &&
   canonical (BitVec.ofNat 64 x.next) &&
+  span x.pc x.call.length && span x.next x.resume.length &&
   (match decode x.call with
     | some (.call k) =>
       canonical (BitVec.ofNat 64 x.next + k) &&
@@ -99,7 +101,7 @@ theorem walk {g : Code} {next : Val} (canon : canonical next = true) :
   | cons bs rest ih =>
     intro pc s ok bound ctx live rip small word
     simp only [checkBody, Bool.and_eq_true, beq_iff_eq] at ok
-    obtain ⟨⟨found, _⟩, ok⟩ := ok
+    obtain ⟨⟨⟨found, _⟩, _⟩, ok⟩ := ok
     cases dec : decode bs with
     | none => simp [dec] at ok
     | some i =>
@@ -171,7 +173,7 @@ def RoundTrip (x : Site) : Prop :=
 theorem roundTrip {x : Site} (ok : x.check = true) : RoundTrip x := by
   intro s ctx live rip bound
   simp only [Site.check, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨⟨⟨found, small⟩, canon⟩, call⟩, body⟩, _⟩, resume⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨found, small⟩, canon⟩, _⟩, _⟩, call⟩, body⟩, _⟩, resume⟩ := ok
   cases dec : decode x.call with
   | none => simp [dec] at call
   | some i =>

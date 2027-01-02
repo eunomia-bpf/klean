@@ -40,7 +40,7 @@ class BarrierAdmission(unittest.TestCase):
 
     def test_instructions_are_rejected(self):
         plans = ssa.returning_plans(parse("mfence"))
-        self.assertEqual(list(plans), ["returning_step_bounds"])
+        self.assertEqual(sorted(plans), ["returning_step_bounds", ssa.STEP_TEMPLATES])
         self.assertTrue(plans["returning_step_bounds"]["nonblank_assembly"])
 
     def test_only_explicit_stores_cross_nonblank_assembly(self):
@@ -65,7 +65,7 @@ entry:
             batch = candidates(source)
             (_, definition, plans), = batch
             self.assertIn('Callee.asm "mfence"', definition)
-            self.assertEqual(sorted(plans), ["reduced_stores", "returning_step_bounds"])
+            self.assertEqual(sorted(plans), ["reduced_stores", "returning_step_bounds", ssa.STEP_TEMPLATES])
             self.assertTrue(plans["returning_step_bounds"]["assembly"])
             with tempfile.NamedTemporaryFile() as guard:
                 ssa.check(batch, guard)

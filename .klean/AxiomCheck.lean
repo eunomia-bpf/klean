@@ -54,7 +54,7 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.Flow.StepBound
+import Solver.EndToEnd.StepBound
 import Solver.Flow.DefinedStores
 import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
@@ -1655,6 +1655,7 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,
     ``Solver.CallGraph.ReadOnly.templated_binds,

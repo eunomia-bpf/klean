@@ -1791,8 +1791,17 @@ def iter_functions(text, *, asm_rules=None):
                     vp = strip_attrs(piece[k:].strip())
                     vm = re.match(rf"^([%@]{SYMBOL})", vp)
                     ptypes.append(str(ty))
-                    pnames.append(vm.group(1) if vm else "")
-                    if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
+                    if piece == "...":
+                        pnames.append("")
+                    elif vm:
+                        pnames.append(vm.group(1))
+                        if vm[1].startswith("%") and vm[1][1:].isdigit():
+                            next_slot = int(vm[1][1:]) + 1
+                    else:
+                        # An omitted fixed formal is an unnamed SSA value and
+                        # takes the next numbered slot, which is also how
+                        # references inside the body spell it.
+                        pnames.append(f"%{next_slot}")
                         next_slot += 1
             # LLVM numbers an unnamed entry after the unnamed arguments.
             # Phi nodes keep the first block's LLVM name in the AST and have

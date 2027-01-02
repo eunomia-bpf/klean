@@ -53,6 +53,31 @@ join:
 
 FIXTURES = {"later": LATER, "named": NAMED, "unlabelled": UNLABELLED}
 
+# Omitted fixed formals are unnamed SSA values numbered before local results.
+ANONYMOUS = """define i32 @anon(i32, i32) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
+# The same function with the implicit parameter slots spelled out.
+EXPLICIT = """define i32 @anon(i32 %0, i32 %1) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
+# Named and unnamed formals share one positional numbering sequence; the
+# variadic marker takes no slot.
+MIXED = """define i32 @mixed(ptr %p, i32, i64 %b, i32, ...) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
 
 def parse(text):
     fn, = K.parse_ll(text)
@@ -65,12 +90,45 @@ class EntryLabelTest(unittest.TestCase):
             labels = [label for label, _ in parse(text)["blocks"]]
             self.assertEqual(labels[0], "entry", name)
             self.assertEqual(len(labels), len(set(labels)), name)
+
+    def test_omitted_formals_take_numbered_slots(self):
+        anon, explicit = parse(ANONYMOUS), parse(EXPLICIT)
+        self.assertEqual((anon["ptypes"], anon["pnames"]), (["i32", "i32"], ["%0", "%1"]))
+        self.assertEqual(anon["pnames"], explicit["pnames"])
+        self.assertIsNone(anon["entry_slot"])
+        self.assertEqual(K.canon_fn(anon), K.canon_fn(explicit))
+        self.assertIn('(Val.reg "0") (Val.reg "1")', K.emit_block(anon["blocks"][0], anon))
+
+    def test_named_and_unnamed_formals_share_slot_order(self):
+        fn = parse(MIXED)
+        self.assertEqual(fn["pnames"], ["%p", "%0", "%b", "%1", ""])
+        self.assertEqual(fn["ptypes"], ["ptr", "i32", "i64", "i32", "."])
+        self.assertIsNone(fn["entry_slot"])
+        emitted = StringIO()
+        K.emit_lean_fn(emitted, fn)
+        self.assertIn('params := [("p", Ty.ptr), ("0", (Ty.i 32)), '
+                      '("b", (Ty.i 64)), ("1", (Ty.i 32)), ("", Ty.ptr)]',
+                      emitted.getvalue())
+        out = StringIO()
+        out.write("import Solver.Llvm.Effect\nopen Klean.Llvm\n")
+        out.write(emitted.getvalue().partition("\ndef asmSites_")[0] + "\n")
+        out.write("#guard runEntry fn_mixed 8 [0, 9, 0, 2, 0] == some 7\n")
+        out.write("#guard (Effect.runLocal fn_mixed 8 "
+                  "(entryState fn_mixed [0, 9, 0, 2, 0] { mem := Mem.empty }))"
+                  ".bind Scalar.concrete == some 7\n")
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "Mixed.lean"
+            source.write_text(out.getvalue())
+            run = subprocess.run(["lake", "env", "lean", "-j1", str(source)], cwd=ROOT,
+                                 capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual([l for l, _ in parse(UNLABELLED)["blocks"]],
                          ["entry", "entry.2", "entry.1", "join"])
 
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
-        for name, text in FIXTURES.items():
+        for name, text in {**FIXTURES, "anon": ANONYMOUS, "explicit": EXPLICIT,
+                            "mixed": MIXED}.items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")
@@ -78,6 +136,14 @@ class EntryLabelTest(unittest.TestCase):
     def test_scalar_and_effect_replay(self):
         out = StringIO()
         out.write("import Solver.Llvm.Effect\nopen Klean.Llvm\n")
+        fn = StringIO()
+        K.emit_lean_fn(fn, parse(ANONYMOUS))
+        out.write(fn.getvalue().partition("\ndef asmSites_")[0] + "\n")
+        for args, result in (([9, 2], 7), ([2, 9], 4294967289)):
+            out.write(f"#guard runEntry fn_anon 8 [{', '.join(map(str, args))}] == some {result}\n"
+                      f"#guard (Effect.runLocal fn_anon 8 "
+                      f"(entryState fn_anon [{', '.join(map(str, args))}] {{ mem := Mem.empty }}))"
+                      f".bind Scalar.concrete == some {result}\n")
         for name, text in FIXTURES.items():
             fn = StringIO()
             K.emit_lean_fn(fn, parse(text))

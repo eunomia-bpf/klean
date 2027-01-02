@@ -85,6 +85,12 @@ class State:
         return State(frozenset(words), written), ordered
 
 
+def lifetime_marker(ins):
+    """Mirror Klean.Llvm.lifetimeMarker on a direct call."""
+    return ins["op"] == "call" and not ins.get("indirect") and "checked" not in ins and \
+        re.match(r"llvm\.lifetime\.(start|end)", ins.get("callee") or "") is not None
+
+
 def intrinsic(ins):
     """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:

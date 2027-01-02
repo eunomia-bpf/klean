@@ -185,7 +185,7 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
     | .fn _, some (op, w) =>
       if scalar a.regs op w c.args then some (bind a s.result (full w)) else none
     | .fn n, none =>
-      match env n with
+      match (env n).filter (fun _ => (lifetimeMarker c).isNone) with
       | none => none
       | some g =>
         if arguments a.regs g.params c.args && ((c.ret.getD .void).bits == g.ret.bits) then
@@ -876,7 +876,7 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       next h =>
         cases ok
         obtain ⟨xs, z, inputs, value, small⟩ := scalar_sound holds.regs h
-        exact local_ _ (by simp [site, kind, intrinsic]) (by simp [internal, kind, intrinsic])
+        exact local_ _ (by simp [site, kind, localCall, intrinsic]) (by simp [internal, kind, localCall, intrinsic])
           (by simp [applyInstr, kind, intrinsic, inputs, value]) (holds.bind _ (within_full small))
     next n target intrinsic =>
       split at ok <;> try contradiction
@@ -885,9 +885,11 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
         next h =>
           simp only [Bool.and_eq_true, beq_iff_eq] at h
           obtain ⟨passed, width⟩ := h
+          obtain ⟨found, plain⟩ := Option.filter_eq_some_iff.mp found
+          simp only [Option.isNone_iff_eq_none] at plain
           obtain ⟨linked, use⟩ := provides n g found
           obtain ⟨length, xs, values, fits⟩ := arguments_sound holds.regs passed
-          have direct : site s.body = some (n, c) := by simp [site, kind, target, intrinsic]
+          have direct : site s.body = some (n, c) := by simp [site, kind, target, localCall, intrinsic, plain]
           simp only [Body, direct]
           refine ⟨g, xs, linked, by simp [argWords, length, values], width,
             use xs _ fits fun v ⟨x, word, small⟩ => ?_⟩

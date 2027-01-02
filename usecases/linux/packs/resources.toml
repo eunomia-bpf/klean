@@ -5,6 +5,11 @@
 [asm_globals]
 __preempt_count = "preempt"
 
+[flag_masks]
+# Bit 63 of __preempt_count is the inverted reschedule flag; the rest is
+# the nesting counter, so andq/orq confined to that bit change no nesting.
+__preempt_count = 0x8000000000000000
+
 [calls._raw_spin_lock]
 acquire = "spinlock"
 

@@ -20,6 +20,12 @@ of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
+Where a component of the call graph has no bounded height, or a summary has an
+entry requirement or several net changes, blocks are copied per outcome of the
+SSA values which more than one block branches on. Lean checks the copy against
+the original blocks, definitions and branch arms (`checkSplits`), so the premise
+is stated over the original graph. Distinct values are never related.
+
   python3 solver/flow/resource_tx.py --work-dir ir --pack pack.toml \\
       --out-dir out --json report.json
 """
@@ -69,6 +75,11 @@ def counters(rules, resource):
             and effects_of(rules.get(("asm", role + "Inc"), []), resource) == ["acq"]}
 
 
+def flag_masks(rules):
+    """Bits each bound counter keeps as flags, from the pack's [flag_masks]."""
+    return {key[1]: mask for key, mask in rules.items() if key[0] == "flag_masks"}
+
+
 def update(site, selector, bound, flags):
     """Actions of an uncovered instruction on a bound counter, or None if its
     effect is not determined by the template and a constant operand."""
@@ -116,9 +127,10 @@ def template_names(site, names):
     return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
 
 
-def scan(unit, path, rules, resource, flags=0):
+def scan(unit, path, rules, resource, flags=0, masks=None):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
+    masks = flag_masks(rules) if masks is None else masks
     for fn in extract.iter_functions(path.read_text()):
         name = fn["name"]
         if not name:
@@ -173,7 +185,9 @@ def scan(unit, path, rules, resource, flags=0):
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
-                        found = update(ins["site"], selector, bound, flags)
+                        name = next(n for n in bound if any(names_global(o, n)
+                                                            for o in ins["site"]["operands"]))
+                        found = update(ins["site"], selector, bound, flags | masks.get(name, 0))
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
@@ -189,8 +203,64 @@ def scan(unit, path, rules, resource, flags=0):
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
+            add_branches(blocks, fn["blocks"], labels)
             row["blocks"] = blocks
         yield row
+
+
+def add_branches(blocks, source, labels):
+    """Number the values which two blocks branch on. Record where each is
+    defined and which outcome of it each arm needs."""
+    conds = [b[-1]["cond"] if b and b[-1]["op"] == "cbr" else "" for _, b in source]
+    uses = Counter(c for c in conds if c.startswith("%"))
+    ids = {name: v for v, name in enumerate(sorted(c for c, n in uses.items() if n > 1))}
+    if not ids:
+        return
+    for block, cond, (_, ins) in zip(blocks, conds, source):
+        block["defs"] = sorted({ids[i["result"]] for i in ins if i.get("result") in ids})
+        block["test"] = ids.get(cond)
+        if cond in ids:
+            block["arms"] = [(labels[ins[-1][side].lstrip("%")], (ids[cond], side == "t"))
+                             for side in ("t", "f")]
+        else:
+            block["arms"] = [(j, None) for j in block["succ"]]
+
+
+def split(blocks, limit=1024):
+    """Copy blocks per known outcome. None if nothing is learned or too large."""
+    live = [set() for _ in blocks]
+    changed = True
+    while changed:
+        changed = False
+        for b in reversed(range(len(blocks))):
+            block = blocks[b]
+            found = {block["test"]} - {None}
+            for j, _ in block["arms"]:
+                found |= live[j]
+            found -= set(block["defs"])
+            if found != live[b]:
+                live[b], changed = found, True
+    nodes = {(0, ()): 0}
+    order, out = [(0, ())], []
+    for b, facts in order:  # grows while iterating
+        block = blocks[b]
+        kept = {(v, x) for v, x in facts if v not in block["defs"]}
+        succ = []
+        for j, cond in block["arms"]:
+            if cond and (cond[0], not cond[1]) in kept:
+                continue
+            known = kept | ({cond} if cond else set())
+            node = j, tuple(sorted(f for f in known if f[0] in live[j]))
+            if node not in nodes:
+                if len(order) >= limit:
+                    return None
+                nodes[node] = len(order)
+                order.append(node)
+            succ.append(nodes[node])
+        out.append(dict(acts=block["acts"], succ=sorted(set(succ)), ret=block["ret"]))
+    if not any(facts for _, facts in order):
+        return None
+    return out, order
 
 
 ALIAS_RE = re.compile(rf"^@({extract.SYMBOL})\s*=\s*([^\n]*?)\b(alias|ifunc)\s+[^,]*\([^)]*\),\s*ptr\s+@({extract.SYMBOL})(?:\s*,.*)?$")
@@ -322,6 +392,29 @@ def explore(blocks, summaries, limit):
     return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
 
 
+def solve_component(members, blocks, summaries, limit):
+    """Least summaries of one component, or the reason there are none."""
+    current = dict(summaries)
+    current.update((i, (0, 0, ())) for i in members)
+    heights = {}
+    for _ in range(limit + 2):
+        changed = False
+        for i in members:
+            found = explore(blocks[i], current, limit)
+            if found is None:
+                return "unbounded height"
+            changed |= found[0] != current[i]
+            current[i], heights[i] = found
+        if not changed:
+            return {i: current[i] for i in members}, heights
+    return "no fixed point"
+
+
+def no_weaker(new, old):
+    """Every caller satisfied by `old` is satisfied by `new`."""
+    return new[0] <= old[0] and new[1] <= old[1] and set(new[2]) <= set(old[2])
+
+
 def infer(rows, graph, limit):
     """Callee components first. Recursion iterates from the empty summary."""
     summaries = {}
@@ -331,38 +424,42 @@ def infer(rows, graph, limit):
         if not bad and any(j not in inside and rows[j]["reason"] for i in members for j in graph[i]):
             bad = "callee without summary"
         if not bad:
-            summaries.update((i, (0, 0, ())) for i in members)
-            for _ in range(limit + 2):
-                changed = False
-                for i in members:
-                    found = explore(rows[i]["blocks"], summaries, limit)
-                    if found is None:
-                        bad = "unbounded height"
-                        break
-                    changed |= found[0] != summaries[i]
-                    summaries[i], rows[i]["heights"] = found
-                if bad or not changed:
-                    break
-            else:
-                bad = "no fixed point"
-        for i in members:
-            if bad:
-                rows[i]["reason"] = rows[i]["reason"] or bad
-                summaries.pop(i, None)
-            else:
-                rows[i]["summary"] = summaries[i]
-                rows[i]["assumptions"] |= set().union(
-                    *(rows[j]["assumptions"] for j in graph[i]), set())
-                rows[i]["open"] = bool(rows[i]["assumptions"])
-                rows[i]["active"] = any(
-                    kind != "call" or rows[j].get("active")
-                    for block in rows[i]["blocks"] for kind, j in block["acts"])
-        if not bad:
-            # A member of a cycle is active when any member is.
-            active = any(rows[i]["active"] for i in members)
-            assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
+            blocks = {i: rows[i]["blocks"] for i in members}
+            solved = solve_component(members, blocks, summaries, limit)
+            if isinstance(solved, str) or any(s[0] or len(s[2]) > 1 for s in solved[0].values()):
+                copies = {i: found for i in members
+                          if "arms" in rows[i]["blocks"][0] and (found := split(blocks[i]))}
+                if copies:
+                    blocks.update((i, copy) for i, (copy, _) in copies.items())
+                    refined = solve_component(members, blocks, summaries, limit)
+                    if not isinstance(refined, str) and (
+                            isinstance(solved, str) or refined[0] != solved[0]
+                            and all(no_weaker(refined[0][i], solved[0][i]) for i in members)):
+                        solved = refined
+                        for i, (copy, origin) in copies.items():
+                            rows[i]["split"] = rows[i]["blocks"], origin
+                            rows[i]["blocks"] = copy
+            if isinstance(solved, str):
+                bad = solved
+        if bad:
             for i in members:
-                rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
+                rows[i]["reason"] = rows[i]["reason"] or bad
+            continue
+        for i in members:
+            summaries[i] = rows[i]["summary"] = solved[0][i]
+            rows[i]["heights"] = solved[1][i]
+        for i in members:
+            rows[i]["assumptions"] |= set().union(
+                *(rows[j]["assumptions"] for j in graph[i]), set())
+            rows[i]["open"] = bool(rows[i]["assumptions"])
+            rows[i]["active"] = any(
+                kind != "call" or rows[j].get("active")
+                for block in rows[i]["blocks"] for kind, j in block["acts"])
+        # A member of a cycle is active when any member is.
+        active = any(rows[i]["active"] for i in members)
+        assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
+        for i in members:
+            rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
 
 
 def infer_net(rows, graph, limit, blocked):
@@ -421,15 +518,15 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render_fn(row, keys):
-    def act(kind, callee):
-        if kind == "need":
-            return ".need"
-        return f".{kind} {keys[callee] if kind == 'call' else callee}"
+def render_act(kind, callee, keys):
+    if kind == "need":
+        return ".need"
+    return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
+def render_fn(row, keys):
     req, peak, deltas = row.get("summary") or row["net"]
     blocks = ", ".join(
-        f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
+        f'⟨[{", ".join(render_act(*a, keys) for a in b["acts"])}], {b["succ"]}, '
         f'{str(b["ret"]).lower()}, {ints(h)}⟩'
         for b, h in zip(row["blocks"], row["heights"]))
     return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
@@ -484,6 +581,19 @@ def handler(row):
 
 
 def render(rows, keys, roots, net={}):
+    def outcome(fact):
+        return f"({fact[0]}, {str(fact[1]).lower()})"
+
+    def original(block):
+        arms = ", ".join(f'({j}, {f"some {outcome(c)}" if c else "none"})'
+                         for j, c in block["arms"])
+        return (f'⟨[{", ".join(render_act(*a, keys) for a in block["acts"])}], {block["defs"]}, '
+                f'[{arms}], {str(block["ret"]).lower()}⟩')
+
+    def copied(i):
+        blocks, origin = rows[i]["split"]
+        facts = ", ".join(f'({b}, [{", ".join(map(outcome, known))}])' for b, known in origin)
+        return f'⟨{keys[i]}, [{", ".join(map(original, blocks))}], [{facts}]⟩'
     order = list(keys)
     parts, proofs = [], []
 
@@ -523,7 +633,9 @@ def render(rows, keys, roots, net={}):
     simpa using h
   exact sound checked found first (by omega) run"""]
         audit.append(f"root{k}")
+    splits = ",\n".join(copied(i) for i in order if "split" in rows[i])
     source = "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Correlated
 import Solver.Resource.Nested
 import Solver.Resource.Net
 import Solver.AxiomGate
@@ -532,13 +644,20 @@ set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
         "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def splits : List Correlated.Split := [{splits}]",
+        "theorem splitsChecked : Correlated.checkSplits graph splits = true := by decide +kernel",
+        "theorem replayCorrelated (f : Nat) : Correlated.CorrelatedVerified graph splits f :=\n"
+        "  Correlated.verified_correlated checked splitsChecked f",
         f"def handlers : List Nat := {handlers}",
         f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}",
         *root_thms, f"""
 theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
   Nested.admits_handler (List.all_eq_true.mp admitted g m)
 
-/- Which functions a machine starts as handlers is the premise `allowed`. -/
+/- Which functions a machine starts as handlers is the premise `allowed`.
+Executions here follow `graph`. Where `splits` is nonempty, that premise is
+stronger than following the original blocks, which only `replayCorrelated`
+covers, without nested handlers. -/
 theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
     (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
     (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
@@ -546,7 +665,7 @@ theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block
   Nested.sound checked found first req run
 
 run_meta do
-  for name in [{", ".join("``" + n for n in audit)}] do
+  for name in [{", ".join("``" + n for n in [*audit, "replayCorrelated"])}] do
     unless Klean.constantOk (← Lean.getEnv) name do
       throwError "resource summary audit failed: {{name}}"
 """])
@@ -555,8 +674,9 @@ run_meta do
 
 def analyze(paths, rules, resource, limit, flags=0):
     rows, aliases = [], {}
+    masks = flag_masks(rules)
     for unit, path in paths:
-        rows += list(scan(unit, path, rules, resource, flags))
+        rows += list(scan(unit, path, rules, resource, flags, masks))
         aliases.update({(unit, name): value
                         for name, value in aliases_of(path.read_text()).items()})
     graph = resolve(rows, aliases)
@@ -620,7 +740,8 @@ def main():
                     help="entered with the counter at zero; fail if it requires more")
     ap.add_argument("--limit", type=int, default=16, help="most heights per block")
     ap.add_argument("--flag-mask", type=lambda s: int(s, 0), default=0,
-                    help="counter bits that are flags; and/or confined to them is no change")
+                    help="counter bits that are flags, in addition to the pack's "
+                         "[flag_masks]; and/or confined to them is no change")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip Lean replay")
@@ -660,6 +781,7 @@ def main():
     active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
+        split=sum("split" in r for r in certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
@@ -681,8 +803,8 @@ def main():
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
                         req=rows[i]["summary"][0], peak=rows[i]["summary"][1],
-                        deltas=rows[i]["summary"][2],                         active=rows[i]["active"],
-                        assumed_callees=rows[i]["open"],
+                        deltas=rows[i]["summary"][2], active=rows[i]["active"],
+                        assumed_callees=rows[i]["open"], split="split" in rows[i],
                         assumptions=sorted(rows[i]["assumptions"]))
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
         # Underflow freedom and net change only: these have no peak.

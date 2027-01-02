@@ -1,5 +1,4 @@
-import Solver.Certificate.LinkedArrayDecode
-import Solver.Certificate.LinkedArrayMemory
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
 import Solver.AxiomGate
@@ -140,6 +139,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -331,6 +331,9 @@ run_meta do
     ``Solver.Machine.PageWalk.unmap_shootdown,
     ``Solver.Machine.PageWalk.space_user,
     ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
+    ``Solver.EndToEnd.TranslatedBlock.next_replay,
     ``Solver.Core.Chain.tail,
     ``Solver.Core.Movers.reduced_reachable,
     ``Solver.Core.Movers.reduction,
@@ -509,6 +512,7 @@ run_meta do
     ``Klean.Llvm.Mem.alloc_wf,
     ``Klean.Llvm.Mem.forget_wf,
     ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.Scalar.ofChoice_surjective,
     ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
@@ -1590,6 +1594,10 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ReadOnly.binding_steps,
+    ``Solver.CallGraph.ReadOnly.templated_binds,
+    ``Solver.CallGraph.ReadOnly.combineAsm,
+    ``Solver.CallGraph.ReadOnly.verifiedTemplates,
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
@@ -1648,6 +1656,9 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Correlated.GSteps.trans,
+    ``Solver.Resource.Correlated.sound_correlated,
+    ``Solver.Resource.Correlated.verified_correlated,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,

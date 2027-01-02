@@ -1,4 +1,4 @@
-"""Pointer casts and checked arithmetic in write exclusion and step bounds."""
+"""Pointer casts, checked arithmetic and aggregates in SSA certificates."""
 
 from pathlib import Path
 from io import StringIO
@@ -32,6 +32,11 @@ CHECKED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
   %r = zext i32 %v to i64
   ret i64 %r
 """
+AGGREGATE = """  %s = insertvalue { i64, i64 } poison, i64 1, 0
+  %t = insertvalue { i64, i64 } %s, i64 2, 1
+  %v = extractvalue { i64, i64 } %t, 0
+  ret i64 %v
+"""
 INSERTED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
   %u = insertvalue { i32, i1 } %s, i1 1, 1
   %v = extractvalue { i32, i1 } %u, 0
@@ -48,7 +53,12 @@ class LoweredAdmission(unittest.TestCase):
   store i32 %v, ptr %p, align 4
   ret i64 0
 """
-        for body in (CASTS, CHECKED, "  call void @out()\n" + CASTS, ordered):
+        opaque = """  %s = call { i32, i1 } @out()
+  %v = extractvalue { i32, i1 } %s, 0
+  ret i64 0
+"""
+        for body in (CASTS, CHECKED, "  call void @out()\n" + CASTS, ordered,
+                     AGGREGATE, opaque):
             fn = parse(body)
             plans = {k: v for k, v in ssa.plans(fn).items()
                      if k in ("read_only", "step_bounds")}
@@ -61,7 +71,9 @@ class LoweredAdmission(unittest.TestCase):
         self.assertEqual([sorted(plans) for _, _, plans in batch],
                          [["read_only", "step_bounds"], ["read_only", "step_bounds"],
                           ["returning_read_only", "returning_step_bounds"],
-                          ["returning_access_order", "returning_step_bounds"]])
+                          ["returning_access_order", "returning_step_bounds"],
+                          ["read_only", "step_bounds"],
+                          ["returning_read_only", "returning_step_bounds"]])
         ssa.check(batch)
 
     def test_asm_goto_steps(self):
@@ -104,12 +116,6 @@ one:
         self.assertEqual(sorted(ssa.plans(fn)), ["read_only", "step_bounds"])
 
     def test_unmodelled_forms_stay_out(self):
-        # A field of a pair returned by an ordinary call has no evaluator.
-        opaque = parse("""  %s = call { i32, i1 } @out()
-  %v = extractvalue { i32, i1 } %s, 0
-  ret i64 0
-""")
-        self.assertIsNone(ssa.returning_step_plan(opaque))
         narrow = parse(CASTS, header='target datalayout = "e-p:32:32"\n')
         self.assertIsNone(ssa.step_plan(narrow))
         self.assertFalse(ssa.read_only_candidate(narrow))

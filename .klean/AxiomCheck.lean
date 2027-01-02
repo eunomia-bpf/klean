@@ -581,6 +581,7 @@ run_meta do
     ``Klean.Llvm.Mem.loadLE_alloc,
     ``Klean.Llvm.Mem.lt_next,
     ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.applyInstr_voidCall,
     ``Klean.Llvm.applyInstr_varList,
     ``Klean.Llvm.runBlock_wf,
     ``Klean.Llvm.store_writes,

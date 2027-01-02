@@ -206,8 +206,8 @@ example : evalBinary .shl { nsw := true } 8 (.word 64) (.word 1) = some .poison 
 #guard (match applyInstr empty (some "v") (.select .poison (.i 32) (.int 32 1) (.int 32 2)) with
   | some st => st.get "v" == some .poison | none => false)
 
--- `va_end` is not a `va_list` writer, so it falls through to the void-call
--- path and leaves the register unchanged, unlike `va_start`/`va_copy`.
+-- `va_end` is not a `va_list` writer, so the void-call
+-- path admits it and leaves the register unchanged, unlike `va_start`/`va_copy`.
 #guard (match applyInstr { empty with regs := [("x", .word 5)] } (some "v")
     (.call ⟨.fn "llvm.va_end.p0", [(.int 32 0)], none, false⟩) with
   | some st => st.get "x" == some (.word 5) | none => false)

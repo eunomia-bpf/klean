@@ -2,6 +2,7 @@ import Solver.CallGraph.SccSummary
 import Solver.CallGraph.ObjectFrame
 import Solver.CallGraph.Returns
 import Solver.CallGraph.ReadOnly
+import Solver.CallGraph.AsmReadOnly
 import Solver.CallGraph.LinkedDispatch
 import Solver.CallGraph.Ownership
 import Solver.CallGraph.Memory

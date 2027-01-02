@@ -43,6 +43,15 @@ class BarrierAdmission(unittest.TestCase):
         self.assertEqual(sorted(plans), ["returning_step_bounds", ssa.STEP_TEMPLATES])
         self.assertTrue(plans["returning_step_bounds"]["nonblank_assembly"])
 
+    def test_escaped_whitespace_is_reported_blank(self):
+        blank, mixed = parse(r"\0A\09"), parse(r"\0A\09mfence")
+        for fn, nonblank in ((blank, False), (mixed, True)):
+            classes = ssa.assembly_classes(fn)
+            self.assertTrue(classes["assembly"])
+            self.assertEqual(classes["nonblank_assembly"], nonblank)
+        # Proof admission still reads the printed template.
+        self.assertFalse(any(ssa.barrier(i) for _, ins in blank["blocks"] for i in ins))
+
     def test_only_explicit_stores_cross_nonblank_assembly(self):
         source = """define void @write(ptr %p, i32 %x) {
 entry:

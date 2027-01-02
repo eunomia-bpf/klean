@@ -233,8 +233,9 @@ def has_assembly(fn):
 
 def assembly_classes(fn):
     """Receipt fields: any assembly statement, and any whose template is not blank."""
+    # Escapes are decoded for this count only; admission keeps the printed text.
     return dict(assembly=has_assembly(fn),
-                nonblank_assembly=any(i["op"] == "call_asm" and not barrier(i)
+                nonblank_assembly=any(i["op"] == "call_asm" and extract.asm_text(i["site"]).strip(" \t\r\n")
                                       for _, ins in fn["blocks"] for i in ins))
 
 

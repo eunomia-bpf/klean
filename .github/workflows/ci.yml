@@ -218,6 +218,9 @@ jobs:
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
           python3 tests/extractor/test_negative_cast_boundaries.py
+          lake env lean -DwarningAsError=true tests/llvm/NegativeCheckedOverflow.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeCalleeAdmission.lean
+          python3 tests/extractor/test_negative_checked_overflow.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

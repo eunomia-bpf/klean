@@ -358,6 +358,38 @@ def test_result_ranges():
         ("noundef_ok", "universal_constant", (0, 2)),
         ("plain_ok", "universal_constant", (0, 2))]
 
+def test_nonnull_pointer_result():
+    # A nonnull result promise is not established by zero-returning bytes.
+    assembly = "".join(
+        f".globl {name}\n.type {name},@function\n{name}: xor %eax,%eax; ret\n"
+        f".size {name}, .-{name}\n" for name in ("plain", "nonnull"))
+    ir = (
+        'target triple = "x86_64-linux-gnu"\n'
+        "define ptr @plain(ptr %x) {\nentry:\n  ret ptr null\n}\n"
+        "define noundef nonnull ptr @nonnull(ptr %x) {\nentry:\n  ret ptr null\n}\n")
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
+        work = Path(tmp)
+        image = work / "nonnull"
+        obj = work / "nonnull.o"
+        subprocess.run(["as", "-o", str(obj), "-"], input=assembly, text=True, check=True)
+        subprocess.run(["ld", "-e", "plain", "-o", str(image), str(obj)], check=True)
+        (work / "input.ll").write_text(ir)
+        elf = tv.Elf(image)
+        loads = tv.translated.layout(elf.data)[1]
+        projections = {r["name"]: r for r in tv.body_candidates(elf, work, loads)}
+        assert set(projections) == {"plain", "nonnull"}
+        assert not projections["plain"]["body_only"]
+        assert projections["nonnull"]["body_only"] and projections["nonnull"]["nonnull_result"]
+        population = {}
+        rows = list(tv.validate(image, work, work, population))
+        assert population["eligible_candidates"] == 1
+        assert [(r["name"], r["kind"]) for r in rows] == [("plain", "universal_constant")]
+        totals = tv.report(rows, population)
+        assert totals["universal_const"] == 1 and totals["universal_total"] == 1
+        assert totals["sample_only"] == 0 and totals["contract_transfers"] == 1
+        assert totals["body_universal_total"] == 0 and totals["body_receipts"] == 0
+
+
 def test_report_partitions_body_only():
     # One projection-only PC, one default PC, one PC in both scopes: the
     # body-only receipt must not raise default transfers or sample counts.
@@ -384,4 +416,5 @@ if __name__ == "__main__":
     test_read_paths()
     test_scalar_guards_and_frames()
     test_result_ranges()
+    test_nonnull_pointer_result()
     test_report_partitions_body_only()

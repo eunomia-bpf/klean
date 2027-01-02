@@ -58,10 +58,10 @@ def partition(src, build, manifest):
     return groups, units
 
 
-def ledger(work, extract, asm, units, lock, binary=None):
+def ledger(work, extract, asm, units, lock, replay=None):
     sites = work / "sites.jsonl"
-    linked, pending = linked_sites.replay(work, binary) if binary else (None, set())
-    closed = Counter()
+    linked, pending = replay if replay else (None, set())
+    closed, transfers = Counter(), Counter()
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
@@ -82,24 +82,30 @@ def ledger(work, extract, asm, units, lock, binary=None):
                 raise ValueError("compiler barrier mismatch")
             if clobber:
                 scope["clobbers"][category] += 1
+            part = "after_first" if fn in after else "through_first"
             if binding := instructions.direct(site, row):
                 name, case = binding
                 if cases.setdefault(name, case) != case:
                     raise ValueError("distinct instructions share a receipt")
                 uses[name] += 1
-                part = "after_first" if fn in after else "through_first"
                 issued[part] += 1
                 scope["issued"][part] += 1
-                if pending and (key := json.dumps(site, sort_keys=True)) in pending:
-                    pending.remove(key)
-                    closed[part] += 1
-                    scope["closed"][part] += 1
-                    if site["kind"].startswith("x86Lock"):
-                        scope.setdefault("locked_closed", Counter())[site["kind"]] += 1
                 if site["kind"].startswith("x86Lock"):
                     scope["locked_issued"][site["kind"]] += 1
                     if asm["instructions"][name].get("atomic") == name + "Atomic":
                         scope["locked_atomic"][site["kind"]] += 1
+            if pending and (key := json.dumps(site, sort_keys=True)) in pending:
+                if not binding:
+                    # A linked E8 proof supplies the transfer step directly.
+                    if not linked_sites.call_family(site, row):
+                        raise ValueError("linked receipt without a machine proof")
+                    transfers[part] += 1
+                    scope["issued"][part] += 1
+                pending.remove(key)
+                closed[part] += 1
+                scope["closed"][part] += 1
+                if site["kind"].startswith("x86Lock"):
+                    scope.setdefault("locked_closed", Counter())[site["kind"]] += 1
             if fn not in after:
                 prefix[category] += 1
             else:
@@ -146,9 +152,11 @@ def ledger(work, extract, asm, units, lock, binary=None):
             or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
             or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
-    if pending:
-        raise ValueError("linked receipt without a direct machine proof")
-    tiers["ClosedForProperty"] = closed.total()
+    if pending or (linked and (linked["sites"] != closed.total() or
+                               linked["by_instruction"].get("call", 0) != transfers.total())):
+        raise ValueError("inconsistent linked instruction inventory")
+    issued.update(transfers)
+    tiers = assembly_tiers(totals, issued.total(), closed.total())
     return dict(property=asm["coverage"]["property"], unit="inline assembly site", linked=linked,
                 tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
@@ -472,7 +480,8 @@ def main():
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
-                  assembly=ledger(work, extract, asm, units, args.lock.resolve(), binary if linked else None),
+                  assembly=ledger(work, extract, asm, units, args.lock.resolve(),
+                                  linked_sites.replay(work, binary) if linked else None),
                   scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])

@@ -430,7 +430,7 @@ theorem applyMem_wf {r : Rt} {name args mem} (wf : r.mem.Wf)
   split at run
   case h_2 => contradiction
   simp only [Option.bind_eq_some_iff] at run
-  obtain ⟨d, -, n, -, _, -, run⟩ := run
+  obtain ⟨_, -, d, -, n, -, _, -, run⟩ := run
   cases op <;> dsimp only at run <;> simp only [Option.bind_eq_some_iff] at run
   case set =>
     obtain ⟨v, -, run⟩ := run

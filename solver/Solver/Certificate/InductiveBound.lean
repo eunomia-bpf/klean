@@ -32,7 +32,7 @@ def branches (go : Nat → String → Env → Bool) (d : Row)
     let take (side : Bool) := go (if side then d.yes else d.no)
       (if side then y else z) (refineBranch e g c side)
     match constant e 1 c with
-    | some x => take (x != 0)
+    | some x => take (maskU 1 x != 0)
     | none => take true && take false
   | _ => false
 
@@ -109,10 +109,11 @@ private theorem branches_sound {go : Nat → String → Env → Bool} {term : Te
       · simpa [eq] using (Bool.and_eq_true_iff.mp ok).2
       · simpa [eq, bne_iff_ne.mpr eq] using (Bool.and_eq_true_iff.mp ok).1
     | some u =>
-      have same : u = x := by
-        simpa [evalVal, constant_sound h known, Scalar.concrete] using hx
-      subst u
-      by_cases eq : x = 0 <;> simpa [known, eq] using ok
+      have same : maskU 1 u = x := by
+        simpa [controlWord, evalVal, constant_sound h known, Scalar.concrete] using hx
+      rw [known] at ok
+      subst x
+      by_cases eq : maskU 1 u = 0 <;> simpa [eq] using ok
 
 private theorem visit_sound {e : Env} {back : Env → Bool}
     (found : fn.blocks.find? (·.label == d.cut.label) = some b)
@@ -672,7 +673,7 @@ theorem previous_sound {st : Stmt} {s : Signal}
           subst v
           exact absurd nz (by decide)
         rename_i q
-        cases q <;> by_cases test : val = 0 <;> simp [h, test] at out <;> subst t <;>
+        cases q <;> by_cases test : maskU 1 val = 0 <;> simp [h, test] at out <;> subst t <;>
           simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at hv <;> subst v
         all_goals solve
           | exact absurd nz (by decide)
@@ -761,11 +762,12 @@ theorem forced_sound {st : Stmt} {s q : Signal}
         obtain ⟨_, _, rfl⟩ := out
         simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at read
       | word x =>
-        refine ⟨x, by simp [evalVal, hx, Scalar.concrete], Or.inl ?_⟩
-        by_cases h : x = 0 <;> simp [h] <;>
+        refine ⟨x, by simp [evalVal, hx, Scalar.concrete], Or.inr ?_⟩
+        have bit : maskU 1 x = x % 2 := rfl
+        rcases Nat.mod_two_eq_zero_or_one x with h | h <;> simp [h] <;>
           cases ha : evalScalar r (Ty.i 1).bits a <;> try rename_i y
         all_goals try cases y
-        all_goals rw [ha] at out; simp [h, evalScalar] at out; subst t; simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self,
+        all_goals rw [ha] at out; simp [bit, h, evalScalar] at out; subst t; simp [evalVal, evalScalar, Rt.bindResult, Loop.get_set_self,
           Scalar.concrete] at read; subst v; exact absurd test (by decide)
     · simp at mem
       exact mem.symm ▸ previous_sound step seen
@@ -1415,14 +1417,14 @@ theorem selectedRise_sound {s : Signal} (run : Run (r.arrive d.pred) xs t)
           obtain ⟨_, _, rfl⟩ := res
           simp [Rt.bindResult, Loop.get_set_self] at dest
         | word k =>
-          by_cases nz : k = 0
+          by_cases nz : maskU 1 k = 0
           · simp [nz] at res
             subst b
             simp [Rt.bindResult, Loop.get_set_self] at dest
           simp [nz, Option.bind_eq_some_iff] at res
           obtain ⟨w, hv, rfl⟩ := res
           simp [Rt.bindResult, Loop.get_set_self] at dest
-          exact ⟨dest ▸ hv, k, get, nz⟩
+          exact ⟨dest ▸ hv, k, get, fun zero => nz (by rw [zero]; rfl)⟩
       obtain ⟨valRead, k, flagRead, nz⟩ := good
       obtain ⟨a, b, pre, st, post⟩ := atStep run new
       have high := st.scalar rfl
@@ -1940,10 +1942,12 @@ theorem jump {size : Nat} {term : Term} {ty : Ty} {l : String}
   case cbr c y n =>
     simp [finish, Option.bind_eq_some_iff] at run
     obtain ⟨x, hx, rfl⟩ := run
+    obtain ⟨y, hy, rfl⟩ := Option.map_eq_some_iff.mp hx
     obtain ⟨yes, no⟩ := Bool.and_eq_true_iff.mp ok
-    by_cases h : x = 0
-    · exact ⟨d.no, some (c, false), by simpa [h] using no, x, hx, by simp [h]⟩
-    · exact ⟨d.yes, some (c, true), by simpa [h] using yes, x, hx, by simp [h]⟩
+    have bit : maskU 1 y = y % 2 := rfl
+    rcases Nat.mod_two_eq_zero_or_one y with h | h
+    · exact ⟨d.no, some (c, false), by simpa [bit, h] using no, y, hy, .inr (by simp [h])⟩
+    · exact ⟨d.yes, some (c, true), by simpa [bit, h] using yes, y, hy, .inr (by simp [h])⟩
 
   case switch =>
     obtain ⟨i, pass⟩ := switchEdges_sound ok (SSA.jump run)
@@ -2149,7 +2153,7 @@ theorem test_sound {ty : Ty} {l : String}
   have gy := (mid.frame w.stop (by simpa using right)).trans hy
   rw [term] at jump
   cases x <;> cases y <;> simp at out <;> subst t <;>
-    simp [finish, evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at jump
+    simp [finish, controlWord, maskU, evalVal, evalScalar, Rt.bindResult, Loop.get_set_self, Scalar.concrete] at jump
   rename_i x y
   cases pred <;> simp [comparePtr, bne_iff_ne] at arms jump <;>
     obtain ⟨rfl, rfl⟩ := arms <;> by_cases h : x = y <;> simp [h] at jump
@@ -2402,8 +2406,11 @@ private theorem iteration
   rw [Loop.visit_body lookup rfl run]
   have cond : d.get w.test = some (.word (if maskU 8 a = 0 then 1 else 0)) :=
     (Loop.get_set_ne c (.word (successor x)) ti).trans (Loop.get_set_self ..)
+  have read : controlWord d 1 (.reg w.test) = some (if maskU 8 a = 0 then 1 else 0) :=
+    controlWord_of_lt (by simp [evalVal, evalScalar, cond, Scalar.concrete])
+      (by split <;> decide)
   by_cases zero : maskU 8 a = 0 <;>
-    simp [Plan.block, finish, evalVal, evalScalar, cond, zero, Scalar.concrete]
+    simp [Plan.block, finish, read, zero]
 
 private theorem walk {n : Nat}
     (lookup : fn.blocks.find? (·.label == w.head) = some w.block)

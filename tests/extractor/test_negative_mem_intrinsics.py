@@ -78,6 +78,38 @@ class NegativeMemIntrinsicChecks(unittest.TestCase):
         self.assertIn("(Val.int 1 1)", line)
         self.assertIn("(Val.int 64 (8))", line)
 
+    def test_mistyped_operands_are_not_calls(self):
+        # Registers lose their use type in emitted SSA, so a wrong declared
+        # type must leave no call for replay, summaries or responses.
+        decl = "define void @f(ptr %p, ptr %q, i32 %n, i64 %a)"
+        good = {
+            "llvm.memset.p0.i32": ["ptr %p", "i8 0", "i32 %n", "i1 false"],
+            "llvm.memcpy.p0.p0.i64": ["ptr %q", "ptr %p", "i64 %a", "i1 false"],
+        }
+        bad = [
+            ("llvm.memset.p0.i32", 2, "i64 %n"),
+            ("llvm.memset.p0.i32", 2, "i64 4"),
+            ("llvm.memset.p0.i32", 3, "i8 0"),
+            ("llvm.memset.p0.i32", 1, "i32 0"),
+            ("llvm.memset.p0.i32", 0, "i64 %a"),
+            ("llvm.memcpy.p0.p0.i64", 1, "i64 %a"),
+            ("llvm.memcpy.p0.p0.i64", 0, "ptr addrspace(1) %q"),
+        ]
+
+        def line(callee, args):
+            body = f"  call void @{callee}({', '.join(args)})\n  ret void"
+            return emit(parse(body, decl))
+
+        for callee, args in good.items():
+            self.assertIn(f'Callee.fn "{callee}"', line(callee, args))
+        for callee, slot, operand in bad:
+            with self.subTest(callee=callee, operand=operand):
+                args = list(good[callee])
+                args[slot] = operand
+                text = line(callee, args)
+                self.assertIn('Instr.extram "memory intrinsic signature"', text)
+                self.assertNotIn("Instr.call", text)
+
 
 if __name__ == "__main__":
     unittest.main()

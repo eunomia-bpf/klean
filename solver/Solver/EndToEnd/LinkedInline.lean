@@ -1,3 +1,4 @@
+import Solver.Isa.Transfer
 import Solver.Isa.LockedAtomic
 import Solver.Machine.Memory.Lock
 import Solver.Certificate.LinkedArray
@@ -360,6 +361,18 @@ SIB and displacement fields. 0F C1/B1 have the operand layout of 01.
 Only the original length contributes to RIP. -/
 def parseLock (bs : List UInt8) : Option Allocation := do
   guard (bs.length ≤ 15)
+  -- Memory XCHG is implicitly locked even without F0. Preserve the
+  -- memory-first operand order so the address uses the incoming registers.
+  if let some (.user ⟨.xchg sz (.mem e) (.reg r false), _⟩) := decode bs then
+    guard (r != .rsp)
+    return ⟨.xchg r, sz, { e with lock := true }⟩
+  if let some (.user ⟨.bin k sz (.mem e) src, _⟩) := decode bs then
+    guard e.lock
+    let sub ← match k with
+      | .add => some false
+      | .sub => some true
+      | _ => none
+    return ⟨.arith sub src, sz, e⟩
   let 0xf0 :: h :: tail := bs | none
   let rex := h / 16 == 4
   let pre := if rex then [h] else []
@@ -400,7 +413,8 @@ def Allocation.accepts (a : Allocation) (s : EnvSpec.Asm.Site) : Bool :=
   let suffix := LinkedInline.suffix a.width
   let cc := ["dirflag", "fpsr", "flags"]
   let clobbers := match a.kind with
-    | .xadd _ => "memory" :: "cc" :: cc
+    | .xadd _ | .xchg _ => "memory" :: "cc" :: cc
+    | .arith _ _ => if s.operands.isEmpty then "memory" :: "cc" :: cc else "memory" :: cc
     | _ => "memory" :: cc
   let form := fun (head : String) =>
     s.constraints == head ++ String.join (clobbers.map (",~{" ++ · ++ "}"))
@@ -415,6 +429,27 @@ def Allocation.accepts (a : Allocation) (s : EnvSpec.Asm.Site) : Bool :=
     s.kind == .x86LockRmw && s.text == "lock " ++ op ++ suffix ++ " $0" &&
     pointer dst ty && src == dst &&
     ((void && form "=*m,*m") || (returns "i8" && form "=*m,={@cce},*m"))
+  | .xchg _, [dst, v, src] =>
+    let arg := if a.width == .q && s.signature == "ptr" then "ptr" else ty
+    s.kind == .unknown && returns arg && form "=r,=*m,0,*m" &&
+    s.text == (if a.width == .q then "xchgq ${0:q}, $1" else "xchgl $0, $1") &&
+    pointer dst arg && src == dst && (arg ++ " ").toList.isPrefixOf v.toList
+  | .arith false (.imm v), [] =>
+    a.width == .d && s.kind == .x86LockRmw && void && v == 0 &&
+    s.text == "lock addl $$0,-4(%rsp)" &&
+    s.constraints == "~{memory},~{cc},~{dirflag},~{fpsr},~{flags}" &&
+    decide (a.ea = { base := some .rsp, disp := -4, lock := true })
+  | .arith sub rhs, [dst, v, src] =>
+    let op := "lock " ++ (if sub then "sub" else "add") ++ suffix
+    let cond := if sub then "={@cce}" else "={@ccs}"
+    let mode := if a.width == .q || returns "i8" then "er" else "ir"
+    s.kind == .x86LockRmw && pointer dst ty && src == dst &&
+    ((void && form ("=*m," ++ mode ++ ",*m") && s.text == op ++ " $1, $0") ||
+     (returns "i8" && form ("=*m," ++ cond ++ "," ++ mode ++ ",*m") && s.text == op ++ " $2, $0")) &&
+    match rhs with
+    | .reg r false => r != .rsp && (ty ++ " %").toList.isPrefixOf v.toList
+    | .imm i => v == ty ++ " " ++ toString i.toInt
+    | _ => false
   | .xadd _, [dst, v, src] =>
     s.kind == .x86LockXadd && returns ty && form "=r,=*m,0,*m" &&
     s.text == (if a.width == .q then "lock xaddq ${0:q}, $1" else "lock xaddl $0, $1") &&
@@ -505,3 +540,108 @@ theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
   fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
 
 end Solver.EndToEnd.LinkedAtomic
+
+/-! A direct near call closes only the transfer to the symbol entry.
+The return address is data on the new stack, not a proven return edge. -/
+namespace Solver.EndToEnd.LinkedCall
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Machine.Arch.X86 Solver.Certificate.LinkedArray _root_.X86
+
+structure Binding where
+  keys : List EnvSpec.Asm.Key
+  fn : Symbol
+  code : Slice
+  callee : Symbol
+  target : String
+
+def Binding.op (x : Binding) : Instr :=
+  ⟨.call (.rel (BitVec.ofNat 64 x.callee.addr - (BitVec.ofNat 64 x.code.pc + 5))), 5⟩
+
+def Binding.accepts (x : Binding) (k : EnvSpec.Asm.Key) : Bool :=
+  let s := k.site
+  x.fn.name == k.function.toUTF8.data.toList &&
+  "x86_64-".toList.isPrefixOf s.triple.toList && !s.callbr && s.successors.isEmpty &&
+  s.kind == .unknown && s.flags == ["sideeffect"] && s.signature == "i64" &&
+  s.result.isSome && s.text == "call " ++ x.target &&
+  s.constraints == "={rsp},{rsp},~{dirflag},~{fpsr},~{flags}" &&
+  s.clobbers == ["dirflag", "fpsr", "flags"] &&
+  match s.operands with
+  | [v] => "i64 %".toList.isPrefixOf v.toList && v.length > 5
+  | _ => false
+
+def Binding.shape (x : Binding) : Bool :=
+  !x.keys.isEmpty && x.keys.all x.accepts && !x.target.isEmpty &&
+    x.callee.name == x.target.toUTF8.data.toList && canonical (BitVec.ofNat 64 x.callee.addr)
+
+def Binding.result (x : Binding) (s : Cpu) : Cpu :=
+  { s with
+    rip := BitVec.ofNat 64 x.callee.addr
+    regs := s.regs.set .rsp (s.regs.get .rsp - 8)
+    mem := s.mem.writeSize .q (s.regs.get .rsp - 8) (s.rip + 5) }
+
+theorem effect (x : Binding) (c : Cpu) (rip : c.rip.toNat = x.code.pc)
+    (live : c.stopped = false) (canon : canonical (BitVec.ofNat 64 x.callee.addr) = true) :
+    X86.step x.op c = x.result c ∧ (x.result c).stopped = false := by
+  refine ⟨?_, live⟩
+  unfold Binding.op
+  rw [Klean.Isa.Transfer.directCall _ _ (by simpa [Cpu.stopped] using live)]
+  have pc : BitVec.ofNat 64 x.code.pc = c.rip := by simp [← rip]
+  simp only [pc, BitVec.add_comm (c.rip + 5), BitVec.sub_add_cancel, canon, ite_true, Binding.result]
+
+def inspect (f : File) (r : Mapping) (x : Binding) : Bool :=
+  x.shape && x.fn.matches f true && x.callee.matches f true &&
+  decide (x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+    r.base ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ r.base + r.len ∧
+    x.code.pc + x.code.bytes.length ≤ 2^64) &&
+  f.slice (r.off + (x.code.pc - r.base)) x.code.bytes.length == x.code.bytes &&
+  decide (decode x.code.bytes = some (.user x.op))
+
+/-- Any assignment inside a repeated family works: every PC proves the
+effect for every key. A memory clobber is a compiler marker on the inline
+side only. The byte machine retires silently. -/
+def Closed (f : File) (img : Image) (x : Binding) : Prop :=
+  parse f.bytes false = some img ∧ x.shape = true ∧
+  x.fn.matches f true = true ∧ x.callee.matches f true = true ∧
+  x.fn.addr ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ x.fn.addr + x.fn.size ∧
+  (∃ r : Mapping, r.ok f ∧ r.segment f ∈ img.segments ∧
+    r.base ≤ x.code.pc ∧ x.code.pc + x.code.bytes.length ≤ r.base + r.len) ∧
+  ∀ prior, let m := load img prior
+    fetch m x.code.pc x.code.bytes.length = x.code.bytes ∧
+    decode (fetch m x.code.pc x.code.bytes.length) = some (.user x.op) ∧
+    ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+      let u : State := (s.cpus i).arch
+      s.memory = m → u.isa.rip.toNat = x.code.pc → u.isa.stopped = false →
+      ∃ t, (machine p (fromBytes [x.code])).step s .tau t ∧
+        ((t.cpus i).arch : State).isa.stopped = false ∧
+        ∀ k ∈ x.keys, x.accepts k = true ∧
+          Solver.Isa.x86Rule (p := p) k.site x.result i (s.cpus i)
+            (Solver.Isa.marker k.site i) (t.cpus i)
+
+theorem replay {f : File} {img : Image} {r : Mapping} {x : Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : inspect f r x = true) :
+    Closed f img x := by
+  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨shape, fn⟩, obj⟩, start, stop, lo, hi, _⟩, raw⟩, dec⟩ := ok
+  refine ⟨parsed, shape, fn, obj, start, stop, ⟨r, valid, mem, lo, hi⟩, ?_⟩
+  intro prior m
+  have got := (fetch_slice valid mem (load_loaded (parse_check parsed) prior) lo hi).trans raw
+  refine ⟨got, got.symm ▸ dec, ?_⟩
+  intro p s i u store rip live
+  obtain ⟨step, running⟩ := effect x u.isa rip live (Bool.and_eq_true_iff.mp shape).2
+  let t := replaceCpu s i { s.cpus i with arch := retire u (X86.step x.op u.isa) }
+  refine ⟨t, ⟨i, .user x.op, ⟨x.code, by simp, rip.symm, ?_⟩, ⟨live, by simp⟩, rfl, rfl⟩, ?_, ?_⟩
+  · rw [store, got, dec]
+  · simpa [t, replaceCpu, retire, step] using running
+  · intro k hk
+    simp only [Binding.shape, Bool.and_eq_true, List.all_eq_true] at shape
+    exact ⟨shape.1.1.1.2 k hk, live, rfl, by simp [t, replaceCpu, step, u]⟩
+
+/-- Share the loader and repeated symbol reads within a batch. -/
+theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : xs.all (inspect f r) = true) :
+    ∀ x ∈ xs, Closed f img x :=
+  fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
+
+end Solver.EndToEnd.LinkedCall

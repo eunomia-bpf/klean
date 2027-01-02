@@ -915,7 +915,7 @@ def with_bundles(ins, text):
 
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
-    s = " ".join(x.strip() for x in text.split("\n"))
+    s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
     result = None
     m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
@@ -1174,12 +1174,39 @@ def aggregate_operands(s, kw):
     return {"members": values, "member": int(parts[count - 1])}
 
 
+def strip_comment(s):
+    """Drop the unquoted semicolon comment suffix from each line.
+
+    A semicolon inside a double-quoted string (for example a metadata
+    name) is data, not a comment; escaped quotes do not end a string.
+    """
+    out = []
+    for line in s.split("\n"):
+        inq = False
+        esc = False
+        for n, c in enumerate(line):
+            if inq:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq = True
+            elif c == ";":
+                line = line[:n]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 def balanced(s):
     """True when brackets are balanced outside double-quoted strings."""
     d = []
     inq = False
     esc = False
-    for c in s:
+    for c in strip_comment(s):
         if inq:
             if esc:
                 esc = False
@@ -1199,7 +1226,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1238,8 +1266,8 @@ INSTRUCTION = re.compile(
 
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
-    code = re.sub(QUOTED, '""', buf)
-    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+    code = strip_comment(re.sub(QUOTED, '""', buf))
+    if code.rstrip().endswith(","):
         return True
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
@@ -1259,6 +1287,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
+    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction."""
@@ -1278,6 +1307,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         ended = op in TERMINATORS
 
     def push_insn(t):
+        nonlocal last_src
+        last_src = t
         place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1292,13 +1323,26 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
 
     for raw in lines:
         st = raw.strip()
+        consumed = False
         # A call's trailing group or metadata may start on the next line.
         if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
+                # A comma-led operand line belongs to the `alloca` above it:
+                # re-parse the joined instruction so its count, alignment
+                # and unsupported form are decided together, not as a
+                # separate instruction. `place` already numbered it.
+                joined = last_src + "\n" + st
+                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    blocks[-1][1][-1] = reparsed
+                    last_src = joined
+                    consumed = True
+            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
+        if consumed:
+            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1311,7 +1355,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 ended = False
                 if lbl.isdigit():
                     slot = int(lbl) + 1
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if balanced(buf) and not incomplete(buf):
             push_insn(buf)
@@ -2592,6 +2638,22 @@ def assumption(ins):
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
 
 
+MEMORY_INTRINSIC = re.compile(
+    r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
+
+
+def mistyped_memory_call(ins):
+    """A byte-modeled memory intrinsic whose declared operand types differ
+    from its overload. The emitted operands no longer carry a register's
+    type, so this is the last place to see them. The evaluator itself
+    rejects a wrong argument count."""
+    match = not ins["indirect"] and MEMORY_INTRINSIC.fullmatch(ins["callee"])
+    if not match or len(ins["arg_tys"]) != 4:
+        return False
+    types = ["ptr" if ty == "ptr addrspace(0)" else ty for ty in ins["arg_tys"]]
+    return types != ["ptr", "i8" if match[1] else "ptr", match[2], "i1"]
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2839,6 +2901,9 @@ def emit_insn(ins, entry_slot=None):
         # Runs no code. Dropping the condition keeps every defined execution,
         # and a result-free step keeps statement positions.
         res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+    elif op == "call" and mistyped_memory_call(ins):
+        # Not a call either: no summary or external response may continue it.
+        body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

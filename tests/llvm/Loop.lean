@@ -64,7 +64,7 @@ private theorem from_header {n : Nat} (bound : n < 2 ^ 32) {r : Rt}
     let u := b.arrive "head"
     have first : visit count "head" r = some (.goto "body" u) := by
       rw [visit_body found rfl body]
-      simp [header, finish, evalVal, evalScalar, bc, more, Scalar.concrete, u]
+      simp [header, finish, controlWord, maskU, evalVal, evalScalar, bc, more, Scalar.concrete, u]
     let w := u.set "next" (.word (k + 1))
     let t := w.arrive "body"
     have step : k + 1 < 2 ^ 32 := by omega
@@ -86,7 +86,7 @@ private theorem from_header {n : Nat} (bound : n < 2 ^ 32) {r : Rt}
     let u := b.arrive "head"
     have first : visit count "head" r = some (.goto "done" u) := by
       rw [visit_body found rfl body]
-      simp [header, finish, evalVal, evalScalar, bc, more, Scalar.concrete, u]
+      simp [header, finish, controlWord, maskU, evalVal, evalScalar, bc, more, Scalar.concrete, u]
     have ui : u.get "i" = some (.word k) := bi
     have eq : k = n := by omega
     refine .goto first (.exit (frame := ⟨count, ⟨"done", [], .ret (some (.reg "i"))⟩, u⟩)

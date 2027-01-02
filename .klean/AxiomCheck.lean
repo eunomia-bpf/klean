@@ -13,10 +13,10 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayRetry
+import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation

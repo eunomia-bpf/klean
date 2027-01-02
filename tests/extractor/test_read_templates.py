@@ -28,7 +28,7 @@ class ReadTemplates(unittest.TestCase):
                          "bsrq $1,${0:q}"):
             fn = parse(template)
             plans = ssa.returning_plans(fn)
-            self.assertEqual(plans, {ssa.TEMPLATES: {"residual": ["binaryBinding"]}})
+            self.assertEqual(plans[ssa.TEMPLATES], {"residual": ["binaryBinding"]})
             out = StringIO()
             K.emit_lean_fn(out, fn)
             definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -43,7 +43,7 @@ class ReadTemplates(unittest.TestCase):
                          '  %v = call i64 asm "tzcnt $1,$0", "=r,r"(i64 %a)\n'
                          "  ret i64 %v\n}\n")
         plans = ssa.returning_plans(fn)
-        self.assertEqual(plans, {ssa.TEMPLATES: {"residual": ["binaryBinding"]}})
+        self.assertEqual(plans[ssa.TEMPLATES], {"residual": ["binaryBinding"]})
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -53,7 +53,7 @@ class ReadTemplates(unittest.TestCase):
     def test_other_templates_are_rejected(self):
         for template in ("movq $1, %gs:$0", "incq %gs:$0", "lock xaddl $0, $1",
                          "movq %gs:$1, $0; mfence", "rdtsc"):
-            self.assertEqual(ssa.returning_plans(parse(template)), {})
+            self.assertNotIn(ssa.TEMPLATES, ssa.returning_plans(parse(template)))
 
 
 if __name__ == "__main__":

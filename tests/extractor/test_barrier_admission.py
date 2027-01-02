@@ -1,4 +1,4 @@
-"""Only the explicit store replay accepts arbitrary assembly templates here."""
+"""Memory properties accept non-blank assembly only in the explicit store replay."""
 
 from hashlib import sha1
 from pathlib import Path
@@ -29,14 +29,14 @@ class BarrierAdmission(unittest.TestCase):
         fn = parse("")
         self.assertNotIn("read_only", ssa.plans(fn))
         plans = ssa.returning_plans(fn)
-        self.assertEqual(sorted(plans), ["returning_access_order"])
+        self.assertEqual(sorted(plans), ["returning_access_order", "returning_step_bounds"])
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
         ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_instructions_are_rejected(self):
-        self.assertEqual(ssa.returning_plans(parse("mfence")), {})
+        self.assertEqual(list(ssa.returning_plans(parse("mfence"))), [ssa.STEP_TEMPLATES])
 
     def test_only_explicit_stores_cross_nonblank_assembly(self):
         source = """define void @write(ptr %p, i32 %x) {
@@ -60,7 +60,7 @@ entry:
             batch = candidates(source)
             (_, definition, plans), = batch
             self.assertIn('Callee.asm "mfence"', definition)
-            self.assertEqual(list(plans), ["reduced_stores"])
+            self.assertEqual(list(plans), [ssa.STEP_TEMPLATES, "reduced_stores"])
             ssa.check(batch)
             self.assertEqual(candidates(source.replace(") {", ") returns_twice {")), [])
             self.assertEqual(candidates(source.replace("  store", "  %v = fneg float 1.0\n  store")), [])

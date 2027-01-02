@@ -24,6 +24,8 @@ PROPERTIES = {
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
 # Write exclusion over read-only inline assembly, conditional on instruction binding.
 TEMPLATES = "template_read_only"
+# Step bounds across straight-line inline assembly, conditional on instruction binding.
+STEP_TEMPLATES = "template_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
@@ -126,18 +128,45 @@ def template_candidate(fn):
                 for _, ins in blocks))
 
 
+# Mirror Isa.StraightTemplate. Lean decides; this only selects proposals.
+SIZED = ("mov lea add adc sub sbb and or xor inc dec neg not cmp test shl shr sar xadd xchg "
+         "cmpxchg bt bts btr btc bsf bsr tzcnt lzcnt popcnt push pop pushf popf").split()
+STRAIGHT = {m + s for m in SIZED for s in ("", "b", "w", "l", "q")} | set(
+    "sti cli pause mfence lfence sfence cmpxchg8b cmpxchg16b sete setne setz setnz sets setns "
+    "setc setnc seta setae setb setbe setl setle setg setge seto setno".split())
+
+
+def straight_template(ins):
+    text = ins["text"].replace("\\0A", "\n").replace("\\09", " ")
+    for line in text.split("\n"):
+        for part in line.split("#", 1)[0].split(";"):
+            words = [w for w in re.split(r"[ \t]", part) if w]
+            if words[:1] == ["lock"]:
+                words = words[1:]
+            if words and words[0] not in STRAIGHT:
+                return False
+    return True
+
+
 def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
-def step_plan(fn, *, calls=False):
-    """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
+def step_plan(fn, *, calls=False, templates=False):
+    """Propose longest-path budgets for scalar CFGs, optionally with returning calls.
+
+    A returning call or blank template counts once. `templates` also admits
+    straight-line assembly statements, each counted once.
+    """
     body = SCALAR | {"store"} | ({"call"} if calls else set())
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
         if not ins or any(
-                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
+                i["op"] not in body and not intrinsic(i) and not modelled(i)
+                and not (calls and barrier(i))
+                and not (templates and i["op"] == "call_asm" and straight_template(i))
+                for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
@@ -157,6 +186,13 @@ def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
     if calls_out(fn):
         return step_plan(fn, calls=True)
+    return None
+
+
+def template_step_plan(fn):
+    """Functions with a non-blank assembly statement, so no other step row overlaps."""
+    if any(i["op"] == "call_asm" and not barrier(i) for _, ins in fn["blocks"] for i in ins):
+        return step_plan(fn, calls=True, templates=True)
     return None
 
 
@@ -285,6 +321,8 @@ def returning_plans(fn):
     result = {}
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
+    if bound := template_step_plan(fn):
+        result[STEP_TEMPLATES] = dict(ranks=bound[0], limit=bound[1], residual=["binaryBinding"])
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
@@ -327,10 +365,11 @@ def candidates(work, build, pack, inventory):
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
             # Only the reduced store proof excludes effects inside arbitrary
             # assembly calls. Every other proposal still requires a barrier,
-            # except read templates of a proposal that checks them.
+            # except templates of a proposal that checks them.
             if not marker or (proposed.keys() - {"reduced_stores"} and any(
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
+                    and not (STEP_TEMPLATES in proposed and straight_template(i))
                     for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
@@ -352,6 +391,11 @@ def certificate(i, name, key, plan):
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
+    if key == STEP_TEMPLATES:
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedTemplates {name} "
+                f"[{ranks}] {plan['limit']} :=\n"
+                "  Solver.EndToEnd.StepBound.verifiedTemplates (by decide +kernel)\n")
     base = RETURNING.get(key, key)
     module = "Solver.EndToEnd." + PROPERTIES[base][0]
     verified, theorem = (("VerifiedReturning", "verifiedReturning") if key in RETURNING
@@ -377,6 +421,8 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
+    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
+        code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -402,7 +448,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES]}
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, STEP_TEMPLATES]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -444,4 +490,12 @@ def replay(work, build, pack, lock, inventory, units):
         residual=["binaryBinding"],
         tiers=tiers(inventory["functions_extracted"], totals[TEMPLATES]),
         receipts_sha256=sha256(paths[TEMPLATES].read_bytes()).hexdigest())
+    result["step_bounds"]["straight_templates"] = dict(
+        property="upper bound on own steps; each returning call and straight-line assembly "
+                 "statement counts once, callee steps excluded",
+        theorem="Solver.EndToEnd.StepBound.verifiedTemplates",
+        machine="Solver.EndToEnd.Dispatch.returning",
+        residual=["binaryBinding"],
+        tiers=tiers(inventory["functions_extracted"], totals[STEP_TEMPLATES]),
+        receipts_sha256=sha256(paths[STEP_TEMPLATES].read_bytes()).hexdigest())
     return result

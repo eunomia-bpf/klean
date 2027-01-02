@@ -24,6 +24,7 @@ inline assembly inventories.
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly | 16,979 | 1,788 | 1,788 | 0 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
@@ -713,6 +714,25 @@ functions, so the counts do not overlap. The sweep reports them as
 `read_only.read_templates`. Templates that store, lock a read-modify-write,
 access a port or hold more than one instruction remain rejected.
 
+### Step bounds across straight-line inline assembly
+
+[StepBound.verifiedTemplates](../solver/Solver/EndToEnd/StepBound.lean)
+bounds the own steps of a function on the returning-call machine, counting
+each assembly statement once, when every template passes
+[StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
+That check admits only listed mnemonics, optionally after `lock`, and so
+rejects jumps, calls, returns, `rep`, labels and assembler directives. It
+reads the template text and does not inspect the linked image. That each
+statement executes just those instructions is the residual `binaryBinding`
+premise, so none of these certificates is closed. Callee steps are excluded.
+
+A replay over 16,979 emitted functions proposed 1,788 functions with
+assembly, and the kernel accepted all of them. The sweep reports them as
+`step_bounds.straight_templates`. The same replay accepted 197 bounds with
+returning calls for functions with a blank template, which executes no
+instruction; those need no binding premise. The replay did not repeat the
+inventory identity check of the full sweep.
+
 ### Write exclusion and access order across returning calls
 
 [ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and
@@ -721,7 +741,7 @@ cover functions that make calls, on the same returning-call machine. Both
 claims concern the steps of this invocation only: a callee may read and
 write anything. Inline assembly and `llvm.*` intrinsics without a scalar
 evaluator are effects of the caller, so functions containing them are not
-proposed. The sweep reports these rows as `returning_calls`, apart from the
+proposed for these two properties. The sweep reports these rows as `returning_calls`, apart from the
 call-free rows, and skips modules that mention `returns_twice`.
 
 A blank assembly template is the exception: it executes no instruction, so

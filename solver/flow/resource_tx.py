@@ -486,8 +486,10 @@ theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler g
 /- Which functions a machine starts as handlers is the premise `allowed`. -/
 theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
     (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
-    (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
-    Nested.Safe graph f F B c₀ k :=
+    (k : List State) (run : Nested.Steps (Nested.machine graph checked allowed)
+      [initial f B c₀] k) :
+    Nested.Safe (Nested.machine graph checked allowed) (initial f B c₀) (c₀ + F.sum.peak)
+      (Safe F.sum c₀) k :=
   Nested.sound checked found first req run
 
 run_meta do
@@ -495,6 +497,28 @@ run_meta do
     unless Klean.constantOk (← Lean.getEnv) name do
       throwError "resource summary audit failed: {name}"
 """])
+
+
+def merge_paired(rows, solved, better):
+    """Give each tightened function its paired summary, so the report has one
+    set of summaries. A newly summarized one takes its premises from the
+    functions it reaches."""
+    graph = {i: [j for b in row["blocks"] or [] for kind, j in b["acts"] if kind == "call"]
+             for i, row in enumerate(rows)}
+    for i in better:
+        row = rows[i]
+        if "summary" not in row:
+            reached = resource_returns.closure([i], graph)
+            assumed = set().union(*(rows[j]["assumptions"] for j in reached))
+            row.update(assumptions=assumed, open=bool(assumed), active=any(
+                kind != "call" for j in reached for b in rows[j]["blocks"] for kind, _ in b["acts"]))
+        row["summary"] = resource_returns.projected(solved[i][0])
+        row["paired"] = True
+
+
+def nonzero(rows):
+    return sum(r["unit"] != "*" and "summary" in r and category(r) == "nonzero net change"
+               for r in rows)
 
 
 def analyze(paths, rules, resource, limit, flags=0):
@@ -556,7 +580,12 @@ def main():
         if not args.propose_only:
             subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
                             str(paired_source.resolve())], cwd=ROOT, check=True)
-    certified = [rows[i] for i in keys if rows[i]["unit"] != "*"]
+    nonzero_before = nonzero(rows)
+    tightened = sum("summary" in rows[i] for i in better)
+    newly = len(better) - tightened
+    merge_paired(rows, solved, better)
+    listed = [i for i, r in enumerate(rows) if "summary" in r and r["unit"] != "*"]
+    certified = [rows[i] for i in listed]
     defined = [r for r in rows if r["unit"] != "*"]
     active = [r for r in certified if r["active"]]
     roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
@@ -576,17 +605,19 @@ def main():
             ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
             default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
-        paired_tightened=sum("summary" in rows[i] for i in better),
-        paired_newly_summarized=sum("summary" not in rows[i] for i in better),
+        nonzero_net_before_pairing=nonzero_before, nonzero_net=nonzero(rows),
+        handlers=sum(map(handler, certified)),
+        paired_tightened=tightened, paired_newly_summarized=newly,
         paired_emitted_functions=len(members),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
-        listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
+        # `key` indexes the unpaired table and is null for a function outside it.
+        listing = [dict(key=keys.get(i), paired=rows[i].get("paired", False), unit=rows[i]["unit"], name=rows[i]["name"],
                         req=rows[i]["summary"][0], peak=rows[i]["summary"][1],
-                        deltas=rows[i]["summary"][2],                         active=rows[i]["active"],
+                        deltas=rows[i]["summary"][2], active=rows[i]["active"],
                         assumed_callees=rows[i]["open"],
                         assumptions=sorted(rows[i]["assumptions"]))
-                   for i, k in keys.items() if rows[i]["unit"] != "*"]
+                   for i in listed]
         paired = [dict(unit=rows[i]["unit"], name=rows[i]["name"], req=solved[i][0][0],
                        peak=solved[i][0][1], outs=solved[i][0][2]) for i in better]
         args.json.write_text(json.dumps(dict(stats=stats, functions=listing, paired=paired),

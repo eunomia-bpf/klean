@@ -242,6 +242,11 @@ def tighter(paired, plain):
             and set(new[2]) <= set(plain[2]))
 
 
+def handler(summary):
+    """`Nested.Paired.balanced` on a paired summary."""
+    return summary[0] == 0 and all(d == 0 for d, _ in summary[2])
+
+
 def closure(roots, graph):
     found, todo = set(), list(roots)
     while todo:
@@ -311,16 +316,42 @@ def render(blocks, solved, members):
     proofs = [f"theorem pass{k} : checkPart graph part{k} = true := by decide +kernel"
               for k in starts]
     proof = "pass" + str(starts[-1])
+    for k in starts:
+        found = [n for n, i in enumerate(members[k:k + 32], k) if handler(solved[i][0])
+                 and blocks[i]]
+        parts.append(f"def handlers{k} : List Nat := {found}")
+        proofs.append(f"theorem admit{k} : handlers{k}.all (Paired.admits graph) = true := "
+                      "by decide +kernel")
+    handlers = " ++ (".join(f"handlers{k}" for k in starts) + ")" * (len(starts) - 1)
+    admitted = f"admit{starts[-1]}"
+    for k in reversed(starts[:-1]):
+        admitted = f"(Paired.admitsAppend admit{k} {admitted})"
     for k in reversed(starts[:-1]):
         proof = f"(combine pass{k} {proof})"
-    return "\n".join(["""import Solver.Resource.Returns
+    return "\n".join(["""import Solver.Resource.Nested
 import Solver.AxiomGate
 open Solver.Resource.Returns
+open Solver.Resource.Nested (Steps Safe Paired.admits Paired.admitsAppend Paired.machine Paired.Handler)
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Graph := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+        "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def handlers : List Nat := {handlers}",
+        f"theorem admitted : handlers.all (Paired.admits graph) = true := {admitted}", """
+theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Paired.Handler graph g G B :=
+  Solver.Resource.Nested.Paired.admits_handler (List.all_eq_true.mp admitted g m)
+
+/- Which functions a machine starts as handlers is the premise `allowed`. -/
+theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
+    (found : graph[f]? = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀) (ρ : Val)
+    (k : List State)
+    (run : Steps (Paired.machine graph checked allowed) [initial f B c₀ ρ] k) :
+    Safe (Paired.machine graph checked allowed) (initial f B c₀ ρ) (c₀ + F.sum.peak)
+      (Solver.Resource.Returns.Safe F.sum c₀) k :=
+  Solver.Resource.Nested.Paired.sound checked found first req run
+
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``replay do
-    throwError "paired resource summary audit failed"
+  for name in [``replay, ``handlersStart, ``nestedReplay] do
+    unless Klean.constantOk (← Lean.getEnv) name do
+      throwError "paired resource summary audit failed: {name}"
 """])

@@ -256,12 +256,33 @@ class ResourceTest(unittest.TestCase):
                                  "unknown_user": (1, 1, [[-1, None], [0, None]])})
         plain = {f["name"]: f["deltas"] for f in report["functions"]}
         self.assertEqual(plain["frozen"], [-1, 0, 1])
+        # The function list and the counts use the paired summaries.
+        self.assertEqual(plain["user"], [0])
+        self.assertTrue({f["name"]: f["paired"] for f in report["functions"]}["user"])
+        stats = report["stats"]
+        self.assertEqual(stats["nonzero_net"],
+                         sum(f["deltas"] not in ([], [0]) for f in report["functions"]))
+        self.assertLess(stats["nonzero_net"], stats["nonzero_net_before_pairing"])
+        # Lean admits the balanced paired functions as handlers and no other.
+        listed = re.findall(r"def handlers0 : List Nat := \[(.*)\]", self.returns_source)[0]
+        self.assertTrue(listed)
+        outside = re.sub(r"(def handlers0 : List Nat := \[)", r"\g<1>999, ", self.returns_source)
+        done = self.check_source(outside)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertEqual(report["stats"]["paired_tightened"], 8)
         source = self.returns_source
         forged = source.replace("⟨1, some true⟩", "⟨1, some false⟩", 1)
         self.assertNotEqual(forged, source)
         done = self.check_source(forged)
         self.assertNotEqual(done.returncode, 0, done.stdout)
+
+    def test_returned_class_in_parts(self):
+        # More paired functions than one checked part holds.
+        users = "".join(guarded(f"user{n}", "try", "i1") for n in range(40))
+        code, report = self.run_tool(units={"p.ll": trylock("try", "i1", "false", "true") + users})
+        self.assertEqual(code, 0)
+        self.assertEqual(report["stats"]["paired_tightened"], 40)
+        self.assertIn("def handlers32", self.returns_source)
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

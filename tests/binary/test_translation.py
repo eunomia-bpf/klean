@@ -60,6 +60,10 @@ def test_translation():
         "otherfield": "mov neighbor(%rip),%eax; ret",
         "bounded": "lea (,%rdi,4),%ecx; cmp $1073741823,%edi; mov $-1,%eax; cmovbe %ecx,%eax; ret",
         "unexpected_write": "mov %edi,(%rsi); mov $7,%eax; ret",
+        "attrrange": "mov $7,%eax; ret",
+        "attrrange_noundef": "mov $7,%eax; ret",
+        "attrnonnull": "mov $7,%eax; ret",
+        "attrnonnull_noundef": "mov $7,%eax; ret",
     }
     assembly = "".join(f".globl {name}\n.type {name},@function\n{name}: {body}\n"
                        f".size {name}, .-{name}\n" for name, body in bodies.items())
@@ -134,12 +138,22 @@ join:
                         "-Wl,-e,choose", "-x", "assembler", "-", "-o", image],
                        input=assembly, text=True, check=True)
         ir = ['target triple = "x86_64-linux-gnu"\n@field = external global i32']
+        # Poisonable result/parameter attributes without noundef must not earn a
+        # universal receipt; the same attributes with noundef are immediate UB.
+        signed = {
+            "attrrange": ("define range(i32 0, 8) i32", "i32 range(i32 0, 8) %x"),
+            "attrrange_noundef": ("define noundef range(i32 0, 8) i32",
+                                  "i32 noundef range(i32 0, 8) %x"),
+            "attrnonnull": ("define i32", "ptr nonnull %x"),
+            "attrnonnull_noundef": ("define i32", "ptr noundef nonnull %x"),
+        }
         for name in bodies:
             term = expressions.get(name, "  ret i32 7")
             args = "ptr %x" if name in ("readword", "offset", "ranged") else "i32 %x"
             if name == "sixth":
                 args += ", i32 %b, i32 %c, i32 %d, i32 %e, i32 %six"
-            ir.append(f"define i32 @{name}({args}) {{\nentry:\n{term}\n}}")
+            prefix, signed_args = signed.get(name, ("define i32", args))
+            ir.append(f"{prefix} @{name}({signed_args}) {{\nentry:\n{term}\n}}")
         ir.append("!0 = !{i32 0, i32 8}")
         (work / "input.ll").write_text("\n".join(ir))
         # The weak body for wrong matches the bytes, but cannot replace its strong definition.
@@ -149,13 +163,14 @@ join:
         population = {}
         rows = list(tv.validate(image, work, work, population))
         assert population == dict(total_elf_symbols=len(bodies), matched_llvm_functions=len(bodies),
-                                  eligible_candidates=len(bodies) - 1)
+                                  eligible_candidates=len(bodies) - 3)
         assert {r["name"] for r in rows if r["kind"] == "universal_memory"} == {
             "slot", "readword", "globalword"}
         rejected = {"flipped", "wrong", "wrongreg", "badslot", "offset", "otherfield", "unexpected_write",
-                    "ranged"}
+                    "ranged", "attrrange", "attrnonnull"}
         assert rejected.isdisjoint(r["name"] for r in rows)
-        assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {"literal"}
+        assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {
+            "literal", "attrrange_noundef", "attrnonnull_noundef"}
         assert {r["name"] for r in rows if r["kind"] == "universal_symbolic"} == {
             "choose", "diamond", "selectval", "isequal", "scaled", "shifted",
             "arithmetic", "byte", "signedbyte", "negative", "increase", "decrease", "product",
@@ -167,9 +182,9 @@ join:
         # A no-wrap violation has no scalar witness at the maximum input.
         assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
         assert tv.report(rows, population) == dict(
-            population, universal_const=1, universal_symbolic=16, universal_branching=4,
-            universal_memory=3, universal_total=20, sample_only=2, contract_transfers=20,
-            receipts=25)
+            population, universal_const=3, universal_symbolic=16, universal_branching=4,
+            universal_memory=3, universal_total=22, sample_only=2, contract_transfers=22,
+            receipts=27)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)

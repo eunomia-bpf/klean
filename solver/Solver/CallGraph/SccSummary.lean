@@ -567,4 +567,144 @@ theorem verified {f s l} (ok : ((project f s l).any fun q => check q c steps) = 
 
 end Ranked
 
+/-! Structural descent on a finite field graph. The graph is input data,
+not a claim that arbitrary memory is acyclic. Its edges must cover the
+loads at recursive arguments throughout execution, including across atomic
+imports. A topological numbering is checked independently of the CFG. -/
+namespace Structural
+open Klean.Llvm
+
+structure Node where
+  label : String
+  fields : List Nat
+  successors : List String
+
+abbrev Heap := List (Nat × Nat × Nat)
+
+def ordered (heap : Heap) (keys : List Nat) : Bool :=
+  heap.all fun (base, _, child) =>
+    keys.contains base && decide (keys.idxOf child < keys.idxOf base)
+
+-- Only direct loads at fixed byte offsets of the same formal parameter.
+-- Reject ambiguous register definitions and unrepresented transfers.
+private def field (f : Fn) (base : String) (arg : Val) : Option Nat := do
+  let lookup := fun v => do
+    let .reg r := v | none
+    let [st] := (f.blocks.flatMap Block.body).filter (·.result == some r) | none
+    return st.body
+  let .load .ptr ptr _ ← lookup arg | none
+  if ptr == .reg base then return 0
+  let .gep (.i 8) (.reg x) [⟨.i 64, .int 64 k⟩] ← lookup ptr | none
+  guard (x == base && 0 ≤ k && k < 2^63)
+  return k.toNat
+
+def project (f : Fn) (arg : Nat) : Option (List Node) := do
+  let (base, .ptr) ← f.params[arg]? | none
+  guard (f.blocks.any (·.label == "entry") &&
+    !(f.blocks.flatMap Block.body).any (·.result == some base))
+  f.blocks.mapM fun b => do
+    let mut fields := []
+    for st in b.body do
+      match st.body with
+      | .call a =>
+        if a.callee == .fn f.name then
+          fields := (← field f base (← a.args[arg]?)) :: fields
+      | .store .. | .extram .. => none
+      | _ => pure ()
+    let ds ← match b.term with
+      | .br d => pure [d]
+      | .cbr _ t e => pure [t, e]
+      | .switch _ d cs => pure (d :: cs.map Case.target)
+      | .ret _ | .unreachable => pure []
+      | _ => none
+    return Node.mk b.label fields.reverse ds
+
+def check (p : List Node) (order : List String) : Bool :=
+  p.any (!·.fields.isEmpty) && p.all fun b =>
+    decide (b.fields.length ≤ 2) &&
+    b.successors.all fun d => decide (order.idxOf d < order.idxOf b.label)
+
+abbrev Point := Nat × String
+
+def Nested (p : List Node) (heap : Heap) (child parent : Nat) : Prop :=
+  ∃ b ∈ p, ∃ k ∈ b.fields, (parent, k, child) ∈ heap
+
+inductive Edge (p : List Node) (heap : Heap) : Point → Point → Prop where
+  | cfg {a b d} : b ∈ p → d ∈ b.successors → Edge p heap (a, b.label) (a, d)
+  | call {a b k x} : b ∈ p → k ∈ b.fields → (a, k, x) ∈ heap →
+      Edge p heap (a, b.label) (x, "entry")
+
+-- At most two nested subtrees and one continuation. Allow arbitrary
+-- order and early cuts, overapproximating every such block execution.
+inductive Prefix (p : List Node) (h : Heap) : Point → Nat → Prop where
+  | cut {x} : Prefix p h x 0
+  | stop {x} : Prefix p h x 1
+  | one {x y a} : Edge p h x y → Prefix p h y a → Prefix p h x (a+1)
+  | two {x y z a b} : Edge p h x y → Prefix p h y a → Edge p h x z → Prefix p h z b →
+      Prefix p h x (a+b+1)
+  | three {x y z w a b c} : Edge p h x y → Prefix p h y a → Edge p h x z → Prefix p h z b →
+      Edge p h x w → Prefix p h w c → Prefix p h x (a+b+c+1)
+
+def rank (keys : List Nat) (order : List String) (x : Point) :=
+  keys.idxOf x.1 * (order.length + 1) + order.idxOf x.2
+
+variable {p : List Node} {h : Heap} {keys : List Nat} {order : List String}
+
+theorem wellFounded (ok : ordered h keys = true) : WellFounded (Nested p h) := by
+  apply Subrelation.wf _ (measure (fun a => keys.idxOf a)).wf
+  rintro x y ⟨_, _, _, _, edge⟩
+  change keys.idxOf x < keys.idxOf y
+  exact of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ edge)).2
+
+theorem decrease (ok : ordered h keys = true) (cfg : check p order = true)
+    {x y} (edge : Edge p h x y) : rank keys order y < rank keys order x := by
+  cases edge with
+  | cfg mem dst =>
+    have good := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp cfg).2 _ mem)).2
+    exact Nat.add_lt_add_left (of_decide_eq_true (List.all_eq_true.mp good _ dst)) _
+  | @call a b k x _ _ hit =>
+    have lt : keys.idxOf x < keys.idxOf a :=
+      of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok _ hit)).2
+    have le := Nat.mul_le_mul_right (order.length + 1) lt
+    rw [Nat.succ_mul] at le
+    have : order.idxOf "entry" ≤ order.length := List.idxOf_le_length
+    simp only [rank]
+    omega
+
+theorem bound (ok : ordered h keys = true) (cfg : check p order = true)
+    {x m} (run : Prefix p h x m) : m < 3 ^ (rank keys order x + 1) := by
+  have sub {a b n} (e : Edge p h a b) (ih : n < 3 ^ (rank keys order b + 1)) :
+      n < 3 ^ rank keys order a :=
+    Nat.lt_of_lt_of_le ih (Nat.pow_le_pow_right (by decide) (decrease ok cfg e))
+  induction run with
+  | cut => exact Nat.pow_pos (by decide)
+  | stop => exact Nat.one_lt_pow (Nat.succ_ne_zero _) (by decide)
+  | one e _ ih =>
+    have := sub e ih
+    rw [Nat.pow_succ]
+    omega
+  | two e _ f _ ih jh =>
+    have := sub e ih
+    have := sub f jh
+    rw [Nat.pow_succ]
+    omega
+  | three e _ f _ g _ ih jh kh =>
+    have := sub e ih
+    have := sub f jh
+    have := sub g kh
+    rw [Nat.pow_succ]
+    omega
+
+def Verified (f : Fn) (arg : Nat) (order : List String) : Prop :=
+  ∃ p, project f arg = some p ∧ check p order = true ∧
+    ∀ h keys, ordered h keys = true → WellFounded (Nested p h) ∧
+      ∀ x m, Prefix p h x m → m < 3 ^ (rank keys order x + 1)
+
+theorem verified {f arg} (ok : ((project f arg).any fun p => check p order) = true) :
+    Verified f arg order := by
+  obtain ⟨p, projected, cfg⟩ := (Option.any_eq_true _ _).mp ok
+  exact ⟨p, projected, cfg, fun _ _ ord => ⟨wellFounded ord, fun _ _ => bound ord cfg⟩⟩
+
+end Structural
+
 end Solver.CallGraph

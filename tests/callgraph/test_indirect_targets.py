@@ -440,6 +440,81 @@ entry:
             self.assertEqual(self._run_scc({**units, "a.ll": units["a.ll"].replace(
                 "i64 24", "i64 " + offset)})[1]["resolved_indirect"], 0)
 
+    def test_signed_installation_binds_every_phi_arm_and_receiver(self):
+        ir = self._header + """
+define internal void @left(ptr %p) {
+entry:
+  ret void
+}
+define internal void @right(ptr %p) {
+entry:
+  ret void
+}
+define void @install(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %yes, label %no
+yes:
+  br label %write
+no:
+  br label %write
+write:
+  %v = phi ptr [ @left, %yes ], [ @right, %no ]
+  %slot = getelementptr i8, ptr %p, i64 8
+  store ptr %v, ptr %slot
+  ret void
+}
+define void @invoke(ptr %p) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  call void %fn(ptr %p)
+  ret void
+}
+"""
+        asm = """
+.text
+.type left,@function
+left: ret
+.size left,.-left
+.type right,@function
+right: ret
+.size right,.-right
+.globl install
+.type install,@function
+install:
+  test %sil,%sil
+  jz 1f
+  movq $left,%rax
+  jmp 2f
+1:movq $right,%rax
+2:movq %rax,8(%rdi)
+  ret
+.size install,.-install
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "ops.o", Path(tmp) / "ops"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler",
+                            "-", "-o", obj], input=asm, text=True, check=True)
+            subprocess.run(["ld", "-e", "install", "-o", image, obj], check=True)
+            result, stats = self._run_scc({"a.ll": ir}, "--snapshot", "--slot-elf", obj, image, replay=True)
+            self.assertEqual(stats["elf_bound_sites"], 1)
+            self.assertEqual(stats["indirect_properties"]["installed"]["read_only"], 1)
+            site, = result["identities"]["indirect"]["sites"]
+            self.assertEqual(site["targets"], [0, 1])
+            self.assertEqual(site["family"], "install+8")
+            self.assertTrue(site["own_steps"])
+            self.assertTrue(site["write_frame"])
+            records = result["rows"][site["row"]]["sites"][0]["installation"]["records"]
+            self.assertEqual(len(records), 2)
+            # Corrupt one of the actual linked immediates. Never keep a subset.
+            changed = bytearray(image.read_bytes())
+            changed[records[1]["file_offset"]] ^= 1
+            image.write_bytes(changed)
+            sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+            import replay
+            rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
+            self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
+
     def test_relocation_must_match_the_linked_word(self):
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"
@@ -519,12 +594,29 @@ entry:
             self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
 
             def check():
-                return subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", replay], cwd=ROOT,
+                return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", replay], cwd=ROOT,
                                       capture_output=True, text=True)
 
             good = check()
             self.assertEqual(good.returncode, 0, good.stdout)
+            def kernel_rejects():
+                result = check()
+                log = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, log)
+                self.assertIn("decide", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
             original, code = obj.read_bytes(), replay.read_text()
+            with self.subTest("extra ABI-compatible target not backed by any entry"):
+                alt = caller["sites"][1]
+                old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
+                extra = caller["sites"][0]["targets"]
+                forged = old.replace(f', [], {alt["targets"]}⟩', f', [], {extra}⟩')
+                self.assertIn(old, code)
+                self.assertNotEqual(old, forged)
+                replay.write_text(code.replace(old, forged, 1))
+                kernel_rejects()
+                replay.write_text(code)
             shoff, = struct.unpack_from("<Q", original, 40)
             header = shoff + 64 * first["rela"]
             start, = struct.unpack_from("<Q", original, header + 24)
@@ -535,7 +627,7 @@ entry:
                     changed = bytearray(original)
                     changed[offset:offset + width] = value.to_bytes(width, "little")
                     obj.write_bytes(changed)
-                    self.assertNotEqual(check().returncode, 0)
+                    kernel_rejects()
             with self.subTest("swap two complete relocation records"):
                 changed = bytearray(original)
                 second = start + 24 * caller["sites"][0]["relocations"][1]["index"]

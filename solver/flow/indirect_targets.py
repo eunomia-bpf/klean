@@ -297,6 +297,14 @@ def addresses(ins, roots, slots, nulls=()):
     return None
 
 
+def byte_field(ins, base):
+    if (ins.get("op") == "gep" and ins.get("base") == base and ins["elem"] == "i8"
+            and len(ins["steps"]) == 1 and not ins.get("addrspace")):
+        ty, offset = ins["steps"][0]
+        if ty == "i64" and offset.isdigit() and int(offset) < 1 << 63:
+            return int(offset)
+
+
 def slot_offset(layout, roots, key):
     """Translate an initializer path using allocation strides and ABI padding."""
     if not key or key[0] not in roots:
@@ -611,7 +619,65 @@ def main (args : List String) : IO Unit := do
 """
 
 
-def relocation_slots(obj, image, rows):
+def installed_fields(units, rows):
+    """Index complete phi stores and same-unit parameter loads.
+
+    These are conditional bindings: a use must observe this installation.
+    An offset match by itself is never a default value for mutable memory.
+    """
+    by_unit = defaultdict(dict)
+    for i, row in enumerate(rows):
+        by_unit[row["unit"]][row["name"]] = i
+    for unit, text in units.items():
+        if not re.search(r"= phi ptr \[ @", text):
+            continue
+        ids = by_unit[unit]
+        groups = defaultdict(list)
+        readers = []
+        for fn in extract.iter_functions(text):
+            i = ids[fn["name"]]
+            defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
+            params = {v for v, ty in zip(fn["pnames"], fn["ptypes"]) if ty == "ptr"}
+
+            def offset(addr):
+                gep = defs.get(addr, {})
+                base = gep.get("base")
+                if base in params:
+                    return byte_field(gep, base)
+
+            for _, _, ins in extract.instructions(fn):
+                if ins["op"] != "store" or not (args := extract.memory_operands(ins["raw"])):
+                    continue
+                ty, value, addr = args
+                phi = defs.get(value, {})
+                off = offset(addr)
+                if ty != "ptr" or off is None or phi.get("op") != "phi" or phi["ty"] != "ptr":
+                    continue
+                names = [v[1:] for v, _ in phi["incoming"] if v.startswith("@")]
+                if len(names) != len(phi["incoming"]) or not names or any(n not in ids for n in names):
+                    continue
+                targets = [ids[n] for n in names]
+                abi = rows[targets[0]]["abi"]
+                if abi and all(rows[j]["local"] and rows[j]["abi"] == abi for j in targets):
+                    groups[off, digest(abi)].append((i, value[1:], targets))
+            for ordinal, site in enumerate(rows[i]["sites"]):
+                if not site["indirect"] or site["targets"] or not site.get("call_abi"):
+                    continue
+                load = defs.get(site["operand"], {})
+                if load.get("op") != "load" or not (parts := extract.memory_operands(load["raw"])):
+                    continue
+                off = offset(parts[2])
+                if (parts[0] == "ptr" and off is not None and site["args"]
+                        and site["args"][0] == defs[parts[2]]["base"]):
+                    readers.append((i, ordinal, off, site["call_abi"]))
+        for i, ordinal, off, abi in readers:
+            matches = groups[off, abi]
+            if len(matches) == 1:
+                writer, reg, targets = matches[0]
+                yield i, ordinal, writer, reg, off, targets
+
+
+def relocation_slots(obj, image, rows, candidates=()):
     """Match complete columns against ELF64 x86-64 absolute RELA records.
 
     An ET_REL section symbol plus addend is common for local functions.
@@ -639,20 +705,24 @@ def relocation_slots(obj, image, rows):
                     continue
                 name = raw[strings + pos:raw.index(0, strings + pos)].decode(errors="replace")
                 names[name].append((tab, j, sec, value, extent, ty & 15))
-        return sections, {n: xs[0] for n, xs in names.items() if len(xs) == 1}
+        return sections, names, {n: xs[0] for n, xs in names.items() if len(xs) == 1}
 
     raw, linked = obj.read_bytes(), image.read_bytes()
-    sections, before = index(raw, {(1, 62)})
-    _, after = index(linked, {(2, 62), (3, 62)})
-    relocs = defaultdict(list)
+    sections, input_names, before = index(raw, {(1, 62)})
+    _, linked_names, after = index(linked, {(2, 62), (3, 62)})
+    relocs, immediates = defaultdict(list), defaultdict(list)
     for number, (_, kind, _, _, start, size, link, sec, _, width) in enumerate(sections):
         if kind != 4 or width != 24 or not sections[sec][2] & 2:
             continue
         for k in range(size // 24):
             offset, info, addend = struct.unpack_from("<QQq", raw, start + k * 24)
-            if info & 0xffffffff == 1:
+            if info & 0xffffffff in (1, 11):
                 sym = sections[link][4] + (info >> 32) * 24
                 target, value = struct.unpack_from("<HQ", raw, sym + 6)
+                if info & 0xffffffff == 11:
+                    if target == sec and addend >= 0:
+                        immediates[sec, value + addend].append((offset, number, k))
+                    continue
                 relocs[sec, offset].append((target, value + addend, number, k, addend))
 
     phoff, = struct.unpack_from("<Q", linked, 32)
@@ -691,6 +761,98 @@ def relocation_slots(obj, image, rows):
                            for (table, off), j in zip(site["slots"], site["initial"], strict=True)]
                 if all(records):
                     site["relocations"] = records
+
+
+    # Signed immediates embedded in a named installer. Local symbols
+    # with the same spelling are distinguished by both relocation value
+    # and final PC, with the same section displacement from the installer.
+    def immediate(writer, name):
+        if writer not in before or writer not in after:
+            return None
+        tab, slot, sec, base, size, kind = before[writer]
+        tab1, slot1, _, addr, length, kind1 = after[writer]
+        if kind != 2 or kind1 != 2:
+            return None
+        hits = []
+        for sym, number, dest, value, extent, ty in input_names.get(name, []):
+            if sym != tab or ty != 2 or dest != sec:
+                continue
+            for pos, rela, k in immediates.get((sec, value), []):
+                delta = pos - base
+                if not 0 <= delta or delta + 4 > min(size, length):
+                    continue
+                loc = addr + delta
+                files = [(i, o + loc - va) for i, (pt, _, o, va, _, n) in enumerate(headers)
+                         if pt == 1 and va <= loc and loc + 4 <= va + n]
+                if len(files) != 1:
+                    continue
+                ph, file = files[0]
+                pc = struct.unpack_from("<i", linked, file)[0] % (1 << 64)
+                for out, entry, _, target, span, code in linked_names.get(name, []):
+                    if code == 2 and target == pc and target - addr == value - base:
+                        hits.append(dict(rela=rela, index=k, ph=ph, file_offset=file, offset=delta,
+                                         input_object=[tab, slot, base, size],
+                                         input_function=[sym, number, value, extent],
+                                         object=[tab1, slot1, addr, length], function=[out, entry, pc, span]))
+        return hits[0] if len(hits) == 1 else None
+
+    for i, ordinal, writer, reg, off, targets in candidates:
+        records = [immediate(rows[writer]["name"], rows[j]["name"]) for j in targets]
+        if all(records):
+            site = rows[i]["sites"][ordinal]
+            site.update(installation=dict(writer=writer, phi=reg, field=off, records=records),
+                        abi=rows[targets[0]]["abi_id"], initial=targets, targets=sorted(set(targets)),
+                        updates=[], needs_ownership=False)
+            del site["fallback"]
+
+
+def identity_report(rows):
+    """One site per source identity. A property needs every alternative."""
+    callees, sites, families = {}, [], defaultdict(list)
+    for i, row in enumerate(rows):
+        for ordinal, s in enumerate(row["sites"]):
+            if not s["indirect"] or not s["targets"]:
+                continue
+            ids = s["targets"]
+            for j in ids:
+                target = rows[j]
+                callees[j] = dict(name=target["name"], implementation=target["implementation"],
+                                  unit=target["unit"], read_only="read_only" in target,
+                                  step_bound=target.get("step_bound", {}).get("limit"),
+                                  own_steps=target.get("own_steps"),
+                                  own_read_only=target.get("own_read_only", False),
+                                  write_frame="write" not in target["effects"],
+                                  resource_frame="resource" not in target["effects"])
+            if a := s.get("installation"):
+                writer = rows[a["writer"]]
+                family = f'{writer["name"]}+{a["field"]}'
+                resolution = "installed"
+            elif "relocations" in s:
+                family = ", ".join(sorted({name for name, _ in s["slots"]}))
+                resolution = "initializer"
+            else:
+                family = ", ".join(callees[j]["name"] for j in ids)
+                resolution = "symbolic"
+            key = f'{row["implementation"]}:{s["block"]}:{s["index"]}'
+            families[resolution, family, tuple(ids)].append(key)
+            sites.append(dict(id=key, caller=row["name"], row=i, ordinal=ordinal, targets=ids,
+                              resolution=resolution, family=family,
+                              read_only=s.get("read_only_discharged", False),
+                              step_bound=s.get("step_bound_discharged", False),
+                              caller_read_only="read_only" in row, caller_step_bound="step_bound" in row,
+                              own_steps=all(callees[j]["own_steps"] is not None for j in ids),
+                              own_read_only=all(callees[j]["own_read_only"] for j in ids),
+                              write_frame=all(callees[j]["write_frame"] for j in ids),
+                              resource_frame=all(callees[j]["resource_frame"] for j in ids)))
+    metrics = ("read_only", "step_bound", "caller_read_only", "caller_step_bound",
+               "own_steps", "own_read_only", "write_frame", "resource_frame")
+    totals = {}
+    for kind in ("initializer", "installed", "symbolic", "all"):
+        selected = [s for s in sites if kind == "all" or s["resolution"] == kind]
+        totals[kind] = dict(sites=len(selected), **{k: sum(s[k] for s in selected) for k in metrics})
+    return dict(totals=totals, callees=callees, sites=sites,
+                families=[dict(resolution=k, family=f, targets=js, sites=keys)
+                          for (k, f, js), keys in families.items()])
 
 
 def linked_graph(path, raw, loads, root):

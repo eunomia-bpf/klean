@@ -598,7 +598,7 @@ CALLEE_SWEEP_PRODUCERS = (
 # and the count, so "On `X` ... while on `Y` ... <count> functions
 # with direct calls are closed" binds the count to `Y`, not `X`.
 CALLEE_SWEEP_STATEMENT_RE = re.compile(
-    r"On `([0-9a-f]{7,12})`(?:\s*\([^)]*\))?[^.\n`]*?"
+    r"On `([0-9a-f]{7,12})`(?:\s*\(#\d+\))?[^.\n`]*?"
     r"(\d[\d,]*)\s+functions with direct calls\s+are closed", re.IGNORECASE)
 
 
@@ -629,7 +629,7 @@ def _section_by_anchor(lines, anchor):
     return lines[start:end], len(matches) - 1
 
 
-def check_callee_sweep_producers(text, require_ledger=False):
+def check_callee_sweep_producers(text, require_ledger=False, path=None):
     """Each callee-sweep section must cite its row's producer and count.
 
     Sections are resolved from the metric rows' own `#anchor` links,
@@ -710,14 +710,26 @@ def check_callee_sweep_producers(text, require_ledger=False):
                 f"found {len(statements)}")
             continue
         sha, count = statements[0].group(1), statements[0].group(2)
-        if sha != row_shas[0]:
+        stmt_lineno = next(
+            (n for n, line in section if f"On `{sha}`" in line), section[0][0])
+        # Different abbreviations of one commit are the same producer;
+        # compare resolved identities when a file path gives git a repo
+        # to consult, and fall back to spelling otherwise.
+        same = sha == row_shas[0]
+        if not same and path is not None:
+            resolved_a = _resolve_commit(path, sha)
+            resolved_b = _resolve_commit(path, row_shas[0])
+            if resolved_a is not None and resolved_b is not None:
+                same = resolved_a == resolved_b
+        if not same:
             errors.append(
-                f"#{anchor}: section cites producer `{sha}` but the "
-                f"metric row cites `{row_shas[0]}` for {label}")
+                f"line {stmt_lineno}: section cites producer `{sha}` but "
+                f"line {row['line']}: metric row cites `{row_shas[0]}` "
+                f"for {label}")
         if int(count.replace(",", "")) != row["ClosedForProperty"]:
             errors.append(
-                f"#{anchor}: section states {count} functions with "
-                f"direct calls but the metric row closes "
+                f"line {stmt_lineno}: section states {count} functions with "
+                f"direct calls but line {row['line']}: metric row closes "
                 f"{row['ClosedForProperty']:,} for {label}")
     return errors
 
@@ -1220,7 +1232,7 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                   and (Path(path).parent.parent / "usecases" / "linux").is_dir())
     errors = (row_errors + link_errors + check_loop_bound_series(text)
               + check_callee_sweep_producers(
-                  text, require_ledger=require_ledger and _canonical))
+                  text, require_ledger=require_ledger and _canonical, path=path))
     if require_ledger:
         errors += check_subsystem_consistency(path)
         # Canonical-only requirements (anchor, consolidation revision)

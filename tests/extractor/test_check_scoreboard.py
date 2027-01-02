@@ -623,6 +623,36 @@ class CalleeSweepProducers(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("beeee83a", errors[0])
 
+    def test_backtick_parenthetical_bypass_fails(self):
+        text = self.make().replace(
+            "On `16ac775f` with the IR snapshot below, 241 functions",
+            "On `16ac775f` (actually `beeee83a`) with the IR snapshot "
+            "below, 241 functions")
+        errors = cs.check_callee_sweep_producers(text)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("exactly one producer statement", errors[0])
+        # Canonical entry point must exercise the same rejection.
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "scoreboard.md"
+            p.write_text(text, encoding="utf-8")
+            report = cs.check_scoreboard(p)
+            self.assertTrue(any("exactly one producer statement" in e
+                                for e in report["errors"]))
+
+    def test_same_commit_different_abbreviation_passes_with_git(self):
+        # 7- and 8-char spellings of HEAD resolve to one identity.
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                              capture_output=True, text=True, check=True).stdout.strip()
+        text = self.make(write_sha=head[:7]).replace(
+            "`16ac775f` | 16,979 | 241", f"`{head[:8]}` | 16,979 | 241")
+        self.assertEqual(
+            cs.check_callee_sweep_producers(
+                text, path=ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+    def test_disagreement_names_both_source_lines(self):
+        errors = cs.check_callee_sweep_producers(self.make(write_sha="beeee83a"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 3", errors[0])   # metric row
+        self.assertIn("line 10", errors[0])  # section statement
     def test_second_citation_before_count_binds_to_second(self):
         text = self.make().replace(
             "On `16ac775f` with the IR snapshot below, 241 functions",
@@ -635,7 +665,12 @@ class CalleeSweepProducers(unittest.TestCase):
     def test_ledger_requires_sections_and_unique_pairs(self):
         self.assertTrue(cs.check_callee_sweep_producers(
             self.TABLE, require_ledger=True))
-        dup = self.TABLE + self.TABLE.splitlines()[1] + "\n"
+        dup = self.TABLE + self.TABLE.splitlines()[2] + "\n"
+        self.assertTrue(cs.check_callee_sweep_producers(
+            dup, require_ledger=True))
+        dup_heading = self.make() + "\n### Write exclusion through direct callees\n\nNo count.\n"
+        self.assertTrue(any("matches 2 headings" in e for e in
+                            cs.check_callee_sweep_producers(dup_heading)))
         self.assertTrue(cs.check_callee_sweep_producers(
             dup, require_ledger=True))
 

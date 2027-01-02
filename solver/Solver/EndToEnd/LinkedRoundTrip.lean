@@ -1,12 +1,14 @@
 import Solver.Certificate.LinkedFlow
 import Solver.EndToEnd.LinkedRange
 
-/-! A direct CALL, a straight-line scalar callee and its RET, followed by the
-first instruction at the resumed address. Every instruction fetch
-spans canonical addresses. The bytes come from one executable segment of the
-ELF file and the callee is bound to its symbol. The callee may not write
-memory or RSP, so RET consumes the word that CALL pushed. The statement is
-about the sequential linked machine: no interrupts, faults or other CPUs. -/
+/-! A direct CALL, a scalar callee and its RET, followed by the first
+instruction at the resumed address. The callee may branch and jump, but only
+to higher addresses inside its symbol, so every run through it ends. Every
+instruction fetch spans canonical addresses. The bytes come from one
+executable segment of the ELF file and the callee is bound to its symbol. The
+callee may not write memory or RSP, so RET consumes the word that CALL pushed.
+The statement is about the sequential linked machine: no interrupts, faults or
+other CPUs. -/
 namespace Solver.EndToEnd.LinkedRoundTrip
 open Solver.Core Solver.Machine.Image Solver.Binary.Artifact
 open Solver.Certificate.LinkedFlow X86
@@ -15,19 +17,18 @@ structure Site where
   pc : Nat
   call : List UInt8
   callee : LinkedExit.Entry
-  body : List (List UInt8)
+  /-- Proposed callee instructions with their addresses, in any order. -/
+  body : List (Nat × List UInt8)
   resume : List UInt8
 
 def Site.next (x : Site) : Nat := x.pc + x.call.length
 
-def bodyRows (pc : Nat) : List (List UInt8) → Code
-  | [] => []
-  | bs :: rest => ((pc, true), bs) :: bodyRows (pc + bs.length) rest
+def bodyRows (body : List (Nat × List UInt8)) : Code :=
+  body.map fun r => ((r.1, true), r.2)
 
 /-- The instructions to issue, and the resumed window, which is only fetched. -/
 def Site.code (x : Site) : Code :=
-  ((x.pc, false), x.call) ::
-    (bodyRows x.callee.base x.body ++ [((x.next, false), x.resume)])
+  ((x.pc, false), x.call) :: (bodyRows x.body ++ [((x.next, false), x.resume)])
 
 /-- Segment overrides are outside the scalar fragment. -/
 def plain (bs : List UInt8) : Bool :=
@@ -35,16 +36,24 @@ def plain (bs : List UInt8) : Bool :=
   | 0x64 :: _ | 0x65 :: _ => false
   | _ => true
 
-def checkBody (g : Code) : Nat → List (List UInt8) → Bool
-  | _, [] => false
-  | pc, bs :: rest =>
-    g.lookup (pc, true) == some bs && plain bs && span pc bs.length &&
-      match decode bs with
-      | some (.plain d i) =>
-        i.valid && decide (d ≠ .rsp) && decide (pc + bs.length < 2^64) &&
-          checkBody g (pc + bs.length) rest
-      | some .ret => rest.isEmpty
-      | _ => false
+/-- A canonical callee instruction at a higher address. -/
+def forward (g : Code) (pc : Nat) (target : Val) : Bool :=
+  canonical target && decide (pc < target.toNat) && atKey g target true
+
+/-- One callee instruction inside `[lo, hi)`. Each successor is another callee
+instruction at a higher address. -/
+def checkInner (g : Code) (lo hi pc : Nat) (bs : List UInt8) : Bool :=
+  plain bs && span pc bs.length &&
+  decide (lo ≤ pc ∧ 0 < bs.length ∧ pc + bs.length ≤ hi ∧ pc + bs.length < 2^64) &&
+    match decode bs with
+    | some (.plain d i) =>
+      i.valid && decide (d ≠ .rsp) && atKey g (BitVec.ofNat 64 (pc + bs.length)) true
+    | some (.branch _ k) =>
+      forward g pc (BitVec.ofNat 64 (pc + bs.length) + k) &&
+        atKey g (BitVec.ofNat 64 (pc + bs.length)) true
+    | some (.jump k) => forward g pc (BitVec.ofNat 64 (pc + bs.length) + k)
+    | some .ret => true
+    | _ => false
 
 def Site.check (x : Site) : Bool :=
   x.code.lookup (x.pc, false) == some x.call && decide (x.next < 2^64) &&
@@ -55,8 +64,9 @@ def Site.check (x : Site) : Bool :=
       canonical (BitVec.ofNat 64 x.next + k) &&
         (BitVec.ofNat 64 x.next + k).toNat == x.callee.base
     | _ => false) &&
-  checkBody x.code x.callee.base x.body &&
-  decide (x.body.flatten.length ≤ x.callee.size) &&
+  atKey x.code (BitVec.ofNat 64 x.callee.base) true &&
+  x.body.all (fun r =>
+    checkInner x.code x.callee.base (x.callee.base + x.callee.size) r.1 r.2) &&
   (Solver.Binary.decode x.resume).isSome
 
 private theorem cpu_retire (s : State) (b : Cpu) (k : Option Bool) :
@@ -89,48 +99,99 @@ structure Popped (next : Val) (s t : State) : Prop where
   mem : (cpu t).mem = (cpu s).mem
   text : t.memory = s.memory
 
-theorem walk {g : Code} {next : Val} (canon : canonical next = true) :
-    ∀ (body : List (List UInt8)) (pc : Nat) (s : State),
-      checkBody g pc body = true → Bound g s.memory → context s = some true →
-      (cpu s).stopped = false → (cpu s).rip.toNat = pc → pc < 2^64 →
-      saved (cpu s) = next →
-      ∃ t, Steps (machine g) s (List.replicate body.length .tau) t ∧ Popped next s t := by
-  intro body
-  induction body with
-  | nil => simp [checkBody]
-  | cons bs rest ih =>
-    intro pc s ok bound ctx live rip small word
-    simp only [checkBody, Bool.and_eq_true, beq_iff_eq] at ok
-    obtain ⟨⟨⟨found, _⟩, _⟩, ok⟩ := ok
+/-- Every callee instruction that can be issued passed `checkInner`. -/
+def Closed (g : Code) (lo hi : Nat) : Prop :=
+  ∀ pc bs, g.lookup (pc, true) = some bs → checkInner g lo hi pc bs = true
+
+/-- From any checked callee instruction the run reaches RET and returns. Each
+step moves to a higher address, which bounds the number of steps. -/
+theorem walk {g : Code} {next : Val} {lo hi : Nat} (canon : canonical next = true)
+    (closed : Closed g lo hi) :
+    ∀ (fuel : Nat) (s : State), hi - (cpu s).rip.toNat ≤ fuel →
+      atKey g (cpu s).rip true = true → Bound g s.memory → context s = some true →
+      (cpu s).stopped = false → saved (cpu s) = next →
+      ∃ n t, n ≤ fuel ∧ Steps (machine g) s (List.replicate n .tau) t ∧ Popped next s t := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro s left here _ _ _ _
+    obtain ⟨bs, found⟩ := Option.isSome_iff_exists.mp here
+    have ok := closed _ _ found
+    simp only [checkInner, Bool.and_eq_true, decide_eq_true_eq] at ok
+    omega
+  | succ fuel ih =>
+    intro s left here bound ctx live word
+    obtain ⟨bs, found⟩ := Option.isSome_iff_exists.mp here
+    have ok := closed _ _ found
+    simp only [checkInner, Bool.and_eq_true, decide_eq_true_eq] at ok
+    obtain ⟨⟨_, range⟩, ok⟩ := ok
+    obtain ⟨_, long, inside, small⟩ := range
+    have at' : ((cpu s).rip + BitVec.ofNat 64 bs.length) =
+        BitVec.ofNat 64 ((cpu s).rip.toNat + bs.length) := by
+      rw [BitVec.ofNat_add, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    have above : (BitVec.ofNat 64 ((cpu s).rip.toNat + bs.length)).toNat =
+        (cpu s).rip.toNat + bs.length := by
+      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]
     cases dec : decode bs with
     | none => simp [dec] at ok
     | some i =>
       rw [dec] at ok
-      have step := issued bound ctx live rip found dec
+      have step := issued bound ctx live rfl found dec
+      have legal := legal_decode dec
+      -- A step that keeps memory and RSP and moves forward reaches RET by induction.
+      have onward : ∀ b : Cpu, X86.step ⟨i.op, bs.length⟩ (cpu s) = b →
+          i.resume true = some true → b.mem = (cpu s).mem →
+          b.regs.get .rsp = (cpu s).regs.get .rsp → b.stopped = false →
+          (cpu s).rip.toNat < b.rip.toNat → atKey g b.rip true = true →
+          ∃ n t, n ≤ fuel + 1 ∧ Steps (machine g) s (List.replicate n .tau) t ∧
+            Popped next s t := by
+        intro b after stay mem sp alive higher there
+        rw [after, stay] at step
+        let u := retire s b (some true)
+        have kept : saved (cpu u) = next := by
+          simpa only [u, cpu_retire, saved, Cpu.readMem, sp, mem] using word
+        obtain ⟨n, t, short, path, done⟩ := ih u
+          (by simp only [u, cpu_retire]; omega) (by simpa only [u, cpu_retire] using there)
+          bound (context_retire ..) (by simpa only [u, cpu_retire] using alive) kept
+        refine ⟨n + 1, t, by omega, .step step path,
+          done.context, done.live, done.rip, ?_, ?_, done.text⟩
+        · rw [done.stack]
+          simp only [u, cpu_retire, sp]
+        · rw [done.mem]
+          simp only [u, cpu_retire, mem]
       cases i <;> try contradiction
       case plain d op =>
         simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
-        obtain ⟨⟨⟨valid, safe⟩, below⟩, tail⟩ := ok
-        obtain ⟨mem, after, alive, sp⟩ :=
-          scalar_frame d op bs.length (cpu s) live (legal_decode dec) valid
-        let u := retire s (X86.step ⟨op.op d, bs.length⟩ (cpu s)) (some true)
-        have at' : (cpu u).rip.toNat = pc + bs.length := by
-          simp only [u, cpu_retire, after]
-          rw [BitVec.toNat_add, rip, BitVec.toNat_ofNat]
+        obtain ⟨⟨valid, safe⟩, there⟩ := ok
+        obtain ⟨mem, rip, alive, sp⟩ :=
+          scalar_frame d op bs.length (cpu s) live legal valid
+        refine onward _ rfl rfl mem (sp safe) alive ?_ ?_
+        · rw [show (Action.plain d op).op = op.op d from rfl, rip, at', above]
           omega
-        have kept : saved (cpu u) = next := by
-          simpa only [u, cpu_retire, saved, Cpu.readMem, sp safe, mem] using word
-        obtain ⟨t, path, done⟩ := ih (pc + bs.length) u tail bound (context_retire ..)
-          (by simpa only [u, cpu_retire] using alive) at' below kept
-        refine ⟨t, .step step path, done.context, done.live, done.rip, ?_, ?_, done.text⟩
-        · rw [done.stack]
-          simp only [u, cpu_retire, sp safe]
-        · rw [done.mem]
-          simp only [u, cpu_retire, mem]
+        · rw [show (Action.plain d op).op = op.op d from rfl, rip, at']
+          exact there
+      case branch c k =>
+        simp only [forward, Bool.and_eq_true, decide_eq_true_eq] at ok
+        obtain ⟨⟨⟨target, higher⟩, there⟩, skip⟩ := ok
+        change (Op.jcc c k).lockIllegal = false at legal
+        cases taken : c.eval (cpu s).flags
+        · refine onward ((cpu s).setRip ((cpu s).rip + BitVec.ofNat 64 bs.length))
+            (by simp [Action.op, X86.step, live, taken]) rfl rfl rfl live ?_ ?_
+          · simp only [Cpu.setRip, at', above]
+            omega
+          · simpa only [Cpu.setRip, at'] using skip
+        · refine onward ((cpu s).setRip (BitVec.ofNat 64 ((cpu s).rip.toNat + bs.length) + k))
+            (by simp [Action.op, X86.step, live, taken, at', Cpu.setRipChecked, Cpu.setRip, target])
+            rfl rfl rfl live higher there
+      case jump k =>
+        simp only [forward, Bool.and_eq_true, decide_eq_true_eq] at ok
+        obtain ⟨⟨target, higher⟩, there⟩ := ok
+        exact onward ((cpu s).setRip (BitVec.ofNat 64 ((cpu s).rip.toNat + bs.length) + k))
+          (by simp_all [Action.op, X86.step, Op.lockIllegal, Cpu.setRipChecked, Cpu.setRip])
+          rfl rfl rfl live higher there
       case ret =>
-        obtain rfl := List.isEmpty_iff.mp ok
         unfold saved at word
-        refine ⟨_, .step step (.refl _), ?_, ?_, ?_, ?_, ?_, rfl⟩ <;>
+        refine ⟨1, _, by omega, .step step (.refl _), ?_, ?_, ?_, ?_, ?_, rfl⟩ <;>
           simp [cpu_retire, context_retire, Solver.Certificate.LinkedFlow.Action.op,
             Solver.Certificate.LinkedFlow.Action.resume, X86.step, live, word, canon,
             Cpu.setReg] <;> exact live
@@ -161,19 +222,35 @@ private theorem deterministic {g : Code} {s t u : State} {tr : Trace}
       cases Option.some.inj (e₁.symm.trans e₂)
       exact ih rest
 
-/-- Every run of the call, the callee body and its RET ends at the
-continuation, and such a run exists. -/
+/-- Some run of the call, a forward path through the callee and its RET ends
+at the continuation. The machine is deterministic, so every run of that length
+ends in the same state. -/
 def RoundTrip (x : Site) : Prop :=
   ∀ s : State, context s = some false → (cpu s).stopped = false →
     (cpu s).rip.toNat = x.pc → Bound x.code s.memory →
-    ∃ t, Steps (machine x.code) s (List.replicate (x.body.length + 1) .tau) t ∧
-      Returned x s t ∧
-      ∀ u, Steps (machine x.code) s (List.replicate (x.body.length + 1) .tau) u → u = t
+    ∃ n t, n ≤ x.callee.size + 1 ∧
+      Steps (machine x.code) s (List.replicate n .tau) t ∧ Returned x s t ∧
+      ∀ u, Steps (machine x.code) s (List.replicate n .tau) u → u = t
+
+private theorem closed {x : Site} {lo hi : Nat}
+    (all : x.body.all (fun r => checkInner x.code lo hi r.1 r.2) = true) :
+    Closed x.code lo hi := by
+  intro pc bs found
+  have member := row found
+  simp only [Site.code, List.mem_cons, List.mem_append, List.not_mem_nil, or_false,
+    Prod.mk.injEq] at member
+  rcases member with ⟨key, _⟩ | member | ⟨⟨_, no⟩, _⟩
+  · simp at key
+  · obtain ⟨r, inside, same⟩ := List.mem_map.mp member
+    simp only [Prod.mk.injEq] at same
+    obtain ⟨⟨rfl, _⟩, rfl⟩ := same
+    exact List.all_eq_true.mp all r inside
+  · cases no
 
 theorem roundTrip {x : Site} (ok : x.check = true) : RoundTrip x := by
   intro s ctx live rip bound
   simp only [Site.check, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨found, small⟩, canon⟩, _⟩, _⟩, call⟩, body⟩, _⟩, resume⟩ := ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨found, small⟩, canon⟩, _⟩, _⟩, call⟩, entry⟩, body⟩, resume⟩ := ok
   cases dec : decode x.call with
   | none => simp [dec] at call
   | some i =>
@@ -201,11 +278,23 @@ theorem roundTrip {x : Site} (ok : x.check = true) : RoundTrip x := by
         simp [entered, Cpu.push, Cpu.writeMem, Cpu.setReg, Value.writeView]
       have kept : (cpu u).mem = ((cpu s).push .q (BitVec.ofNat 64 x.next)).mem := by
         rw [entered]
-      obtain ⟨t, path, done⟩ := walk canon x.body x.callee.base u body bound
-        (context_retire ..) (by rw [entered]; exact live)
-        (by rw [entered]; exact target)
-        (by rw [← target]; exact (BitVec.ofNat 64 x.next + k).isLt) word
-      have whole : Steps (machine x.code) s (List.replicate (x.body.length + 1) .tau) t :=
+      have start : (cpu u).rip = BitVec.ofNat 64 x.callee.base := by
+        rw [entered]
+        apply BitVec.eq_of_toNat_eq
+        have low : x.callee.base < 2^64 := by
+          rw [← target]; exact (BitVec.ofNat 64 x.next + k).isLt
+        simpa only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt low] using target
+      obtain ⟨n, t, short, path, done⟩ := walk canon (closed body)
+        x.callee.size u
+        (by
+          rw [start, BitVec.toNat_ofNat]
+          have low : x.callee.base < 2^64 := by
+            rw [← target]; exact (BitVec.ofNat 64 x.next + k).isLt
+          rw [Nat.mod_eq_of_lt low]
+          omega)
+        (by rw [start]; exact entry) bound (context_retire ..)
+        (by rw [entered]; exact live) word
+      have whole : Steps (machine x.code) s (List.replicate (n + 1) .tau) t :=
         .step step path
       have resumeRow : ((x.next, false), x.resume) ∈ x.code :=
         List.mem_cons_of_mem _ (List.mem_append_right _ List.mem_cons_self)
@@ -214,7 +303,8 @@ theorem roundTrip {x : Site} (ok : x.check = true) : RoundTrip x := by
       have data : (cpu t).mem = ((cpu s).push .q (BitVec.ofNat 64 x.next)).mem :=
         done.mem.trans kept
       have text : t.memory = s.memory := done.text
-      refine ⟨t, whole, ⟨done.context, done.live, at', ?_, data, ?_, text, ?_, resume⟩,
+      refine ⟨n + 1, t, by omega, whole,
+        ⟨done.context, done.live, at', ?_, data, ?_, text, ?_, resume⟩,
         fun v other => deterministic other whole⟩
       · rw [done.stack, sp, BitVec.sub_add_cancel]
       · have := word

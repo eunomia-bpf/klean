@@ -443,8 +443,45 @@ def replay_allocated(elf, work, ranges, insns, raw):
                            ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
+def forward_body(insns, base, size):
+    """Callee instructions reachable by falling through and by forward jumps.
+
+    Returns None at a transfer that leaves the fragment. Lean rechecks each row.
+    """
+    end, todo, body, returns = base + size, [base], {}, False
+    while todo:
+        at = todo.pop()
+        if at in body:
+            continue
+        part = insns.get(at)
+        if not part or not base <= at < end or at + len(part) > end:
+            return None
+        body[at] = part
+        if part == b"\xc3":
+            returns = True
+            continue
+        # Calls, other returns and segment overrides leave the fragment.
+        if part[0] in (0x64, 0x65, 0xc2, 0xe8):
+            return None
+        after = at + len(part)
+        short = len(part) == 2 and (part[0] & 0xf0 == 0x70 or part[0] == 0xeb)
+        near = (len(part) == 6 and part[0] == 0x0f and part[1] & 0xf0 == 0x80
+                or len(part) == 5 and part[0] == 0xe9)
+        if not short and not near:
+            todo.append(after)
+            continue
+        offset = part[1:] if short else part[-4:]
+        target = after + int.from_bytes(offset, "little", signed=True)
+        if target <= at:
+            return None
+        todo.append(target)
+        if part[0] not in (0xe9, 0xeb):
+            todo.append(after)
+    return sorted(body.items()) if returns else None
+
+
 def replay_round_trips(elf, work, ranges, insns, raw):
-    """Direct CALL sites whose callee runs straight to a one-byte RET.
+    """Direct CALL sites whose callee moves only forward to a one-byte RET.
 
     The search only proposes instruction boundaries. Lean binds the callee to
     its symbol, reads every byte from the ELF file and checks each instruction.
@@ -456,18 +493,6 @@ def replay_round_trips(elf, work, ranges, insns, raw):
         extents[key[0]].append(key)
     proposals, missed, paths = [], Counter(), {}
 
-    def path(key):
-        at, body = key[0], []
-        while at < sum(key) and (part := insns.get(at)):
-            body.append(part)
-            if part == b"\xc3":
-                return body
-            # Any other transfer, or a segment override, leaves the fragment.
-            if part[0] in (0x64, 0x65, 0xc2, 0xe8, 0xe9, 0xeb):
-                return None
-            at += len(part)
-        return None
-
     for pc, call in sorted(insns.items()):
         if len(call) != 5 or call[0] != 0xe8:
             continue
@@ -478,13 +503,13 @@ def replay_round_trips(elf, work, ranges, insns, raw):
             continue
         key = extents[target][0]
         if key not in paths:
-            paths[key] = path(key)
+            paths[key] = forward_body(insns, *key)
         body, resume = paths[key], insns.get(pc + 5)
         if body is None or resume is None:
-            missed["callee_not_straight" if body is None else "no_continuation"] += 1
+            missed["callee_outside_fragment" if body is None else "no_continuation"] += 1
             continue
         src = pointers.locate(loads, pc, 5 + len(resume))
-        dst = pointers.locate(loads, target, sum(map(len, body)))
+        dst = pointers.locate(loads, target, body[-1][0] + len(body[-1][1]) - target)
         if not src or not dst or src[0] != dst[0] or not src[2] & 1:
             missed["not_one_executable_segment"] += 1
             continue
@@ -498,7 +523,7 @@ def replay_round_trips(elf, work, ranges, insns, raw):
     def site(p):
         _, pc, call, key, body, resume = p
         return (f"⟨{pc}, {list(call)}, {entry(key)}, "
-                f"[{', '.join(str(list(b)) for b in body)}], {list(resume)}⟩")
+                f"[{', '.join(f'({at}, {list(b)})' for at, b in body)}], {list(resume)}⟩")
 
     # Lean filters with the same predicate that the theorems then check.
     probe = work / "RoundTripProbe.lean"
@@ -530,14 +555,15 @@ def replay_round_trips(elf, work, ranges, insns, raw):
                             "(by decide +kernel)")
             rows.append(dict(pc=hex(pc), resume_pc=hex(pc + 5), target=hex(key[0]),
                              target_extent=key[1], target_symbols=sorted(ranges[key]),
-                             call=call.hex(), widths=list(map(len, body)),
-                             body=b"".join(body).hex(), resume=resume.hex(), theorem=name,
+                             call=call.hex(),
+                             body=[[at - key[0], b.hex()] for at, b in body],
+                             resume=resume.hex(), theorem=name,
                              residual=[]))
     subprocess.run(["lake", "env", "lean", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
     return receipt_report(
         proof, work / "round-trips.jsonl", rows, missed["direct_calls"],
-        property="Direct CALL, straight-line scalar callee, RET and decode at the resumed address",
+        property="Direct CALL, forward scalar callee, RET and decode at the resumed address",
         unit="distinct direct CALL site", targets=len({r["target"] for r in rows}), missed=missed)
 
 

@@ -105,6 +105,10 @@ def check_round_trips(work):
     source, elf, out = work / "trips.S", work / "trips", work / "round-trips"
     leaves = {
         "good": "lea 1(%rdi),%rax; ret",
+        # Two paths to two RETs, one behind a forward jump.
+        "fork": "test %rdi,%rdi; je 1f; jmp 2f; 1: ret; 2: lea 1(%rdi),%rax; ret",
+        # A backward branch has no step bound from the addresses alone.
+        "loop": "1: dec %rdi; jne 1b; ret",
         # Both run straight to RET and are refused by the Lean predicate.
         "smash": "movq $0,(%rsp); ret",
         "shift_stack": "add $8,%rsp; ret",
@@ -117,20 +121,36 @@ def check_round_trips(work):
     result = json.loads(subprocess.check_output(
         [SOLVE, "linked", elf, "--round-trips", "--work-dir", out], cwd=ROOT, text=True))
     report = result["round_trips"]
-    assert report["tiers"] == dict(Extracted=3, LocallyCertified=1,
-                                   ConditionallyMachineVerified=1, ClosedForProperty=1), report
+    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
     assert report["missed"]["rejected"] == 2, report
-    row, = map(json.loads, (out / "round-trips.jsonl").read_text().splitlines())
-    assert row["target_symbols"] == ["good"] and row["resume"] == "b801000000", row
+    assert report["missed"]["callee_outside_fragment"] == 1, report
+    rows = [json.loads(line) for line in (out / "round-trips.jsonl").read_text().splitlines()]
+    assert [r["target_symbols"] for r in rows] == [["good"], ["fork"]], rows
+    row, fork = rows
+    assert row["resume"] == "b801000000", row
 
     proof = (out / "RoundTrips.lean").read_text()
     resume = str(list(bytes.fromhex(row["resume"])))
-    body = str([list(bytes.fromhex("488d4701")), [0xc3]])
-    assert resume in proof and body in proof
+    base = int(row["target"], 16)
+
+    def claim(*rows):
+        return "[" + ", ".join(f"({at}, {list(bytes.fromhex(b))})" for at, b in rows) + "]"
+
+    body = claim((base, "488d4701"), (base + 4, "c3"))
+    start = int(fork["target"], 16)
+    forked = claim(*((start + at, b) for at, b in fork["body"]))
+    assert resume in proof and body in proof and forked in proof
+    # The taken arm's RET, and the same callee with its JE turned backward.
+    taken = claim(*((start + at, b) for at, b in fork["body"] if at != 7))
+    backward = forked.replace("[116, 2]", "[116, 251]")
     for old, new in (
             # Another continuation, and a callee that overwrites the saved word.
             (resume, str(list(bytes.fromhex("b802000000")))),
-            (body, str([list(bytes.fromhex("48c7042400000000")), [0xc3]]))):
+            (body, claim((base, "48c7042400000000"), (base + 8, "c3"))),
+            # A branch with no checked destination, or one going backward.
+            (forked, taken),
+            (forked, backward)):
         bad = work / "WrongRoundTrip.lean"
         bad.write_text(proof.replace(old, new, 1))
         rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,

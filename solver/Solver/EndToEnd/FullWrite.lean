@@ -1155,6 +1155,7 @@ at a GS offset. -/
 inductive Addr where
   | gs (off : X86.Val)
   | via (pointer off : X86.Val)
+  | abs (addr : X86.Val)
   deriving DecidableEq
 
 /-- Stack word `n` counts up from a base below the saved register frame. -/
@@ -1179,6 +1180,7 @@ def Env.slot (e : Env) (n : Nat) : X86.Val := e.base + BitVec.ofNat 64 (8 * n)
 def Env.loc (e : Env) : Addr → X86.Val
   | .gs off => e.gs + off
   | .via pointer off => e.mem.readSize .q (e.gs + pointer) + off
+  | .abs addr => addr
 
 def Env.eval (e : Env) : Term → X86.Val
   | .reg r => e.regs.get r
@@ -1241,6 +1243,7 @@ def Sym.at (σ : Sym) (ea : Ea) (nr : X86.Val) : Option Loc :=
   | none, none =>
     if ea.seg = some .gs then
       some (.data (.gs (if ea.ripRel then nr + ea.disp else ea.disp)))
+    else if ea.seg = none ∧ ea.ripRel = false then some (.data (.abs ea.disp))
     else none
   | none, some r =>
     if ea.seg = none ∧ ea.ripRel = false then
@@ -1251,7 +1254,8 @@ def Sym.at (σ : Sym) (ea : Ea) (nr : X86.Val) : Option Loc :=
     else none
 
 def narrow (size : X86.Size) (byte : Nat) : Bool :=
-  (size = .q ∧ byte = 0) ∨ (size = .d ∧ byte = 0) ∨ (size = .w ∧ byte ≤ 1)
+  (size = .q ∧ byte = 0) ∨ (size = .d ∧ byte = 0) ∨ (size = .w ∧ byte ≤ 1) ∨
+    (size = .b ∧ byte = 0)
 
 def load (f : Facts) (σ : Sym) (size : X86.Size) : Loc → Option Term
   | .stack n byte =>
@@ -1490,21 +1494,23 @@ theorem read_part (m : X86.Mem) (a : X86.Val) (size : X86.Size) (byte : Nat)
     m.readSize size (a + BitVec.ofNat 64 byte) =
       X86.Value.trunc size (m.readSize .q a >>> (8 * byte)) := by
   have cases : (size = .q ∧ byte = 0) ∨ (size = .d ∧ byte = 0) ∨ (size = .w ∧ byte = 0) ∨
-      (size = .w ∧ byte = 1) := by
+      (size = .w ∧ byte = 1) ∨ (size = .b ∧ byte = 0) := by
     simp only [narrow, decide_eq_true_eq] at ok
-    rcases ok with h | h | ⟨h, le⟩
+    rcases ok with h | h | ⟨h, le⟩ | h
     · exact .inl h
     · exact .inr (.inl h)
     · rcases Nat.le_one_iff_eq_zero_or_eq_one.mp le with rfl | rfl
       · exact .inr (.inr (.inl ⟨h, rfl⟩))
-      · exact .inr (.inr (.inr ⟨h, rfl⟩))
-  rcases cases with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+      · exact .inr (.inr (.inr (.inl ⟨h, rfl⟩)))
+    · exact .inr (.inr (.inr (.inr h)))
+  rcases cases with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
   · rw [show a + BitVec.ofNat 64 0 = a from BitVec.add_zero a, Nat.mul_zero,
       BitVec.ushiftRight_zero]
     exact (BitVec.and_allOnes (x := m.readSize .q a)).symm
   all_goals
     simp only [X86.Mem.readSize, show X86.Size.q.bytes = 8 by rfl, show X86.Size.d.bytes = 4 by rfl,
-      show X86.Size.w.bytes = 2 by rfl, X86.Mem.readN, X86.Value.trunc,
+      show X86.Size.w.bytes = 2 by rfl, show X86.Size.b.bytes = 1 by rfl, X86.Mem.readN,
+      X86.Value.trunc, show X86.Size.b.mask = (BitVec.allOnes 8).setWidth 64 by rfl,
       show X86.Size.d.mask = (BitVec.allOnes 32).setWidth 64 by rfl,
       show X86.Size.w.mask = (BitVec.allOnes 16).setWidth 64 by rfl, BitVec.add_assoc, Nat.mul_zero, BitVec.ushiftRight_zero,
       show a + BitVec.ofNat 64 0 = a from BitVec.add_zero a,
@@ -1611,12 +1617,17 @@ theorem address {ea : Ea} {nr : X86.Val} {l : Loc} (m : Models e f σ a)
   unfold Sym.at at found
   split at found <;> try contradiction
   · rename_i index base
-    split at found <;> try contradiction
-    rename_i seg
-    cases found
-    rw [seg, _root_.X86.Cpu.segBase_gs, m.gs]
-    simp only [_root_.X86.Ea.offset, index, base]
-    cases h : ea.ripRel <;> simp [Env.place, Env.loc]
+    split at found
+    · rename_i seg
+      cases found
+      rw [seg, _root_.X86.Cpu.segBase_gs, m.gs]
+      simp only [_root_.X86.Ea.offset, index, base]
+      cases h : ea.ripRel <;> simp [Env.place, Env.loc]
+    · split at found <;> try contradiction
+      rename_i plain
+      cases found
+      rw [plain.1, _root_.X86.Cpu.segBase_none]
+      simp [_root_.X86.Ea.offset, plain.2, base, index, Env.place, Env.loc]
   · rename_i r index base
     split at found <;> try contradiction
     rename_i plain
@@ -2241,18 +2252,16 @@ theorem symRun_sound {e : Env} {f : Facts} {qs : List Binary.Slice} {σ σ' : Sy
     exact ⟨c, by rw [exec, ran]; exact tail, last⟩
 
 /-- The proposed body: the instructions up to the call into the dispatcher,
-the dispatcher up to its jump into the system call service, then up to its
-call of the exit work, then through its return. -/
+the dispatcher up to its jump into the system call service, then everything
+after the service returns, including the calls made on the way out. -/
 structure Code where
   facts : Facts
   setup : List Binary.Slice
   route : List Binary.Slice
-  middle : List Binary.Slice
   leave : List Binary.Slice
   service : X86.Val
-  prepare : X86.Val
 
-def Code.cuts (c : Code) : List Binary.Slice := c.setup ++ c.route ++ c.middle ++ c.leave
+def Code.cuts (c : Code) : List Binary.Slice := c.setup ++ c.route ++ c.leave
 
 end Dispatch
 
@@ -2279,19 +2288,15 @@ def Code.start (h : Handler) (number : X86.Val) : Sym :=
     regs := [(.rsp, some (.stack depth)), (.rax, some (.lit number))]
     cells := h.pushes.zipIdx.map fun q => (frameWord h q.2, slotTerm q.1) }
 
-/-- Run the four parts. Between them the code leaves for the system call
-service and then for the exit work. The states returned are those at the
-entry of the body, at the jump into the service and after the final return. -/
+/-- Run the three parts. The code leaves only once, for the system call
+service. The states returned are those at the entry of the body, at the jump
+into the service and after the final return. -/
 def Code.replay (c : Code) (h : Handler) (number : X86.Val) : Option (Sym × Sym × Sym) :=
   (symRun c.facts c.setup (Code.start h number)).bind fun called =>
   (symRun c.facts c.route called).bind fun entry =>
   if entry.pc = c.service then
     (entry.returns (some .count)).bind fun served =>
-    (symRun c.facts c.middle served).bind fun prepared =>
-    if prepared.pc = c.prepare then
-      (prepared.returns none).bind fun resumed =>
-      (symRun c.facts c.leave resumed).map fun last => (called, entry, last)
-    else none
+    (symRun c.facts c.leave served).map fun last => (called, entry, last)
   else none
 
 /-- The service receives the caller's three arguments. The body returns to
@@ -2421,9 +2426,9 @@ theorem Code.models {c : Code} {h : Handler} {a : _root_.X86.Cpu} {number count 
     have apart := quiet.sound.apart d hd (frameWord h i) (by rw [size]; unfold frameWord; omega)
     rwa [frame_slot h a count lt] at apart
 
-/-- The decoded body, returning from its two outside calls, meets the frame
+/-- The decoded body, returning from the system call service, meets the frame
 obligation which the decoded exit needs. -/
-theorem Code.body {c : Code} {h : Handler} {a saved called entry served prepared resumed last :
+theorem Code.body {c : Code} {h : Handler} {a saved called entry served last :
     _root_.X86.Cpu} {number count : X86.Val} (ok : h.Checked) (checked : c.Checked h number)
     (live : a.stopped = false) (start : a.rip.toNat = h.store.pc) (stack : h.Stack a)
     (quiet : c.Quiet h a count) (call : a.regs.get .rax = number)
@@ -2431,9 +2436,7 @@ theorem Code.body {c : Code} {h : Handler} {a saved called entry served prepared
     (route : exec c.route called = some entry)
     (service : Returns (env h a count) c.facts entry served)
     (result : served.regs.get .rax = count)
-    (middle : exec c.middle served = some prepared)
-    (work : Returns (env h a count) c.facts prepared resumed)
-    (leave : exec c.leave resumed = some last) :
+    (leave : exec c.leave served = some last) :
     h.Body a saved last count := by
   unfold Code.Checked at checked
   split at checked <;> try contradiction
@@ -2444,10 +2447,8 @@ theorem Code.body {c : Code} {h : Handler} {a saved called entry served prepared
   obtain ⟨s1, first, s2, second, replayed⟩ := replayed
   split at replayed <;> try contradiction
   simp only [Option.bind_eq_some_iff] at replayed
-  obtain ⟨s3, returned, s4, third, replayed⟩ := replayed
-  split at replayed <;> try contradiction
-  simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at replayed
-  obtain ⟨s5, returned', s6, fourth, same⟩ := replayed
+  simp only [Option.map_eq_some_iff] at replayed
+  obtain ⟨s3, returned, s4, third, same⟩ := replayed
   cases same
   have sound := quiet.sound
   obtain ⟨saved', save', m0⟩ := Code.models ok live start stack quiet size call
@@ -2457,11 +2458,8 @@ theorem Code.body {c : Code} {h : Handler} {a saved called entry served prepared
   obtain ⟨b2, run2, m2⟩ := symRun_sound m1 sound second
   cases route.symm.trans run2
   have m3 := returns_sound m2 returned service fun t h => by cases h; exact result
-  obtain ⟨b4, run4, m4⟩ := symRun_sound m3 sound third
-  cases middle.symm.trans run4
-  have m5 := returns_sound m4 returned' work fun _ h => by cases h
-  obtain ⟨b6, run6, m6⟩ := symRun_sound m5 sound fourth
-  cases leave.symm.trans run6
+  obtain ⟨b4, run4, m6⟩ := symRun_sound m3 sound third
+  cases leave.symm.trans run4
   have frameAt (i : Nat) (lt : i < h.words) (t : Term)
       (cell : σl.cell (frameWord h i) = some t) :
       last.mem.readSize .q (h.top a + slot i) = (env h a count).eval t := by
@@ -2536,32 +2534,36 @@ def Code.Text (k : Code) (l : Layout) (ram : PhysicalMemory) : Prop :=
   ∀ q ∈ k.cuts, Image.fetch ram (l.phys q.pc) q.bytes.length = q.bytes
 
 open Solver.Binary.Artifact in
+/-- The body may span several loadable segments, such as the text segment and
+the one holding out-of-line alternative stubs. The latter need not be marked
+executable by the file: the booted kernel installs its own permissions. -/
 theorem Code.loaded {k : Code} {l : Layout} {f : File} {pi : Image.Image}
-    {r : Solver.Binary.Artifact.Mapping}
-    (phys : Image.parse f.bytes true = some pi) (pv : r.ok f) (pm : r.segment f ∈ pi.segments)
-    (bytes : ∀ q ∈ k.cuts, r.base ≤ l.phys q.pc ∧
+    {rs : List Solver.Binary.Artifact.Mapping}
+    (phys : Image.parse f.bytes true = some pi)
+    (mapped : ∀ r ∈ rs, r.ok f ∧ ∃ exec, r.segment f exec ∈ pi.segments)
+    (bytes : ∀ q ∈ k.cuts, ∃ r ∈ rs, r.base ≤ l.phys q.pc ∧
       l.phys q.pc + q.bytes.length ≤ r.base + r.len ∧
       f.slice (r.off + (l.phys q.pc - r.base)) q.bytes.length = q.bytes) :
     ∀ before, k.Text l (Image.load pi before) := by
   intro before q hq
-  obtain ⟨low, high, slice⟩ := bytes q hq
+  obtain ⟨r, member, low, high, slice⟩ := bytes q hq
+  obtain ⟨pv, _, pm⟩ := mapped r member
   exact (fetch_slice pv pm (Image.load_loaded (Image.parse_check phys) before) low high).trans slice
 
 end Dispatch
 
 /-- The register file at SYSRET is the output of the decoded save, body and
-exit. The system call service and the exit work are assumed only to return
-under the calling convention, the service with the copied byte count. -/
+exit, including the exit work. Only the system call service is assumed: that it
+returns under the calling convention with the copied byte count. -/
 def Handled (x : Context p c) (b : Arch.X86.State) (h : Handler) (k : Dispatch.Code) : Prop :=
   let count := BitVec.ofNat 64 (x.copied b).done
-  ∃ data gs saved called entry served prepared resumed body z,
+  ∃ data gs saved called entry served body z,
     let a := h.start b data gs
     let e := Dispatch.env h a count
     h.Stack a ∧ k.Quiet h a count ∧ UserSegment.run h.save a = some saved ∧
     Dispatch.exec k.setup saved = some called ∧ Dispatch.exec k.route called = some entry ∧
     Dispatch.Returns e k.facts entry served ∧ served.regs.get .rax = count ∧
-    Dispatch.exec k.middle served = some prepared ∧
-    Dispatch.Returns e k.facts prepared resumed ∧ Dispatch.exec k.leave resumed = some body ∧
+    Dispatch.exec k.leave served = some body ∧
     UserSegment.run h.restore body = some z ∧ x.regs = z.regs
 
 private theorem start_pc {h : Handler} (ok : h.Checked) (b : Arch.X86.State) (data : X86.Mem)
@@ -2582,12 +2584,12 @@ private theorem start_number (h : Handler) (b : Arch.X86.State) (data : X86.Mem)
 theorem Handled.ready {x : Context p c} {b : Arch.X86.State} {h : Handler} {k : Dispatch.Code}
     {number : X86.Val} (ok : h.Checked) (checked : k.Checked h number)
     (call : b.isa.regs.get .rax = number) (handled : Handled x b h k) : Ready x b := by
-  obtain ⟨data, gs, saved, called, entry, served, prepared, resumed, body, z, stack, quiet, save,
-    setup, route, service, result, middle, work, leave, restore, regs⟩ := handled
+  obtain ⟨data, gs, saved, called, entry, served, body, z, stack, quiet, save,
+    setup, route, service, result, leave, restore, regs⟩ := handled
   have start := start_pc ok b data gs
   have live : (h.start b data gs).stopped = false := rfl
   have frame := Dispatch.Code.body ok checked live start stack quiet
-    ((start_number h b data gs).trans call) save setup route service result middle work leave
+    ((start_number h b data gs).trans call) save setup route service result leave
   obtain ⟨saved', save', after'⟩ := h.restores ok (h.start b data gs) live start stack
   cases save.symm.trans save'
   obtain ⟨z', restore', restored⟩ := after' body _ frame
@@ -2598,8 +2600,8 @@ theorem Handled.ready {x : Context p c} {b : Arch.X86.State} {h : Handler} {k : 
   · rw [regs, restored, ite_eq_left rfl]
 
 /-- The premises of `Handled` are satisfiable by any quiet initial state: the
-checked code runs to its end, and returning with the stated register effect
-meets both calling conventions. -/
+checked code runs to its end, and returning from the service with the stated
+register effect meets its calling convention. -/
 theorem Handled.feasible (x : Context p c) (b : Arch.X86.State) {h : Handler} {k : Dispatch.Code}
     {number : X86.Val} (ok : h.Checked) (checked : k.Checked h number)
     (call : b.isa.regs.get .rax = number) (data : X86.Mem) (gs : X86.Val)
@@ -2617,10 +2619,8 @@ theorem Handled.feasible (x : Context p c) (b : Arch.X86.State) {h : Handler} {k
   obtain ⟨s1, first, s2, second, replayed⟩ := replayed
   split at replayed <;> try contradiction
   simp only [Option.bind_eq_some_iff] at replayed
-  obtain ⟨s3, returned, s4, third, replayed⟩ := replayed
-  split at replayed <;> try contradiction
-  simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at replayed
-  obtain ⟨s5, returned', s6, fourth, _⟩ := replayed
+  simp only [Option.map_eq_some_iff] at replayed
+  obtain ⟨s3, returned, s4, third, _⟩ := replayed
   have start := start_pc ok b data gs
   have live : (h.start b data gs).stopped = false := rfl
   have number' := (start_number h b data gs).trans call
@@ -2646,22 +2646,20 @@ theorem Handled.feasible (x : Context p c) (b : Arch.X86.State) {h : Handler} {k
     exact X86.Regs.get_set_same ..
   have m3 := Dispatch.returns_sound m2 returned (returns m2.live count)
     fun t eq => by cases eq; exact result
-  obtain ⟨prepared, run4, m4⟩ := Dispatch.symRun_sound m3 sound third
-  have m5 := Dispatch.returns_sound m4 returned' (returns m4.live 0) fun _ eq => by cases eq
-  obtain ⟨body, run6, m6⟩ := Dispatch.symRun_sound m5 sound fourth
+  obtain ⟨body, run4, _⟩ := Dispatch.symRun_sound m3 sound third
   have frame := Dispatch.Code.body ok checked live start stack quiet number' save run1 run2
-    (returns m2.live count) result run4 (returns m4.live 0) run6
+    (returns m2.live count) result run4
   obtain ⟨saved', save', after'⟩ := h.restores ok (h.start b data gs) live start stack
   cases save.symm.trans save'
   obtain ⟨z, restore, _⟩ := after' body _ frame
   subst hn
-  exact ⟨z.regs, data, gs, saved, called, entry, _, prepared, _, body, z, stack, quiet, save,
-    run1, run2, returns m2.live _, result, run4, returns m4.live 0, run6, restore, rfl⟩
+  exact ⟨z.regs, data, gs, saved, called, entry, _, body, z, stack, quiet, save,
+    run1, run2, returns m2.live _, result, run4, restore, rfl⟩
 
 /-- With one quiet initial state, `Handled` holds exactly when `Ready` does:
 its states are existential and tied to no kernel execution. The checked slices
-show that this register file is what the decoded code computes under the two
-contracts. The premise itself is not evidence that a kernel ran them. -/
+show that this register file is what the decoded code computes under the service
+contract. The premise itself is not evidence that a kernel ran them. -/
 theorem Handled.iff_ready {x : Context p c} {b : Arch.X86.State} {h : Handler}
     {k : Dispatch.Code} {number : X86.Val} (ok : h.Checked) (checked : k.Checked h number)
     (call : b.isa.regs.get .rax = number) {data : X86.Mem} {gs : X86.Val}

@@ -480,24 +480,57 @@ def replay_addresses(elf, work):
     return report
 
 
+PREFIXES = frozenset((
+    "lock", "rep", "repz", "repnz", "repne", "bnd", "notrack", "addr32", "data16",
+    "data32", "cs", "ds", "es", "fs", "gs", "ss", "xacquire", "xrelease",
+))
+
+
+def prefix_only(words):
+    return bool(words) and all(
+        word in PREFIXES or (word.startswith("rex") and set(word[3:]) <= set(".WRXB"))
+        for word in words)
+
+
+def instruction_rows(lines):
+    """Disassembly rows with the instruction's first address and all of its
+    bytes: a prefix printed on a row of its own belongs to the next row."""
+    pending = None  # (address, bytes) of the prefix rows not yet followed
+    for line in lines:
+        cols = line.split("\t")
+        if len(cols) < 3 or not cols[0].endswith(":"):
+            # A symbol or section header separates independently decoded runs.
+            if line.rstrip().endswith(":"):
+                pending = None
+            continue
+        pc, data, words = int(cols[0][:-1], 16), bytes.fromhex(cols[1]), cols[2].split()
+        if pending and pending[0] + len(pending[1]) == pc:
+            pc, data = pending[0], pending[1] + data
+        pending = None
+        if prefix_only(words):
+            pending = pc, data
+        else:
+            yield pc, data, words
+
+
 def indirect_sites(elf):
     """Propose near CALLs through an operand. Lean decodes the bytes again."""
     sites = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
-        for line in proc.stdout:
-            cols = line.split("\t")
-            if len(cols) < 3 or not cols[0].endswith(":"):
-                continue
-            words = cols[2].split()
+        for pc, data, words in instruction_rows(proc.stdout):
             for mnemonic, operand in zip(words, words[1:]):
-                if mnemonic in ("call", "callq") and operand.startswith("*"):
+                if mnemonic in ("call", "callq", "callw") and operand.startswith("*"):
                     # Only a bare *%reg is a register; *%gs:0x10 names memory.
                     register = operand.startswith("*%") and ":" not in operand
-                    kind = "register" if register else "memory"
-                    sites[int(cols[0][:-1], 16)] = bytes.fromhex(cols[1]), kind
+                    sites[pc] = data, "register" if register else "memory"
         if proc.wait():
             raise ValueError("disassembly failed")
     return sites
+
+
+def canonical_span(pc, size):
+    """Lean checks this per site; one refused site would reject its whole batch."""
+    return all((pc + j) >> 47 in (0, 0x1ffff) for j in range(size))
 
 
 def indirect_operands(work, windows):
@@ -539,6 +572,8 @@ def replay_indirect_calls(elf, work):
             missed["unbacked_site"] += 1
         elif not source[2] & 1:
             missed["site_not_executable"] += 1
+        elif not canonical_span(pc, len(code)):
+            missed["noncanonical_fetch"] += 1
         elif code not in accepted:
             missed["undecoded"] += 1
         elif accepted[code] != kind:

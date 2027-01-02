@@ -954,7 +954,10 @@ the entry instruction executes. Relocation and runtime patching are outside it.
 ### Indirect calls at linked instruction sites
 
 `linked.py --indirect-calls` takes every near CALL through a register or
-memory operand in the disassembly. For each one Lean binds the instruction
+memory operand in the disassembly. A prefix that the disassembler prints on a
+row of its own stays part of its instruction, so a site starts at the first
+byte. Sites the checked decoder refuses, and sites with a noncanonical
+instruction byte, are counted as unchecked. For each checked one Lean binds the instruction
 bytes to a file-backed executable load segment of a little-endian x86-64
 ELF64 file, loaded at its link-time addresses, checks that each instruction
 byte has a canonical address, and proves the

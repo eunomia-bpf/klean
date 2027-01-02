@@ -5,6 +5,7 @@ import re
 import struct
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -288,26 +289,44 @@ def check_indirect_calls(work):
 .type _start,@function
 _start: call *%rax; call *%r11; call *(%r14); call *-8(%rsp); call *slot(%rip)
     call *%gs:16; call *24(%rax,%rbx,8); call helper; jmp *%rax
+    .byte 0x48,0x41,0xff,0xd0
+    .byte 0x66,0xff,0x10
+    .byte 0x48,0xff,0x10
 .size _start,.-_start
 helper: ret
+.section .edge,"ax",@progbits
+    call *%rcx; call *%rcx; call *%rcx
 .data
 slot: .quad helper
 """)
-    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    # The second .edge CALL ends on the last canonical byte; the third starts past it.
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,--section-start=.edge=0x7ffffffffffc",
+                    source, "-o", elf], check=True)
     result = json.loads(subprocess.check_output(
         [SOLVE, "linked", "--indirect-calls", elf, "--work-dir", out],
         cwd=ROOT, text=True))["indirect_calls"]
 
-    def tiers(n):
-        return dict(Extracted=n, LocallyCertified=n, ConditionallyMachineVerified=n,
+    def tiers(total, n):
+        return dict(Extracted=total, LocallyCertified=n, ConditionallyMachineVerified=n,
                     ClosedForProperty=n)
 
-    # The direct CALL and the indirect JMP are outside the unit.
-    assert result["tiers"] == tiers(7), result
-    assert result["operands"] == dict(register=tiers(2), memory=tiers(5)), result
+    # The direct CALL and the indirect JMP are outside the unit. A redundant REX
+    # or operand-size prefix keeps the site at its first byte, as a residual.
+    assert result["tiers"] == tiers(13, 10), result
+    assert result["operands"] == dict(register=tiers(6, 4), memory=tiers(7, 6)), result
+    assert result["missed"] == dict(undecoded=2, noncanonical_fetch=1), result
     rows = [json.loads(line)
             for line in (out / "indirect-calls.jsonl").read_text().splitlines()]
     assert [row["bytes"] for row in rows][:4] == ["ffd0", "41ffd3", "41ff16", "ff5424f8"], rows
+    sys.path.insert(0, str(ROOT / "solver"))
+    from isa import linked as proposer
+    sites = proposer.indirect_sites(elf)
+    first = int(rows[0]["pc"], 16)
+    assert [(pc - first, sites[pc][0].hex()) for pc in sorted(sites)
+            if first + 37 <= pc <= first + 45] == [
+                (37, "4841ffd0"), (41, "66ff10"), (44, "48ff10")], sites
+    assert [row["pc"] for row in rows if row["bytes"] == "ffd1"] == [
+        "0x7ffffffffffc", "0x7ffffffffffe"], rows
     proof = (out / "IndirectCalls.lean").read_text()
 
     def rejected(text, reason="is false"):
@@ -349,7 +368,7 @@ example : Site.occupied ⟨0x7fffffffffff, [0xff, 0xd0]⟩ = false := by decide 
     # A direct CALL substituted for a site, then a segment without execute permission.
     assert proof.count(", [255, 208]⟩") == 1
     rejected(proof.replace(", [255, 208]⟩", ", [232, 0, 0, 0, 0]⟩"))
-    text, = re.findall(r"batch parsed \(by decide \+kernel\) ok(\d+) mem\1", proof)
+    text = re.findall(r"batch parsed \(by decide \+kernel\) ok(\d+) mem\1", proof)[0]
     data = re.findall(r"theorem mem(\d+) : seg\d+\.segment binary false", proof)
     assert data, proof
     rejected(proof.replace(f"ok{text} mem{text} (", f"ok{data[-1]} mem{data[-1]} ("),

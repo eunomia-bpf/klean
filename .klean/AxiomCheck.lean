@@ -1718,6 +1718,12 @@ run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
+    ``Solver.Resource.andMask_preserves,
+    ``Solver.Resource.orMask_preserves,
+    ``Solver.Resource.counterProjection_or,
+    ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.andMask_preserves_testBit,
+    ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,

@@ -1,4 +1,5 @@
 import Solver.Resource.Transformer
+import Solver.Resource.Flag
 import Solver.Resource.Compose
 import Solver.Resource.FlowLift
 import Solver.Resource.Correlated

@@ -288,7 +288,8 @@ run_meta do
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
-    -- These three re-exports are defined outside the audited modules.
+    -- These re-exports are defined outside the audited modules.
+    ``Solver.EndToEnd.LinkedBlock.Receipt.closed,
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
     ``Solver.EndToEnd.PolledReturn.ready_count,

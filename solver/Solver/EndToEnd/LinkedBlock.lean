@@ -58,4 +58,9 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
   · exact ok.1.1
   · exact fun _ _ parsed w before _ s i => entry_loaded ok.1.2 bytes s i parsed w before
 
+/-- The closed block carried by a receipt. -/
+theorem Receipt.closed {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Closed pc xs :=
+  receipt.2.2.1
+
 end Solver.EndToEnd.LinkedBlock

@@ -141,7 +141,7 @@ inductive Term where
   | br (target : String)
   | cbr (cond : Val) (t f : String)
   | switch (v : Val) (default : String) (cases : List Case)
-  | callbr (c : Call) (t f : String)
+  | callbr (c : Call) (t : String) (others : List String)
   | unreachable
   deriving Repr, Inhabited, BEq
 

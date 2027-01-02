@@ -55,19 +55,34 @@ b:
 }
 """
 
+# A quoted name may contain spaces, so the constructor spelling can sit
+# between spaces inside one string literal. The emitted body spells it
+# with the inner quotes escaped (`\"keep Instr.extram here\"`).
+QUOTED_SPACES = r'''define void @q(i1 %"keep Instr.extram here") {
+entry:
+  br i1 %"keep Instr.extram here", label %a, label %b
+a:
+  ret void
+b:
+  ret void
+}
+'''
+
 
 class HasExtramTest(unittest.TestCase):
     def test_identifier_spelling_is_not_a_constructor(self):
         self.assertFalse(K.has_extram(emit(template("f", "Instr.extram"))))
         self.assertFalse(K.has_extram(emit(template("g", "c"))))
         self.assertFalse(K.has_extram(emit(LONGER)))
+        self.assertFalse(K.has_extram(emit(QUOTED_SPACES)))
 
     def test_unsupported_instruction_is_a_constructor(self):
         self.assertTrue(K.has_extram(emit(ATOMICRMW)))
 
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
-        for text in (template("f", "Instr.extram"), template("g", "c"), ATOMICRMW, LONGER):
+        for text in (template("f", "Instr.extram"), template("g", "c"), ATOMICRMW, LONGER,
+                     QUOTED_SPACES):
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)

@@ -2788,8 +2788,17 @@ EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := 
 # The emitter writes an unsupported instruction as `Instr.extram "..." ...`
 # in a body slot. A register or string literal can spell the same text
 # (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
-# boundary and must not be quoted.
+# boundary and must not be quoted. A quoted LLVM name may itself contain
+# spaces (`%"keep Instr.extram here"`), so scan past string literals
+# instead of trusting a single preceding character.
 EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+ESCAPED_QUOTE = re.compile(r'\\"')
+
+
+def _outside_strings(text):
+    """`text` with every string literal blanked, keeping offsets."""
+    return STRING_LITERAL.sub(lambda m: " " * len(m.group(0)), text)
 
 
 def has_extram(definition):
@@ -2797,7 +2806,11 @@ def has_extram(definition):
 
     Identifiers and string literals spelling `Instr.extram` do not count.
     """
-    return EXTRAM.search(definition) is not None
+    # `json.dumps` escapes a quoted name's inner quotes as `\"`, which the
+    # literal regex would take for the end of the string. Unescape that
+    # pair to a bare quote, then blank every string literal as one unit.
+    definition = definition.replace('\\\\"', '"')
+    return EXTRAM.search(_outside_strings(definition)) is not None
 
 
 def emit_insn(ins, entry_slot=None):

@@ -17,6 +17,16 @@ jobs:
       hosted: ubuntu-latest
       jobs: 1
 
+  scoreboard:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scoreboard provenance check (full git history)
+        run: python3 scripts/check_scoreboard.py --check-git --require-git-ok
+
   build:
     if: github.event.action != 'closed'
     needs: pick-runner

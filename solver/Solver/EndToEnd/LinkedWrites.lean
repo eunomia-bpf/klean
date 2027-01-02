@@ -474,4 +474,56 @@ theorem path_selected {p : Platform} {code : List Slice} {g : Graph} (ok : lift 
     refine .step ⟨op, ⟨x, hx, by rw [pc, start], by rw [bound x hx]; exact dec⟩, ?_⟩ tail
     simp [start, eq, u, live]
 
+/-! ### Step bounds for write ranges -/
+
+/-- The replayed graph keeps the recorded boundaries in increasing order. -/
+def boundaries (r : Row) : Bool :=
+  (lift (layout r.pc r.body)).any fun g =>
+    ascending g && g.map Prod.fst == (layout r.pc r.body).map Slice.pc
+
+/-- From a live entry, each `k` up to the recorded instruction count has one
+`k`-step execution of the selected processor. -/
+def Bounded (img : Image) (r : Row) : Prop :=
+  let code := layout r.pc r.body
+  ∃ xs : Plan, xs.length = code.length ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before → ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip = BitVec.ofNat 64 r.pc → a.isa.stopped = false →
+        ∀ k, k ≤ code.length →
+          let b := after (xs.take k) a
+          (∀ tr t, tr.length = k →
+            (Steps (selected p (fromBytes code) i) s tr t ↔
+              tr = List.replicate k .tau ∧ t = replaceCpu s i { s.cpus i with arch := b })) ∧
+          (∀ q, q ∉ footprint (xs.take k) a.isa → b.isa.mem.read q = a.isa.mem.read q) ∧
+          (k < code.length → b.isa.stopped = false ∧
+            (code.map Slice.pc)[k]? = some b.isa.rip.toNat)
+
+theorem bounded {f : File} {img : Image} {text : Mapping} {r : Row}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true)
+    (order : boundaries r = true) : Bounded img r := by
+  obtain ⟨_, _, xs, ck, _, _, lifted, textBound⟩ := inspect_sound parsed valid mem ok
+  simp only [boundaries, lifted, Option.any_some, Bool.and_eq_true, beq_iff_eq] at order
+  obtain ⟨sorted, addresses⟩ := order
+  have count : xs.length = (layout r.pc r.body).length := by
+    simpa [graph, instructions, chain_length] using congrArg List.length addresses
+  refine ⟨xs, count, ?_⟩
+  intro before p s loaded i a rip live k le
+  have bound := loaded.symm ▸ textBound before
+  obtain ⟨path, only, outside, boundary⟩ :=
+    forced (g := graph (BitVec.ofNat 64 r.pc) xs) ck sorted i a (fun _ => live)
+      (by rw [show a.isa.rip = _ from rip]; exact fun _ h => h) k (count ▸ le)
+  refine ⟨fun tr t len => ⟨fun run => ?_, ?_⟩, outside, fun short => ?_⟩
+  · obtain ⟨walk, last⟩ := selected_path lifted run bound
+    obtain ⟨trace, state⟩ := only _ _ walk len
+    exact ⟨trace, state ▸ last⟩
+  · rintro ⟨rfl, rfl⟩
+    exact path_selected lifted path s bound rfl
+  · obtain ⟨running, address⟩ := boundary (count ▸ short)
+    rw [show a.isa.rip = _ from rip, ← List.getElem?_map, addresses] at address
+    exact ⟨running, address⟩
+where
+  chain_length (pc : Val) (ops : List Insn) : (chain pc ops).length = ops.length := by
+    induction ops generalizing pc <;> simp [chain, *]
+
 end Solver.EndToEnd.LinkedWrites

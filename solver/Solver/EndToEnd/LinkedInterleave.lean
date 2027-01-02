@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedGraph
 import Solver.Certificate.LinkedPointer
 
 /-! Linked ranges under interference. Between any two instructions of the

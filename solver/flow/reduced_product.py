@@ -474,6 +474,18 @@ def signed_increment(update, test):
     return step < 1 << (width - 1)
 
 
+def selected_rise(body, pos):
+    """A pointer select that can be concrete only on a strict offset rise."""
+    lo, hi, cmp, sel = body[pos:pos + 4]
+    if (lo["op"] == hi["op"] == "ptrtoint" and lo.get("pointer_bits") == hi.get("pointer_bits") == 64
+            and lo["to"] == hi["to"] == "i64" and cmp["op"] == "icmp" and cmp["ty"] == "i64"
+            and cmp["pred"] == "ult" and not cmp.get("samesign")
+            and (cmp["lhs"], cmp["rhs"]) == (lo["result"], hi["result"])
+            and sel["op"] == "select" and sel["cond"] == cmp["result"]
+            and sel["t"] == hi["v"] and sel["f"] == "poison"):
+        return lo["v"], sel["result"]
+
+
 def counter_floor(update, test, side):
     """Zero denotes a defined no-wrap increase. Otherwise the continuing
     branch must imply at least one full stride before the next decrement."""

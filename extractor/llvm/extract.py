@@ -1239,18 +1239,19 @@ def parse_one_insn(text, triple="", *, abi=None):
         ty, pos = read_ty(s, len(kw))
         if PAIR.fullmatch(ty):
             if kw == "extractvalue":
-                field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
-                if field:
+                field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([0-9]+)\s*", s[pos:])
+                if field and (index := aggregate_index(field[2])) in (0, 1):
                     return {"result": result, "op": kw, "ty": ty,
-                            "v": field[1], "idx": int(field[2])}
+                            "v": field[1], "idx": index}
             else:
                 parts = split_top(s[pos:])
                 if len(parts) == 3:
                     field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
-                    if field and (index := re.fullmatch(r"\s*([01])\s*", parts[2])):
+                    index = aggregate_index(parts[2].strip())
+                    if field and index in (0, 1):
                         # The inserted value is one whole scalar of the
                         # selected field's type: nothing may be left unread.
-                        member = "i1" if index[1] == "1" else "i" + PAIR.fullmatch(ty)[1]
+                        member = "i1" if index == 1 else "i" + PAIR.fullmatch(ty)[1]
                         value = re.fullmatch(
                             rf"\s*{member}\s+(%{SYMBOL}|-?[0-9]+|true|false|undef|poison|zeroinitializer)\s*",
                             parts[1])
@@ -1258,7 +1259,7 @@ def parse_one_insn(text, triple="", *, abi=None):
                             return {"result": result, "op": "extram", "raw": s[:200]}
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
-                                "idx": int(index[1])}
+                                "idx": index}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
             # letting it degrade to the untracked aggregate form, which
@@ -1277,6 +1278,36 @@ def parse_one_insn(text, triple="", *, abi=None):
     return {"result": result, "op": "extram", "raw": s[:200]}
 
 
+MAX_AGGREGATE_INDEX = "4294967295"
+
+
+def significant_decimal(token):
+    """A decimal integer token without leading zeros, or None if malformed.
+
+    Keeps the sign of a negative token and normalizes `-0` to `0`, so long
+    zero-padded literals can be canonicalized without `int()`'s digit limit.
+    """
+    if not re.fullmatch(r"-?[0-9]+", token):
+        return None
+    negative = token.startswith("-")
+    digits = (token[1:] if negative else token).lstrip("0") or "0"
+    if negative and digits != "0":
+        return "-" + digits
+    return digits
+
+
+def aggregate_index(token):
+    """An aggregate member index within LLVM's unsigned 32-bit domain."""
+    digits = significant_decimal(token)
+    if digits is None or digits.startswith("-"):
+        return None
+    if len(digits) > len(MAX_AGGREGATE_INDEX):
+        return None
+    if len(digits) == len(MAX_AGGREGATE_INDEX) and digits > MAX_AGGREGATE_INDEX:
+        return None
+    return int(digits)
+
+
 def aggregate_operands(s, kw):
     """Read the operands and first index of an aggregate member operation.
 
@@ -1287,7 +1318,10 @@ def aggregate_operands(s, kw):
     count = 2 if kw == "extractvalue" else 3
     # Exactly the type, operand(s) and index path: a surplus index must
     # not be silently dropped, leaving a shorter path than the source.
-    if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
+    if len(parts) != count:
+        return None
+    index = aggregate_index(parts[count - 1])
+    if index is None:
         return None
     values = []
     for part in parts[:count - 1]:
@@ -1295,7 +1329,9 @@ def aggregate_operands(s, kw):
         values.append(part[end:].strip())
     if not all(values):
         return None
-    return {"members": values, "member": int(parts[count - 1])}
+    # Canonicalize the index spelling so padded and plain forms parse alike.
+    raw = re.sub(r"-?[0-9]+$", str(index), s)
+    return {"members": values, "member": index, "raw": raw}
 
 
 def strip_comment(s):
@@ -2773,7 +2809,8 @@ def lean_val(x, bits=64):
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         # LLVM decimal literals are base ten even with a leading zero.
-        return f"(Val.int {bits} ({int(mnum.group(1), 10)}))"
+        literal = significant_decimal(mnum.group(1))
+        return f"(Val.int {bits} ({literal}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"
@@ -2822,12 +2859,22 @@ def lean_site(site):
     return "{ " + ", ".join(fields) + " }"
 
 
+def decimal_mod(token, modulus):
+    """A decimal integer token modulo `modulus`, without `int()`'s digit limit."""
+    negative = token.startswith("-")
+    digits = token[1:] if negative else token
+    value = 0
+    for ch in digits:
+        value = (value * 10 + ord(ch) - ord("0")) % modulus
+    return (-value if negative else value) % modulus
+
+
 def lean_arg(value, ty):
     """A call argument. The evaluator reads all 64 bits of a literal, so a
     negative one is written as the word of its declared width."""
     bits = int(iw(ty))
     if bits <= 64 and re.fullmatch(r"-?\d+", value):
-        value = str(int(value) % (1 << bits))
+        value = str(decimal_mod(value, 1 << bits))
     return lean_val(value, bits)
 
 
@@ -3105,8 +3152,8 @@ def emit_insn(ins, entry_slot=None):
             if count is None:
                 c = "none"
             elif bits and re.fullmatch(r"-?\d+", count):
-                n = int(count)
-                c = f"(some (Val.int {bits} {n if n >= 0 else f'({n})'}))"
+                n = significant_decimal(count)
+                c = f"(some (Val.int {bits} {n if not n.startswith('-') else f'({n})'}))"
             elif bits and re.fullmatch(rf"%{SYMBOL}", count):
                 c = f"(some {lean_val(count)})"
             else:

@@ -226,6 +226,7 @@ jobs:
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
+          python3 tests/extractor/test_aggregate_decimal_index.py
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_atomic_ordering.py
           python3 tests/extractor/test_negative_undef_poison.py

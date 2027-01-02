@@ -65,8 +65,12 @@ class NegativePairShape(unittest.TestCase):
         # mistaken for a pair write.
         self.assertIn('Instr.extractvalue (Val.reg "p") 1',
                       emit("%r = extractvalue { i64, i1 } %p, 01"))
-        self.assertIn('Instr.insertvalue (Val.reg "p") Val.undef 1',
+        # Field 1 of `{ i64, i1 }` is `i1`: an `i64` value is wrong-width
+        # under the padded spelling just as under `1`.
+        self.assertIn('Instr.extram "other"',
                       emit("%r = insertvalue { i64, i1 } %p, i64 42, 01"))
+        self.assertIn('Instr.insertvalue (Val.reg "p") (Val.int 64 (1)) 1',
+                      emit("%r = insertvalue { i64, i1 } %p, i1 1, 01"))
 
     def test_surplus_operand_is_extram_not_a_stale_index(self):
         # A surplus operand does not fit the pair grammar: the instruction

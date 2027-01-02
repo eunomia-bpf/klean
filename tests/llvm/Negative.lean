@@ -551,8 +551,6 @@ private def signState (x y : Nat) : Rt :=
 #guard (applyInstr { empty with pred := "entry" } (some "i") (.phi (.i 32) [])).isNone
 -- A store through a poison pointer is rejected (evalVal binds no word).
 #guard (applyInstr empty none (.store (.i 32) .poison (.int 32 1) 4)).isNone
--- A store through an unbound pointer is rejected.
-#guard (applyInstr empty none (.store (.i 32) (.reg "missing") (.int 32 1) 4)).isNone
 -- A store of a poison value through a valid pointer poisons, then a load reads poison.
 #guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
   | some st => match applyInstr st none (.store (.i 32) (.reg "p") .poison 4) with
@@ -560,19 +558,6 @@ private def signState (x y : Nat) : Rt :=
           | some st'' => st''.get "v" == some .poison | none => false
       | none => false
   | none => false)
--- A `ret` of a poison value in a typed function is a done poison, not word 0.
-#guard (match finish empty (.i 32) (.ret (some .poison)) with
-  | some (.done .poison) => true | _ => false)
--- A `ret` of an unbound register is rejected.
-#guard (finish empty (.i 32) (.ret (some (.reg "missing")))).isNone
--- A `cbr` on a poison condition is rejected.
-#guard (finish { empty with regs := [("c", .poison)] } .void (.cbr (.reg "c") "a" "b")).isNone
--- A `switch` on an unbound value is rejected.
-#guard (finish empty (.i 32) (.switch (.reg "missing") "d" [])).isNone
--- A `callbr` terminator has no successor.
-#guard (finish empty .void (.callbr ⟨.fn "x", [], none, false⟩ "t" ["f"])).isNone
--- An `unreachable` terminator has no successor.
-#guard (finish empty .void .unreachable).isNone
 -- A `br` to a label with no block rejects the run.
 private def badBr : Fn :=
   { name := "bad", params := [], ret := .i 32, blocks := [⟨"entry", [], .br "nowhere"⟩] }

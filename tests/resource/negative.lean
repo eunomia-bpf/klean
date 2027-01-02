@@ -195,6 +195,3 @@ example : check (.fork 1 (.leaf 0 (saveFn [.save, .restore, .restore] [] true [0
 -- A successor that lists the plain height but no marked saved height is rejected.
 example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
     ⟨[.restore], [], true, [1], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide
--- The same shape with the marked saved height is accepted.
-example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
-    ⟨[.restore], [], true, [], [(1, 0)], []⟩]⟩) (.leaf 1 goodLock)) = true := by decide

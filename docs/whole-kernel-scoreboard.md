@@ -127,10 +127,10 @@ roots reach the four targets through `CounterTransfer.transfer`:
 | `LinkedCounter.closed` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
 | `LinkedCounter.closed` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
 | `LinkedCounter.closed` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
-| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
-| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
-| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.transfer` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.transfer` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
 
 #### Universal SSA-to-binary translation validation
 

@@ -76,6 +76,26 @@ done:
         self.assertEqual(rows["reject_mixed"]["step_bound"]["saved_continuations"], 1)
         for name in ("left", "right", "save_recursive"):
             self.assertNotIn("step_bound", rows[name])
+    def test_nondecreasing_self_call_rejected(self):
+        # Forging `first` into a self-call with the same argument makes its
+        # component recursive. The replay must still succeed, but no step
+        # bound may be claimed for the recursive function or its caller;
+        # an unchanged leaf keeps its bound as a control.
+        source = (ROOT / "tests/callgraph/payload.ll").read_text()
+        forged = source.replace(
+            "define internal i32 @first(i32 %x) {\nentry:\n  %a = and i32 %x, 127\n  ret i32 %a",
+            "define internal i32 @first(i32 %x) {\nentry:\n  %a = call i32 @first(i32 %x)\n  ret i32 %a")
+        self.assertNotEqual(forged, source)
+        with tempfile.TemporaryDirectory() as tmp:
+            ir = Path(tmp) / "forged.ll"
+            ir.write_text(forged)
+            report = Path(tmp) / "report.json"
+            subprocess.run([sys.executable, "solver/flow/scc_summary.py", "--ir", str(ir),
+                            "--json", str(report)], cwd=ROOT, check=True, stdout=subprocess.PIPE)
+            rows = {r["name"]: r for r in json.loads(report.read_text())["rows"]}
+        self.assertNotIn("step_bound", rows["first"])
+        self.assertNotIn("step_bound", rows["second"])
+        self.assertEqual(rows["bad"]["step_bound"]["limit"], 1)
 
 
 if __name__ == "__main__":

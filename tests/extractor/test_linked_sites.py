@@ -238,6 +238,34 @@ cell: .quad 0
         with self.assertRaisesRegex(ValueError, "assembly identity mismatch"):
             linked.refine_local(self.work, assembly, units)
 
+    def test_oversized_decimal_immediates_stay_residual(self):
+        # An unbounded decimal immediate must not raise under Python's
+        # int() digit limit: shift and mask branches stay residual while
+        # a valid neighbor keeps its family.
+        def site(op, imm, kind, diff):
+            return dict(triple="x86_64-unknown-linux-gnu", callbr=False,
+                        successors=[], kind="unknown", flags=[],
+                        clobbers=["dirflag", "fpsr", "flags"], result="%1",
+                        signature="i32", constraints="=r,0,~{dirflag},~{fpsr},~{flags}",
+                        operands=["i32 %0"],
+                        text=(f"{op} $${imm},${{0:k}}\n1:\n"
+                              f'.pushsection runtime_{kind}_x,"a"\n\t'
+                              f".long 1b - {diff} - .\n.popsection"))
+        big = "1" * 4301
+        self.assertIsNone(linked.scalar_family(site("shrl", big, "shift", "1")))
+        self.assertIsNone(linked.scalar_family(site("and", big, "mask", "4")))
+        self.assertIsNone(linked.scalar_family(site("and", "9" * 11, "mask", "4")))
+        self.assertIsNone(linked.scalar_family(site("shrl", "99999999999", "shift", "1")))
+        self.assertIsNone(linked.scalar_family(site("and", "2147483648", "mask", "4")))
+        self.assertEqual(linked.scalar_family(site("shrl", "0" * 5000 + "7", "shift", "1")),
+                         ("shift", [("shrl $7, %eax", ".shr .rax 7")]))
+        self.assertEqual(linked.scalar_family(site("shrl", "31", "shift", "1")),
+                         ("shift", [("shrl $31, %eax", ".shr .rax 31")]))
+        self.assertEqual(linked.scalar_family(site("and", "2147483647", "mask", "4")),
+                         ("mask", [("andl $2147483647, %eax", ".mask .rax 2147483647")]))
+        self.assertEqual(linked.scalar_family(site("and", "0x7fffffff", "mask", "4")),
+                         ("mask", [("andl $2147483647, %eax", ".mask .rax 2147483647")]))
+
     def test_unique_fetch_and_exact_operands(self):
         elf = linked.linked_array.Elf(self.executable(2))
         self.assertFalse(list(linked.proposals(elf, dict(linked.candidates(self.work)))))

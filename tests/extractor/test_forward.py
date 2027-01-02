@@ -52,6 +52,58 @@ exit:
             self.assertNotIn("StepBound", search(changed))
             self.assertEqual(search(changed, 7)["StepBound"], {"visits": 7})
 
+    def test_linear_latch(self):
+        text = """
+  br label %head
+head:
+  %i = phi i8 [ 8, %entry ], [ %next, %body ]
+  br i1 %cond, label %body, label %exit
+body:
+  %next = sub i8 %i, 1
+  %again = icmp ne i8 %next, 0
+  br i1 %again, label %head, label %exit
+exit:
+  ret void"""
+
+        def plan(source, visits=0):
+            return forward.search(function(source), loop_visits=visits).get("StepBound")
+
+        up = text.replace("sub i8", "add nuw i8").replace("ne i8 %next, 0", "ult i8 %next, 20")
+        stride = text.replace("sub i8 %i, 1", "add i8 %i, -4").replace("ne i8 %next, 0", "ugt i8 %next, 3")
+        inverted = text.replace("icmp ne", "icmp eq").replace(
+            "label %head, label %exit", "label %exit, label %head")
+        wrap = up.replace("nuw ", "").replace("%i, 1", "%i, 2").replace("ult i8 %next, 20", "ne i8 %next, 9")
+        for source in (text, up, stride, inverted):
+            step = plan(source)
+            self.assertEqual((step["induction"], step["ranking"]), (1, "linear"))
+            self.assertEqual(step, plan(source, 1))
+            self.assertIn("Linear.verified", forward.statement(0, "fn", "StepBound", step))
+
+        for bad in (text.replace("%next, %body", "%i, %body"),
+                    text.replace("br i1 %again", "br i1 %cond"),
+                    text.replace("icmp ne", "icmp eq"),
+                    text.replace("sub i8 %i, 1", "sub i8 %i, 2"),
+                    wrap, up.replace("br i1 %again", "br i1 %cond"),
+                    up.replace("%i, 1", "%i, 0"), stride.replace("ugt", "uge"),
+                    text.replace("label %head, label %exit", "label %head, label %head")):
+            self.assertIsNone(plan(bad))
+            self.assertEqual(plan(bad, 7), {"visits": 7})
+
+    def test_linear_self_loop(self):
+        text = """
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %next = add nuw i64 %i, 8
+  %done = icmp eq i64 %next, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void"""
+        step = forward.solve(function(text))["StepBound"]
+        self.assertEqual(step["induction"], 1)
+        self.assertIn('"next", 64, 0, 1', step["rows"])
+        self.assertNotIn("StepBound", forward.solve(function(text.replace("nuw ", ""))))
+
     def test_phi_retry(self):
         body = """
   br label %head

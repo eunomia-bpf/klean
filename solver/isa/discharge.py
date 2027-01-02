@@ -173,6 +173,54 @@ def x86_operand(token, site, suffix, lock):
     return Operand(f"${v}", f"(.imm {v})", v)
 
 
+@dataclass(frozen=True)
+class SegmentFamily:
+    op: str
+    suffix: str
+    segment: str
+    symbol: str
+
+
+def segment_family(site):
+    """Keep symbolic inputs and allocation constraints until linked replay."""
+    match = re.fullmatch(r"(mov|inc|dec)([bwlq]) %(fs|gs):(.*)", site["text"])
+    if (not match or not site["triple"].startswith("x86_64-") or site["callbr"]
+            or site["successors"] or site["flags"] not in ([], ["sideeffect"]) or not site["operands"]):
+        return None
+    op, suffix, segment, args = match.groups()
+    symbol = re.search(r"@([a-zA-Z_.$][\w.$]*)$", site["operands"][0])
+    if not symbol:
+        return None
+    ty = f"i{SIZES[suffix]}"
+    ptr = f"ptr nonnull elementtype({ty}) @{symbol[1]}"
+    cc = ["dirflag", "fpsr", "flags"]
+    if op == "mov":
+        output = "=q" if suffix == "b" else "=r"
+        if args == "${1:a}, $0":
+            inputs = output + ",i"
+            valid = site["operands"] == [f"ptr nonnull @{symbol[1]}"]
+        elif args == "$1, $0":
+            inputs = output + ",*m"
+            valid = site["operands"] == [ptr] or (
+                suffix == "q" and site["operands"] == [f"ptr nonnull elementtype(ptr) @{symbol[1]}"])
+        else:
+            return None
+        valid = valid and site["signature"] == ty and site["result"]
+    else:
+        if suffix == "b" or args != "$0" or site["operands"] != [ptr, ptr]:
+            return None
+        if site["signature"] == "void":
+            inputs, valid = "=*m,*m", site["result"] is None
+        else:
+            inputs = "=*m,={@cce},*m"
+            cc.insert(0, "memory")
+            valid = site["signature"] == "i8" and site["result"] and site["flags"] == ["sideeffect"]
+    if (valid and site["clobbers"] == cc
+            and site["constraints"] == inputs + "".join(",~{" + c + "}" for c in cc)):
+        return SegmentFamily(op, suffix, segment, symbol[1])
+    return None
+
+
 def segment_read(site, mnemonic, match):
     """Infer a displacement-only MOV width from its sole register output."""
     seg, literal, view = match.groups()
@@ -1828,7 +1876,7 @@ theorem {name} : Numbered {syscall_layout(shape)} {slot} Direction.enter.bytes :
 def check_shard(entries, path, direct=(), barriers=(), syscalls=()):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
-    source = "import Solver.EndToEnd.Instruction\n" + PRELUDE
+    source = "import Solver.Isa.Instruction\n" + PRELUDE
     for shape, name in barriers:
         names.append(name)
         source += barrier_certificate(shape, name)
@@ -2057,7 +2105,7 @@ def discharge(sites, work, mc, mapping=None):
 def check_masks(words, work):
     """Prove residual inclusion for any fixed assignment of typed site slots."""
     values = ",\n  ".join(f"({a}, {b})" for a, b in words)
-    source = f"""import Solver.EndToEnd.Semantic
+    source = f"""import Solver.Core.Semantic
 import Solver.AxiomGate
 open Solver.Core Solver.EndToEnd
 set_option maxRecDepth 8192

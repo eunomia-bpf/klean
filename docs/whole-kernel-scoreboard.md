@@ -772,6 +772,51 @@ at the same entry, preserving the caller's remaining obligations.
 Closure here ends at the emitted SSA definition. The sweep does not
 establish faithful lowering from the source or binding to linked bytes.
 
+### Selector load dependencies and guarded store payloads
+
+A separate Linux 7.4 minimal build replay used Clang 19.1.7 and checked
+the same 16,979 function identities from 773 C units before and after
+the change. The baseline search at `07f02929` already includes scalar
+intrinsics and later extraction changes. The historical tables above
+retain their original measurements.
+
+| Register search | Certified before | Closed before | Certified after | Closed after |
+| --- | ---: | ---: | ---: | ---: |
+| Branch and switch selectors | 1,989 | 298 | 2,813 | 400 |
+| Shared store payloads | 221 | 89 | 254 | 112 |
+| Caller store payloads with external returns | — | — | 482 | 482 |
+
+Every previous certificate was retained. The 102 additional closed selectors
+are newly admitted functions, including 70 with assembly. The emitted SSA
+treats assembly as a call that may return any value and change memory.
+No fact is inferred about its result. This says nothing about execution
+of the assembly itself.
+
+`Dispatch.verifiedSlice` and `verifiedReturningSlice` check the
+`required_loads` list in each conditional receipt. Removing a needed
+binding fails replay. Across the 1,691 baseline conditional functions,
+the load contract now covers 3,687 of 6,685 named loads. In the older
+1,676-function cohort it covers 3,628 of 6,613 loads, reducing obligations
+in 1,117 functions. Each still needs at least one load. The largest group
+has 917 functions whose required loads all use GEP results as addresses.
+
+Eight previously conditional store certificates closed and 15 newly
+admitted ones closed. A load followed immediately by a comparison and a
+branch on that comparison cannot carry poison into a successor. Poison
+would fault at the branch. This proves a store property only. It does
+not prove the branch selector itself defined. The separate returning-call
+row allows arbitrary return values and memory changes and excludes callee
+writes. Its coverage may overlap the reduced product below.
+
+[LoadFrame](../solver/Solver/EndToEnd/LoadFrame.lean) connects both load
+contracts to private and translated RAM bytes at the read. A defined
+store covers a private subrange. A non-escaping slot supports exact
+forwarding on the private-slot machine. On the ordinary hardware machine,
+private placement needs evidence from the embedding. Initialized globals
+and earlier RAM writes require preservation of the relevant physical
+poison marks across interference. The sweep leaves these obligations
+open wherever it lacks that evidence.
+
 ### Defined store payloads across returning calls
 
 The [reduced product](../solver/Solver/Llvm/ReducedProduct.lean) checks

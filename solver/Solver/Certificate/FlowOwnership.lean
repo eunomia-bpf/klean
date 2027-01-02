@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Flow
+import Solver.Flow.Balance
 import Solver.ThirdParty.Iris
 
 /-! Interpret a checked Flow holding as an Iris resource. The interpretation

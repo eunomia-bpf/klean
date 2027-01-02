@@ -1963,22 +1963,26 @@ theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
+/-- Scalar instructions, including internal calls, preserve other registers. -/
+theorem frame (localStep : internal r st.body = true)
+    (run : applyInstr r st.result st.body = some t)
+    (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
+  by_cases known : ∀ c, st.body ≠ .call c
+  · exact keep known run ne
+  · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
+    have eq := Classical.not_not.mp eq
+    rw [eq] at run localStep
+    obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
+    simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+    obtain ⟨_, _, _, _, rfl⟩ := run
+    cases name : st.result with
+    | none => rfl
+    | some n => exact other _ (by grind)
+
 theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
-  have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
-    by_cases known : ∀ c, st.body ≠ .call c
-    · exact keep known run ne
-    · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
-      have eq := Classical.not_not.mp eq
-      rw [eq] at run localStep
-      obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
-      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
-      obtain ⟨_, _, _, _, rfl⟩ := run
-      cases name : st.result with
-      | none => rfl
-      | some n => exact other _ (by grind)
-  refine ⟨update h unchanged ?_, ?_⟩
+  refine ⟨update h (frame localStep run) ?_, ?_⟩
   · intro m hm
     rw [hm] at run
     exact result h run

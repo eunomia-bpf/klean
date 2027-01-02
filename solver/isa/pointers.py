@@ -80,7 +80,7 @@ def load_map(raw, elf):
 
 def header(raw, elf):
     loads, lines = load_map(raw, elf)
-    return loads, ["import Solver.EndToEnd.LinkedPointer", "import Solver.AxiomGate",
+    return loads, ["import Solver.Certificate.LinkedPointer", "import Solver.AxiomGate",
                    "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedPointer",
                    "noncomputable section", "set_option maxHeartbeats 0",
                    "set_option maxRecDepth 8192", *lines]

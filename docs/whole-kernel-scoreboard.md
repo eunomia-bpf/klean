@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `fc2a1d7e`. Two connected BusyBox
+This scoreboard is consolidated at `f4086968`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The thirty-one commits after `e9e15772` are negative-soundness tests for
+The thirty-two commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -41,7 +41,10 @@ inline-assembly counts below, and `2d495ee8` (#1937), which
 re-measures the inductive SSA loop bounds and the memory-dependent
 traversals below, and `fc2a1d7e` (#1945), which rejects malformed
 `getelementptr` flags and pins `inrange` handling, without moving a
-count cited here. The other commits move no count cited here.
+count cited here, and `f4086968` (#1936), which validates ordered
+memory effects and global indirect calls with linked witnesses and
+moves the translation-validation counts below. The other commits
+move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -112,7 +115,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `fc2a1d7e`.
+This refresh consolidates `origin/main` at revision `f4086968`.
 The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
@@ -121,13 +124,13 @@ snapshot. Check citations, ancestry and coverage with
 | --- | --- | --- |
 | [BusyBox writes and exit](#four-layer-busybox-replays) | `e9e15772` (#1620) | 1 → 2 closed executions, 1,053 and 1,494 steps |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
-| [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs |
+| [Universal translation](#universal-ssa-to-binary-translation-validation) | `f4086968` (#1936) | 2,229 strict and 2,374 body proofs |
 | Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `fc2a1d7e` | #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `f4086968` | #1936 ordered memory effects and global indirect calls with linked witnesses (2,229 strict and 2,374 body translation proofs, 276 strict and 209 body gained, zero lost), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -252,45 +255,54 @@ property-specific soundness proofs and the other five paths to
 
 #### Universal SSA-to-binary translation validation
 
-At `a74402b6` (#1747), **1,953 strict** and **2,165 body** proofs
+At `f4086968` (#1936), **2,229 strict** and **2,374 body** proofs
 hold for `∀ cpu` under their stated preconditions. The three images have
 19,081 ELF entries and 16,895 matched LLVM functions. Strict requires
 signature and load refinements. Body covers the complete projection
 without result-range retries. Sample-only receipts earn no universal credit.
 
-| Image at `a74402b6` | Strict eligible | Strict universal | Body eligible | Body universal |
+| Image at `f4086968` | Strict eligible | Strict universal | Body eligible | Body universal |
 | --- | ---: | ---: | ---: | ---: |
-| Linux 7.4 | 2,284 | 1,664 | 2,430 | 1,865 |
-| musl 1.2.5 | 337 | 276 | 337 | 284 |
-| BusyBox 1.37.0 | 18 | 13 | 30 | 16 |
-| Total | 2,639 | 1,953 | 2,797 | 2,165 |
+| Linux 7.4 | 2,456 | 1,917 | 2,620 | 2,054 |
+| musl 1.2.5 | 355 | 295 | 355 | 300 |
+| BusyBox 1.37.0 | 21 | 17 | 33 | 20 |
+| Total | 2,832 | 2,229 | 3,008 | 2,374 |
 
-| Overlapping characteristics | Strict `d116b91b` | Strict `a74402b6` | Body `d116b91b` | Body `a74402b6` |
-| --- | ---: | ---: | ---: | ---: |
-| Branching | 89 | 125 | 94 | 142 |
-| Memory effects | 272 | 410 | 306 | 461 |
-| Framed spills | 23 | 37 | 26 | 40 |
-| Mutable non-stack writes | 25 | 64 | 25 | 64 |
-| Executed direct CALL | 63 | 105 | 68 | 114 |
-| Executed indirect CALL | 0 | 1 | 0 | 1 |
-| Tail transfers | 324 | 923 | 348 | 1,061 |
-| Sample only (excluded) | 4 | 12 | 14 | 31 |
+| Overlapping characteristics | Strict `d116b91b` | Strict `a74402b6` | Strict `f4086968` | Body `d116b91b` | Body `a74402b6` | Body `f4086968` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Branching | 89 | 125 | 164 | 94 | 142 | 175 |
+| Memory effects | 272 | 410 | 589 | 306 | 461 | 576 |
+| Framed spills | 23 | 37 | 53 | 26 | 40 | 56 |
+| Mutable non-stack writes | 25 | 64 | 86 | 25 | 64 | 86 |
+| Executed direct CALL | 63 | 105 | 187 | 68 | 114 | 136 |
+| Executed indirect CALL | 0 | 1 | 3 | 0 | 1 | 3 |
+| Tail transfers | 324 | 923 | 1,081 | 348 | 1,061 | 1,219 |
+| Sample only (excluded) | 4 | 12 | 12 | 14 | 31 | 31 |
 
 **Identity reconciliation.** [The comparison](../solver/isa/tv_report.py)
-at `a74402b6` keys receipts by image, entry PC and symbol. The
+at `f4086968` keys receipts by image, entry PC and symbol. The
 [disjoint membership classes](https://github.com/eunomia-bpf/leancc/pull/1747)
-track eligibility and proof separately. There is no measured set of
-**633** identities. The earlier archive had 706 candidates and 609 proofs.
-At `1114eb18` (#1373), 584 of those proofs remained strict and 25 were
-body-only. **987** strict and **1,064** body candidates yielded **851**
-and **910** universal proofs respectively. At `d116b91b` (#1499) all
-survived, with 412 strict and 441 body additions. At `a74402b6` the strict
-count rose **1,263 → 1,953** (+690) and the body count rose
-**1,351 → 2,165** (+814), with zero identities lost in either scope.
+track eligibility and proof separately. The translation identity ledger
+at `f4086968` ([`docs/tv-identity-ledger.json`](../docs/tv-identity-ledger.json))
+records every candidate in the union under one identity (entry PC,
+ELF symbol-table section and symbol index, membership bits over
+18 classes), so the former **633** unmeasured identities are now
+measured: **591** strict-eligible and **603** body-eligible
+candidates have no receipt. The earlier archive had 706 candidates
+and 609 proofs. At `1114eb18` (#1373), 584 of those proofs remained
+strict and 25 were body-only. **987** strict and **1,064** body
+candidates yielded **851** and **910** universal proofs respectively.
+At `d116b91b` (#1499) all survived, with 412 strict and 441 body
+additions. At `a74402b6` the strict count rose **1,263 → 1,953**
+(+690) and the body count rose **1,351 → 2,165** (+814), with zero
+identities lost in either scope. At `f4086968` the strict count rose
+**1,953 → 2,229** (+276) and the body count rose **2,165 → 2,374**
+(+209), with zero identities lost in either scope.
 
-The [AxiomGate audit](../.klean/AxiomCheck.lean) at `a74402b6` covers
-107 symbolic translation statements. [Translation tests](../tests/binary/test_translation.py)
-passed **21/21**, including **8/8** non-OOM kernel refusals and **4/4**
+The [AxiomGate audit](../.klean/AxiomCheck.lean) at `f4086968` covers
+139 symbolic translation statements, up from 102 at `a74402b6`.
+[Translation tests](../tests/binary/test_translation.py) retains
+**21** tests, including **8** mutation rejections and **4**
 constructive production witnesses. The loaded indirect call requires a
 checked selector and a returning callee. Its fixed slot establishes
 neither boot reachability nor stability under arbitrary writes.
@@ -378,21 +390,26 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `fc2a1d7e` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head fc2a1d7e`.
+at `f4086968` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head f4086968`.
 The intervening `fc2a1d7e` commit touches only the extractor and its
-tests, so every row is unchanged from the `2d495ee8` measurement.
+tests, so every row is unchanged from the `2d495ee8` measurement;
+`f4086968` touches only `Solver.Certificate.Translation`, its
+`AxiomCheck` registrations, the ISA tools and the translation tests,
+so the first six rows are unchanged from `fc2a1d7e` and only the
+two Solver Lean rows move (by the 480 lines added to
+`Solver.Certificate.Translation`).
 
-| Scope at `fc2a1d7e` | Files | Physical lines | Delta | Reduction |
+| Scope at `f4086968` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,865 | +289 | −1.982711% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,814 | +2,657 | −32.573250% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,024 | +3,095 | −31.171316% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 3,843 | +478 | −14.205052% |
-| Solver Lean | 417 → 278 | 94,199 → 90,107 | −4,092 | 4.343995% |
+| Solver Lean | 417 → 278 | 94,199 → 90,587 | −3,612 | 3.834436% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,107 | +19,456 | −27.538181% |
+| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,587 | +19,936 | −28.217577% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

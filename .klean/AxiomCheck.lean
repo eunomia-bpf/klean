@@ -2,6 +2,7 @@ import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
+import Solver.Certificate.CutpointTV
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.ByteEffects
@@ -17,6 +18,9 @@ import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
+import Solver.Core.MustReach
+import Solver.Certificate.FrameContract
+import Solver.Certificate.CrossLayerUnbounded
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedFlow
 import Solver.Certificate.LinkedFrame
@@ -132,6 +136,7 @@ import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
 import Solver.Certificate.CounterSchedule
+import Solver.Resource.CounterSchedule
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -196,6 +201,7 @@ run_meta do
     ``Solver.Certificate.ModuleSafe.changed_owned,
     ``Solver.Certificate.ModuleSafe.release_held,
     ``Solver.Certificate.ModuleCert.check_sound,
+    ``Solver.Certificate.ModuleCert.callback_safe,
     ``Solver.Certificate.module_link_safe,
     ``Solver.Certificate.SafeWorld.call_safe,
     ``Solver.Certificate.WorldExtension.induction,
@@ -529,6 +535,46 @@ run_meta do
     ``Solver.Core.View.sound_reachable,
     ``Solver.Core.View.sound_certificate,
     ``Solver.Core.View.frameLift_sound,
+    ``Solver.Core.MustReach.of_step,
+    ``Solver.Core.MustReach.bind,
+    ``Solver.Core.MustReach.mono,
+    ``Solver.Core.CutpointSim.total,
+    ``Solver.Certificate.FrameContract.preserve,
+    ``Solver.Certificate.CrossLayerUnbounded.checkBinding_sound,
+    ``Solver.Certificate.CrossLayerUnbounded.linked_fragments,
+    ``Solver.Certificate.CrossLayerUnbounded.rank_decreases,
+    ``Solver.Certificate.CrossLayerUnbounded.walk_total,
+    ``Solver.Certificate.CrossLayerUnbounded.call_effect,
+    ``Solver.Certificate.CrossLayerUnbounded.every_step_safe,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_unbounded_write_total,
+    ``Solver.Certificate.CrossLayerUnbounded.translate_error,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_unbounded_failure_safe,
+    ``Solver.Certificate.CrossLayerUnbounded.resident_preserved,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_satisfiable_forall_len,
+    ``Solver.Certificate.CrossLayerUnbounded.caller_call,
+    ``Solver.Certificate.CrossLayerUnbounded.count_return,
+    ``Solver.Certificate.CrossLayerUnbounded.negative_return,
+    ``Solver.Certificate.CrossLayerUnbounded.wrapper_trap,
+    ``Solver.Certificate.CrossLayerUnbounded.exit_trap,
+    ``Solver.Certificate.CrossLayerUnbounded.copy_interval,
+    ``Solver.Certificate.CrossLayerUnbounded.classify,
+    ``Solver.Certificate.CrossLayerUnbounded.result_branch,
+    ``Solver.Certificate.CrossLayerUnbounded.exit_target,
+    ``Solver.Certificate.CrossLayerUnbounded.errno_return,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_installed,
+    ``Solver.Certificate.CrossLayerUnbounded.installed_sysret,
+    ``Solver.Certificate.CrossLayerUnbounded.remaining_test,
+    ``Solver.Certificate.CrossLayerUnbounded.batch_return,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_batch_stream,
+    ``Solver.Certificate.CrossLayerUnbounded.stage_interval,
+    ``Solver.Certificate.CrossLayerUnbounded.prepared_call,
+    ``Solver.Certificate.CrossLayerUnbounded.repeat_read,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_read_stream,
+    ``Solver.Certificate.CrossLayerUnbounded.retry_update,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_batch_total,
+    ``Solver.Certificate.CrossLayerUnbounded.cross_layer_batch_observed,
+    ``Solver.Certificate.syscall_compose,
+    ``Solver.Certificate.CutpointCert.check_sound,
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,
@@ -965,6 +1011,26 @@ run_meta do
     ``Solver.Certificate.LinkedValue.issue_of_fetch,
     ``Solver.Certificate.LinkedValue.unique,
     ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.CutpointTV.stable_read,
+    ``Solver.Certificate.CutpointTV.Path.trans,
+    ``Solver.Certificate.CutpointTV.sound,
+    ``Solver.Certificate.CutpointTV.walk_sound,
+    ``Solver.Certificate.CutpointTV.scaled,
+    ``Solver.Certificate.CutpointTV.next_eq,
+    ``Solver.Certificate.CutpointTV.read_sound,
+    ``Solver.Certificate.CutpointTV.sameRegs_eq,
+    ``Solver.Certificate.CutpointTV.frame_trans,
+    ``Solver.Certificate.CutpointTV.round_checked,
+    ``Solver.Certificate.CutpointTV.align,
+    ``Solver.Certificate.CutpointTV.Path.forward_sim,
+    ``Solver.Certificate.CutpointTV.frame_map,
+    ``Solver.Certificate.CutpointTV.mergedByte,
+    ``Solver.Certificate.CutpointTV.decTwo,
+    ``Solver.Certificate.CutpointTV.incDec,
+    ``Solver.Certificate.CutpointTV.incTwo,
+    ``Solver.Certificate.CutpointTV.fourAdd,
+    ``Solver.Certificate.CutpointTV.oneAdd,
+    ``Solver.Certificate.CutpointTV.validate,
     ``Solver.Certificate.Translation.SSA.deterministic,
     ``Solver.Certificate.Translation.SSA.valid,
     ``Solver.Certificate.Translation.SSA.advance_sound,
@@ -1793,6 +1859,14 @@ run_meta do
     ``Solver.CallGraph.Field.SSA.Bound.binding,
     ``Solver.CallGraph.Field.SSA.importExtension,
     ``Solver.CallGraph.Field.SSA.siteSafe,
+    ``Solver.CallGraph.Field.WorldInv.peer,
+    ``Solver.CallGraph.Field.Runtime.read_local,
+    ``Solver.CallGraph.Field.Runtime.read_install,
+    ``Solver.CallGraph.Field.Runtime.Checked.extension,
+    ``Solver.CallGraph.Field.Runtime.Checked.publish,
+    ``Solver.CallGraph.Field.Runtime.Checked.binding,
+    ``Solver.CallGraph.Field.Runtime.Checked.safe,
+    ``Solver.CallGraph.Field.Runtime.Checked.close,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,
@@ -1988,6 +2062,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.Certificate.CounterSchedule.interleaved,
     ``Solver.Certificate.CounterSchedule.replay,
+    ``Solver.Certificate.CounterSchedule.peer_write,
+    ``Solver.Certificate.CounterSchedule.PeerStep.dispatch,
+    ``Solver.Certificate.CounterSchedule.peer_changes_memory,
+    ``Solver.Certificate.CounterSchedule.Runs.embed,
+    ``Solver.Certificate.CounterSchedule.InterleavedRuns.agree,
+    ``Solver.Certificate.CounterSchedule.peer_interleaved,
+    ``Solver.Certificate.CounterSchedule.legacy_interleaved,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,

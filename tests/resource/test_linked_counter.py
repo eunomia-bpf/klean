@@ -313,6 +313,55 @@ out:
 take:"""
         self.assertEqual(route(shared, events), ([0, 1, 3], [5]))
 
+    def test_constant_switch_selector_picks_its_arm(self):
+        def route(selector, cases, events):
+            table = " ".join(f"i32 {value}, label %{dst}" for value, dst in cases)
+            entry = f"  switch i32 {selector}, label %out [ {table} ]\n"
+            text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
+                '  call void asm "incq', 'out:\n  ret void\npair:\n  call void asm "incq').replace(
+                "entry:", "entry:\n" + entry)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(text)
+                (root / "pair.toml").write_text(
+                    (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                        "__preempt_count", "depth"))
+                _, [row_match] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(root / "pair.toml"))
+            row, (obj, key, fn) = row_match
+            return linked_counter.route(boolean_branches(fn), row, obj, key, list(events), 0)
+
+        cases = [(1, "pair"), (2, "out")]
+        # A matching case reaches the pair under either jump polarity.
+        for jump in ("je", "jne"):
+            self.assertEqual(route(1, cases, [jump, "inc", "dec"]), ([0, 2], [4]))
+        # Case 2 and the default reach only the returning arm.
+        for selector in (2, 3):
+            for jump in ("je", "jne"):
+                self.assertIsNone(route(selector, cases, [jump, "inc", "dec"]))
+        # The negative narrow literal normalizes to the same unsigned word.
+        self.assertEqual(route(-1, [(4294967295, "pair")], ["je", "inc", "dec"]),
+                         ([0, 2], [4]))
+        self.assertIsNone(route(-1, [(4294967295, "out")], ["je", "inc", "dec"]))
+        # A symbolic switch still follows the recorded arm, and a mismatching
+        # jump count cannot reach the pair.
+        symbolic = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
+            '  call void asm "incq', 'out:\n  ret void\npair:\n  call void asm "incq').replace(
+            "entry:", "entry:\n  switch i32 %n, label %out [ i32 1, label %pair ]")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pair.ll").write_text(symbolic)
+            (root / "pair.toml").write_text(
+                (ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                    "__preempt_count", "depth"))
+            _, [row_match] = linked_counter.candidates(
+                root, linked_counter.summary.load_pack(root / "pair.toml"))
+        row, (obj, key, fn) = row_match
+        self.assertEqual(linked_counter.route(boolean_branches(fn), row, obj, key,
+                                             ["jne", "inc", "dec"], 0), ([0, 2], [4]))
+        self.assertIsNone(linked_counter.route(boolean_branches(fn), row, obj, key,
+                                              ["je", "je", "je", "inc", "dec"], 0))
+
     def test_deep_acyclic_route_uses_iterative_components(self):
         depth = 1200
         chain = "".join(f"c{i}:\n  br label %c{i + 1}\n" for i in range(depth))

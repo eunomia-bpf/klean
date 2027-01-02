@@ -240,11 +240,18 @@ def semantic_attachments(s):
     return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
 
 
+def skip_ws(s, i):
+    """Skip horizontal assembler whitespace (space or tab) at i."""
+    n = len(s)
+    while i < n and s[i] in " \t":
+        i += 1
+    return i
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     if i >= n:
         return "", i
     if s[i] == "{":
@@ -352,8 +359,7 @@ FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     # skip parameter attributes and type
     while i < n:
         m = re.match(r"([a-z_]+)\b", s[i:])
@@ -363,13 +369,11 @@ def read_val(s, i):
             m2 = re.match(r"\s*(\([^)]*\)|[0-9]+)", s[i:])
             if m2 and m.group(1) in ("align", "dereferenceable", "range", "allocptr", "nofpclass"):
                 i += m2.end()
-            while i < n and s[i] == " ":
-                i += 1
+            i = skip_ws(s, i)
             continue
         break
     # type (optional: a bare operand %x, @g or constant has none)
-    while i < n and s[i] == " ":
-        i += 1
+    i = skip_ws(s, i)
     rest = s[i:]
     looks_type = (
         rest[:1] in ("{", "[", "<")
@@ -378,8 +382,7 @@ def read_val(s, i):
     )
     if looks_type:
         ty, i = read_ty(s, i)
-        while i < n and s[i] == " ":
-            i += 1
+        i = skip_ws(s, i)
         while True:
             m = re.match(r"^([a-z_]+)\b(?:\([^)]*\))?\s*", s[i:])
             if m and m.group(1) in SKIP_PARAM_ATTRS:
@@ -1035,15 +1038,19 @@ def parse_one_insn(text, triple="", *, abi=None):
         # Replay does not model `indirectbr`, so it stays unsupported; the
         # address and destination list still enter the fingerprint, or two
         # functions jumping to different blocks hash alike.
-        m = re.fullmatch(rf"indirectbr\s+ptr(?:\s+addrspace\(\d+\))?\s+(\S+)\s*,\s*\[(.*)\]", s)
-        if not m:
+        # The address may be a constant expression or a quoted name, both
+        # of which contain spaces and commas.
+        parts = split_top(s[len(kw):])
+        address = re.fullmatch(r"\s*ptr(?:\s+addrspace\(\d+\))?\s+(\S.*?)\s*", parts[0])
+        listed = len(parts) == 2 and re.fullmatch(r"\s*\[(.*)\]\s*", parts[1])
+        if not address or not listed:
             return {"result": result, "op": "extram", "raw": s[:200]}
         targets = []
-        for item in split_top(m.group(2)):
+        for item in split_top(listed[1]):
             if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
                 return {"result": result, "op": "extram", "raw": s[:200]}
             targets.append(item.strip()[len("label "):])
-        return {"result": result, "op": "extram", "addr": m.group(1),
+        return {"result": result, "op": "extram", "addr": address[1],
                 "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.
@@ -1247,10 +1254,20 @@ def parse_one_insn(text, triple="", *, abi=None):
                 parts = split_top(s[pos:])
                 if len(parts) == 3:
                     field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
-                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                    if field and (index := re.fullmatch(r"\s*([01])\s*", parts[2])):
+                        # The inserted value is one whole scalar of the
+                        # selected field's type: nothing may be left unread.
+                        member = "i1" if index[1] == "1" else "i" + PAIR.fullmatch(ty)[1]
+                        value = re.fullmatch(
+                            rf"\s*{member}\s+(%{SYMBOL}|-?[0-9]+|true|false|undef|poison|zeroinitializer)\s*",
+                            parts[1])
+                        if not value:
+                            return {"result": result, "op": "extram", "raw": s[:200]}
+                        # Read the validated scalar token itself so a tab after
+                        # the member type does not split a quoted name.
                         return {"result": result, "op": kw, "ty": ty,
-                                "v": field[1], "insert": flow_operand(parts[1], abi),
-                                "idx": int(parts[2].strip())}
+                                "v": field[1], "insert": flow_operand(value[1], abi, member),
+                                "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of
             # letting it degrade to the untracked aggregate form, which
@@ -1279,8 +1296,7 @@ def aggregate_operands(s, kw):
     count = 2 if kw == "extractvalue" else 3
     # Exactly the type, operand(s) and index path: a surplus index must
     # not be silently dropped, leaving a shorter path than the source.
-    if len(parts) != count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
-                                     if not p.startswith("!")):
+    if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
         return None
     values = []
     for part in parts[:count - 1]:
@@ -1393,6 +1409,27 @@ def incomplete(buf):
     return not re.search(end, code)
 
 
+def join_comma_lines(lines):
+    """Append each comma-led line to the instruction line before it.
+
+    No LLVM instruction starts with a comma, so such a line carries operands
+    or attachments of the previous one, and an instruction has to be complete
+    before its operands are read or its position is numbered. Blank and
+    comment-only lines between the two mean nothing to LLVM.
+    """
+    out = []
+    last = None
+    for raw in lines:
+        code = strip_comment(raw).strip()
+        if code.startswith(",") and last is not None:
+            out[last] = strip_comment(out[last]).rstrip() + code
+            continue
+        if code and not code.startswith("#"):
+            last = len(out)
+        out.append(raw)
+    return out
+
+
 def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     """Split function body lines into labelled blocks of parsed instructions.
 
@@ -1404,7 +1441,6 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
-    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction.
@@ -1432,8 +1468,6 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         return implicit
 
     def push_insn(t):
-        nonlocal last_src
-        last_src = t
         implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1448,29 +1482,15 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
 
-    for raw in lines:
+    for raw in join_comma_lines(lines):
         st = raw.strip()
-        consumed = False
-        # A call's trailing group or metadata may start on the next line.
-        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+        # A call's trailing attribute group may start on the next line.
+        if buf is None and st.startswith("#") and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
-                # A comma-led operand line belongs to the `alloca` above it:
-                # re-parse the joined instruction so its count, alignment
-                # and unsupported form are decided together, not as a
-                # separate instruction. `place` already numbered it.
-                joined = last_src + "\n" + st
-                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
-                    reparsed["result"] = prev["result"]
-                    blocks[-1][1][-1] = reparsed
-                    last_src = joined
-                    consumed = True
-            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
-        if consumed:
-            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -2826,11 +2846,17 @@ def lean_arg(value, ty):
     return lean_val(value, bits)
 
 
+def asm_return(site):
+    """The return type of an inline-assembly call. It is `void` exactly when
+    the call has no output, whether or not a result name is written."""
+    return strip_attrs(site["signature"])
+
+
 def lean_asm_call(ins):
     site = ins["site"]
     args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
-    ty = strip_attrs(site["signature"])
+    ty = asm_return(site)
     if ty.startswith("{") and ty.endswith("}"):
         ret = "some (Ty.agg " + lean_list(lean_ty(t) for t in split_top(ty[1:-1])) + ")"
     else:

@@ -70,6 +70,9 @@ def scan (goal : Goal) (g : Graph) (code : Code) (r : Row) (b : Entry) (term : T
       scan goal g code r b term true rest
     | .call a =>
       if (scalarCall a).isSome then scan goal g code r b term late rest
+      -- A marker answers no hardware run, so no register source claim spans it.
+      else if (lifetimeMarker a).isSome then
+        (decide (goal = .order) || b.sources.isNone) && scan goal g code r b term late rest
       else accepts g code r b late a &&
         scan goal g code r b term (late || changes code (b.targets a)) rest
     | .extram .. => false
@@ -317,18 +320,35 @@ private theorem transfer (ok : checkPart goal g code code = true)
       earlier (early := late) tail (fun le => by simp [le])
     simp only [inv, switch, DMA.update, ↓reduceIte]
     exact ⟨caller, hit, resumed, fun _ ne => (ne empty).elim, rest⟩
+  | marker pc call scalar isMarker =>
+    rw [pc] at cur
+    obtain ⟨r, phase, all, prior, here⟩ := cur
+    simp only [call, scan, scalar, isMarker, Bool.false_eq_true, ↓reduceIte,
+      Bool.and_eq_true] at here
+    obtain ⟨unclaimed, here⟩ := here
+    simp only [inv, switch, DMA.update, ↓reduceIte]
+    refine ⟨b, found, ?_, ?_, tail⟩
+    · unfold ReadOnly.mark
+      split
+      · exact ⟨r, phase, all, prior, here⟩
+      · trivial
+    · intro defined claimed
+      subst defined
+      exact absurd (by simpa using unclaimed) claimed
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨r, phase, _, _, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at missing
-    simp [scan, call, ext, accepts, importOK, missing] at here
+    simp only [ReadOnly.localCall, Bool.or_eq_false_iff] at ext
+    simp [scan, call, ext.1, ext.2, accepts, importOK, missing] at here
   | @invoke f name a rest j body args rt u after pc call ext target callee entry =>
     rw [pc] at cur
     obtain ⟨r, phase, all, prior, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at target
     rw [Code.lookup_image, Option.map_eq_some_iff] at callee
     obtain ⟨dest, hit, rfl⟩ := callee
-    simp only [call, scan, ext, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at here
+    simp only [ReadOnly.localCall, Bool.or_eq_false_iff] at ext
+    simp only [call, scan, ext.1, ext.2, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at here
     have allowed := here.1
     simp only [accepts, importOK, Bool.and_eq_true] at allowed
     obtain ⟨empty, ⟨_, _⟩, every⟩ := allowed

@@ -9,6 +9,7 @@ namespace Solver.CallGraph.Budget
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware Solver.EndToEnd.SSA
 open Solver.EndToEnd.StepBound (Ranks credit)
+open ReadOnly (localCall mark)
 
 structure Entry extends ReadOnly.Body where
   ranks : Ranks
@@ -50,7 +51,7 @@ private theorem reserve_le {code : Code} {j : Nat} {dest : Entry} {js : List Nat
 
 def charge (code : Code) (b : Entry) (st : Stmt) : Nat :=
   match st.body with
-  | .call a => if (scalarCall a).isSome then 1 else reserve code (b.targets a) + 2
+  | .call a => if localCall a then 1 else reserve code (b.targets a) + 2
   | _ => 1
 
 def cost (code : Code) (b : Entry) (blk : Block) : Nat :=
@@ -62,7 +63,7 @@ def stmtOK (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :=
   | .call a =>
     let js := b.targets a
     let compatible := r.sites.any fun site => ReadOnly.matchesSite js site && checkSite g r site
-    (scalarCall a).isSome || ((!js.isEmpty && compatible) &&
+    localCall a || ((!js.isEmpty && compatible) &&
       js.all fun j => (g.lookup j).any fun dest => decide (dest.rank < r.rank) &&
         (code.lookup j).any fun callee => match a.callee with
           | .fn name => callee.fn.name == name && js.length == 1
@@ -234,6 +235,21 @@ private theorem transfer (ok : checkPart g code code = true)
     refine ⟨⟨saved _ _ List.mem_cons_self, fun i u mem =>
       saved i u (List.mem_cons_of_mem _ mem)⟩, by omega, ?_⟩
     exact fun _ fit => fit.pop top
+  | marker pc call scalar isMarker =>
+    rw [pc] at cur
+    obtain ⟨b, r, found, row, fn, all, here⟩ := cur
+    simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
+    simp only [inv, switch, DMA.update, ↓reduceIte, fuel, pc]
+    unfold mark
+    split
+    · refine ⟨⟨⟨b, r, found, row, fn, all,
+        Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr here.1, here.2.2⟩⟩, saved⟩,
+        ?_, fun _ fit => fit⟩
+      simp [remaining, resume, found, cost, call, charge, localCall, isMarker]
+      <;> omega
+    · refine ⟨⟨trivial, saved⟩, ?_, fun _ fit => fit⟩
+      simp [remaining, found, cost]
+      <;> omega
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨b, r, found, _, _, _, here⟩ := cur
@@ -341,7 +357,7 @@ reachable non-scalar call, every symbolic choice can actually enter its
 implementation, with arbitrary arguments and a saved continuation. -/
 def Dispatch (code : Code) (c : CpuId) (s : State p d) : Prop :=
   ∀ (f : Frame) name a rest, (s.cpus c).control = .running f →
-    f.block.body = ⟨name, .call a⟩ :: rest → (scalarCall a).isSome = false →
+    f.block.body = ⟨name, .call a⟩ :: rest → localCall a = false →
     let js := ReadOnly.choices code.image (s.cpus c).arch.2.current a
     js ≠ [] ∧ ∀ j ∈ js, ∃ b, code.lookup j = some b ∧ b.limit ≤ reserve code js ∧
       ∀ args rt after, ∃ x, enter b.fn args rt = some x ∧

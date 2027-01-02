@@ -190,17 +190,19 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
     import forward
 
     def prepare(fn, row, layout):
-        imports, internal = [], []
+        imports, internal, markers = [], [], False
         for site in row["sites"]:
             ins = fn["blocks"][site["block"]][1][site["index"]]
-            if ins["op"] == "call" and ("checked" in ins or forward.intrinsic(ins)):
+            marker = forward.lifetime_marker(ins)
+            markers |= marker
+            if ins["op"] == "call" and ("checked" in ins or marker or forward.intrinsic(ins)):
                 internal.append({k: site[k] for k in ("operand", "block", "index")})
             else:
                 imports.append(site)
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
         body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
-        row.update(sites=imports, scalar_sites=internal, body=body,
+        row.update(sites=imports, scalar_sites=internal, markers=markers, body=body,
                    callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
@@ -403,6 +405,7 @@ class MemoryInput:
     definitions: list
     stores: list
     returns: list
+    forgets: bool
 
 
 def memory_input(fn, row, lowered):
@@ -430,10 +433,12 @@ def memory_input(fn, row, lowered):
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
     definitions = forward.store_definitions(lowered)
-    leaves = forward.solve(fn) if not sites and "store" in direct else {}
+    # Lean allows no register source claim across a lifetime marker.
+    forgets = any(forward.lifetime_marker(ins) for _, _, ins in extract.instructions(fn))
+    leaves = forward.solve(fn) if not sites and "store" in direct and not forgets else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
     return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
-                       params, results, definitions, stores, returns)
+                       params, results, definitions, stores, returns, forgets)
 
 
 def payload_group(rows, members, inputs, checked, footprint):
@@ -448,6 +453,8 @@ def payload_group(rows, members, inputs, checked, footprint):
         group = {}
         for i in members:
             facts = inputs[i]
+            if facts.forgets:
+                return {}
             keys = facts.params.copy()
             for n, name in facts.results.items():
                 if all(j in words or (j in checked and checked[j]["word_candidate"])
@@ -656,7 +663,9 @@ def discharged(rows, indices):
 
 
 def baseline(row, key):
-    return not row["sites"] and (key == "step_bound" or not row["scalar_sites"])
+    # The leaf step bound runs every call itself, which a marker is not.
+    return not row["sites"] and (not row["markers"] if key == "step_bound"
+                                 else not row["scalar_sites"])
 
 
 def coverage(rows, components, indices, uses, plans=None):

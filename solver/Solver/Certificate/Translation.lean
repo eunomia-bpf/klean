@@ -1343,7 +1343,7 @@ def readReturn (a : X86.Cpu) (k : Nat → Prop) : Nat → Control → Prop
   | fuel+1, .running f =>
     match f.block.body, f.block.term with
     | [], .cbr c t e =>
-      match evalVal f.rt 1 c with
+      match controlWord f.rt 1 c with
       | some v => fork (v != 0) (readReturn a k fuel (jump f t))
           (readReturn a k fuel (jump f e))
       | none => False

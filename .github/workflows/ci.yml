@@ -207,6 +207,7 @@ jobs:
         run: |
           python3 tests/summary/check.py
           python3 -m unittest tests/summary/test_production_replay.py
+          python3 tests/summary/production/replay.py --shared
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_load_whitespace.py

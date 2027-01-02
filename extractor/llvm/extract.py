@@ -1046,10 +1046,13 @@ def parse_one_insn(text, triple="", *, abi=None):
         if not address or not listed:
             return {"result": result, "op": "extram", "raw": s[:200]}
         targets = []
-        for item in split_top(listed[1]):
-            if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
-                return {"result": result, "op": "extram", "raw": s[:200]}
-            targets.append(item.strip()[len("label "):])
+        if listed[1].strip():
+            for item in split_top(listed[1]):
+                m = re.fullmatch(rf"label\s+(%{SYMBOL})", item.strip())
+                if not m:
+                    return {"result": result, "op": "extram", "raw": s[:200]}
+                targets.append(m[1])
+        # An empty list is zero destinations, not a malformed entry.
         return {"result": result, "op": "extram", "addr": address[1],
                 "targets": targets, "raw": s}
     if kw == "callbr":

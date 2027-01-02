@@ -64,6 +64,33 @@ class IndirectbrFingerprint(unittest.TestCase):
         self.assertNotEqual(canon(longer),
                             canon(longer.replace(", label %b]", ", label %c]")))
 
+    def test_empty_destination_list_keeps_address_identity(self):
+        def jump(address):
+            text = f"""define void @f(ptr %p, ptr %q) {{
+entry:
+  indirectbr ptr {address}, []
+a:
+  ret void
+}}
+"""
+            fn, = K.parse_ll(text)
+            self.assertEqual(fn["blocks"][0][1][-1]["targets"], [])
+            return K.canon_fn(fn)
+
+        self.assertNotEqual(jump("%p"), jump("%q"))
+        self.assertIn("indirectbr %p []", jump("%p"))
+
+    def test_extra_whitespace_after_label_is_canonicalized(self):
+        spaced = BASE.replace("[label %a, label %b]", "[label   %a, label\t%b]")
+        fn, = K.parse_ll(spaced)
+        self.assertEqual(fn["blocks"][0][1][-1]["targets"], ["%a", "%b"])
+        self.assertEqual(canon(spaced), canon(BASE))
+
+    def test_malformed_nonempty_destination_list_has_no_targets(self):
+        for bad in ("[label]", "[foo %a]", "[label %a, label]", "[label %a, ]"):
+            fn, = K.parse_ll(BASE.replace("[label %a, label %b]", bad))
+            self.assertNotIn("targets", fn["blocks"][0][1][-1])
+
     def test_unmodeled_indirectbr_stays_unsupported(self):
         fn, = K.parse_ll(BASE)
         term = fn["blocks"][0][1][-1]

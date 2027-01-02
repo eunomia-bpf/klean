@@ -638,9 +638,9 @@ def parse_call(body, result, op):
 
 SWITCH_HEAD = re.compile(
     r"switch\s+(i[1-9]\d?)\s+(%[A-Za-z0-9_.$-]+|-?\d+|true|false)\s*,\s*"
-    r"label\s+(%[A-Za-z0-9_.$-]+)\s*\[(.*)\]")
+    rf"label\s+(%{SYMBOL})\s*\[(.*)\]")
 SWITCH_CASE = re.compile(
-    r"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%[A-Za-z0-9_.$-]+)(?=\s|$)")
+    rf"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%{SYMBOL})(?=\s|$)")
 
 
 def parse_switch(s):
@@ -734,6 +734,7 @@ def parse_alloca(body):
             else:
                 unsupported = unsupported or extra
         elif m := re.fullmatch(r"addrspace\((\d+)\)", extra):
+            out["addrspace"] = int(m[1])
             if m[1] != "0":
                 unsupported = unsupported or extra
         else:
@@ -930,6 +931,11 @@ def parse_one_insn(text, triple="", *, abi=None):
         s = s[len(kw):].strip()
         kw = "call"
     if kw == "br":
+        # A conditional branch has exactly two labels. A surplus `, label`
+        # must not be absorbed into the condition group, which would shift
+        # the true/false targets and emit a different branch.
+        if s.startswith("br i1") and s.count(", label") != 2:
+            return {"result": result, "op": "extram", "raw": s}
         m = re.fullmatch(rf"br i1 (.+?), label (%{SYMBOL}), label (%{SYMBOL})", s)
         # icmp-inline conditions: rare; handle `br i1 <val>, ...`
         if m:
@@ -1014,12 +1020,19 @@ def parse_one_insn(text, triple="", *, abi=None):
             if body.startswith(f + " "):
                 body = body[len(f) + 1:].strip()
         parts = split_top(body)
-        base = parts[1] if len(parts) > 1 else ""
+        # A gep needs an element type, a base and at least one index, and
+        # every index needs a value; a step-less gep is not a pointer
+        # computation, and a valueless index has no checked value.
+        if len(parts) < 3:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        base = parts[1]
         base_val = flow_operand(base, abi)
         steps = []
         for p in parts[2:]:
             v, _ = read_val(p, 0)
             ty, _ = read_ty(strip_attrs(p.strip()), 0)
+            if not v[0]:
+                return {"result": result, "op": "extram", "raw": s[:200]}
             steps.append((ty, v[0]))
         ins = {"result": result, "op": "gep", "elem": parts[0].strip(),
                "base": base_val, "steps": steps}
@@ -1038,11 +1051,13 @@ def parse_one_insn(text, triple="", *, abi=None):
                 rest = rest[m.end():]
             else:
                 break
-        # type then lhs, rhs
+        # type then lhs, rhs: exactly two operands, on an integer type.
+        # A surplus operand must not be dropped silently, and an
+        # unrecognised type must not fall back to a guessed width.
         ty, i = read_ty(rest, 0)
         rest2 = rest[i:].strip()
         parts = split_top(rest2)
-        if len(parts) < 2:
+        if len(parts) != 2 or not re.fullmatch(r"i\d+|ptr|<\d+ x .+>", ty):
             return {"result": result, "op": "extram", "raw": s[:200]}
         l, _ = read_val(parts[0], 0)
         r, _ = read_val(parts[1], 0)
@@ -1059,11 +1074,17 @@ def parse_one_insn(text, triple="", *, abi=None):
                 rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
         after = rest[i:].strip()
-        mto = re.match(r"^(.*)\s+to\s+(.*)$", after)
+        # Exactly one operand and one target type: a surplus operand must
+        # not be dropped and trailing tokens must not shift the target.
+        if len(split_top(after)) != 1:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
         if not mto:
             return {"result": result, "op": "extram", "raw": s[:200]}
         v = flow_operand(mto.group(1), abi, ty1)
         ty2, k = read_ty(mto.group(2), 0)
+        if not ty2 or mto.group(2)[k:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
             cast["flags"] = flags
@@ -1118,7 +1139,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "phi", "ty": ty, "incoming": vals}
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
-        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
+        # Exactly one typed operand: a surplus operand must not be dropped
+        # and a valueless freeze has no value for the semantics to freeze.
+        ty, i = read_ty(rest, 0)
+        if not ty or len(split_top(rest)) != 1 or not rest[i:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        return {"result": result, "op": "freeze", "ty": ty,
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
         ty, pos = read_ty(s, len(kw))
@@ -1162,7 +1188,9 @@ def aggregate_operands(s, kw):
     """
     parts = [part.strip() for part in split_top(s[len(kw):].strip())]
     count = 2 if kw == "extractvalue" else 3
-    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
+    # Exactly the type, operand(s) and index path: a surplus index must
+    # not be silently dropped, leaving a shorter path than the source.
+    if len(parts) != count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
                                      if not p.startswith("!")):
         return None
     values = []
@@ -1367,6 +1395,71 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     return [(l, ins) for l, ins in blocks]
 
 
+def map_block_refs(ins, ref):
+    """Apply `ref` to every block operand of a parsed instruction."""
+    op = ins["op"]
+    for key in {"br": ("target",), "cbr": ("t", "f"),
+                "switch": ("default",), "callbr": ("t",)}.get(op, ()):
+        ins[key] = ref(ins[key])
+    if op == "switch":
+        ins["cases"] = [(value, ref(to)) for value, to in ins["cases"]]
+    elif op == "callbr":
+        ins["other"] = [ref(to) for to in ins["other"]]
+    elif op == "phi":
+        ins["incoming"] = [(value, ref(pred)) for value, pred in ins["incoming"]]
+    elif "targets" in ins:  # an unsupported `indirectbr`
+        ins["targets"] = [ref(to) for to in ins["targets"]]
+
+
+def block_label(spelled):
+    """One spelling per LLVM block identity, for a definition or a reference.
+
+    `a`, `"a"` and `"\\61"` are one name. An unquoted number is a slot, which
+    differs from the quoted name with the same digits. Names take the
+    spelling LLVM prints: quotes only where the name needs them.
+    """
+    if not spelled.startswith('"'):
+        if spelled.isdigit():
+            return str(int(spelled))
+        name = spelled.encode()
+    else:
+        name = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                      lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                      spelled[1:-1].encode())
+    if re.fullmatch(rb"[A-Za-z$._-][A-Za-z0-9$._-]*", name):
+        return name.decode()
+    return '"' + "".join(chr(c) if 32 <= c < 127 and c not in b'"\\' else f"\\{c:02X}"
+                         for c in name) + '"'
+
+
+def resolve_block_labels(blocks, slot):
+    """Rewrite labels and block operands to one spelling per block identity.
+
+    `slot` is the numbered name of an unlabelled first block, else None; its
+    placeholder label is not a name that operands can refer to. An operand
+    with several definitions, or an undefined one that a label made up for
+    the first block could capture, gets a label starting with `#`, which no
+    block has, so it never becomes an edge. Other undefined operands match
+    no block as written.
+    """
+    labels = [block_label(label) for label, _ in blocks]
+    defined = [block_label(slot[1:]) if slot is not None and i == 0 else label
+               for i, label in enumerate(labels)]
+    counts = Counter(defined)
+
+    def ref(operand):
+        label = block_label(operand[1:])
+        made_up = re.fullmatch(r"entry(\.[0-9]+)?", label)
+        if counts[label] > 1 or (not counts[label] and made_up):
+            return "%#unresolved." + label
+        return "%" + label
+
+    for _, insns in blocks:
+        for ins in insns:
+            map_block_refs(ins, ref)
+    blocks[:] = [(label, insns) for label, (_, insns) in zip(labels, blocks)]
+
+
 def name_entry_block(blocks, slot):
     """Label the first block "entry", where replay starts.
 
@@ -1392,16 +1485,7 @@ def name_entry_block(blocks, slot):
                       for label, insns in blocks[1:]]
         for _, insns in blocks:
             for ins in insns:
-                op = ins["op"]
-                for key in {"br": ("target",), "cbr": ("t", "f"),
-                            "switch": ("default",), "callbr": ("t",)}.get(op, ()):
-                    ins[key] = rename(ins[key])
-                if op == "switch":
-                    ins["cases"] = [(value, rename(to)) for value, to in ins["cases"]]
-                elif op == "callbr":
-                    ins["other"] = [rename(to) for to in ins["other"]]
-                elif op == "phi":
-                    ins["incoming"] = [(value, rename(pred)) for value, pred in ins["incoming"]]
+                map_block_refs(ins, rename)
     blocks[0] = ("entry", blocks[0][1])
     return slot
 
@@ -1825,6 +1909,9 @@ class DataLayout:
         self.non_integral = set()
         self.indexes = {0: 64}
         self.aggregate = 8
+        # LLVM's default alloca address space is zero until an `A` component
+        # names another one.
+        self.alloc_space = 0
         spec = datalayout_spec(text)
         self.declared = spec is not None
         self.available = isinstance(spec, str)
@@ -1841,9 +1928,11 @@ class DataLayout:
                 table[int(m[2])] = int(m[3])
             elif m := re.fullmatch(r"a:(\d+)(?::\d+)?", part):
                 self.aggregate = max(8, int(m[1]))
+            elif m := re.fullmatch(r"A(\d+)", part):
+                self.alloc_space = int(m[1])
             elif part.startswith("ni:"):
                 self.non_integral.update(int(n) for n in part.split(":")[1:])
-            elif part.startswith(("p", "i", "f", "a")):
+            elif part.startswith(("p", "i", "f", "a", "A")):
                 self.available = False
                 if part.startswith("p"):
                     self.pointer_specs_known = False
@@ -2272,6 +2361,14 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                         ins["ty"] = resolve_alloca_ty(source, module_types)
                         if not alloca_extent_agrees(source, ins["ty"], module_types, abi):
                             ins["unsupported_alloca_layout"] = True
+                        # The module's allocation address space decides where
+                        # an omitted operand allocates. Equal pointer widths
+                        # and element strides do not give a nonzero space
+                        # ordinary stack semantics; refuse every allocation
+                        # there, including an explicit `addrspace(0)`.
+                        if abi.alloc_space != 0:
+                            ins.setdefault("unsupported_alloca_form",
+                                           f"allocation space {abi.alloc_space}")
             for _, block in blocks:
                 for ins in block:
                     if ranges and ins.get("callee") in ranges:
@@ -2314,6 +2411,7 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            resolve_block_labels(blocks, entry_slot)
             entry_slot = name_entry_block(blocks, entry_slot)
             if asm_rules:
                 for _, block in blocks:
@@ -2549,6 +2647,9 @@ def lean_val(x, bits=64):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"(Val.glob {json.dumps(x[1:])})"
+    # Operand splitting may drop the closing parenthesis.
+    if mconst := re.fullmatch(rf"ptrtoint \(ptr @({SYMBOL}) to i64\)?", x):
+        return f"(Val.globAddr {json.dumps(mconst[1])})"
     if x in ("null", "zeroinitializer"):
         return "Val.null"
     if x == "undef":
@@ -2731,8 +2832,26 @@ EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := 
 # The emitter writes an unsupported instruction as `Instr.extram "..." ...`
 # in a body slot. A register or string literal can spell the same text
 # (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
-# boundary and must not be quoted.
+# boundary and must not be quoted. A quoted LLVM name may itself contain
+# spaces (`%"keep Instr.extram here"`), so scan past string literals
+# instead of trusting a single preceding character.
 EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+ESCAPED_QUOTE = re.compile(r'\\"')
+
+
+def _outside_strings(text):
+    """`text` with every string literal blanked, keeping offsets."""
+    return STRING_LITERAL.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def open_operand(definition):
+    """True when a body holds an operand that only the step sweep admits.
+
+    Consumers whose checkers do not cover constant global addresses yet
+    refuse them together with unsupported operands.
+    """
+    return UNSUPPORTED in definition or "(Val.globAddr " in definition
 
 
 def has_extram(definition):
@@ -2740,7 +2859,11 @@ def has_extram(definition):
 
     Identifiers and string literals spelling `Instr.extram` do not count.
     """
-    return EXTRAM.search(definition) is not None
+    # `json.dumps` escapes a quoted name's inner quotes as `\"`, which the
+    # literal regex would take for the end of the string. Unescape that
+    # pair to a bare quote, then blank every string literal as one unit.
+    definition = definition.replace('\\\\"', '"')
+    return EXTRAM.search(_outside_strings(definition)) is not None
 
 
 def emit_insn(ins, entry_slot=None):

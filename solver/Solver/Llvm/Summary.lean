@@ -106,7 +106,7 @@ abbrev CEnv := List (String × Word)
 def cval (e : CEnv) (m : Nat) : Val → Option Word
   | .reg n => (e.lookup n).map (maskU m)
   | .arg _ => none
-  | .glob _ => none
+  | .glob _ | .globAddr _ => none
   | .int _ v => some (mask m v)
   | .null => some 0
   -- A replay witness cannot justify a flag for every undef choice.
@@ -185,6 +185,7 @@ theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
           simp [evalVal, evalScalar, h n w hl, Scalar.concrete]
   | arg _ => simp [cval] at hc
   | glob _ => simp [cval] at hc
+  | globAddr _ => simp [cval] at hc
   | int _ _ => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
   | null => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
   | undef => simp [cval] at hc

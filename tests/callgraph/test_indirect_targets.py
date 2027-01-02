@@ -256,11 +256,35 @@ entry:
             owner.replace("i32 @callback()", "i64 @callback()").replace("ret i32 7", "ret i64 7"),
             owner + "@escaped = global ptr @invoke\n",
             owner.replace("store ptr @callback, ptr %cell", ""),
+            owner.replace("  call void @other()\n",
+                         '  %r = call i32 asm sideeffect "", "=r,~{memory}"()\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "", "=r,~{memory}"()\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "", "~{memory}"(i32 1)\n'
+                         "  call void @other()\n"),
+            owner.replace("  call void @other()\n",
+                         '  call void asm sideeffect "\\0A\\09", "~{memory}"()\n'
+                         "  call void @other()\n"),
         ]:
             with self.subTest(ir=change):
                 _, stats = self._run_scc({"a.ll": self._header + self._borrow,
                                           "b.ll": self._header + change})
                 self.assertEqual(stats["resolved_indirect"], 0)
+        # Blank clobber-only markers keep the frame; literal whitespace is blank.
+        marker = owner.replace("  call void @other()\n",
+                               '  call void asm sideeffect "", "~{memory}"()\n'
+                               "  call void @other()\n")
+        for change in (marker,
+                       marker.replace('"", "~{memory}"', '" \t", "~{memory}"'),
+                       marker.replace("~{memory}", "~{flags},~{memory}"),
+                       marker.replace("~{memory}", "~{memory},~{flags}")):
+            with self.subTest(ir=change):
+                _, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                          "b.ll": self._header + change})
+                self.assertEqual(stats["resolved_indirect"], 1)
 
     def test_all_incoming_arguments_are_required(self):
         ir = self._header + """
@@ -1313,6 +1337,144 @@ entry:
         self.assertIn("@ops", amb)
         _, slots, _ = indirect.initializers(unit_a, set(), ambiguous=amb)
         self.assertEqual(slots, {})
+
+
+class SymbolSpellingTest(unittest.TestCase):
+    """LLVM names one symbol x, "x" or with byte escapes inside quotes."""
+    _header = IndirectTargetsLinkageTest._header
+
+    def _spellings(self, name):
+        return ['@"' + name + '"', '@"\\%02x%s"' % (ord(name[0]), name[1:])]
+
+    def _propose(self, units):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        rows, *_ = replay.propose(units, None)
+        caller = next(r for r in rows if r["name"] == "caller")
+        site, = caller["sites"]
+        return [(rows[j]["unit"], rows[j]["name"]) for j in site["targets"]], caller
+
+    def _table_units(self, spelling, kind):
+        def producer(table, target):
+            return self._header + f"""
+{table} = dso_local {kind} [1 x ptr] [ptr @{target}]
+define internal i32 @{target}() {{
+entry:
+  ret i32 0
+}}
+"""
+        consumer = self._header + f"""
+{spelling} = external {kind} [1 x ptr]
+define i32 @caller() {{
+entry:
+  %fn = load ptr, ptr {spelling}
+  %r = call i32 %fn()
+  ret i32 %r
+}}
+"""
+        return producer, consumer
+
+    def test_equivalent_table_spellings_compete(self):
+        for kind in ("constant", "global"):
+            for other in self._spellings("ops"):
+                producer, consumer = self._table_units("@ops", kind)
+                units = {"a.ll": producer("@ops", "first"), "b.ll": producer(other, "second"),
+                         "c.ll": consumer}
+                for order in (list(units), list(reversed(units))):
+                    with self.subTest(kind=kind, other=other, order=order):
+                        targets, caller = self._propose({u: units[u] for u in order})
+                        self.assertEqual(targets, [])
+                        self.assertIn("write", caller["effects"])
+
+    def test_unique_table_resolves_at_the_consumer_spelling(self):
+        for kind in ("constant", "global"):
+            for other in self._spellings("ops"):
+                for defined, used in (("@ops", other), (other, "@ops")):
+                    producer, consumer = self._table_units(used, kind)
+                    with self.subTest(kind=kind, defined=defined, used=used):
+                        targets, _ = self._propose(
+                            {"a.ll": producer(defined, "first"), "c.ll": consumer})
+                        self.assertEqual(targets, [("a.ll", "first")])
+
+    def test_alias_and_interposable_competitors(self):
+        strong = '@ops = dso_local constant [1 x ptr] [ptr @f]\n'
+        for other in self._spellings("ops"):
+            for competitor in (f"{other} = weak constant [1 x ptr] [ptr @g]\n",
+                               f"{other} = alias i32, ptr @g\n",
+                               f"{other} = global i64 0\n"):
+                with self.subTest(competitor=competitor):
+                    self.assertEqual(indirect.ambiguous_globals([strong, competitor]),
+                                     frozenset(["@ops", other]))
+
+    def test_named_array_import_sees_other_spellings(self):
+        sys.path.insert(0, str(ROOT / "solver/isa"))
+        import linked_array
+
+        table = "{} = constant [1 x ptr] [ptr @{}]\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            ir = Path(tmp)
+            (ir / "a.ll").write_text(table.format("@ops", "f"))
+            self.assertEqual(linked_array.initializer(ir, "ops")[1], ["f"])
+            for other in self._spellings("ops"):
+                with self.subTest(other=other):
+                    (ir / "b.ll").write_text(table.format(other, "g"))
+                    with self.assertRaisesRegex(ValueError, "one immutable definition"):
+                        linked_array.initializer(ir, "ops")
+
+    def test_numbered_slot_is_not_the_quoted_number(self):
+        slot = "@0 = dso_local constant [1 x ptr] [ptr @f]\n"
+        quoted = '@"0" = dso_local constant [1 x ptr] [ptr @g]\n'
+        self.assertEqual(indirect.ambiguous_globals([slot, quoted]), frozenset())
+        self.assertEqual(indirect.ambiguous_globals([slot, slot]), frozenset())
+
+    def _function_units(self, first, second, local=""):
+        quiet = self._header + f"""
+define void {first}() {{
+entry:
+  ret void
+}}
+"""
+        writer = self._header + f"""
+@g = global i32 0
+define {local}void {second}() {{
+entry:
+  store i32 1, ptr @g
+  ret void
+}}
+"""
+        caller = self._header + """
+declare void @quiet()
+define void @caller() {
+entry:
+  call void @quiet()
+  ret void
+}
+"""
+        return {"a.ll": quiet, "b.ll": writer, "c.ll": caller}
+
+    def test_equivalent_function_spellings_compete(self):
+        for other in self._spellings("quiet"):
+            units = self._function_units("@quiet", other)
+            for order in (list(units), list(reversed(units))):
+                with self.subTest(other=other, order=order):
+                    targets, caller = self._propose({u: units[u] for u in order})
+                    self.assertEqual(targets, [])
+                    self.assertIn("write", caller["effects"])
+
+    def test_unique_function_and_local_namesake(self):
+        for other in self._spellings("quiet"):
+            with self.subTest(other=other):
+                targets, caller = self._propose(
+                    self._function_units(other, "@quiet", local="internal "))
+                (unit, name), = targets
+                self.assertEqual((unit, name), ("a.ll", other[1:]))
+                self.assertNotIn("write", caller["effects"])
+        units = self._function_units('@"quiet"', "@other")
+        units["a.ll"] = units["a.ll"].replace('void @"quiet"()', 'i32 @"quiet"()').replace(
+            "ret void", "ret i32 0")
+        with self.subTest("ABI guard"):
+            self.assertEqual(self._propose(units)[0], [])
 
 
 class ReturnStoresTest(unittest.TestCase):

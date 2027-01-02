@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import summary
+from barrier import is_barrier
 from resource_tx import boolean_branches, names_global, template_names
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,7 +22,7 @@ import translated
 def quiet(ins):
     if "site" in ins:
         s = ins["site"]
-        return (s["kind"] == "emptyMemoryClobber" or
+        return (is_barrier(ins) or
                 (re.fullmatch(r"mov[lq] %gs:(?:\$1|\$\{1:a\}), \$0", s["text"])
                  and s["constraints"].startswith(("=r,*m,", "=r,i,")) and not s["flags"]))
     if ins["op"] == "call":

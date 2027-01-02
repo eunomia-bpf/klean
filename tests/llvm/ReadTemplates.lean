@@ -84,3 +84,24 @@ open Solver.EndToEnd.LinkedReadTemplate in
 example : ([[0x48, 0x89, 0x07], [0x50], [0x48, 0xab], [0x48, 0x87, 0x07],
             [0xf0, 0x48, 0x01, 0x07], [0x48, 0x0f, 0xab, 0x07]] : List (List UInt8)).all
     (fun bs => (Solver.Binary.decodeAs classify Allocation.op bs).isNone) = true := by decide +kernel
+
+/- Only the one-byte destination with the declared address and mask decodes. -/
+private def mask : LinkedMask.Binding :=
+  ⟨[], ⟨[], 0, 0, 0, 0⟩, ⟨0, [0xf0, 0x80, 0x4f, 8, 2]⟩, .rdi, none, .s1, 8, true, 2⟩
+
+example : Solver.Binary.decode mask.code.bytes = some (.user mask.op) := by decide +kernel
+
+example : ([[0x80, 0x4f, 8, 2], [0xf0, 0x83, 0x4f, 8, 2], [0xf0, 0x80, 0x4e, 8, 2],
+            [0xf0, 0x80, 0x4f, 9, 2], [0xf0, 0x80, 0xcf, 2], [0xf0, 0x80, 0x4f, 8, 3],
+            [0xf0, 0x80, 0x4f, 8, 2, 0x88, 0x07]] : List (List UInt8)).all
+    (fun bs => decide (Solver.Binary.decode bs ≠ some (.user { mask.op with len := bs.length }))) =
+    true := by decide +kernel
+
+private def emptySite : EnvSpec.Asm.Site :=
+  ⟨"entry", 0, none, false, [], "x86_64-unknown-linux-gnu", .emptyMemoryClobber,
+    "", ["sideeffect"], "~{memory}", ["memory"], "void", []⟩
+
+example : emptySite.isBarrier = true := by decide +kernel
+example : [{ emptySite with text := "nop" }, { emptySite with text := "movq %rax,(%rdi)" },
+           { emptySite with operands := ["ptr %p"] }, { emptySite with result := some "%r" },
+           { emptySite with callbr := true }].all (fun s => !s.isBarrier) = true := by decide +kernel

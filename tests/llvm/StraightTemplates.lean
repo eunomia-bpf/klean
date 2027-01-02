@@ -28,4 +28,11 @@ example : StraightTemplate.straight "1: wrmsr\\0A2:" = false := by decide +kerne
 example : StraightTemplate.straight "lock jmp 1b" = false := by decide +kernel
 example : StraightTemplate.straight ".byte 0xf3,0x90" = false := by decide +kernel
 
+example : StraightTemplate.straight "pause # c\\0ajmp f" = false := by decide +kernel
+example : StraightTemplate.straight "pause /* # */ ; jmp f" = false := by decide +kernel
+example : StraightTemplate.straight "mov $$'#', %al; jmp f" = false := by decide +kernel
+example : StraightTemplate.straight "addl $$1, $0\\0A\\09lock" = false := by decide +kernel
+example : StraightTemplate.straight "lock;" = false := by decide +kernel
+example : StraightTemplate.straight "lock\\0Aincl $0" = true := by decide +kernel
+
 example : StepBound.straightTemplates (calls "call foo") = false := by decide +kernel

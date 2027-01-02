@@ -14,8 +14,9 @@ additional readiness, response and fault premises.
 Direct instructions and zero-instruction barriers also replay against
 machine traces under an explicit site and binary binding premise. A path
 through a larger template cannot inherit a constituent's machine proof.
-Neither compiler allocation, relocations, concurrent atomicity nor a C-level
-contract follows from these checks. Unsupported sites stay in PrivAsmTCB.
+Neither compiler allocation, relocations nor a C-level contract follows from
+these checks. One-cell LOCK instructions also get atomicity receipts, which
+assume the x86-TSO word model. Unsupported sites stay in PrivAsmTCB.
 
 Run after lake build, for example
   python3 solver/isa/discharge.py sites.jsonl --json report.json
@@ -285,6 +286,11 @@ def symbolic_lea(site, text):
                         symbol=symbol[1], relocation="external", register_binding="external"))]
 
 
+def _ea_uses(ea: str, reg: str) -> bool:
+    """Whether an effective address reads `reg` as its base or index."""
+    return bool(reg) and (f"base := some .{reg}" in ea or f"index := some .{reg}" in ea)
+
+
 def effect(op, size, dst, src):
     """Equation on all running CPUs, including both data-dependent outcomes."""
     indexed_bit = op in BIT and dst.address is not None and bool(src.reg)
@@ -328,6 +334,12 @@ def effect(op, size, dst, src):
         elif op == "xchg":
             after = f"({write} b).setReg z .{src.reg} a"
         elif op == "xadd":
+            # The destination address must be bound before the source register
+            # is updated. Until the model and the certificate agree on the
+            # pre-state address, reject a source register that also forms
+            # the address (the LockedAtomic.supported exclusion).
+            require(not (dst.address is not None and _ea_uses(dst.ea, src.reg)),
+                    "aliased-xadd")
             after = f"(u.setReg z .{src.reg} a).writeOperand z nr d (Value.trunc z (a + b))"
         else:
             result = {"add": "a + b", "sub": "a - b", "inc": "a + 1", "dec": "a - 1",
@@ -1205,6 +1217,60 @@ def fault_move(site, record):
                           compiler_barrier="memory" in clobbers))]
 
 
+def fault_access(site, record):
+    """A faultable access that resumes at the next instruction either way."""
+    op, section, tag, error = record
+    load = re.fullmatch(r"mov([bwlq]?)\s+\$1,\s*\$0", op)
+    rmw = re.fullmatch(r"(xchg|lock\s+xadd|lock\s+cmpxchg)([lq])\s+\$([03]),\s*\$2", op)
+    if not (load or rmw):
+        return None
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    args = templates.inputs(site)
+    outputs = site["constraints"].split(",")
+    if load:
+        suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}.get(site["signature"])
+        require(suffix and load[1] in ("", suffix) and error is None)
+        shape, pointers = ["=q" if suffix == "b" else "=r", "*m"], (1,)
+        canonical = f"mov{suffix} $1, $0"
+    else:
+        kind, suffix = rmw[1].split()[-1], rmw[2]
+        width = f"i{SIZES[suffix]}"
+        require(site["signature"] == f"{{ {width}, {width} }}")
+        if kind == "cmpxchg":
+            shape, pointers = ["=r", "={ax}", "=*m", "r", "1", "0", "*m"], (2, 6)
+            source, failed, values = "3", 0, (3, 4)
+        else:
+            shape, pointers = ["=r", "=r", "=*m", "0", "1", "*m"], (2, 5)
+            source, failed, values = "0", 1, (3,)
+        require(rmw[3] == source and error == failed)
+    require(outputs == shape + ["~{" + c + "}" for c in clobbers])
+    require(all(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[i])
+                for i in pointers) and len({args[i] for i in pointers}) == 1)
+    size = "d" if suffix == "l" else suffix
+    if load:
+        mov = x86(site, canonical)
+        case = Case(mov.arch, mov.asm, f"⟨.load, .{size}⟩", mov.post, kind="faultMove")
+        platform, access = "faultMove", "load"
+    else:
+        require(all(args[i].startswith(width + " ") for i in values))
+        accumulator = f"%{'e' if suffix == 'l' else 'r'}cx, (%rsi)"
+        asm = f"{'' if kind == 'xchg' else 'lock '}{kind}{suffix} {accumulator}"
+        case = Case("x86_64", asm, f"⟨.{kind}, .{size}⟩", kind="faultUpdate")
+        platform, access = "faultUpdate", "update"
+    edge = dict(platform=platform, access=access, width_bytes=SIZES[suffix] // 8,
+                fallthrough=True, section=section, tag=tag, permissions="external",
+                recovery="external", register_binding="external",
+                compiler_barrier="memory" in clobbers)
+    if error is not None:
+        edge["error_operand"] = error
+    if not load:
+        edge.update(operation=kind, atomicity="external")
+    return [([case], edge)]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -1256,6 +1322,9 @@ def project(site, reason):
             if special.op == ".serialize":
                 edge["order"] = "hwFence"
         return [([special], edge)]
+    if not (site["callbr"] or site.get("successors")) and (record := templates.local_fixup(text)):
+        if paths := fault_access(site, record):
+            return paths
     if site["callbr"] or site.get("successors"):
         if record := templates.relative_fixup(text):
             return fault_move(site, record)
@@ -1399,6 +1468,7 @@ import Klean.AxiomGate
 import Solver.Certificate.RipLea
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
+import Solver.Isa.LockedAtomic
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1498,6 +1568,7 @@ ENCODED_EFFECTS = {
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "faultUpdate": ("Solver.Isa.FaultUpdate", "Update"),
     "platformRegister": ("Solver.Isa.PlatformRegister",
                          "Solver.Machine.Arch.X86.PlatformRegister.Op"),
     "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
@@ -1783,6 +1854,12 @@ theorem {name} : let t := stepi ({start})
 """
 
 
+def locked_atomic(case):
+    """One-cell locked instructions. CMPXCHG16B uses the system interface."""
+    return (case.arch == "x86_64" and case.asm.startswith("lock ")
+            and not case.kind and not case.reason)
+
+
 def system_transfer(case):
     # The machine has CR0/2/3/4. CR8 remains a local interface check.
     return case.kind == "system" and not case.op.endswith(" .cr8")
@@ -1882,6 +1959,12 @@ def check_shard(entries, path, direct=(), barriers=(), syscalls=()):
         source += barrier_certificate(shape, name)
     for name, case, data in entries:
         source += certificate(case, data, name)
+        if locked_atomic(case):
+            names.append(name + "Atomic")
+            source += f"""
+theorem {name}Atomic : Solver.Isa.LockedAtomic.Receipt {name}Instr :=
+  Solver.Isa.LockedAtomic.receipt _ (by decide +kernel)
+"""
         if case.kind == "syscall":
             for (shape, slot), proof in syscalls:
                 names.append(proof)
@@ -2068,6 +2151,8 @@ def discharge(sites, work, mc, mapping=None):
                 record["machine_lemma"] = "Solver.Certificate.LockCmpxchg.replay"
             record["effect"] = name + "Effect"
             record["theorem"] = name
+            if locked_atomic(case):
+                record["atomic"] = name + "Atomic"
             checks.append((name, case, data))
         evidence[name] = record
     for i in range(0, len(checks), 32):

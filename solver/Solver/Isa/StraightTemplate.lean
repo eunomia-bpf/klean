@@ -10,6 +10,7 @@ namespace Solver.Isa.StraightTemplate
 
 def unescape : List Char → List Char
   | '\\' :: '0' :: 'A' :: rest => '\n' :: unescape rest
+  | '\\' :: '0' :: 'a' :: rest => '\n' :: unescape rest
   | '\\' :: '0' :: '9' :: rest => ' ' :: unescape rest
   | c :: rest => c :: unescape rest
   | [] => []
@@ -41,12 +42,27 @@ def mnemonics : List (List Char) :=
   (sized.flatMap fun m => [m, m ++ "b", m ++ "w", m ++ "l", m ++ "q"]).map String.toList ++
     exact.map String.toList
 
-def listed : List (List Char) → Bool
-  | [] => true
-  | head :: rest =>
-    if head == "lock".toList then rest.head?.all mnemonics.contains
-    else mnemonics.contains head
+/-- `locked` records a `lock` prefix still waiting for its instruction, which
+may follow a separator. A template must not end with one, since the prefix
+would attach to whatever the compiler emits next. -/
+def listed (locked : Bool) : List (List (List Char)) → Bool
+  | [] => !locked
+  | [] :: rest => listed locked rest
+  | (head :: tail) :: rest =>
+    if head == "lock".toList then
+      match tail with
+      | [] => !locked && listed true rest
+      | next :: _ => mnemonics.contains next && listed false rest
+    else mnemonics.contains head && listed false rest
 
-def straight (template : String) : Bool := (instructions template).all listed
+/-- Escapes other than line breaks and blanks, quotes and block comments could
+hide a line break or a `#`, so they are rejected. -/
+def opaqueText : List Char → Bool
+  | [] => false
+  | '/' :: '*' :: _ => true
+  | c :: rest => c == '\\' || c == '"' || c == '\'' || opaqueText rest
+
+def straight (template : String) : Bool :=
+  !opaqueText (unescape template.toList) && listed false (instructions template)
 
 end Solver.Isa.StraightTemplate

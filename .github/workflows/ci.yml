@@ -17,6 +17,16 @@ jobs:
       hosted: ubuntu-latest
       jobs: 1
 
+  scoreboard:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scoreboard provenance check (full git history)
+        run: python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger
+
   build:
     if: github.event.action != 'closed'
     needs: pick-runner
@@ -49,13 +59,13 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
           fi
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+            curl --retry 5 --retry-all-errors --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
+            curl --retry 5 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
@@ -76,7 +86,7 @@ jobs:
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: |
           python3 scripts/check_generic_only.py
-          python3 -m unittest tests.scripts.test_check_generic_only
+          python3 -m unittest tests.scripts.test_check_generic_only tests.scripts.test_run_lean_tests
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -151,6 +161,8 @@ jobs:
           python3 -m unittest tests/callgraph/test_indirect_targets.py
           python3 tests/binary/test_linked_array.py
           python3 tests/binary/test_decode_objdump.py
+          python3 tests/binary/test_translation.py
+          python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
@@ -160,6 +172,7 @@ jobs:
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
           python3 tests/extractor/test_lowered_admission.py
+          python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
           lake env lean -DwarningAsError=true tests/llvm/ReadTemplates.lean
           python3 tests/extractor/test_step_templates.py
@@ -167,7 +180,11 @@ jobs:
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_vector_ops.py
+          python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_access_type.py
+          python3 tests/extractor/test_alloca.py
+          python3 tests/extractor/test_negative.py
+          python3 tests/extractor/test_negative_aggregates.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

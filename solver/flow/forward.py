@@ -85,10 +85,25 @@ class State:
         return State(frozenset(words), written), ordered
 
 
+def lifetime_marker(ins):
+    """Mirror Klean.Llvm.lifetimeMarker on a direct call."""
+    return ins["op"] == "call" and not ins.get("indirect") and "checked" not in ins and \
+        re.match(r"llvm\.lifetime\.(start|end)", ins.get("callee") or "") is not None
+
+
 def intrinsic(ins):
-    """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
+    """Propose only direct calls handled internally by the word evaluator.
+
+    Covers Klean.Llvm.scalarCall intrinsics, llvm.assume and lifetime
+    markers. A marker has no result, so it never enters store_definitions.
+    """
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
         return False
+    if lifetime_marker(ins):
+        return True
+    # The emitter writes an assumption as a step which changes nothing.
+    if ins.get("callee") == "llvm.assume":
+        return True
     match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|uadd\.sat|usub\.sat|sadd\.sat|ssub\.sat|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
                          ins.get("callee") or "")
     return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)

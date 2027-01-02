@@ -194,7 +194,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        preamble = "import Solver.Certificate.LinkedArrayDecode\nimport Solver.Certificate.LinkedArrayMemory\n"
+        preamble = "import Solver.Certificate.LinkedArrayReloc\n"
         return preamble, "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",

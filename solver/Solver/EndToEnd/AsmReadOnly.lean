@@ -1,6 +1,6 @@
-import Solver.Flow.ReadOnly
-import Solver.Isa.ReadTemplate
+import Solver.Flow.AsmReadOnly
 import Solver.EndToEnd.LinkedInline
+import Solver.Isa.Dispatch
 
 /-! Write exclusion across inline assembly that only reads.
 
@@ -44,60 +44,12 @@ def Pending (c : CpuId) (s : System p d) (ks : List ReadTemplate.Kind) : Prop :=
   ∃ f name a rest, (s.cpus c).control = .running f ∧ f.block.body = ⟨name, .call a⟩ :: rest ∧
     readTemplate a = some ks
 
-def Preserves (s t : System p d) : Prop := t.memory = s.memory ∧ t.memorySys = s.memorySys
 
 /-- The returning machine with memory-preserving template returns. -/
 def templated (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
     MachineSemantics (Dispatch.Target p d) :=
   ⟨fun s l t => (Dispatch.returning p d b c).step s l t ∧
     ∀ ks, Pending c s ks → Dispatch.CallReturn c s l t → Preserves s t⟩
-
-/-- How one implementation turns the x86 memory before and after an
-instruction into a change of system memory: equal x86 memories change nothing. -/
-structure Commit (p : Platform) (d : DeviceSpec) where
-  apply : X86.Mem → X86.Mem → System p d → System p d
-  unchanged : ∀ m s, Preserves s (apply m m s)
-
-def Commit.none : Commit p d := ⟨fun _ _ s => s, fun _ _ => ⟨rfl, rfl⟩⟩
-
-/-- The system memory after `t` is what committing the step of `i` from some x86
-state gives on `s`. -/
-def Executes (commit : Commit p d) (i : X86.Instr) (s t : System p d) : Prop :=
-  ∃ x : X86.Cpu, Preserves (commit.apply x.mem (X86.step i x).mem s) t
-
-/-- Every encoding of a recognized template preserves system memory. -/
-theorem Executes.preserves {commit : Commit p d} {k : ReadTemplate.Kind} {i : X86.Instr}
-    (encoded : ReadTemplate.Encodes k i) {s t : System p d} (run : Executes commit i s t) :
-    Preserves s t := by
-  obtain ⟨x, memory, sys⟩ := run
-  rw [ReadTemplate.frame encoded] at memory sys
-  exact ⟨memory.trans (commit.unchanged x.mem s).1, sys.trans (commit.unchanged x.mem s).2⟩
-
-/-- A sequence of instructions executed in order from `s` to `t`: each step
-commits the step of one instruction from the system the previous step
-produced. -/
-def ExecutesList (commit : Commit p d) : List X86.Instr → System p d → System p d → Prop
-  | [], s, t => Preserves s t
-  | i :: is, s, t => ∃ u, Executes commit i s u ∧ ExecutesList commit is u t
-
-theorem ExecutesList.preserves {commit : Commit p d}
-    {ks : List ReadTemplate.Kind} {is : List X86.Instr}
-    (encoded : ReadTemplate.EncodesList ks is) {s t : System p d}
-    (run : ExecutesList commit is s t) : Preserves s t := by
-  cases ks with
-  | nil =>
-      cases is with
-      | nil => exact run
-      | cons _ _ => cases encoded
-  | cons k ks =>
-      cases is with
-      | nil => cases encoded
-      | cons i is =>
-          obtain ⟨head, tail⟩ := encoded
-          obtain ⟨u, step, rest⟩ := run
-          have h1 : Preserves s u := step.preserves head
-          have h2 : Preserves u t := ExecutesList.preserves tail rest
-          exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
 
 /-- Assembly and decoding correspondence: each template return executes one of
 the template's encodings. It states no property of that instruction. -/
@@ -330,3 +282,63 @@ theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
   fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
 
 end Solver.EndToEnd.LinkedReadTemplate
+
+/-! An empty template has no distinguished instruction address. Prove its
+effect at *every* cut in the symbol, including a cut after its last byte.
+The receipt uses the entry as a witness, never as an inferred source PC. -/
+namespace Solver.EndToEnd.LinkedBarrier
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Isa.Dispatch.Occurrence
+
+abbrev Binding := LinkedReadTemplate.Binding
+
+def accepts (fn : Solver.Certificate.LinkedArray.Symbol) (k : EnvSpec.Asm.Key) : Bool :=
+  fn.name == k.function.toUTF8.data.toList && k.site.triple.startsWith "x86_64-" &&
+    k.site.isBarrier
+
+def inspect (f : File) (r : Mapping) (x : Binding) : Bool :=
+  x.fn.matches f true && !x.keys.isEmpty && x.keys.all (accepts x.fn) &&
+  x.code.bytes.isEmpty && x.code.pc == x.fn.addr &&
+  decide (r.base ≤ x.fn.addr ∧ x.fn.addr + x.fn.size ≤ r.base + r.len)
+
+def Closed (f : File) (img : Image) (x : Binding) : Prop :=
+  parse f.bytes false = some img ∧ x.fn.matches f true = true ∧
+  x.code.bytes = [] ∧ x.code.pc = x.fn.addr ∧
+  (∃ r : Mapping, r.ok f ∧ r.segment f ∈ img.segments ∧
+    r.base ≤ x.fn.addr ∧ x.fn.addr + x.fn.size ≤ r.base + r.len) ∧
+  ∀ k ∈ x.keys, accepts x.fn k = true ∧
+    SSA.external { callee := .asm k.site.text true, args := [], ret := none } = true ∧
+    ∀ (p : Platform) (hw : MachineSemantics p), BarrierCertificate k hw ∧
+      ∀ pc, x.fn.addr ≤ pc → pc ≤ x.fn.addr + x.fn.size →
+        (∀ prior, fetch (load img prior) pc x.code.bytes.length = x.code.bytes) ∧
+        ∀ (s : MachineState p) (i : CpuId), Steps hw s [] s ∧
+          (CpuRule.machine (Solver.Isa.barrier k.site)).step s (.vis (.fence i .compilerBarrier)) s ∧
+          ∀ t, Steps hw s [] t → t = s
+
+theorem replay {f : File} {img : Image} {r : Mapping} {x : Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : inspect f r x = true) :
+    Closed f img x := by
+  simp only [inspect, Bool.and_eq_true, List.all_eq_true, List.isEmpty_iff,
+    beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨⟨fn, _⟩, all⟩, empty⟩, entry⟩, range⟩ := ok
+  refine ⟨parsed, fn, empty, entry, ⟨r, valid, mem, range⟩, ?_⟩
+  intro k hk
+  have shape := (Bool.and_eq_true_iff.mp (all k hk)).2
+  refine ⟨all k hk, ?_, fun _ hw => ⟨barrierReplay _ shape hw, ?_⟩⟩
+  · simp only [EnvSpec.Asm.Site.isBarrier, Bool.and_eq_true] at shape
+    simp only [SSA.external]
+    grind
+  · intro pc _ _
+    refine ⟨by simp [empty, fetch], fun s i => ⟨.refl _, Solver.Isa.barrier_step _ _ s shape, ?_⟩⟩
+    intro t steps
+    cases steps
+    rfl
+
+theorem replayAll {f : File} {img : Image} {r : Mapping} {xs : List Binding}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments) (ok : xs.all (inspect f r) = true) :
+    ∀ x ∈ xs, Closed f img x :=
+  fun _ h => replay parsed valid mem (List.all_eq_true.mp ok _ h)
+
+end Solver.EndToEnd.LinkedBarrier

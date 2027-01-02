@@ -53,6 +53,40 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(console.return_edges(code, {}, callee, 0x2100, 0x200, 0x2000)[1],
                          (0x21fe, [137, 255]))
 
+    def test_client_path(self):
+        app = ("  100:\t6a 01\tpush $0x1\n"
+               "  102:\t5f\tpop %rdi\n"
+               "  103:\te8 f8 00 00 00\tcall 200 <wrap>\n")
+        code = app + ("  200:\te8 fb 00 00 00\tcall 300 <write@plt>\n"
+                      "  300:\tff 25 00 00 00 00\tjmp *0x0(%rip)\n")
+        with patch.object(console, "run") as run:
+            run.return_value.stdout = code
+            whole = console.instructions("client")
+            run.return_value.stdout = app
+            main = console.instructions("client", "echo_main")
+        self.assertEqual([pc for pc, _ in console.client_path(whole, main)],
+                         [0x100, 0x102, 0x103, 0x200, 0x300])
+        # The descriptor must be set by an adjacent push and pop.
+        with self.assertRaises(ValueError):
+            console.client_path(whole, {pc: main[pc] for pc in (0x102, 0x103)})
+
+    def test_handler_frame(self):
+        names = (["endbr64", "swapgs", "mov", "mov", "push", "push", "xor", "call", "test", "je",
+                  "pop", "pop", "mov", "mov", "push", "push", "pop", "pop"])
+        code = {0x100 + i: (bytes([i]), [name]) for i, name in enumerate(names)}
+        frame = console.handler_frame(code)
+        self.assertEqual([frame["store"], frame["load"]], [(0x102, [2]), (0x103, [3])])
+        self.assertEqual([pc for pc, _ in frame["pushes"]], [0x104, 0x105])
+        self.assertEqual([frame["test"][0], frame["branch"][0]], [0x108, 0x109])
+        self.assertEqual([pc for pc, _ in frame["pops"]], [0x10a, 0x10b])
+        self.assertEqual([pc for pc, _ in frame["tail"]], list(range(0x10c, 0x112)))
+        for bad in ({**code, 0x101: (b"\x90", ["nop"])},
+                    {pc: row for pc, row in code.items() if pc != 0x111},
+                    {**code, 0x108: (b"\x90", ["nop"])},
+                    {**code, 0x10a: (b"\x90", ["nop"]), 0x10b: (b"\x90", ["nop"])}):
+            with self.assertRaises(ValueError):
+                console.handler_frame(bad)
+
     def test_handler_layout(self):
         # The last segment has zero-filled space beyond its file bytes.
         loads = [(1, 0x8000, 0x1000, 9, 9, 5), (10, 0x9000, 0x2000, 1, 0x100, 6)]
@@ -83,6 +117,10 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(report["host"]["stdout"], "hello world\n")
         self.assertEqual(report["tiers"]["ClosedForProperty"], 0)
         self.assertEqual(report["tiers"]["ConditionallyMachineVerified"], 1)
+        setup = evidence["setup_cuts"]
+        self.assertEqual(report["client"]["instructions"], len(setup))
+        self.assertEqual(report["client"]["descriptor"], "kernel checked")
+        self.assertEqual(report["client"]["runtime_path"], "conditional")
         cuts = evidence["wrapper_cuts"]
         self.assertEqual(cuts[0][0], evidence["output"]["bias"] + evidence["relocation"]["pc"])
         self.assertEqual(report["wrapper"]["instructions"], len(cuts))
@@ -92,6 +130,10 @@ class ConsoleTest(unittest.TestCase):
         self.assertTrue(resumed[1] and transfer[1])
         self.assertEqual(report["continuation"]["middle"], "conditional")
         self.assertEqual(report["continuation"]["status"], "conditional")
+        handler = evidence["handler"]
+        self.assertEqual(report["handler"], dict(saved=len(handler["pushes"]),
+                                                restored=len(handler["pops"]) + 2,
+                                                registers="kernel checked", body="conditional"))
         layout = evidence["layout"]
         self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
         self.assertLessEqual(layout["va"], layout["entry"])

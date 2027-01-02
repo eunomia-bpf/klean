@@ -372,9 +372,35 @@ translated user steps preserve physical RAM and the TLB, so the same
 bytes reach the stub. Lean checks the return address against the captured
 write PC and verifies its canonicality. The translated entry
 block, physical copy, synchronous device execution and SYSRET share RAM at
-their boundaries. The handler must connect the sites, route the bytes,
-restore the frame and report the copy count. Under those premises the
-caller reads all 12 bytes and receives 12 in RAX. Given a continuation
+their boundaries.
+
+Lean also replays the register save and restore in `entry_SYSCALL_64`.
+The 21 pushes build the frame and the exit pops it, switches to the second
+stack and reloads the user's RSI, RDI and RSP. Their bytes, the two GS
+exchanges and the padding before SYSRETQ match the loaded kernel image.
+Every register except RAX therefore has its value from the trap. The
+generated proof also exhibits a kernel state which meets the premise below.
+
+That premise does not constrain any kernel execution. The body state it names
+is existential, so once one state meeting the frame obligation exists,
+`FullWrite.Handled` is equivalent to assuming the register file at SYSRETQ
+(`FullWrite.Handled.iff_ready`). The replayed entry and exit show that such a
+register file is consistent with the decoded frame. They do not show that the
+kernel produces it, and the count of open execution premises is unchanged.
+
+The client side has two limits of its own. This build has no applet which
+writes to standard output without first calling `xmalloc`: `echo` allocates
+even without arguments. The replayed user steps also store only into the
+virtual store, while the copied bytes are read from physical memory, so no
+theorem about the present machine can derive the payload from those stores.
+
+The handler body between those two sequences is not executed. It must
+return with the same frame pointer and a nonzero success byte, leave the
+saved slots alone and write the copy count into the RAX slot. It must also
+connect the sites and route the bytes. The kernel data and GS base are
+arbitrary, subject to the disjointness of the entry words from the frame.
+The image is the unpatched ELF file. Under those premises the caller reads
+all 12 bytes and receives 12 in RAX. Given a continuation
 that compares that count with the request and reaches the exit stub, the
 next trap carries status zero. Runtime loading, the intervening control
 paths, coherence of stack operands, actual device readiness, physical

@@ -359,7 +359,7 @@ def Invokes (deps : List Fn) (plan : Plan) (f : Fn) (dst : Option String) (c : C
       ∃ depth, Body prog (linked prog init (depth + 1)) caller (⟨dst, .call c⟩ :: rest) Q
 
 theorem invoke {deps plan f dst} {c : Call} (ok : Symbolic.Reader.check deps plan f = true)
-    (direct : c.callee = .fn f.name) (plain : scalarCall c = none)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
     (ret : c.ret = some f.ret) (width : f.ret.bits ≤ 64) : Invokes deps plan f dst c := by
   intro prog init caller args ptr extends_ target actual mem ready frame rest Q k
   rw [← mem] at ready frame
@@ -370,5 +370,148 @@ theorem invoke {deps plan f dst} {c : Call} (ok : Symbolic.Reader.check deps pla
   refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
   rintro t _ ⟨_, x, rfl, fits⟩
   exact ⟨_, by simp [receive, fits, width], k depth x fits⟩
+
+open Klean.Llvm.Symbolic.Reader.Fields (Layout Bases Inputs Bound Preserved Written)
+
+/-- A field path runs through the branch and scalar call semantics. The
+footprint applies to the final private memory at the return instruction. -/
+def FieldPath (deps : List Fn) (l : Layout) (f : Fn) : Prop :=
+  ∀ (init : String → List Word → Rt) (args : List Word) (r : Rt) (b : Bases),
+    Inputs l b r.mem → Bound l b f (entryState f args r) →
+    ∀ (p : Platform) (resolve : Resolve) (c : CpuId),
+      ∃ depth blk, f.blocks.find? (fun block => block.label == "entry") = some blk ∧
+        Wp (find (select deps)) (linked (find (select deps)) init depth) f f.blocks.length
+          (entryState f args r) "entry" (fun t v => Preserved l b r.mem t.mem ∧
+            (signature f).post args v) ∧
+        ∀ s : Effect.State p, (s.cpus c).control = .running ⟨f, blk, entryState f args r⟩ →
+          ∃ x trace, x < 2 ^ f.ret.bits ∧
+            Steps (Effect.machine p resolve
+              (answer p (find (select deps)) (linked (find (select deps)) init depth)) c)
+              s trace (setControl s c (.halted (.word x)))
+
+theorem fieldPath {deps l f} (ok : Symbolic.Reader.Fields.check deps l f = true) :
+    FieldPath deps l f := by
+  intro init args r b input bound p resolve c
+  obtain ⟨depth, run⟩ := Symbolic.Reader.Fields.verified ok (find (select deps))
+    (fun _ _ h => h) init args r b input bound
+  obtain ⟨blk, entry, path⟩ :=
+    Wp.machine (p := p) (resolve := resolve) (linked_exact depth) c run
+  refine ⟨depth, blk, entry, run, fun s pc => ?_⟩
+  obtain ⟨_, _, trace, ⟨_, x, rfl, fits⟩, steps⟩ := path s pc
+  exact ⟨x, trace, fits, steps⟩
+
+/-- The scalar call relation resumes in the saved caller. Separately,
+at the callee return we can run a continuation with its updated memory.
+Both use the same actual arguments, return binding and call depth. -/
+def FieldCallWith (post : Bases → Mem → Mem → Prop) (deps : List Fn) (l : Layout) (f : Fn) (dst : Option String) (c : Call) : Prop :=
+  ∀ (prog : String → Option Fn) (init : String → List Word → Rt)
+    (caller : Rt) (args : List Word) (b : Bases),
+    (∀ n g, find (select deps) n = some g → prog n = some g) →
+    prog f.name = some f → argWords caller f c.args = some args →
+    (init f.name args).mem = caller.mem → Inputs l b caller.mem →
+    Bound l b f (entryState f args (init f.name args)) →
+    ∃ depth, ∀ (rest : List Stmt) (Q : Rt → Prop),
+      let resume := fun (u : Mem) (x : Word) =>
+        let saved := { caller with mem := u }
+        let next := if c.ret.isSome then saved.bindResult dst (.word x) else saved
+        Body prog (linked prog init (depth + 1)) next rest Q
+      ((∀ x, x < 2 ^ f.ret.bits → resume caller.mem x) →
+        Body prog (linked prog init (depth + 1)) caller (⟨dst, .call c⟩ :: rest) Q) ∧
+      ((∀ u x, post b caller.mem u → x < 2 ^ f.ret.bits → resume u x) →
+        Wp prog (linked prog init depth) f f.blocks.length
+          (entryState f args (init f.name args)) "entry"
+          (fun t v => post b caller.mem t.mem ∧
+            ∃ u, receive { caller with mem := t.mem } dst c.ret v = some u ∧
+              Body prog (linked prog init (depth + 1)) u rest Q))
+
+def FieldCall (deps : List Fn) (l : Layout) := FieldCallWith (Preserved l) deps l
+
+theorem fieldCallWith {post deps l f dst} {c : Call}
+    (runs : Symbolic.Reader.Fields.ReturnsWith post deps l f)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
+    (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
+    FieldCallWith post deps l f dst c := by
+  intro prog init caller args b extends_ target actual mem input bound
+  rw [← mem] at input
+  obtain ⟨depth, run⟩ := runs prog extends_ init args _ b input bound
+  refine ⟨depth, ?_⟩
+  intro rest Q resume
+  have bind : ∀ u x, x < 2 ^ f.ret.bits → resume u x →
+      ∃ t, receive { caller with mem := u } dst c.ret (.word x) = some t ∧
+        Body prog (linked prog init (depth + 1)) t rest Q := by
+    intro u x fits k
+    simp only [resume] at k
+    cases h : c.ret with
+    | none =>
+      rw [h] at k
+      exact ⟨_, rfl, k⟩
+    | some ty =>
+      rw [h] at k ret
+      change ty = f.ret at ret
+      subst ty
+      exact ⟨_, by simp [receive, fits, width], k⟩
+  constructor
+  · intro k
+    simp only [Body, site, direct, plain, ret]
+    refine ⟨f, args, target, actual, rfl, f, f.blocks.length, target, ?_⟩
+    refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
+    rintro t _ ⟨_, x, rfl, fits⟩
+    exact bind _ x fits (k x fits)
+  · intro k
+    refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
+    rintro t _ ⟨frame, x, rfl, fits⟩
+    rw [mem] at frame
+    exact ⟨frame, bind _ x fits (k _ x frame fits)⟩
+
+theorem fieldCall {deps l f dst} {c : Call} (ok : Symbolic.Reader.Fields.check deps l f = true)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
+    (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
+    FieldCall deps l f dst c :=
+  fieldCallWith (Symbolic.Reader.Fields.verified ok) direct plain ret width
+
+/-- At the return instruction a previously unreadable output can be loaded
+without poison. The halted control itself no longer contains a private frame. -/
+def Initializes (l : Layout) (b : Bases) (m u : Mem) : Prop :=
+  Preserved l b m u ∧ ∃ cell ∈ l.writes,
+    m.loadLE (cell.block b) (cell.pos b) cell.bytes = none ∧
+    ∃ bits, cell.Known b u bits
+
+/-- All scalar imports execute selected definitions. The concrete invocation
+has no outstanding allocation, initialization, argument or separation premise. -/
+def ClosedForProperty (deps : List Fn) (l : Layout) (f : Fn) : Prop :=
+  Symbolic.Reader.Fields.ReturnsWith (Written l) deps l f ∧
+  ∀ (init : String → List Word → Rt) (p : Platform) (resolve : Resolve) (c : CpuId),
+    let prog := find (select deps)
+    let start := entryState f (l.args f) l.seed
+    ∃ depth blk, f.blocks.find? (fun block => block.label == "entry") = some blk ∧
+      Wp prog (linked prog init depth) f f.blocks.length start "entry"
+        (fun t v => Initializes l l.base l.seed.mem t.mem ∧ (signature f).post (l.args f) v) ∧
+      ∀ s : Effect.State p, (s.cpus c).control = .running ⟨f, blk, start⟩ →
+        ∃ t : Rt, ∃ x trace, Initializes l l.base l.seed.mem t.mem ∧ x < 2 ^ f.ret.bits ∧
+          Steps (Effect.machine p resolve (answer p prog (linked prog init depth)) c)
+            s trace (setControl s c (.halted (.word x)))
+
+def checkWhole (deps : List Fn) (l : Layout) (f : Fn) : Bool :=
+  Symbolic.Reader.Fields.checkWith (Symbolic.Reader.Fields.writesOutput l) deps l f &&
+    Symbolic.Reader.Fields.checkEntry l f
+
+theorem closeWhole {deps l f} (ok : checkWhole deps l f = true) :
+    ClosedForProperty deps l f := by
+  obtain ⟨paths, seed⟩ := Bool.and_eq_true_iff.mp ok
+  have all := Symbolic.Reader.Fields.written paths
+  obtain ⟨inputs, fresh, bound⟩ := Symbolic.Reader.Fields.entry seed
+  refine ⟨all, ?_⟩
+  intro init p resolve c prog start
+  obtain ⟨depth, run⟩ := all prog (fun _ _ h => h) init (l.args f) l.seed l.base inputs bound
+  have checked : Wp prog (linked prog init depth) f f.blocks.length start "entry"
+      (fun t v => Initializes l l.base l.seed.mem t.mem ∧ (signature f).post (l.args f) v) := by
+    refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
+    rintro t v ⟨⟨frame, cell, write, new, known⟩, ret⟩
+    exact ⟨⟨frame, cell, write, fresh cell write new, known⟩, ret⟩
+  obtain ⟨blk, entry, path⟩ :=
+    Wp.machine (p := p) (resolve := resolve) (linked_exact depth) c checked
+  refine ⟨depth, blk, entry, checked, fun s pc => ?_⟩
+  obtain ⟨t, _, trace, ⟨output, x, rfl, fits⟩, steps⟩ := path s pc
+  exact ⟨t, x, trace, output, fits, steps⟩
 
 end Solver.CallGraph.ObjectFrame

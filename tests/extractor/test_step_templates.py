@@ -41,7 +41,8 @@ class StepTemplates(unittest.TestCase):
             self.assertEqual(plan["residual"], ["binaryBinding"])
 
     def test_transfers_are_not_proposed(self):
-        for text in ("call foo", "rep; stosb", "1: jmp 1b", "ud2"):
+        for text in ("call foo", "rep; stosb", "1: jmp 1b", "ud2", "pause # c\\0ajmp f",
+                     "pause /* # */ ; jmp f", "addl $$1, %gs:0\\0A\\09lock"):
             self.assertNotIn(ssa.STEP_TEMPLATES, ssa.returning_plans(template(text)))
 
     def test_blank_template_stays_unconditional(self):

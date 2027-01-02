@@ -29,6 +29,8 @@ TEMPLATES = "template_read_only"
 STEP_TEMPLATES = "template_step_bounds"
 # Cyclic functions, so no row overlaps the acyclic step-bound search.
 LOOPS = "loop_step_bounds"
+# Functions with `asm goto`, on the machine that also takes its branches.
+GOTOS = "goto_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
@@ -50,22 +52,46 @@ SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv"
 
 
 def lowered(fn):
-    """Accept pointer casts and checked arithmetic that the emitter models.
+    """Accept pointer casts, checked arithmetic and aggregate members.
 
-    A cast can lose pointer provenance, so only properties that hold for every
-    register value may use this. A field read counts only on a checked pair.
+    A cast can lose pointer provenance, and an untracked member is any word or
+    poison, so only properties that hold for every register value may use this.
     """
-    pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
-             if i["op"] == "call" and "checked" in i}
-
     def accepts(ins):
         if "pointer_bits" in ins:
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+        # A member of a checked pair reads a field; any other member is
+        # arbitrary, and both run to completion.
+        return ins["op"] in ("extractvalue", "insertvalue") and ("idx" in ins or "member" in ins)
 
     return accepts
+
+
+TWO_WORDS = r"\{ (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr), (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr) \}"
+FIELD = re.compile(rf"extractvalue {TWO_WORDS} (%[\w.$-]+), ([01])(?=\s*(?:,\s*!|$))")
+
+
+def call_fields(fn):
+    """Model a field read of a two-word result of a call that may return.
+
+    The returning-call machine leaves the register pairs arbitrary when the
+    selected CPU resumes, so both fields of the result are arbitrary words.
+    A read of any other aggregate stays unmodelled, since it would only fault.
+    """
+    # Assembly results count too. The planners decide which statements they admit.
+    results = {i["result"] for _, ins in fn["blocks"] for i in ins
+               if may_return(i) or i["op"] == "call_asm"}
+
+    def annotate(ins):
+        if ins["op"] == "extractvalue" and "idx" not in ins:
+            field = FIELD.match(ins["raw"])
+            if field and field[1] in results:
+                return dict(ins, v=field[1], idx=int(field[2]), call_field=True)
+        return ins
+
+    return dict(fn, blocks=[(label, [annotate(i) for i in ins]) for label, ins in fn["blocks"]])
 
 
 def read_only_candidate(fn, *, calls=False):
@@ -83,6 +109,16 @@ def read_only_candidate(fn, *, calls=False):
 def barrier(ins):
     """Mirror SSA.external: a blank assembly template executes no instruction."""
     return ins["op"] == "call_asm" and all(c in " \t\r\n" for c in ins["text"])
+
+
+def linked_barrier(site):
+    """A zero-instruction SSA call with a compiler marker and no data dependencies."""
+    return (site["triple"].startswith("x86_64-") and not site["callbr"] and not site["successors"]
+            and barrier(dict(op="call_asm", text=site["text"]))
+            and site["kind"] == "emptyMemoryClobber" and site["flags"] == ["sideeffect"]
+            and not site["operands"] and site["result"] is None and site["signature"] == "void"
+            and "memory" in site["clobbers"]
+            and site["constraints"] == ",".join("~{" + c + "}" for c in site["clobbers"]))
 
 
 def external_call(ins):
@@ -167,22 +203,35 @@ STRAIGHT = {m + s for m in SIZED for s in ("", "b", "w", "l", "q")} | set(
 
 
 def straight_template(ins):
-    text = ins["text"].replace("\\0A", "\n").replace("\\09", " ")
+    text = re.sub(r"\\0[Aa]", "\n", ins["text"]).replace("\\09", " ")
+    # Other escapes, quotes and block comments could hide a line break or `#`.
+    if any(mark in text for mark in ("\\", "/*", '"', "'")):
+        return False
+    locked = False
     for line in text.split("\n"):
         for part in line.split("#", 1)[0].split(";"):
             words = [w for w in re.split(r"[ \t]", part) if w]
             if words[:1] == ["lock"]:
-                words = words[1:]
-            if words and words[0] not in STRAIGHT:
-                return False
-    return True
+                if locked and len(words) == 1:
+                    return False
+                locked, words = True, words[1:]
+            if words:
+                if words[0] not in STRAIGHT:
+                    return False
+                locked = False
+    return not locked
 
 
 def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
-def step_plan(fn, *, calls=False, templates=False):
+def resumable(ins):
+    """Mirror StepBound.AsmGoto: an inline-assembly `callbr` without outputs."""
+    return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
+
+
+def step_plan(fn, *, calls=False, templates=False, gotos=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls.
 
     A returning call or blank template counts once. `templates` also admits
@@ -200,11 +249,13 @@ def step_plan(fn, *, calls=False, templates=False):
             return None
         last = ins[-1]
         op = last["op"]
-        if op not in ("br", "cbr", "switch", "ret", "unreachable"):
+        if op not in ("br", "cbr", "switch", "ret", "unreachable") and not (gotos and resumable(last)):
             return None
         # emit_block inserts a truncation before narrow register switches.
         narrow = op == "switch" and int(last["ty"][1:]) < 64 and last["v"].startswith("%")
-        cfg.append((label, len(ins) + int(narrow), rp.successors(last)))
+        targets = ([t.lstrip("%") for t in (last["t"], *last["other"])] if op == "callbr"
+                   else rp.successors(last))
+        cfg.append((label, len(ins) + int(narrow), targets))
     if not any(b == "entry" for b, _, _ in cfg):
         return None
     if bound := scc_summary.rank_blocks(cfg, [], {}):
@@ -223,6 +274,13 @@ def template_step_plan(fn):
     """Functions with a non-blank assembly statement, so no other step row overlaps."""
     if any(i["op"] == "call_asm" and not barrier(i) for _, ins in fn["blocks"] for i in ins):
         return step_plan(fn, calls=True, templates=True)
+    return None
+
+
+def goto_step_plan(fn):
+    """Only functions with an `asm goto`, which no other step-bound search admits."""
+    if any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins):
+        return step_plan(fn, calls=True, gotos=True)
     return None
 
 
@@ -357,7 +415,10 @@ def plans(fn):
 
 def returning_plans(fn):
     """Functions with an external call, so no row overlaps its call-free one."""
+    fn = call_fields(fn)
     result = {}
+    if bound := goto_step_plan(fn):
+        result[GOTOS] = dict(ranks=bound[0], limit=bound[1])
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
     if bound := template_step_plan(fn):
@@ -400,7 +461,8 @@ def candidates(work, build, pack, inventory):
             if not proposed:
                 continue
             out = StringIO()
-            extract.emit_lean_fn(out, fn)
+            # The identity above hashes the parsed body; field reads are for replay.
+            extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
             # Only the reduced store proof excludes effects inside arbitrary
             # assembly calls. Every other proposal still requires a barrier,
@@ -409,6 +471,7 @@ def candidates(work, build, pack, inventory):
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
                     and not (STEP_TEMPLATES in proposed and straight_template(i))
+                    and not (GOTOS in proposed and resumable(i))
                     for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
@@ -430,6 +493,11 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
+    if key == GOTOS:
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
+                f'[{ranks}] {plan["limit"]} :=\n'
+                "  Solver.EndToEnd.StepBound.verifiedBranching (by decide +kernel)\n")
     if key == LOOPS:
         return forward.statement(i, name, "StepBound", plan)
     if key == "reduced_stores":
@@ -494,7 +562,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, STEP_TEMPLATES, LOOPS]}
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, STEP_TEMPLATES, LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -534,6 +602,13 @@ def replay(work, build, pack, lock, inventory, units):
         machine="Klean.Llvm.Effect.Hardware.machine",
         tiers=tiers(inventory["functions_extracted"], totals[LOOPS]),
         receipts_sha256=sha256(paths[LOOPS].read_bytes()).hexdigest())
+    result["step_bounds"]["asm_goto"] = dict(
+        property="upper bound on own steps, functions with asm goto; each return and "
+                 "branch counts once, callee and assembly instructions excluded",
+        theorem="Solver.EndToEnd.StepBound.VerifiedBranching",
+        machine="Solver.EndToEnd.StepBound.branching",
+        tiers=tiers(inventory["functions_extracted"], totals[GOTOS]),
+        receipts_sha256=sha256(paths[GOTOS].read_bytes()).hexdigest())
     result["read_only"]["read_templates"] = dict(
         property="no RAM or MMIO writes by own steps and recognized read templates; "
                  "callee writes excluded",

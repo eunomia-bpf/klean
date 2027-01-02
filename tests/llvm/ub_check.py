@@ -473,7 +473,7 @@ assert len(narrow) == len(casts)
 
 
 def canonical(flags):
-    return K.canon_insn(K.parse_one_insn(f"%v = trunc {flags} i32 %x to i8"), str)
+    return K.canon_insn(K.parse_one_insn(f"%v = trunc {flags} i32 %x to i8"))
 
 
 assert len({canonical(f) for f in ("", "nsw", "nuw", "nuw nsw")}) == 4

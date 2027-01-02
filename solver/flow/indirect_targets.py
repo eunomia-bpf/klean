@@ -639,6 +639,13 @@ def main (args : List String) : IO Unit := do
 """
 
 
+def numbers_calls(fn, sites):
+    """Whether each graph site of `fn` is emitted as a call statement. The
+    kernel numbers those statements, so any other site rules out the caller."""
+    emitted = (fn["blocks"][s["block"]][1][s["index"]] for s in sites)
+    return all(ins["op"] == "call" and "body := Instr.call " in extract.emit_insn(ins) for ins in emitted)
+
+
 def installed_fields(units, rows):
     """First identify parameter stores and local uses. A named field on
     a local reader can also identify a derived receiver in other units.
@@ -685,6 +692,8 @@ def installed_fields(units, rows):
                 abi = rows[targets[0]]["abi"]
                 if abi and all(rows[j]["local"] and rows[j]["abi"] == abi for j in targets):
                     groups[unit, off].append((abi, i, value[1:], targets))
+            if not numbers_calls(fn, rows[i]["sites"]):
+                continue
             for ordinal, site in enumerate(rows[i]["sites"]):
                 if not site["indirect"] or site["targets"] or not site.get("call_abi"):
                     continue
@@ -737,6 +746,8 @@ def receiver_fields(units, rows, closed):
             if fn["name"] not in pending:
                 continue
             i = ids[fn["name"]]
+            if not numbers_calls(fn, rows[i]["sites"]):
+                continue
             defs = {a["result"]: a for _, _, a in extract.instructions(fn) if a.get("result")}
             for k, site in enumerate(rows[i]["sites"]):
                 if site["targets"] or not site.get("call_abi"):

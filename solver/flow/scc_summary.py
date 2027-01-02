@@ -1798,8 +1798,8 @@ def receiver_module(rows, inputs):
             lines.append(f'theorem field{key} : column{key}.receiver graph {name} '
                          f'0x{row["implementation"]} {field} = true := by decide +kernel')
             lines.append(f'theorem selected{key} : column{key}.Bound graph targets reads obj linked ∧ '
-                         f'readsField {name} {k} {field} false = true ∧ '
-                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]}) ∧ '
+                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]} ∧ '
+                         f'readsField {name} r.sites.length {k} {field} false = true) ∧ '
                          f'∀ e ∈ column{key}.entries, e.offset = {field} := '
                          f'Column.selected bound{key} field{key}')
     if len(lines) > 6:

@@ -21,7 +21,7 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 433 |
+| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 352 |
 | [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions `7661c060` | 16,979 | 2,813 | 2,813 | 400 |
 | [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions `64468253` | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |
@@ -70,7 +70,7 @@ contracts. No totals here add those populations together.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
-- Of the 645 active certificates, **433** close on a guarded return at
+- Of the 645 active certificates, **352** close on a guarded return at
   `90ec706e`. The other 2,757 conditional Flow proofs concern transitive
   resource preservation and are outside this denominator.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
@@ -95,7 +95,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `f4086968` (#1936) | 2,229 strict and 2,374 body proofs |
 | Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
-| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 433 / 645 guarded returns (67.13%), 3 interleaved examples |
+| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 352 / 645 guarded returns (54.57%), 3 interleaved examples |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `bcfcf5a3` (#1908) | 27 well-founded SCCs, 19 full bounds, 4 concrete returns, 431 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
@@ -187,9 +187,9 @@ acyclic functions.
 #### Guarded SSA preemption
 
 The [identity ledger](../tests/resource/preemption-identities.json) at
-`90ec706e` (#1955) extends **352** guarded returns at `324db143` (#1750)
-by **81** to **433/645 (67.13%)**. Of 860 active functions, 215 lack
-a candidate and 212 certified entries remain open. The property covers
+`90ec706e` (#1955) extends **271** guarded returns at `324db143` (#1750)
+by **81** to **352/645 (54.57%)**. Of 860 active functions, 215 lack
+a candidate and 293 certified entries remain open. The property covers
 counter balance on a nonzero, nonwrapping return.
 The [three interleaved Iris and MoverLogic examples](../tests/resource/CounterReplay.lean)
 cover `bp_constraints_unlock`, `perf_lock_task_context` and `irq_has_action`.

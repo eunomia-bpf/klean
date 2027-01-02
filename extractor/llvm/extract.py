@@ -823,11 +823,21 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
-        if kw == "extractvalue":
-            ty, pos = read_ty(s, len(kw))
-            field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
-            if PAIR.fullmatch(ty) and field:
-                return {"result": result, "op": kw, "ty": ty, "v": field[1], "idx": int(field[2])}
+        ty, pos = read_ty(s, len(kw))
+        if PAIR.fullmatch(ty):
+            if kw == "extractvalue":
+                field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
+                if field:
+                    return {"result": result, "op": kw, "ty": ty,
+                            "v": field[1], "idx": int(field[2])}
+            else:
+                parts = split_top(s[pos:])
+                if len(parts) == 3:
+                    field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
+                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                        return {"result": result, "op": kw, "ty": ty,
+                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "idx": int(parts[2].strip())}
         return {"result": result, "op": kw, "raw": s}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
@@ -1682,7 +1692,7 @@ def canon_fn(fn):
 def canon_insn(ins, norm):
     op = ins.get("op")
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
+            or "call_ranges" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -2017,6 +2027,8 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.checked .{arithmetic} {str(signed).lower()} {bits} {x} {y}"
     elif op == "extractvalue" and "idx" in ins:
         body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
+    elif op == "insertvalue" and "idx" in ins:
+        body = f"Instr.insertvalue {lean_val(ins['v'])} {lean_val(ins.get('insert'))} {ins['idx']}"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

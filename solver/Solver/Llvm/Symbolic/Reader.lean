@@ -79,22 +79,35 @@ private theorem FrameAt.apply (fr : FrameAt p m ptr r) (fresh : p.fresh name = t
     fun h _ eq => Option.some.inj eq ▸ h
   have none_ : ∀ u, none = some u → FrameAt p m ptr u := fun _ h => nomatch h
   suffices ∀ u, applyInstr r name i = some u → FrameAt p m ptr u from this t run
-  cases i <;> try contradiction
+  cases i
+  case insertvalue src insert idx =>
+    intro u hu
+    simp only [applyInstr, Option.bind_eq_bind] at hu
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp hu
+    have hmem : u.mem = r.mem := Rt.insertPair_mem ht
+    have hregs : u.regs = r.regs := Rt.insertPair_regs ht
+    have hpriv : u.privateBlocks = r.privateBlocks := Rt.insertPair_privateBlocks ht
+    have haddr : u.globalAddr = r.globalAddr := Rt.insertPair_globalAddr ht
+    refine ⟨hmem ▸ fr.mem, ?_, ?_⟩
+    · rw [hpriv]; exact fr.privateBlock
+    · simp only [Rt.get, hregs, haddr]; exact fr.baseValue
   all_goals
-    simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
-    try simp only [pureOp, Option.isNone_iff_eq_none] at ok
-    try simp only [ok]
-    repeat' first
-      | refine lift fun _ => ?_
-      | refine done_ ?_
-      | exact none_
-      | split
-    all_goals first
-      | exact fr.bindResult fresh _
-      | exact fr
-      | refine ⟨fr.mem, fr.privateBlock, fr.baseValue⟩
-      | refine ⟨(fr.bindResult fresh _).mem, (fr.bindResult fresh _).privateBlock,
-          (fr.bindResult fresh _).baseValue⟩
+    first
+      | contradiction
+      | (simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]
+         try simp only [pureOp, Option.isNone_iff_eq_none] at ok
+         try simp only [ok]
+         repeat' first
+           | refine lift fun _ => ?_
+           | refine done_ ?_
+           | exact none_
+           | split
+         all_goals first
+           | exact fr.bindResult fresh _
+           | exact fr
+           | refine ⟨fr.mem, fr.privateBlock, fr.baseValue⟩
+           | refine ⟨(fr.bindResult fresh _).mem, (fr.bindResult fresh _).privateBlock,
+               (fr.bindResult fresh _).baseValue⟩)
 
 private theorem FrameAt.receive (fr : FrameAt p m ptr r) (fresh : p.fresh name = true)
     {ret v} (run : Call.receive r name ret v = some t) : FrameAt p m ptr t := by

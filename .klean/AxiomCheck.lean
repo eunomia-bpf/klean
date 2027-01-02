@@ -4,6 +4,11 @@ import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Core.ByteEffects
+import Solver.Core.Separation
+import Solver.Core.CallerContracts
+import Solver.Resource.ContextTyping
+import Solver.Resource.Capabilities
 import Solver.Core.Submachine
 import Solver.Resource
 import Solver.CallGraph
@@ -142,6 +147,7 @@ import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.CallGraph.Relocation
+import Solver.CallGraph.FieldContract
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
@@ -546,6 +552,44 @@ run_meta do
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.ByteEffects.span_linear,
+    ``Solver.Core.ByteEffects.write_congr_at,
+    ``Solver.Core.ByteEffects.write_at,
+    ``Solver.Core.ByteEffects.write_frame,
+    ``Solver.Core.ByteEffects.WritesWithin.mono,
+    ``Solver.Core.ByteEffects.write_visible_frame,
+    ``Solver.Core.ByteEffects.WritesWithin.seq,
+    ``Solver.Core.ByteEffects.protected_history,
+    ``Solver.Core.Separation.disjoint_symm,
+    ``Solver.Core.Separation.disjoint_spans,
+    ``Solver.Core.Separation.disjoint_union,
+    ``Solver.Core.Separation.frame_preserve,
+    ``Solver.Core.Separation.disjoint_read,
+    ``Solver.Core.Separation.local_noninterference,
+    ``Solver.Core.Separation.writes_commute,
+    ``Solver.Core.CallerContracts.call_rule,
+    ``Solver.Core.CallerContracts.Ensures.preserve,
+    ``Solver.Core.CallerContracts.Implements.seq,
+    ``Solver.Core.CallerContracts.of_contract,
+    ``Solver.Resource.ContextTyping.Kind.join_le,
+    ``Solver.Resource.ContextTyping.Kind.le_meet,
+    ``Solver.Resource.ContextTyping.sleeping_requires_task,
+    ``Solver.Resource.ContextTyping.interrupt_no_sleep,
+    ``Solver.Resource.ContextTyping.masked_no_sleep,
+    ``Solver.Resource.ContextTyping.atomic_no_sleep,
+    ``Solver.Resource.ContextTyping.preempt_disabled_no_sleep,
+    ``Solver.Resource.ContextTyping.sleep_nested,
+    ``Solver.Resource.ContextTyping.acquire_no_sleep,
+    ``Solver.Resource.ContextTyping.checked_sleepable,
+    ``Solver.Resource.ContextTyping.resource_step_preserves,
+    ``Solver.Resource.ContextTyping.resource_composition,
+    ``Solver.Resource.Capabilities.Permitted.mono,
+    ``Solver.Resource.Capabilities.Permitted.nested,
+    ``Solver.Resource.Capabilities.Permitted.non_sleeping,
+    ``Solver.Resource.Capabilities.missing_capability,
+    ``Solver.Resource.Capabilities.capability_actual_step,
+    ``Solver.Resource.Capabilities.capability_preservation,
+    ``Solver.Resource.Capabilities.capability_execution,
     ``Solver.Core.ContractSatisfied.weaken,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
@@ -1700,6 +1744,17 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Field.Satisfies.mono,
+    ``Solver.CallGraph.Field.WorldExtension.preserve,
+    ``Solver.CallGraph.Field.WorldInv.produced,
+    ``Solver.CallGraph.Field.writer_coverage,
+    ``Solver.CallGraph.Field.WorldExtension.dispatch,
+    ``Solver.CallGraph.Field.SSA.verified,
+    ``Solver.CallGraph.Field.SSA.disjoint,
+    ``Solver.CallGraph.Field.SSA.bound,
+    ``Solver.CallGraph.Field.SSA.Bound.binding,
+    ``Solver.CallGraph.Field.SSA.importExtension,
+    ``Solver.CallGraph.Field.SSA.siteSafe,
     ``Solver.CallGraph.Relocation.spaced,
     ``Solver.CallGraph.Relocation.Spaced.join,
     ``Solver.CallGraph.Relocation.Entry.uniqueOf,

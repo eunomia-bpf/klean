@@ -176,6 +176,26 @@ def split_top(s, sep=","):
     return parts
 
 
+def split_words_top(s):
+    """Split on spaces or tabs outside quotes and brackets, preserving quoted bytes."""
+    parts, cur = [], []
+    d = 0
+    for c in (re.findall(rf'{QUOTED}|.', s) if '"' in s else s):
+        if c in ("(", "[", "{", "<"):
+            d += 1
+        elif c in (")", "]", "}", ">"):
+            d -= 1
+        if d == 0 and c in (" ", "\t"):
+            if cur:
+                parts.append("".join(cur))
+                cur = []
+        else:
+            cur.append(c)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
 # Quoted strings are consumed whole: an `@` inside one cannot start a name.
@@ -449,11 +469,14 @@ def asm_selector(site):
         if "*" not in constraint or not (symbol := re.search(rf" @({SYMBOL})$", operand)):
             continue
         mem = rf"%gs:\${i}"
-        if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+        # Space or tab only: a CR, LF or CRLF ends the assembly statement,
+        # so a mnemonic and its %gs operand on separate statements are not
+        # one instruction and must not specialize.
+        if m := re.fullmatch(rf"(inc|dec)[lq][ \t]+{mem}", text):
             op = m[1]
-        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq][ \t]+[^,;\r\n]+,[ \t]*{mem}", text):
             op = m[1]
-        elif re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+        elif re.fullmatch(rf"mov[lq][ \t]+{mem},[ \t]*\$\d+", text):
             op = "read"
         else:
             continue
@@ -487,7 +510,7 @@ def asm_kind(site):
             return simple[text]
         locked = re.fullmatch(
             r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
-            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\r\n#]+", text)
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
@@ -1140,7 +1163,9 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # The separator is the only `to` outside quotes and brackets; a
         # quoted name or a constant expression may spell another inside.
-        words = split_top(after.replace("\t", " "), " ")
+        # Tabs outside quotes delimit words, but a literal tab inside a
+        # quoted SSA name is part of the name and must stay intact.
+        words = split_words_top(after)
         if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
         at = words.index("to")
@@ -1382,29 +1407,39 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     last_src = None
 
     def place(t):
-        """Open an implicit block if needed and number this instruction."""
+        """Open an implicit block if needed and number this instruction.
+
+        Returns the result name of a value that the text leaves unnamed.
+        Calls keep none: a discarded call result is not transported.
+        """
         nonlocal slot, ended
         head = INSTRUCTION.match(t.strip())
         if not head:
             return
         result, op, rest = head.groups()
+        implicit = None
         if not blocks or ended:
             blocks.append((str(slot) if blocks else "entry", []))
             slot += 1
         if result is None:
             if not (op in VOID_OPS or op in ("call", "invoke", "callbr") and VOID_CALL.match(rest)):
                 slot += 1
+                if op not in ("call", "invoke", "callbr"):
+                    implicit = f"%{slot - 1}"
         elif result.isdigit():
             slot = int(result) + 1
         ended = op in TERMINATORS
+        return implicit
 
     def push_insn(t):
         nonlocal last_src
         last_src = t
-        place(t)
+        implicit = place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
+        if implicit is not None:
+            ins["result"] = implicit
         if ins.get("indirect") and callees and "!callees" in t:
             refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
             if len(refs) == 1 and refs[0] in callees:
@@ -1426,6 +1461,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 # separate instruction. `place` already numbered it.
                 joined = last_src + "\n" + st
                 if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    reparsed["result"] = prev["result"]
                     blocks[-1][1][-1] = reparsed
                     last_src = joined
                     consumed = True

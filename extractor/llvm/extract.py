@@ -1059,11 +1059,17 @@ def parse_one_insn(text, triple="", *, abi=None):
                 rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
         after = rest[i:].strip()
-        mto = re.match(r"^(.*)\s+to\s+(.*)$", after)
+        # Exactly one operand and one target type: a surplus operand must
+        # not be dropped and trailing tokens must not shift the target.
+        if len(split_top(after)) != 1:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
         if not mto:
             return {"result": result, "op": "extram", "raw": s[:200]}
         v = flow_operand(mto.group(1), abi, ty1)
         ty2, k = read_ty(mto.group(2), 0)
+        if not ty2 or mto.group(2)[k:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
             cast["flags"] = flags
@@ -1118,7 +1124,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "phi", "ty": ty, "incoming": vals}
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
-        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
+        # Exactly one typed operand: a surplus operand must not be dropped
+        # and a valueless freeze has no value for the semantics to freeze.
+        ty, i = read_ty(rest, 0)
+        if not ty or len(split_top(rest)) != 1 or not rest[i:].strip():
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        return {"result": result, "op": "freeze", "ty": ty,
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
         ty, pos = read_ty(s, len(kw))
@@ -1162,7 +1173,9 @@ def aggregate_operands(s, kw):
     """
     parts = [part.strip() for part in split_top(s[len(kw):].strip())]
     count = 2 if kw == "extractvalue" else 3
-    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
+    # Exactly the type, operand(s) and index path: a surplus index must
+    # not be silently dropped, leaving a shorter path than the source.
+    if len(parts) != count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
                                      if not p.startswith("!")):
         return None
     values = []

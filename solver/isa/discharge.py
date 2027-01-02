@@ -14,8 +14,9 @@ additional readiness, response and fault premises.
 Direct instructions and zero-instruction barriers also replay against
 machine traces under an explicit site and binary binding premise. A path
 through a larger template cannot inherit a constituent's machine proof.
-Neither compiler allocation, relocations, concurrent atomicity nor a C-level
-contract follows from these checks. Unsupported sites stay in PrivAsmTCB.
+Neither compiler allocation, relocations nor a C-level contract follows from
+these checks. One-cell LOCK instructions also get atomicity receipts, which
+assume the x86-TSO word model. Unsupported sites stay in PrivAsmTCB.
 
 Run after lake build, for example
   python3 solver/isa/discharge.py sites.jsonl --json report.json
@@ -1399,6 +1400,7 @@ import Klean.AxiomGate
 import Solver.Certificate.RipLea
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
+import Solver.Isa.LockedAtomic
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1783,6 +1785,12 @@ theorem {name} : let t := stepi ({start})
 """
 
 
+def locked_atomic(case):
+    """One-cell locked instructions. CMPXCHG16B uses the system interface."""
+    return (case.arch == "x86_64" and case.asm.startswith("lock ")
+            and not case.kind and not case.reason)
+
+
 def system_transfer(case):
     # The machine has CR0/2/3/4. CR8 remains a local interface check.
     return case.kind == "system" and not case.op.endswith(" .cr8")
@@ -1882,6 +1890,12 @@ def check_shard(entries, path, direct=(), barriers=(), syscalls=()):
         source += barrier_certificate(shape, name)
     for name, case, data in entries:
         source += certificate(case, data, name)
+        if locked_atomic(case):
+            names.append(name + "Atomic")
+            source += f"""
+theorem {name}Atomic : Solver.Isa.LockedAtomic.Receipt {name}Instr :=
+  Solver.Isa.LockedAtomic.receipt _ (by decide +kernel)
+"""
         if case.kind == "syscall":
             for (shape, slot), proof in syscalls:
                 names.append(proof)
@@ -2068,6 +2082,8 @@ def discharge(sites, work, mc, mapping=None):
                 record["machine_lemma"] = "Solver.Certificate.LockCmpxchg.replay"
             record["effect"] = name + "Effect"
             record["theorem"] = name
+            if locked_atomic(case):
+                record["atomic"] = name + "Atomic"
             checks.append((name, case, data))
         evidence[name] = record
     for i in range(0, len(checks), 32):

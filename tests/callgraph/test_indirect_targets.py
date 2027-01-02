@@ -1,6 +1,7 @@
 """Regression tests for indirect call-table linkage and cross-unit ambiguity."""
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -438,6 +439,69 @@ entry:
                 out.write(slots[1]["pc"].to_bytes(8, "little"))
             changed, _ = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image)
             self.assertNotIn("relocations", changed["rows"][2]["sites"][0])
+
+    def test_relocation_receipt_binds_headers_type_and_site(self):
+        # Static callees give section-symbol-plus-addend rows; `left` occurs
+        # twice. The second site reads a different column in the same caller.
+        ir = """target triple = "x86_64-unknown-linux-gnu"
+target datalayout = "e-p:64:64"
+@ops = internal constant [3 x ptr] [ptr @left, ptr @right, ptr @left]
+@alt = internal constant [2 x ptr] [ptr @right, ptr @right]
+define internal i32 @left() {
+entry:
+  ret i32 1
+}
+define internal i32 @right() {
+entry:
+  ret i32 2
+}
+define i32 @caller(i64 %i) {
+entry:
+  %p = getelementptr [3 x ptr], ptr @ops, i64 0, i64 %i
+  %f = load ptr, ptr %p
+  %v = call i32 %f()
+  %q = getelementptr [2 x ptr], ptr @alt, i64 0, i64 %i
+  %g = load ptr, ptr %q
+  %w = call i32 %g()
+  ret i32 %w
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, image = Path(tmp) / "table.o", Path(tmp) / "table"
+            replay = Path(tmp) / "Replay.lean"
+            subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", "-x", "ir", "-", "-o", obj],
+                           input=ir, text=True, check=True)
+            subprocess.run(["ld", "-e", "caller", "-o", image, obj], check=True)
+            report, stats = self._run_scc({"a.ll": ir}, "--slot-elf", obj, image,
+                                          "--out-lean", replay, replay=True)
+            self.assertEqual(stats["relocated_sites"], 2)
+            caller = next(r for r in report["rows"] if r["name"] == "caller")
+            first = caller["sites"][0]["relocations"][0]
+            self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
+
+            def check():
+                return subprocess.run(["lake", "env", "lean", "-j1", replay], cwd=ROOT,
+                                      capture_output=True, text=True)
+
+            good = check()
+            self.assertEqual(good.returncode, 0, good.stdout)
+            original, code = obj.read_bytes(), replay.read_text()
+            shoff, = struct.unpack_from("<Q", original, 40)
+            header = shoff + 64 * first["rela"]
+            start, = struct.unpack_from("<Q", original, header + 24)
+            record = start + 24 * first["index"]
+            # sh_info, sh_link, then r_info's relocation type (R_X86_64_PC64).
+            for offset, width, value in [(header + 44, 4, 1), (header + 40, 4, 1), (record + 8, 4, 24)]:
+                with self.subTest(offset=offset):
+                    changed = bytearray(original)
+                    changed[offset:offset + width] = value.to_bytes(width, "little")
+                    obj.write_bytes(changed)
+                    self.assertNotEqual(check().returncode, 0)
+            obj.write_bytes(original)
+            key = f": Column := ⟨{report['rows'].index(caller)}, 0, ["
+            self.assertIn(key, code)
+            replay.write_text(code.replace(key, key.replace(", 0, [", ", 1, [")))
+            self.assertNotEqual(check().returncode, 0)
 
     def test_sparse_column_needs_a_guard_on_the_loaded_register(self):
         ir = self._header + self._table.replace("ptr @other", "ptr null") + """

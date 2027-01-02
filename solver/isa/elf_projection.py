@@ -404,7 +404,7 @@ def pair(report, work, build):
                 continue
             definition = linked_value.emit_definition(fn, extract)
             if any(op in definition for op in ("Instr.store", "Instr.call", "Instr.extram", "Term.callbr",
-                                                   extract.UNSUPPORTED)):
+                                                   "(Val.globAddr ", extract.UNSUPPORTED)):
                 continue
             yield row, unit, name, definition
 

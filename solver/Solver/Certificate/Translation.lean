@@ -1068,6 +1068,7 @@ def linked (file : File) (f : Fn) (obj : Option Object) : Bool :=
     | none => false
   let value := fun v => match v with
     | Val.glob name => bound name 0
+    | Val.globAddr _ => false
     | _ => true
   let symbol := match obj with
     | none => true

@@ -101,7 +101,7 @@ def ssa_body(fn, layout, edges):
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-    if not marker or extract.has_extram(definition) or extract.UNSUPPORTED in definition:
+    if not marker or extract.has_extram(definition) or extract.open_operand(definition):
         return None
     # The emitter narrows a register immediately before a narrow switch.
     cfg = []
@@ -1136,7 +1136,7 @@ def result_plan(functions, rows):
 
         linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
         cuts = rp.infer(linked_fn, {ports[k]: v for k, v in bounds.items()})
-        if cuts is not None and extract.UNSUPPORTED not in rp.declaration(linked_fn):
+        if cuts is not None and not extract.open_operand(rp.declaration(linked_fn)):
             linked[i] = (imports, cuts, bounds)
     for i in selectors.keys() | returns.keys() | linked.keys():
         rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
@@ -1689,7 +1689,7 @@ def snapshot_inputs(units, elf):
                 extract.emit_lean_fn(out, fn)
                 definition = out.getvalue().split("\ndef asmSites_")[0]
                 cfg = []
-                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and extract.UNSUPPORTED not in definition:
+                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and not extract.open_operand(definition):
                     label, block = fn["blocks"][0]
                     if label == "entry" and block and block[-1]["op"] == "ret":
                         cfg = [(label, len(block), [])]

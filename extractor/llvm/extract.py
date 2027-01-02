@@ -2549,6 +2549,9 @@ def lean_val(x, bits=64):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"(Val.glob {json.dumps(x[1:])})"
+    # Operand splitting may drop the closing parenthesis.
+    if mconst := re.fullmatch(rf"ptrtoint \(ptr @({SYMBOL}) to i64\)?", x):
+        return f"(Val.globAddr {json.dumps(mconst[1])})"
     if x in ("null", "zeroinitializer"):
         return "Val.null"
     if x == "undef":
@@ -2733,6 +2736,15 @@ EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := 
 # (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
 # boundary and must not be quoted.
 EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+
+
+def open_operand(definition):
+    """True when a body holds an operand that only the step sweep admits.
+
+    Consumers whose checkers do not cover constant global addresses yet
+    refuse them together with unsupported operands.
+    """
+    return UNSUPPORTED in definition or "(Val.globAddr " in definition
 
 
 def has_extram(definition):

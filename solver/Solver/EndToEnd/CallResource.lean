@@ -1,5 +1,5 @@
 import Solver.Flow
-import Solver.EndToEnd.Projection
+import Solver.Core.Projection
 
 /-! Resource safety of recursive call graphs whose functions hold and release
 resources. Each row is one function body specialised to one incoming resource

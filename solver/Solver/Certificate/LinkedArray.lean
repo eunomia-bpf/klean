@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Absolute ELF64 function arrays in the initial store. The ordered list of
 names is a proposal. The kernel checks the object and each indexed destination

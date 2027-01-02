@@ -1,5 +1,5 @@
 import Solver.CallGraph.SccSummary
-import Solver.EndToEnd.ReadOnly
+import Solver.Flow.ReadOnly
 
 /-! Interprocedural write exclusion for emitted SSA. The input is a linked
 SSA program with symbolic imports. The machine executes the bodies, never

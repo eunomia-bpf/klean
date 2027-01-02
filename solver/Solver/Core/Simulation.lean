@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Transport
+import Solver.Core.Order
 
 /-! Discharge a software contract by implementation refinement. A forward
 simulation may relate the two machines by any relation, and may hide concrete

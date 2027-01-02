@@ -163,6 +163,7 @@ jobs:
           python3 tests/extractor/test_read_templates.py
           lake env lean -DwarningAsError=true tests/llvm/ReadTemplates.lean
           python3 tests/extractor/test_barrier_admission.py
+          python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_access_type.py
       - name: Grace period checks

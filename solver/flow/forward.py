@@ -1,6 +1,6 @@
 """Sparse forward search. Only audited, empty-ledger SSA certificates get receipts."""
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -21,13 +21,24 @@ HEADER = "import Solver.Certificate.InductiveBound\n" + reduced_product.HEADER
 
 
 def edges(term):
-    return set(reduced_product.successors(term))
+    return set(reduced_product.successors(term)) | {l.lstrip("%") for l in term.get("other", ())}
+
+
+def cycles(graph):
+    return [c for c in scc_summary.tarjan(graph) if len(c) > 1 or c[0] in graph[c[0]]]
+
+
+def cyclic(fn):
+    """Count functions, including rejected bodies and unreachable cycles."""
+    blocks = dict(fn["blocks"])
+    return bool(cycles({l: edges(b[-1]) & blocks.keys() if b else set()
+                        for l, b in blocks.items()}))
 
 
 def known(words, value):
     return value in words or (value and not value.startswith("%") and
                               extract.lean_val(value) not in
-                              ("Val.undef", "Val.poison", extract.UNSUPPORTED))
+                              ("Val.undef", "Val.poison", extract.UNSUPPORTED, extract.UNSIZED))
 
 
 def produces(words, ins):
@@ -131,7 +142,9 @@ def solve(fn, *, loop_visits=0):
                 if "checked" in ins:
                     ops["checked"] += 1
                 elif not intrinsic(ins):
-                    return {}
+                    if ins.get("indirect"):
+                        return {}
+                    ops["external"] += 1
             ops[op] += 1
             if op == "store":
                 match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-%@\w.$]+), ptr ", ins["raw"])
@@ -144,6 +157,12 @@ def solve(fn, *, loop_visits=0):
         narrow = (term["op"] == "switch" and term["v"].startswith("%")
                   and int(term["ty"][1:]) < 64)
         lengths[b] = len(body) + int(narrow)
+
+    if ops["external"]:
+        # Only the caller budget quantifies over arbitrary direct call replies.
+        if plan := linear_bound(fn, blocks, graph):
+            return {"CallerBound": plan}
+        return {}
 
     entry = State(frozenset(v for v in fn["pnames"] if v.startswith("%")))
     incoming = {"entry": entry}
@@ -321,12 +340,47 @@ class CounterLoop:
     scale: int
 
 
-def counter_loop(component, blocks, graph, slot):
-    """Cut a single guarded latch. Every other intra-component path
-    must be acyclic, so a full traversal costs at most the sum of sizes."""
+def updates(body, test, side):
+    """Propose the source and final SSA result. The checker verifies the
+    cast, displacement, masking operation and lack of intervening writes."""
+    for pos, op in enumerate(body[:-2]):
+        if op["op"] == "gep":
+            cast = body[-3]
+            if (cast["op"] != "ptrtoint" or cast.get("pointer_bits") != 64
+                    or cast["to"] != "i64" or cast["v"] != op["base"]
+                    or cast["result"] != test["lhs"] or test["ty"] != "i64"
+                    or (test["pred"], side) not in (("ult", True), ("uge", False))):
+                continue
+            delta = op.get("byte_offset")
+            if ("byte_offset" not in op and len(op["steps"]) == 1
+                    and op["elem"] in ("i8", "i16", "i32", "i64")
+                    and op["steps"][0][1].isdigit()):
+                delta = int(op["steps"][0][1]) * (int(op["elem"][1:]) // 8)
+            end = test["rhs"]
+            if delta and delta > 0 and (delta == 1 or (end.lstrip("-").isdigit()
+                    and int(end) % (1 << 64) + delta <= 1 << 64)):
+                yield pos, op["base"], op["result"], 64, 0
+            continue
+        if op["op"] not in ("add", "sub", "lshr"):
+            continue
+        result = op["result"]
+        floor = reduced_product.counter_floor(op, test, side)
+        if floor is None:
+            continue
+        if result != test["lhs"]:
+            mask = body[pos + 1]
+            if (not floor or mask["op"] != "and" or mask["ty"] != op["ty"]
+                    or result not in (mask["lhs"], mask["rhs"]) or mask["result"] != test["lhs"]):
+                continue
+            result = mask["result"]
+        yield pos, op["lhs"], result, int(op["ty"][1:]), floor
+
+
+def counter_loops(component, blocks, graph, slot):
+    """Find possible latch cuts. Check residual cycles separately."""
     members = set(component)
     scale = sum(len(blocks[b]) for b in component)
-    for latch in component:
+    for latch in sorted(component):
         body = blocks[latch]
         if len(body) < 3 or body[-1]["op"] != "cbr":
             continue
@@ -340,94 +394,116 @@ def counter_loop(component, blocks, graph, slot):
         header = targets[0 if side else 1]
         if any(b != latch and header in graph[b] for b in members):
             continue
-        for pos, update in enumerate(body[:-2]):
-            if update["op"] not in ("add", "sub") or update["result"] != test["lhs"]:
-                continue
-            floor = reduced_product.counter_floor(update, test, side)
-            if floor is None:
-                continue
+        for pos, src, result, bits, floor in updates(body, test, side):
             for phi in blocks[header]:
                 if phi["op"] != "phi":
                     break
-                if (phi["result"] == update["lhs"] and
-                        reduced_product.incoming(phi, latch, slot) == update["result"]):
-                    return CounterLoop(header, latch, phi["result"][1:], update["result"][1:],
-                                       int(update["ty"][1:]), floor, pos, scale)
+                if (phi["result"] == src and
+                        reduced_product.incoming(phi, latch, slot) == result):
+                    yield CounterLoop(header, latch, src[1:], result[1:], bits, floor, pos, scale)
+
+
+def regions(component, blocks, graph, slot):
+    """Cut an outer latch, then look for disjoint one-latch subloops."""
+    members = set(component)
+    for loop in counter_loops(component, blocks, graph, slot):
+        residual = {b: graph[b] & members for b in sorted(members)}
+        residual[loop.latch].remove(loop.header)
+        inner = []
+        for sub in cycles(residual):
+            if loop.header in sub or loop.latch in sub:
+                break
+            for child in counter_loops(sub, blocks, graph, slot):
+                rest = {b: residual[b].intersection(sub) for b in sub}
+                rest[child.latch].remove(child.header)
+                if not cycles(rest):
+                    inner.append((child, set(sub)))
+                    break
+            else:
+                break
+        else:
+            extra = sum(c.scale + (c.scale << c.bits) for c, _ in inner)
+            return [(replace(loop, scale=loop.scale + extra), members), *inner]
 
 
 def linear_bound(fn, blocks, graph):
-    """Price each incoming edge in reverse topological order. Before the
-    first checked latch there is no assumption about argument arity, the
-    initial counter, or a memory response. The two phases share exits."""
+    """Price incoming edges in the residual DAG. The first traversal
+    of each region pays to initiate the invariant at its back edge."""
     if any(body[-1]["op"] == "switch" for body in blocks.values()):
         return None
-    loops, exits = {}, {}
-    for component in scc_summary.tarjan(graph):
-        if len(component) == 1 and component[0] not in graph[component[0]]:
-            continue
-        loop = counter_loop(component, blocks, graph, fn.get("entry_slot"))
-        if loop is None:
+    areas, major = {}, set()
+    for component in cycles(graph):
+        group = regions(component, blocks, graph, fn.get("entry_slot"))
+        if not group:
             return None
-        loops.update(dict.fromkeys(component, loop))
-        exits[loop.latch] = {(b, dst, False) for b in component for dst in graph[b]
-                             if loops.get(dst) != loop}
-    if not loops:
+        if len(group) > 1:
+            major.add(group[0][0])
+        areas.update(group)
+    if not areas:
         return None
 
-    # Rows are indexed by incoming edge and whether the latch has been
-    # crossed. Only a strict transition may refer back to an unpaid row.
-    start = ("", "entry", False)
+    # At most two active ranks. A back edge activates its own axis.
+    # Leaving a region forgets the rank even on a non-latch exit.
+    start = ("", "entry", frozenset())
     ids = {start: 0}
     pending = deque([start])
     links, deps, incoming = {}, {}, {}
+    backs = {(c.latch, c.header): c for c in areas}
     while pending:
         edge = pending.popleft()
         _, label, active = edge
-        loop = loops.get(label)
         links[edge], deps[edge] = [], set()
         for dst in reduced_product.successors(blocks[label][-1]):
-            back = loop and (label, dst) == (loop.latch, loop.header)
-            target = (label, dst, bool(back or (active and loops.get(dst) == loop)))
+            back = backs.get((label, dst))
+            carried = frozenset(c for c in active if dst in areas[c])
+            target = (label, dst, carried | {back} if back else carried)
             if target not in ids:
                 ids[target] = len(ids)
                 pending.append(target)
             links[edge].append(ids[target])
-            if not (active and back):
+            if back not in active:
                 deps[edge].add(target)
-        # The latch reserves enough for the largest exit anywhere in
-        # its component, including an early exit from a different arm.
-        if active and label in exits:
-            deps[edge].update(exits[label])
+                continue
+            # Reserve all exits from the next traversal. A child exit
+            # may retain the enclosing rank, including on an early exit.
+            for b in areas[back]:
+                for out in graph[b] - areas[back]:
+                    left = frozenset(c for c in active if out in areas[c])
+                    deps[edge].add((b, out, left))
     for edge in ids:
         for target in deps[edge]:
             incoming.setdefault(target, []).append(edge)
 
     ready = deque(edge for edge in ids if not deps[edge])
     rows = [None] * len(ids)
-    base, peak = {}, {}
+    base = {}
     while ready:
         edge = ready.popleft()
         pred, label, active = edge
-        loop = loops[label] if active else None
         cost = len(blocks[label]) + base.get(edge, 0)
-        key, bits, floor, update, scale = "", 0, 0, 0, 0
-        if loop:
+        minor, outer = (0, "", 0, 0, 0), "none"
+        for loop in active:
             key = loop.result if label == loop.header else loop.phi
-            bits, floor, update, scale = loop.bits, loop.floor, loop.update, loop.scale
-        peak[edge] = cost + (scale << bits)
+            axis = (loop.scale, key, loop.bits, loop.floor, loop.update)
+            if loop in major:
+                outer = "some ⟨" + ", ".join(map(json.dumps, axis)) + "⟩"
+            else:
+                minor = axis
         yes, no = (links[edge] + [0, 0])[:2]
-        args = (pred, label, cost, scale, key, bits, floor, update, yes, no)
-        rows[ids[edge]] = "⟨" + ", ".join(map(json.dumps, args)) + "⟩"
+        args = (pred, label, cost, *minor, yes, no)
+        rows[ids[edge]] = "⟨" + ", ".join(map(json.dumps, args)) + ", " + outer + "⟩"
         for src in incoming.get(edge, ()):
-            carry = loop and src[2] and loops[src[1]] == loop
-            base[src] = max(base.get(src, 0), cost if carry else peak[edge])
+            reserve = sum(c.scale << c.bits for c in active - src[2])
+            base[src] = max(base.get(src, 0), cost + reserve)
             deps[src].remove(edge)
             if not deps[src]:
                 ready.append(src)
-    if None in rows:
+    reached = {label for _, label, _ in ids}
+    if None in rows or any(c.latch not in reached for c in areas):
         return None
-    return dict(limit=peak[start], rows="#[" + ", ".join(rows) + "]",
-                induction=len(exits), ranking="linear")
+    return dict(limit=len(blocks["entry"]) + base.get(start, 0),
+                rows="#[" + ", ".join(rows) + "]", induction=len(areas),
+                ranking="lexicographic" if major else "linear")
 
 
 def pairs(rows):
@@ -446,10 +522,14 @@ def statement(i, fn, key, plan):
         args = f" {{ keys := {json.dumps(plan)}, loads := false }}"
     elif key == "AccessOrder":
         proof = f"verified (m := {json.dumps(plan)})"
-    elif key == "StepBound" and isinstance(plan, dict):
+    elif key in ("StepBound", "CallerBound") and isinstance(plan, dict):
         ns = "Solver.Certificate.LoopBound"
         args = f" {plan['limit']}"
-        if plan.get("ranking") == "linear":
+        if key == "CallerBound":
+            return (f"theorem cert_{i} : {ns}.Responding {fn}{args} := "
+                    f"Solver.Certificate.InductiveBound.Linear.responding_sound (a := {plan['rows']}) "
+                    "(by decide +kernel)\n")
+        if plan.get("ranking") in ("linear", "lexicographic"):
             return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
                     f"Solver.Certificate.InductiveBound.Linear.verified (a := {plan['rows']}) "
                     "(by decide +kernel)\n")
@@ -480,9 +560,11 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
     for unit, path in cache.inputs(work, build):
         for fn in extract.iter_functions(path.read_text()):
             counts["total"] += 1
+            if step_only and cyclic(fn):
+                counts["cyclic"] += 1
             if step_only:
-                step = solve(fn, loop_visits=loop_visits).get("StepBound")
-                plans = {"StepBound": step} if step else {}
+                plans = {k: v for k, v in solve(fn, loop_visits=loop_visits).items()
+                         if k in ("StepBound", "CallerBound")}
             else:
                 plans = search(fn, loop_visits=loop_visits)
             if not plans:
@@ -492,10 +574,14 @@ def candidates(work, build, counts, loop_visits=0, *, step_only=False):
             definition, sep, _ = stream.getvalue().partition("\ndef asmSites_")
             if not sep or "Instr.extram" in definition or extract.UNSUPPORTED in definition:
                 continue
+            if extract.UNSIZED in definition:
+                plans.pop("CallerBound", None)
+                if not plans:
+                    continue
             if "Val.undef" in definition:
                 # Dispatch checks the actual selector operands. Unrelated
                 # undef values cannot contribute a concrete word to it.
-                plans = {k: v for k, v in plans.items() if k in ("StepBound", "Dispatch")}
+                plans = {k: v for k, v in plans.items() if k in ("StepBound", "CallerBound", "Dispatch")}
                 if not plans:
                     continue
             yield definition, dict(unit=unit, name=fn["name"], plans=plans,
@@ -557,11 +643,22 @@ def replay(work, build, output, *, loop_visits=None, step_only=False):
             cache.run_lean("".join(code), n, cache.MEMORY_MIB)
             for _, row in batch:
                 counts.update(row["plans"].keys())
+                for key in ("StepBound", "CallerBound"):
+                    step = row["plans"].get(key)
+                    if isinstance(step, dict) and step.get("induction"):
+                        counts["inductive"] += 1
+                        counts["nested"] += step.get("ranking") == "lexicographic"
                 print(json.dumps(row, sort_keys=True), file=stream)
     if not counts["total"]:
         raise ValueError("no SSA definitions in snapshot")
     result = {k: dict(Extracted=counts["total"], LocallyCertified=counts[k],
                       ConditionallyMachineVerified=counts[k], ClosedForProperty=counts[k])
               for k in (("StepBound",) if step_only else TITLES)}
+    # Full reports are consumed as uniform property tiers. Keep the
+    # independent CFG denominator in the step-only measurement.
+    if step_only:
+        result["Loops"] = dict(Cyclic=counts["cyclic"], Inductive=counts["inductive"],
+                               Internal=counts["inductive"] - counts["CallerBound"],
+                               Responding=counts["CallerBound"], Nested=counts["nested"])
     output.write_text(json.dumps(result, indent=2) + "\n")
     return result

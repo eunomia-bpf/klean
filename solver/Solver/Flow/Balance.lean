@@ -1,5 +1,5 @@
 import Solver.Flow
-import Solver.EndToEnd.Projection
+import Solver.Core.Projection
 
 /-! Lift resource certificates through a block-boundary observation of a
 machine execution. A failed release is observable, never a blocked step. -/

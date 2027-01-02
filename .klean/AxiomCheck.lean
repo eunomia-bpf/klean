@@ -349,6 +349,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedPointer.fairExit,
     ``Solver.EndToEnd.LinkedPointer.Receipt.slotExit,
     ``Solver.EndToEnd.LinkedPointer.batchExits,
+    ``Solver.EndToEnd.LinkedPointer.loads_exact,
+    ``Solver.EndToEnd.LinkedPointer.addressBatch,
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.Binary.LinkedCfg.retire_iff,
     ``Solver.Binary.LinkedCfg.Rule.simulation,

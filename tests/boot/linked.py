@@ -166,12 +166,68 @@ def check_continuations(work):
         rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+def check_addresses(work):
+    source, elf, out = work / "addresses.S", work / "addresses", work / "moves"
+    source.write_text(""".text
+.globl _start
+.type _start,@function
+_start: movq $target,%rax; movabsq $target,%r9; movq $other,%r15; movq $inside,%rdx
+    movl $target,%ecx; movq $datum,%rbx; ret
+.size _start,.-_start
+.type target,@function
+target: endbr64; inside: ret
+.size target,.-target
+.type other,@function
+other: xor %eax,%eax; ret
+.size other,.-other
+.data
+datum: .quad 0
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    result = json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--addresses", elf, "--work-dir", out], cwd=ROOT, text=True))["addresses"]
+    # MOV to ECX and the data address are outside the unit.
+    assert result["tiers"] == dict(Extracted=4, LocallyCertified=3,
+                                   ConditionallyMachineVerified=3, ClosedForProperty=3), result
+    assert result["missed"] == {"no_sized_function_entry": 1} and result["targets"] == 2
+    rows = [json.loads(line) for line in (out / "addresses.jsonl").read_text().splitlines()]
+    assert [row["reg"] for row in rows] == ["rax", "r9", "r15"]
+    proof = (out / "Addresses.lean").read_text()
+
+    def rejected(text):
+        bad = work / "WrongAddress.lean"
+        bad.write_text(text)
+        stale = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "is false" in stale.stdout, stale.stdout
+
+    # A 32-bit destination leaves no function address receipt, whatever its immediate.
+    narrow = work / "NarrowMove.lean"
+    narrow.write_text("import Solver.Certificate.LinkedPointer\n"
+                      "open Solver.EndToEnd.LinkedPointer\n"
+                      "example : loads ⟨0, [0xb8, 0, 0x10, 0x40, 0], .rax, 0x401000, [], 0, 0, 0⟩ "
+                      "= false := by decide +kernel\n")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", narrow], cwd=ROOT, check=True)
+
+    # A wrong register, then a stale immediate naming the other function.
+    assert proof.count(", .r9, ") == 1
+    rejected(proof.replace(", .r9, ", ", .r10, "))
+    old, new = (int(rows[i]["pc"], 16) for i in (0, 2))
+    assert proof.count(f", .rax, {old}, ") == 1
+    rejected(proof.replace(f", .rax, {old}, ", f", .rax, {new}, "))
+    # The same receipts must fail after the entry or the operand changes on disk.
+    image = elf.read_bytes()
+    for before in (bytes.fromhex("f30f1efa"), bytes.fromhex(rows[1]["bytes"])):
+        assert image.count(before) == 1
+        elf.write_bytes(image.replace(before, before[:-1] + bytes([before[-1] ^ 1])))
+        rejected(proof)
 
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_continuations(work)
+        check_addresses(work)
         check_range_bounds(work)
         check_halt_windows(work)
         elf = work / "image"

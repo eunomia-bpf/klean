@@ -3,7 +3,9 @@
 # Conditional acquisitions and caller-held interfaces remain open.
 
 [asm_globals]
-__preempt_count = "preempt"
+# The reschedule flag is the inverted bit 63 of the 64-bit counter; and/or
+# confined to it change no count, so the proposer needs no --flag-mask.
+__preempt_count = { role = "preempt", flag_mask = 0x8000000000000000 }
 
 [calls._raw_spin_lock]
 acquire = "spinlock"

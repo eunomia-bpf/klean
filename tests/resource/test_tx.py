@@ -35,6 +35,15 @@ def straight(name, *body):
     return define(name, "".join(body) + "  ret void\n")
 
 
+# Bit 63 is the flag bit the pack declares; these change no count.
+FLAG_BODY = (straight("flag_and", site("andq", 9223372036854775807))
+             + straight("flag_or", site("orq", 9223372036854775808))
+             + straight("flag_mix", site("andq", 9223372036854775807), INC)
+             # Bit 0 is a counter bit, not a flag: still unmodeled.
+             + straight("flag_bad", site("orq", 1)))
+FLAG_UNITS = {"flags.ll": FLAG_BODY}
+
+
 UNITS = {
     "a.ll": straight("unlock", DEC) + straight("lock", INC)
             + straight("nested", call("lock"), call("lock"), call("unlock"), call("unlock"))
@@ -117,14 +126,19 @@ ALIAS_UNITS = {
 
 
 class ResourceTest(unittest.TestCase):
-    def run_tool(self, *extra, units=None):
+    def run_tool(self, *extra, units=None, pack=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             for name, body in (UNITS if units is None else units).items():
                 (tmp / name).write_text(HEAD + body)
+            pack_path = PACK
+            if pack is not None:
+                pack_path = tmp / "pack.toml"
+                pack_path.write_text(pack)
             done = subprocess.run(
                 [sys.executable, ROOT / "solver/flow/resource_tx.py", "--work-dir", tmp,
-                 "--pack", PACK, "--out-dir", tmp / "out", "--json", tmp / "r.json", *extra],
+                 "--pack", pack_path, "--out-dir", tmp / "out", "--json", tmp / "r.json",
+                 *extra],
                 cwd=ROOT, text=True, capture_output=True)
             self.assertTrue((tmp / "r.json").exists(), done.stderr + done.stdout)
             self.source = (tmp / "out/ResourceReplay.lean").read_text()
@@ -206,6 +220,59 @@ class ResourceTest(unittest.TestCase):
         for name in ("via_loop", "via_dangling", "via_data"):
             self.assertEqual(found[name], (0, 0, [0], True), name)
         self.assertEqual(report["stats"]["unsummarized"], {})
+
+    def test_pack_flag_mask(self):
+        # The pack declares bit 63, so no --flag-mask is needed.
+        code, report = self.run_tool("--propose-only", units=FLAG_UNITS)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        self.assertEqual(found, {"flag_and": (0, 0, [0]), "flag_or": (0, 0, [0]),
+                                 "flag_mix": (0, 1, [1])})
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 1})
+        self.assertEqual(report["stats"]["flag_mask"], 0)
+        # An explicit --flag-mask keeps working for a pack that declares none.
+        plain = PACK.read_text().replace(
+            '__preempt_count = { role = "preempt", flag_mask = 0x8000000000000000 }',
+            '__preempt_count = "preempt"')
+        code, report = self.run_tool("--propose-only", "--flag-mask", "0x8000000000000000",
+                                     units=FLAG_UNITS, pack=plain)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"] for f in report["functions"]},
+                         {"flag_and", "flag_or", "flag_mix"})
+        self.assertEqual(report["stats"]["flag_mask"], 9223372036854775808)
+        # A flag mask for a non-flag bit does not admit a counter write.
+        code, report = self.run_tool("--propose-only", "--flag-mask", "1",
+                                     units=FLAG_UNITS, pack=plain)
+        self.assertEqual(code, 0)
+        self.assertEqual({f["name"] for f in report["functions"]}, {"flag_bad"})
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 3})
+
+    def test_flag_mask_binding_validation(self):
+        import importlib.util
+        for path in (ROOT / "solver" / "flow", ROOT / "extractor" / "llvm"):
+            sys.path.insert(0, str(path))
+        spec = importlib.util.spec_from_file_location(
+            "resource_tx", ROOT / "solver/flow/resource_tx.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for binding in ('__preempt_count = { role = "preempt", flag_mask = -1 }',
+                        '__preempt_count = { flag_mask = 1 }',
+                        '__preempt_count = { role = "preempt", unknown = 1 }',
+                        '__preempt_count = { role = "other", flag_mask = 1 }',
+                        '__preempt_count = { role = "preempt", flag_mask = "63" }'):
+            pack = (PACK.read_text().split("\n\n", 1)[0].splitlines()[0]
+                    + "\n[asm_globals]\n" + binding + "\n\n"
+                    + "\n".join(PACK.read_text().split("\n\n", 1)[1].splitlines()))
+            with self.subTest(binding=binding), self.assertRaises(ValueError):
+                module.summary.load_pack(self._pack_file(pack))
+
+    def _pack_file(self, text):
+        import tempfile
+        fd, name = tempfile.mkstemp(suffix=".toml")
+        with open(fd, "w") as f:
+            f.write(text)
+        self.addCleanup(Path(name).unlink, missing_ok=True)
+        return Path(name)
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

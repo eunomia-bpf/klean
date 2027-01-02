@@ -90,6 +90,22 @@ class AsmTest(unittest.TestCase):
             with self.subTest(table=table), self.assertRaises(ValueError):
                 K.asm_global_rules(table)
 
+    def test_flag_mask_bindings(self):
+        self.assertEqual(
+            K.asm_global_rules({"d": {"role": "preempt", "flag_mask": 0x8000000000000000}}),
+            {("asm_globals", "d"): "preempt",
+             ("asm_globals", "d", "flag_mask"): 0x8000000000000000})
+        # A bare role declares no flag bits, and the lookup is unchanged.
+        self.assertEqual(K.asm_global_rules({"d": "preempt"}),
+                         {("asm_globals", "d"): "preempt",
+                          ("asm_globals", "d", "flag_mask"): 0})
+        for table in ({"d": {"role": "preempt", "flag_mask": -1}},
+                      {"d": {"role": "preempt", "flag_mask": True}},
+                      {"d": {"role": "preempt", "flag_mask": "63"}},
+                      {"d": {"flag_mask": 1}}, {"d": {"role": "preempt", "other": 1}}):
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                K.asm_global_rules(table)
+
     def test_quoted_metadata_and_nested_operands(self):
         text = r'callbr \22 #42, !dbg !7\22'
         args = ['ptr elementtype(i32) getelementptr (i32, ptr @p, i32 3)',

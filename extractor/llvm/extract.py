@@ -346,14 +346,29 @@ def asm_text(site):
 
 
 def asm_global_rules(table):
-    """Map exact printed LLVM global names (without @) to counter roles."""
+    """Map exact printed LLVM global names (without @) to counter roles.
+
+    A binding is a role string, or a table naming the role and the flag
+    bits the counter carries (``flag_mask``, a nonnegative integer). The
+    flag bits are not a counter action, so they are recorded separately
+    under ``("asm_globals", name, "flag_mask")`` and never change the
+    role lookup.
+    """
     if not isinstance(table, dict) or not table:
         raise ValueError("expected a nonempty [asm_globals] table")
     rules = {}
-    for name, role in table.items():
-        if not re.fullmatch(SYMBOL, name) or role != "preempt":
-            raise ValueError(f"invalid asm_globals binding: {name} = {role!r}")
+    for name, binding in table.items():
+        role, flag_mask = binding, 0
+        if isinstance(binding, dict):
+            if set(binding) - {"role", "flag_mask"} or "role" not in binding:
+                raise ValueError(f"invalid asm_globals binding: {name} = {binding!r}")
+            role, flag_mask = binding["role"], binding.get("flag_mask", 0)
+        if (not re.fullmatch(SYMBOL, name) or role != "preempt"
+                or not isinstance(flag_mask, int) or isinstance(flag_mask, bool)
+                or flag_mask < 0):
+            raise ValueError(f"invalid asm_globals binding: {name} = {binding!r}")
         rules["asm_globals", name] = role
+        rules["asm_globals", name, "flag_mask"] = flag_mask
     return rules
 
 

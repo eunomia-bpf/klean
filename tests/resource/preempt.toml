@@ -1,6 +1,7 @@
 # Nested counter: increments and decrements may repeat.
 [asm_globals]
-__preempt_count = "preempt"
+# Bit 63 is the inverted reschedule flag of the 64-bit counter.
+__preempt_count = { role = "preempt", flag_mask = 0x8000000000000000 }
 
 [asm.preemptInc]
 acquire = "pinned"

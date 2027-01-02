@@ -3,7 +3,9 @@
 A declarative pack names the actions: `acquire` adds one to a counter,
 `release` subtracts one and `requires` needs it to be positive. Nesting is
 allowed. Other constant additions to a global counter declared by the pack
-are weighted actions; any other uncovered write to it leaves no summary. So does
+are weighted actions. An `and` or `or` confined to the flag bits a pack
+declares for the global leaves the counter unchanged, so such a write is
+accepted too; any other uncovered write to it leaves no summary. So does
 an LLVM instruction other than a load that names such a counter, since it may
 write it or let its address escape, and an assembly template that spells the
 counter's symbol. Writes through a pointer obtained elsewhere
@@ -65,8 +67,19 @@ def primitive(kind, n):
 
 def counters(rules, resource):
     """Globals whose unit increment the pack declares to acquire the resource."""
-    return {key[1] for key, role in rules.items() if key[0] == "asm_globals"
+    return {key[1] for key, role in rules.items() if key[0] == "asm_globals" and len(key) == 2
             and effects_of(rules.get(("asm", role + "Inc"), []), resource) == ["acq"]}
+
+
+def flag_masks(rules, names):
+    """Flag bits each bound global declares in the pack, by name."""
+    return {name: rules.get(("asm_globals", name, "flag_mask"), 0) for name in names}
+
+
+def _mask_for(site, masks):
+    """Declared flag bits of the bound global an instruction names, else 0."""
+    return next((masks[n] for n in masks
+                 if any(names_global(o, n) for o in site["operands"])), 0)
 
 
 def update(site, selector, bound, flags):
@@ -117,8 +130,16 @@ def template_names(site, names):
 
 
 def scan(unit, path, rules, resource, flags=0):
-    """Keep the control flow, the ordered counter actions and the direct calls."""
+    """Keep the control flow, the ordered counter actions and the direct calls.
+
+    ``flags`` is the flag-bit mask to use for every bound global; the pack
+    declaration for one global overrides it, so a pack that declares the
+    bits needs no command-line mask.
+    """
     bound = counters(rules, resource)
+    masks = flag_masks(rules, bound)
+    if any(masks.values()):
+        flags = None
     for fn in extract.iter_functions(path.read_text()):
         name = fn["name"]
         if not name:
@@ -173,7 +194,8 @@ def scan(unit, path, rules, resource, flags=0):
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
-                        found = update(ins["site"], selector, bound, flags)
+                        found = update(ins["site"], selector, bound,
+                                       flags if flags is not None else _mask_for(ins["site"], masks))
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break

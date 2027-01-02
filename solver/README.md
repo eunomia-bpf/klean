@@ -53,6 +53,14 @@ klean-solve flow resource --work-dir <ir> --pack counter.toml --out-dir <certs> 
     --json report.json [--root <entry>] [--flag-mask <bits>]
 ```
 
+An `[asm_globals]` binding may instead declare its flag bits, so the default
+run needs no `--flag-mask`:
+
+```toml
+[asm_globals]
+__preempt_count = { role = "preempt", flag_mask = 0x8000000000000000 }
+```
+
 Pack `acquire`, `release` and `requires` actions become operations on one
 nonnegative counter. Constant additions to a global counter declared by the
 pack are weighted. Each function receives an entry requirement, a peak and its

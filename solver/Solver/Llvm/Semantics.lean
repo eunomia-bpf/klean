@@ -133,6 +133,101 @@ theorem Rt.project_setPair (r : Rt) (name : String) (v : Scalar × Scalar) :
     (r.setPair name v).project (.reg name) 1 = some v.2 := by
   simp [setPair, project]
 
+/-- Replace one field of the 2-field pair held under `src` (a `.reg` name)
+with `v`, keeping the other field. The result is stored under `name` when
+given, else under `src`. Returns `none` when `src` is not a stored pair or
+`idx` is outside `{0, 1}`, mirroring `Rt.project`. -/
+def Rt.insertPair (r : Rt) (src : Val) (v : Scalar) (idx : Nat) (name : Option String) :
+    Option Rt := do
+  let .reg srcName := src | failure
+  let (_, x, y) ← r.pairs.find? (fun e => e.1 == srcName)
+  let pair ← match idx with
+    | 0 => some (v, y)
+    | 1 => some (x, v)
+    | _ => none
+  match name with
+  | some n => return r.setPair n pair
+  | none => return r.setPair srcName pair
+
+private theorem insertPair_eq_setPair {r : Rt} {srcName : String} {v : Scalar} {idx : Nat}
+    {name : Option String} {n : String} {x y : Scalar}
+    (hfind : r.pairs.find? (fun e => e.1 == srcName) = some (n, x, y)) :
+    r.insertPair (.reg srcName) v idx name =
+      match idx, name with
+      | 0, some n' => some (r.setPair n' (v, y))
+      | 0, none => some (r.setPair srcName (v, y))
+      | 1, some n' => some (r.setPair n' (x, v))
+      | 1, none => some (r.setPair srcName (x, v))
+      | _, _ => none := by
+  unfold Rt.insertPair
+  simp only [hfind]
+  cases idx with
+  | zero => cases name <;> rfl
+  | succ k => cases k with
+    | zero => cases name <;> rfl
+    | succ _ => rfl
+
+private theorem insertPair_preserves {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t)
+    {f : Rt → α} (hf : ∀ n : String, ∀ w : Scalar × Scalar,
+      f (r.setPair n w) = f r) :
+    f t = f r := by
+  cases src with
+  | reg n =>
+    cases hfind : r.pairs.find? (fun e => e.1 == n) with
+    | none => simp [Rt.insertPair, hfind] at h
+    | some e =>
+      obtain ⟨n', x, y⟩ := e
+      rw [insertPair_eq_setPair hfind] at h
+      cases idx with
+      | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+      | succ k => cases k with
+        | zero => cases name <;> simp [Rt.setPair] at h ⊢ <;> rw [← h] <;> exact hf _ _
+        | succ _ => simp at h
+  | _ => simp [Rt.insertPair] at h
+
+theorem Rt.insertPair_mem {r : Rt} {src : Val} {v : Scalar} {idx : Nat} {name : Option String}
+    {t : Rt} (h : r.insertPair src v idx name = some t) : t.mem = r.mem :=
+  insertPair_preserves h (fun n w => by cases name : n <;> rfl)
+
+theorem Rt.insertPair_regs {r : Rt} {src : Val} {v : Scalar} {idx : Nat} {name : Option String}
+    {t : Rt} (h : r.insertPair src v idx name = some t) : t.regs = r.regs :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_privateBlocks {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t) : t.privateBlocks = r.privateBlocks :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_globalAddr {r : Rt} {src : Val} {v : Scalar} {idx : Nat}
+    {name : Option String} {t : Rt}
+    (h : r.insertPair src v idx name = some t) : t.globalAddr = r.globalAddr :=
+  insertPair_preserves h (fun n w => by rfl)
+
+theorem Rt.insertPair_project (r : Rt) (srcName : String) (v : Scalar) {idx : Nat}
+    (hidx : idx < 2)
+    (h : (r.pairs.find? (fun e => e.1 == srcName)).isSome) :
+    ∃ t, r.insertPair (.reg srcName) v idx (some srcName) = some t ∧
+      t.project (.reg srcName) idx = some v := by
+  obtain ⟨⟨n, x, y⟩, hfind⟩ := Option.isSome_iff_exists.mp h
+  have hname : n = srcName := beq_iff_eq.mp
+    (List.find?_some (p := fun e : String × Scalar × Scalar => e.1 == srcName)
+      (a := (n, x, y)) hfind)
+  rw [hname] at hfind
+  cases idx with
+  | zero =>
+    refine ⟨r.setPair srcName (v, y), ?_, ?_⟩
+    · simp [insertPair, hfind]
+    · exact (Rt.project_setPair r srcName (v, y)).1
+  | succ k =>
+    cases k with
+    | zero =>
+      refine ⟨r.setPair srcName (x, v), ?_, ?_⟩
+      · simp [insertPair, hfind]
+      · exact (Rt.project_setPair r srcName (x, v)).2
+    | succ _ => omega
+
 def Rt.bindResult (r : Rt) (name : Option String) (v : Scalar) : Rt :=
   match name with
   | some n => r.set n v
@@ -757,7 +852,59 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
 /-- These intrinsics write a `va_list` object. No variadic argument model
 supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
-  callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
+  "llvm.va_start".toList.isPrefixOf callee.toList ||
+    "llvm.va_copy".toList.isPrefixOf callee.toList
+
+inductive MemIntrinsic where
+  | set | copy | move
+  deriving DecidableEq
+
+/-- Only default-address-space overloads have byte semantics. The second
+component is the width of the length operand. -/
+def MemIntrinsic.parse (name : String) : Option (MemIntrinsic × Nat) := do
+  let (op, ty) ← match (name.toList.splitOn '.').map String.ofList with
+    | ["llvm", "memset", "p0", ty] => some (MemIntrinsic.set, ty)
+    | ["llvm", "memset", "inline", "p0", ty] => some (.set, ty)
+    | ["llvm", "memcpy", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memmove", "p0", "p0", ty] => some (.move, ty)
+    | _ => none
+  match ty with
+  | "i32" => return (op, 32)
+  | "i64" => return (op, 64)
+  | _ => none
+
+/-- Every callee in the `llvm.mem` namespace writes memory or is unknown, so
+none may fall through to the void-call case. -/
+def isMemName (name : String) : Bool := "llvm.mem".toList.isPrefixOf name.toList
+
+def memCall (c : Call) : Option String :=
+  match c.callee with
+  | .fn n => if isMemName n then some n else none
+  | _ => none
+
+/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
+defined. A zero length accesses nothing. `memcpy` ranges must be equal or
+disjoint; `memmove` has no such condition. -/
+def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
+  let (op, w) ← MemIntrinsic.parse name
+  let [dst, src, len, volatile] := args | none
+  let d ← evalVal r 64 dst
+  let n ← evalVal r w len
+  let _ ← evalVal r 1 volatile
+  match op with
+  | .set =>
+    let v ← evalScalar r 8 src
+    if n = 0 then return r.mem
+    r.mem.fill (blockOf d) (ofsOf d) n <| match v with
+      | .word x => (UInt8.ofNat x, true, false)
+      | .poison => (0, true, true)
+  | .copy | .move =>
+    let s ← evalVal r 64 src
+    if n = 0 then return r.mem
+    guard (op = .move ∨ blockOf d ≠ blockOf s ∨ ofsOf d = ofsOf s ∨
+      ofsOf d + n ≤ ofsOf s ∨ ofsOf s + n ≤ ofsOf d)
+    r.mem.copy (blockOf d) (ofsOf d) (blockOf s) (ofsOf s) n
 
 /-- The object named by an `llvm.lifetime.start` or `llvm.lifetime.end` marker.
 The pointer is the last argument, with or without the older size argument. The
@@ -837,6 +984,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         -- LLVM leaves the object's contents undefined at either marker.
         let p ← evalVal r 64 ptr
         return { r with mem := r.mem.forget (blockOf p) }
+      if let some n := memCall c then
+        guard c.ret.isNone
+        return { r with mem := ← applyMem r n c.args }
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
@@ -860,7 +1010,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue .. | .extram .. =>
+  | .insertvalue src insert idx =>
+      return ← r.insertPair src (← evalScalar r 64 insert) idx name
+  | .extram .. =>
       -- Unsupported operations may write memory or compute any value.
       none
 
@@ -902,12 +1054,19 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   match term with
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
-  | .br t | .callbr _ t _ => return .jump t
+  | .br t => return .jump t
   | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
   | .switch v d cases =>
       let w ← evalVal r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
+  -- The template chooses the destination and may have effects. Neither is
+  -- modeled here, so the fallthrough label is not a sound default.
+  | .callbr .. => failure
   | .unreachable => failure
+
+/-- An unmodeled assembly branch cannot produce a successor or a result. -/
+theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t f : String) :
+    finish r ret (.callbr c t f) = none := rfl
 
 def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with

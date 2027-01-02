@@ -36,15 +36,90 @@ def prevailing(definitions):
     return definitions
 
 
+# Result and parameter attributes that refine the set of non-poison values.
+# Without `noundef` on the same value a caller may still pass poison, so a
+# receipt universal over concrete entry states would overstate the SSA
+# semantics. With `noundef` a poison input is immediate UB, not a value.
+POISON_ATTRS = {"range", "nonnull", "align", "dereferenceable", "signext",
+                "zeroext", "inreg"}
+
+
+def _poisonable(segment):
+    """True when a define segment carries a refining attribute without noundef."""
+    words = []
+    i = 0
+    while i < len(segment):
+        m = re.match(r"\s*([%@]?[A-Za-z_][A-Za-z0-9_.$]*|[0-9]+|\.\.\.)", segment[i:])
+        if not m:
+            break
+        token = m.group(1)
+        i += m.end()
+        if token.startswith(("%", "@")) or token == "...":
+            break
+        if token[0].isdigit():
+            continue
+        words.append(token)
+        j = i
+        while j < len(segment) and segment[j] == " ":
+            j += 1
+        if j < len(segment) and segment[j] == "(":
+            close = extract.closing_paren(segment, j + 1)
+            if close is None:
+                break
+            i = close + 1
+    return bool(POISON_ATTRS.intersection(words)) and "noundef" not in words
+
+
+def poisonable_signature(fn):
+    """True when the result or a parameter refines values without noundef."""
+    header = fn["header"]
+    at = header.find("@" + fn["name"])
+    if at < 0:
+        return False
+    if _poisonable(header[:at]):
+        return True
+    open_paren = header.find("(", at)
+    close = extract.closing_paren(header, open_paren + 1) if open_paren >= 0 else None
+    if open_paren < 0 or close is None:
+        return False
+    return any(_poisonable(piece) for piece in extract.split_top(header[open_paren + 1:close]))
+
+
+# Translation.arguments reads parameter i from the i-th System V integer register,
+# then from the stack. These attributes place a value elsewhere.
+MOVES_ARGUMENT = {"nest", "byval", "inreg", "inalloca", "preallocated", "alignstack",
+                  "swiftself", "swifterror", "swiftasync"}
+
+
+def positional_abi(fn):
+    """True when the signature keeps the argument placement the replay assumes."""
+    # Names and strings may spell an attribute.
+    header = re.sub(r'([%@])(?:"[^"]*"|[-.$\w]+)', r"\1", fn["header"])
+    header = re.sub(r'"[^"]*"', "", header)
+    at = header.find("@")
+    open_paren = header.find("(", at)
+    close = extract.closing_paren(header, open_paren + 1) if open_paren >= 0 else None
+    if at < 0 or close is None:
+        return False
+    # Only the C convention and `fastcc`, which x86-64 lowers the same way.
+    conventions = re.findall(r"\b(?:cc *[0-9]+|\w+cc)\b", header[:at])
+    return (set(conventions) <= {"ccc", "fastcc"}
+            and MOVES_ARGUMENT.isdisjoint(re.findall(r"\w+", header[open_paren + 1:close])))
+
+
 def direct_load(fn):
-    """One plain scalar load from an SSA register or named object."""
+    """One plain scalar load from an SSA register or named object.
+
+    An attachment such as `!range` can make the result poison. The certificate
+    states no such obligation, so only unannotated loads qualify.
+    """
     if len(fn["blocks"]) != 1:
         return None
     ops = fn["blocks"][0][1]
-    if [ins["op"] for ins in ops] != ["load", "ret"]:
+    if [ins["op"] for ins in ops] != ["load", "ret"] or ops[0].get("attachments"):
         return None
     match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
-                         r"(?:, align [0-9]+)?(?:, !.*)?", ops[0]["raw"])
+                         r"(?:, align [0-9]+)?", ops[0]["raw"])
     return match[1] if match else None
 
 
@@ -78,6 +153,8 @@ def candidates(elf, ir, loads, population=None):
     objects = linked_array.symbols(elf, wanted, strict=False) if wanted else {}
     base, widths = elf_projection.boundaries(elf.path)
     for row, name, (unit, fn) in pairs:
+        if not positional_abi(fn) or poisonable_signature(fn):
+            continue
         if not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue
         if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):

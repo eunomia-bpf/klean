@@ -335,9 +335,13 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(by_name["twice"]["assumptions"], [])
         self.assertEqual(by_name["namesake"]["assumptions"], ["assembly"])
         self.assertEqual(report["stats"]["assumed_callees_by_kind"],
-                         {"assembly": 2, "indirect": 1, "undefined": 4})
-        # Of the assumed callees, only the three save/restore fixtures count.
-        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {"undefined": 3})
+                         {"assembly": 2, "indirect": 1,
+                          "narrow-restore-bound": 3, "undefined": 4})
+        # The active assumed callees are the three undefined fixtures and the
+        # three narrow-restore carriers (restores, restoring, and the caller
+        # inheriting from them).
+        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"],
+                         {"narrow-restore-bound": 3, "undefined": 3})
         self.assertEqual(report["stats"]["largest_assumed_premise"], ["undefined", 4])
         # The replay lists exactly the keys that require nothing and net zero.
         listed = self.listed_handlers()
@@ -463,6 +467,19 @@ out:
                         >= {"bad_first", "swapped", "narrow"})
         self.assertFalse({"bad_first", "swapped", "narrow"} & set(found))
         self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 3})
+
+    def test_narrow_restore_bound_is_open(self):
+        # `restores` uses the shl/ashr-32 form, so its restore is valid only
+        # while the saved counter stays below 2^31. No checked bound proves
+        # that, so it carries the explicit premise instead of an unconditional
+        # certificate, and the caller inherits it.
+        code, report = self.run_tool("--propose-only")
+        self.assertEqual(code, 0)
+        by_name = {f["name"]: f for f in report["functions"]}
+        self.assertIn("narrow-restore-bound", by_name["restores"]["assumptions"])
+        self.assertTrue(by_name["restores"]["assumed_callees"])
+        self.assertIn("narrow-restore-bound", by_name["restoring"]["assumptions"])
+        self.assertEqual(report["stats"]["assumed_callees_by_kind"].get("narrow-restore-bound"), 3)
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

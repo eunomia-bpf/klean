@@ -28,4 +28,4 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 - [ ] Zero `sorry` / `admit` / `native_decide` / custom `axiom` added
 - [ ] Zero `.lean` files under `usecases/` or `patches/`
 - [ ] No lower-layer → `Solver.EndToEnd` import; layering rules in `AGENTS.md` §2 respected
-- [ ] Apache-2.0 / third-party notice compliance (headers, `NOTICE`, `THIRD_PARTY_NOTICES.md` if vendoring)
+- [ ] MIT / third-party notice compliance (headers, `NOTICE`, `THIRD_PARTY_NOTICES.md` if vendoring)

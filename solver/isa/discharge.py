@@ -286,6 +286,11 @@ def symbolic_lea(site, text):
                         symbol=symbol[1], relocation="external", register_binding="external"))]
 
 
+def _ea_uses(ea: str, reg: str) -> bool:
+    """Whether an effective address reads `reg` as its base or index."""
+    return bool(reg) and (f"base := some .{reg}" in ea or f"index := some .{reg}" in ea)
+
+
 def effect(op, size, dst, src):
     """Equation on all running CPUs, including both data-dependent outcomes."""
     indexed_bit = op in BIT and dst.address is not None and bool(src.reg)
@@ -329,6 +334,12 @@ def effect(op, size, dst, src):
         elif op == "xchg":
             after = f"({write} b).setReg z .{src.reg} a"
         elif op == "xadd":
+            # The destination address must be bound before the source register
+            # is updated. Until the model and the certificate agree on the
+            # pre-state address, reject a source register that also forms
+            # the address (the LockedAtomic.supported exclusion).
+            require(not (dst.address is not None and _ea_uses(dst.ea, src.reg)),
+                    "aliased-xadd")
             after = f"(u.setReg z .{src.reg} a).writeOperand z nr d (Value.trunc z (a + b))"
         else:
             result = {"add": "a + b", "sub": "a - b", "inc": "a + 1", "dec": "a - 1",

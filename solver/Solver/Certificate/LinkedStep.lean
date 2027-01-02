@@ -72,6 +72,8 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
 inductive Action where
   | plain (d : GPR) (i : Scalar)
   | branch (c : Cc) (offset : Val)
+  | countZero (addr32 : Bool) (offset : Val)
+  | countLoop (k : LoopKind) (addr32 : Bool) (offset : Val)
   | jump (offset : Val)
   | call (offset : Val)
   | push (x : Operand)
@@ -82,6 +84,8 @@ inductive Action where
 def Action.op : Action → Op
   | .plain d i => i.op d
   | .branch c k => .jcc c k
+  | .countZero a k => .jcxz a k
+  | .countLoop k a disp => .loop k a disp
   | .jump k => .jmp (.rel k)
   | .call k => .call (.rel k)
   | .push x => .push .q x
@@ -109,6 +113,8 @@ def classify : Op → Option Action
   | .endbr64 => some (.plain .rax .landing)
   | .flagop k => some (.plain .rax (.flag k))
   | .jcc c k => some (.branch c k)
+  | .jcxz a k => some (.countZero a k)
+  | .loop k a disp => some (.countLoop k a disp)
   | .jmp (.rel k) => some (.jump k)
   | .call (.rel k) => some (.call k)
   | .push .q x => some (.push x)
@@ -128,6 +134,8 @@ def edges (g : Code) (stack nested : Bool) (next : Val) : Action → Bool
   | .plain d i => i.valid && (!nested || decide (d ≠ .rsp)) && atKey g next nested
   | .jump k => canonical (next+k) && atKey g (next+k) nested
   | .branch _ k => canonical (next+k) && atKey g (next+k) nested && atKey g next nested
+  | .countZero _ k => canonical (next+k) && atKey g (next+k) nested && atKey g next nested
+  | .countLoop _ _ k => canonical (next+k) && atKey g (next+k) nested && atKey g next nested
   | .call k => stack && !nested && canonical (next+k) && atKey g (next+k) true &&
       canonical next && atKey g next false
   | .push _ => stack && !nested && atKey g next false
@@ -164,6 +172,20 @@ theorem legal_decode {bs : List UInt8} {i : Action} (h : decode bs = some i) :
     i.op.lockIllegal = false :=
   (Solver.Binary.decodeAs_exact h).2
 
+/-- A LOOP step writes only RCX (at the address-size-selected width) and
+moves RIP to one of its two successors; memory and every other register,
+RSP included, are untouched on both paths. -/
+theorem loop_frame {k : LoopKind} {a32 : Bool} {d : Val} {n : Nat} (a : Cpu)
+    (live : a.stopped = false) (legal : (Op.loop k a32 d).lockIllegal = false)
+    (canon : canonical (a.rip + BitVec.ofNat 64 n + d) = true) :
+    let b := X86.step ⟨Op.loop k a32 d, n⟩ a
+    b.mem = a.mem ∧ b.stopped = false ∧ b.regs.get .rsp = a.regs.get .rsp ∧
+      (b.rip = a.rip + BitVec.ofNat 64 n + d ∨ b.rip = a.rip + BitVec.ofNat 64 n) := by
+  simp only [X86.step, live, legal, Bool.false_eq_true, Cpu.setRipChecked, canon, ↓reduceIte]
+  cases k <;> dsimp only <;> split <;> split <;>
+    refine ⟨by simp, by simp [Cpu.stopped] at live ⊢; exact live, by simp [Cpu.setReg], ?_⟩ <;>
+    first | exact Or.inl rfl | exact Or.inr rfl
+
 set_option maxHeartbeats 1500000 in
 theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat)
     (h : ready g a (some nested)) (legal : i.op.lockIllegal = false)
@@ -188,6 +210,27 @@ theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat
     split
     · exact ⟨.inl rfl, live, taken, keep⟩
     · exact ⟨.inl rfl, live, skip, keep⟩
+  | countZero a k =>
+    simp only [edges, Bool.and_eq_true] at ok
+    obtain ⟨⟨canon, taken⟩, skip⟩ := ok
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [Action.op, Cpu.setRipChecked, canon, ↓reduceIte]
+    split <;> split
+    · exact ⟨.inl rfl, live, taken, keep⟩
+    · exact ⟨.inl rfl, live, skip, keep⟩
+    · exact ⟨.inl rfl, live, taken, keep⟩
+    · exact ⟨.inl rfl, live, skip, keep⟩
+  | countLoop kind addr32 disp =>
+    simp only [edges, Bool.and_eq_true] at ok
+    obtain ⟨⟨canon, taken⟩, skip⟩ := ok
+    simp only [Action.op]
+    have h := loop_frame (k := kind) (a32 := addr32) a live legal canon
+    rcases h with ⟨mem, alive, rsp, rip⟩
+    refine ⟨.inl mem, alive, ?_, fun inside => ?_⟩
+    · cases rip with
+      | inl hrip => rw [hrip]; exact taken
+      | inr hrip => rw [hrip]; exact skip
+    · simpa only [saved, Cpu.readMem, rsp, mem] using keep inside
   | jump k =>
     simp only [edges, Bool.and_eq_true] at ok
     simp only [Action.op, X86.step, live, Cpu.setRipChecked, ok.1, ↓reduceIte]

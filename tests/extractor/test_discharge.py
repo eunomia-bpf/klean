@@ -78,6 +78,44 @@ class TagWordTest(unittest.TestCase):
             self.assertIsNone(T.relative_fixup(relative.replace("@TAG@", tag)))
 
 
+class XaddAliasTest(unittest.TestCase):
+    """A source register that also forms the xadd destination address must
+    fail closed: the generated effect writes the source before computing the
+    address, so the store would land at the updated address. The vendored
+    model has the same ordering, which is why LockedAtomic.supported
+    excludes the aliased form (#1256)."""
+
+    def test_aliased_xadd_rejected(self):
+        # `lock xaddq %rsi, (%rsi)`: the source register is the base.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("si", "q", 3)
+        with self.assertRaises(D.Unsupported):
+            D.effect("xadd", ".q", dst, src)
+
+    def test_aliased_xadd_index_rejected(self):
+        # Index form: the source register is the index.
+        dst = D.Operand("(%rsi,%rsi,1)", "(.mem {base := some .rsi, index := some .rsi, scale := .s1, lock := true})", D.MEM_VALUE, address=256, ea="{base := some .rsi, index := some .rsi, scale := .s1, lock := true}")
+        src = D.register("si", "q", 3)
+        with self.assertRaises(D.Unsupported):
+            D.effect("xadd", ".q", dst, src)
+
+    def test_non_aliased_xadd_kept(self):
+        # `lock xaddq %rcx, (%rsi)`: the source does not form the address.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("cx", "q", 3)
+        law = D.effect("xadd", ".q", dst, src)
+        self.assertIn("(u.setReg z .rcx a).writeOperand z nr d (Value.trunc z (a + b))", law)
+
+    def test_aliased_xchg_kept(self):
+        # xchg writes the destination from the pre-state value too, but its
+        # effect only reads the destination before writing either operand;
+        # the alias guard is specific to xadd.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("si", "q", 3)
+        law = D.effect("xchg", ".q", dst, src)
+        self.assertIn("u.writeOperand z nr d b", law)
+
+
 class DischargeTest(unittest.TestCase):
     def test_both_isa_steps(self):
         with tempfile.TemporaryDirectory() as tmp:

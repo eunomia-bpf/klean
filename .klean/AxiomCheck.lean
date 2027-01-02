@@ -148,6 +148,13 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import EDSL.Concurrency.C23Atomic.OrderCoherence
+import EDSL.Concurrency.C23Atomic.ReleaseSequence
+import EDSL.Concurrency.C23Atomic.Check.Soundness
+import EDSL.Concurrency.TSOWord
+import EDSL.Concurrency.Linearizability
+import EDSL.ELF.Loader
+import EDSL.WordMath.Popcount
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Move
@@ -476,6 +483,16 @@ run_meta do
     ``Solver.Isa.ReadTemplate.EncodesList_witness,
     ``Solver.EndToEnd.ReadOnly.ExecutesList.preserves,
     ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
+    ``Solver.EndToEnd.LinkedInline.effect,
+    ``Solver.EndToEnd.LinkedInline.replayAll,
+    ``Solver.EndToEnd.LinkedMask.effect,
+    ``Solver.EndToEnd.LinkedMask.footprint,
+    ``Solver.EndToEnd.LinkedMask.atomic,
+    ``Solver.EndToEnd.LinkedMask.locked_order,
+    ``Solver.EndToEnd.LinkedMask.replay,
+    ``Solver.EndToEnd.LinkedMask.replayAll,
+    ``Solver.EndToEnd.LinkedBarrier.replay,
+    ``Solver.EndToEnd.LinkedBarrier.replayAll,
     ``Solver.EndToEnd.LinkedReadTemplate.Allocation.encodes,
     ``Solver.EndToEnd.LinkedReadTemplate.replay,
     ``Solver.EndToEnd.LinkedReadTemplate.replayAll,
@@ -1230,6 +1247,18 @@ run_meta do
     ``MachCSL.kperm_base,
     ``MachCSL.kperm_step,
     ``MachCSL.iOwn_alloc_same_name,
+    ``MachCSL.zext32_toNat,
+    ``MachCSL.extract_zero,
+    ``MachCSL.imm_p80,
+    ``MachCSL.add_ofNat_zero,
+    ``MachCSL.imm_m80,
+    ``MachCSL.msb_false,
+    ``MachCSL.subw_bytes,
+    ``MachCSL.lui_mask,
+    ``MachCSL.li_m1,
+    ``MachCSL.toInt_ofNat,
+    ``MachCSL.add_inj,
+    ``Solver.Machine.Arch.X86.Broadcast.Request.count_eq,
     ``Solver.Certificate.FlowOwnership.snapshot_updates,
     ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
     ``Solver.Certificate.FlowOwnership.verified,
@@ -1245,6 +1274,12 @@ run_meta do
     ``Solver.CallGraph.instantiate,
     ``Solver.CallGraph.compose,
     ``Solver.CallGraph.included,
+    ``Solver.CallGraph.Table.boundSlot,
+    ``Solver.CallGraph.Ranked.decrease,
+    ``Solver.CallGraph.Ranked.depth,
+    ``Solver.CallGraph.Ranked.wellFounded,
+    ``Solver.CallGraph.Ranked.bound,
+    ``Solver.CallGraph.Ranked.verified,
     ``Solver.CallGraph.relocatedSlot,
     ``Solver.CallGraph.ObjectFrame.separate,
     ``Solver.CallGraph.ObjectFrame.preserve,
@@ -1311,6 +1346,11 @@ run_meta do
     ``Solver.Certificate.InductiveBound.verified,
     ``Solver.Certificate.LoopBound.successors_sound,
     ``Solver.Certificate.LoopBound.decrease,
+    ``Solver.Certificate.LoopBound.decreaseReturn,
+    ``Solver.Certificate.LoopBound.verifiedReturning_of_within,
+    ``Solver.Certificate.LoopBound.VerifiedReturning.bound,
+    ``Solver.Certificate.InductiveBound.verifiedReturning,
+    ``Solver.Certificate.InductiveBound.Linear.verifiedReturning,
     ``Solver.Certificate.LoopBound.verified,
     ``Solver.Certificate.LoopBound.counted_iff,
     ``Solver.Certificate.LoopBound.Verified.bound,
@@ -1559,6 +1599,7 @@ run_meta do
     ``Solver.Binary.Import.receipt,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
+    ``Solver.Certificate.LinkedFlow.loop_frame,
     ``Solver.Certificate.LinkedFlow.advance,
     ``Solver.Certificate.LinkedFlow.progress,
     ``Solver.Certificate.LinkedFlow.sound,
@@ -1703,6 +1744,12 @@ run_meta do
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
     ``Solver.Resource.Shared.verified,
+    ``Solver.Resource.Word.Step.mirror,
+    ``Solver.Resource.Word.tracks,
+    ``Solver.Resource.Word.sound,
+    ``Solver.Resource.Word.shared_tracks,
+    ``Solver.Resource.Word.sound_shared,
+    ``Solver.Resource.Word.verified,
     ``Solver.Resource.Shared.stateInterp_update,
     ``Solver.Resource.Shared.view_valid_iff,
     ``Solver.Resource.Shared.adequate,

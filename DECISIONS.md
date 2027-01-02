@@ -134,10 +134,10 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
 
 **Status:** Mandatory (2027-01-01)
 
-- **Direct Vendoring Allowed for Compatible Permissive Licenses**: Audited, zero-Mathlib, Lean `v4.35.0`-clean proof foundations licensed under **Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, or ISC** may be vendored directly under `solver/Solver/ThirdParty/<Name>/` to avoid reinventing settled formalization work.
+- **Direct Vendoring Allowed for MIT-Compatible Permissive Licenses**: Audited, zero-Mathlib, Lean `v4.35.0`-clean proof foundations licensed under **MIT, BSD-2-Clause, BSD-3-Clause, or ISC** may be vendored directly under `solver/Solver/ThirdParty/<Name>/` to avoid reinventing settled formalization work. Apache-2.0, MIT, BSD, and ISC proof libraries may instead be used as external pinned Lake dependencies via `[[require]]` in `lakefile.toml`; LGPL-2.1-or-later is allowed only as a clearly documented separate pinned Lake dependency (`proofcert`).
 - **License Hygiene Is Mandatory**: Every vendored file MUST preserve the upstream copyright notice and `SPDX-License-Identifier` header plus upstream repository URL and commit SHA, and MUST be documented in `NOTICE` and `THIRD_PARTY_NOTICES.md`. Copyleft (GPL/AGPL) and non-commercial proof libraries MUST NOT be copied into `solver/`.
 - **Soundness Gate Applies Equally**: Vendored modules MUST pass `scripts/check_generic_only.py` and `.klean/AxiomCheck.lean` (zero `sorry`, zero `admit`, zero `bv_decide`, zero `partial def`, standard axioms `{propext, Classical.choice, Quot.sound}` only).
-- **Community Contribution Terms**: Contributions to `eunomia-bpf/leancc` follow Apache-2.0 Section 5 inbound=outbound licensing (`CONTRIBUTING.md`), backed by clear repository engineering rules (`AGENTS.md`) and accurate READMEs.
+- **Community Contribution Terms**: Contributions to `eunomia-bpf/leancc` are licensed under the MIT License (inbound = outbound; `CONTRIBUTING.md`), backed by clear repository engineering rules (`AGENTS.md`) and accurate READMEs.
 
 ---
 

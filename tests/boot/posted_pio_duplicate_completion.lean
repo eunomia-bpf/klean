@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedRetry
+import Solver.EndToEnd.PostedSplit
 
 namespace PostedPioDuplicateCompletionTest
 open Solver.Core Solver.Machine Solver.EndToEnd Solver.Machine.PolledOutput

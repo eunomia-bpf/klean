@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Replay the full echo write and exit request against three existing ELF files."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import tomllib
+
+from sweep import ROOT, check_echo_trace, digest, linked_array, run
+import imports
+import pointers
+import translated
+import user_copy
+
+PACKS = ROOT / "usecases/linux/packs"
+WORDS = ["hello", "world"]
+
+
+def capture(image, libc, work):
+    """Keep host evidence separate from the proposed port schedule."""
+    path = work / "echo.strace"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+    proc = run("strace", "-i", "-qq", "-a", "0", "-xx", "-s", "64",
+               "-e", "trace=write,writev,exit,exit_group", "-o", path, "--",
+               libc, image, "echo", *WORDS, env=env, capture_output=True)
+    if proc.stderr or proc.stdout != (" ".join(WORDS) + "\n").encode():
+        raise ValueError("unexpected echo output")
+    calls = work / "echo.calls"
+    lines, ips = [], []
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r"\[([0-9a-fA-F]+)\]\s+(.+)", line)
+        if not match:
+            raise ValueError("expected strace instruction pointers")
+        ips.append(int(match[1], 16))
+        lines.append(match[2])
+    calls.write_text("\n".join(lines) + "\n")
+    check_echo_trace(calls, proc.stdout)
+    return proc.stdout, ips
+
+
+def fragment(libc, symbol, resume):
+    """Propose the consecutive moves immediately preceding the first trap."""
+    listing = run("objdump", "-dw", f"--disassemble={symbol}", libc,
+                  text=True, capture_output=True).stdout
+    cuts = []
+    for line in listing.splitlines():
+        columns = line.split("\t")
+        if len(columns) < 3:
+            continue
+        pc, raw = int(columns[0].strip().rstrip(":"), 16), bytes.fromhex(columns[1])
+        op = columns[2].split()[0]
+        if op == "syscall":
+            if not cuts or resume < pc + len(raw):
+                break
+            return dict(pc=cuts[0][0], chunks=[bs for _, bs in cuts] + [list(raw)],
+                        bias=resume - pc - len(raw), resume=resume)
+        if op == "mov":
+            cuts.append((pc, list(raw)))
+        else:
+            cuts.clear()
+    raise ValueError(f"no move sequence ending in a syscall in {symbol}")
+
+
+def copy_site(kernel, work):
+    elf = linked_array.Elf(kernel)
+    header, loads, _ = translated.layout(elf.data)
+    policy = tomllib.loads((PACKS / "user-copy.toml").read_text())["fixup"]
+    rows, _ = user_copy.propose(kernel, elf.data, loads, policy)
+    symbol = linked_array.symbols(elf, {"_copy_from_user": 2})["_copy_from_user"]
+    start, length = symbol["addr"], symbol["size"]
+    site, = [row for row in rows if start <= row["pc"] and row["pc"] + 2 <= start + length]
+    translated.compile_image(kernel, work, header, loads)
+    return dict(site, symbol=symbol)
+
+
+def port_config():
+    registers = tomllib.loads((PACKS / "serial-ready.toml").read_text())["registers"]
+    data, status = registers["data"], registers["status"]
+    if any(r["space"] != "pio" or r["width"] != 1 or r["posted"] or r["r2c"] or r["w1c"]
+           or not 0 <= r["address"] < 2**16 for r in (data, status)):
+        raise ValueError("expected synchronous byte ports")
+    mask = status["reset"]
+    if not 0 < mask < 256 or data["address"] == status["address"]:
+        raise ValueError("invalid port pair or ready value")
+    return dict(data=data["address"], status=status["address"], mask=mask)
+
+
+def certificate(image, libc, ir, payload, output, finish, site, ports):
+    elf = linked_array.Elf(image)
+    ir_hash, names = linked_array.initializer(ir, "applet_main")
+    idx, = [i for i, name in enumerate(names) if name == "echo_main"]
+    loads, _ = pointers.load_map(elf.data, image)
+    _, targets, _, body = linked_array.array_body(elf, loads, "applet_main", names)
+    provider = libc.read_bytes()
+    row, = [r for r in imports.proposals(elf.data, provider) if r["name"] == "write"]
+    bias = output["bias"]
+    if bias != finish["bias"] or bias % 4096:
+        raise ValueError("write and exit do not share an aligned load bias")
+    fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
+    coords = ", ".join(str(site[k]) for k in fields)
+    j = site["segment"]
+    # The only proposed installation here is the output relocation.
+    proof = "import ElfData\nimport Solver.EndToEnd.LinkedWrite\n" + imports.certificate(
+        image, libc, [row])
+    proof += f"""
+namespace Client
+{body}
+end Client
+open Solver.EndToEnd Solver.EndToEnd.LinkedWrite Solver.Certificate.LinkedArray
+def position : Fin Client.destinations.length := ⟨{idx}, by decide +kernel⟩
+def copySite : UserCopy.Site := ⟨{coords}⟩
+def copyFunction : Symbol := {linked_array.literal(site['symbol'])}
+theorem copied : UserCopy.Receipt binary copySite :=
+  UserCopy.replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+def bias : Nat := {bias}
+def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
+def device : Solver.Machine.PolledOutput.Config :=
+  ⟨.pio {ports['data']} {ports['status']}, {ports['mask']}⟩
+def arguments : List (List UInt8) := {[list(word.encode()) for word in WORDS]}
+def invocation : Invocation :=
+  ⟨1, 1, 231, List.intercalate [32] arguments ++ [10], List.replicate {len(payload)} {ports['mask']},
+    ⟨{output['pc']}, {output['chunks']}⟩, ⟨{finish['pc']}, {finish['chunks']}⟩⟩
+
+theorem console :
+    invocation.payload = {list(payload)} ∧
+    (invocation.output.resume bias).toNat = {output['resume']} ∧
+    copyFunction.matches binary true = true ∧
+    copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
+    LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
+      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, by decide +kernel, ?_⟩
+  have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
+  refine linked position (preserved Client.indexedLoad checked (by decide +kernel))
+    (installed checked (by decide +kernel)) (by simp) match0 copied
+    ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
+    ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
+    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel)
+  · intro a
+    change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
+      X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
+    simp [sources, Inputs.read]
+  · intro a
+    exact ⟨rfl, rfl⟩
+run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
+"""
+    return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
+                       output=output, finish=finish, copy_site=site, ports=ports), names
+
+
+def replay(image, libc, kernel, ir, work):
+    inputs = [image, libc, kernel, PACKS / "serial-ready.toml", PACKS / "user-copy.toml"]
+    before = {p: p.read_bytes() for p in inputs}
+    hashes = {p.name: digest(p) for p in inputs}
+    payload, (write_ip, exit_ip) = capture(image, libc, work)
+    output = fragment(libc, "__syscall_cp_asm", write_ip)
+    finish = fragment(libc, "_Exit", exit_ip)
+    site = copy_site(kernel, work)
+    proof, evidence, entries = certificate(image, libc, ir, payload, output, finish, site, port_config())
+    path = work / "Console.lean"
+    path.write_text(proof)
+    translated.check_proof(work, path)
+    if (before != {p: p.read_bytes() for p in inputs} or path.read_text() != proof
+            or linked_array.initializer(ir, "applet_main")[1] != entries):
+        raise ValueError("replay inputs changed")
+    report = dict(sha256=hashes, proof_sha256=digest(path), evidence=evidence,
+                  host=dict(args=WORDS, stdout=payload.decode(), status=0, resume_ips=[write_ip, exit_ip]),
+                  property="Full polled write, caller-visible completion and zero-status exit request",
+                  theorem="Solver.EndToEnd.LinkedWrite.linked", unit="invocation",
+                  tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
+                             ClosedForProperty=0),
+                  residual=[
+                      "Runtime dispatch and installation, application and library control paths, "
+                      "descriptor, initial payload and register forwarding",
+                      "Translated text, virtual/physical data coherence, handler routing, "
+                      "copy bounds, destination mapping, sender alias, "
+                      "saved frame and count at SYSRET",
+                      "Synchronous port contract and proposed readiness schedule, physical delivery",
+                      "Caller comparison, live exit PC and translated exit text, process termination"])
+    (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("image", "libc", "vmlinux", "ir", "work-dir"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    args = parser.parse_args()
+    root = args.work_dir.resolve()
+    if root.is_relative_to(ROOT):
+        parser.error("choose a report directory outside the checkout")
+    root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="console-", dir=root))
+    print("Report directory", work, flush=True)
+    print(json.dumps(replay(args.image.resolve(), args.libc.resolve(), args.vmlinux.resolve(),
+                            args.ir.resolve(), work), indent=2))

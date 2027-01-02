@@ -25,33 +25,42 @@ inductive Imports (client provider : File) : List Row → Prop where
 def relocate (m : Mem) (writes : List (Nat × Val)) : Mem :=
   writes.foldl (fun acc w => acc.writeSize .q (BitVec.ofNat 64 w.1) w.2) m
 
+/-- A qword relocation preserves every byte outside its nonwrapping span. -/
+theorem relocate_byte (m : Mem) (writes : List (Nat × Val)) (a : UInt64)
+    (apart : ∀ w ∈ writes, w.1 + 8 ≤ 2^64 ∧ (a.toNat < w.1 ∨ w.1 + 8 ≤ a.toNat)) :
+    mirror (relocate m writes) a = mirror m a := by
+  induction writes generalizing m with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [relocate, List.foldl_cons, ← relocate, ih _ (fun v hv => apart v (List.mem_cons_of_mem _ hv))]
+    have sep := apart w (by simp)
+    let plan : Transfer.Plan := ⟨.fill, .q, false, BitVec.ofNat 64 w.1, 0, w.2⟩
+    apply congrArg UInt8.ofBitVec
+    apply Transfer.frame 1 plan m a.toBitVec
+    simp only [Transfer.writes, List.append_nil, Mem.span, plan]
+    intro hit
+    obtain ⟨j, hj, eq⟩ := List.mem_map.mp hit
+    have lt : j < 8 := List.mem_range.mp hj
+    rw [← BitVec.ofNat_add] at eq
+    have h := congrArg BitVec.toNat eq
+    change (w.1 + j) % 2^64 = a.toNat at h
+    rw [Nat.mod_eq_of_lt (by omega)] at h
+    omega
+
 private theorem fetch_relocate {array : Symbol} {writes : List (Nat × Val)}
     (apart : ∀ w ∈ writes, separate array w.1 = true)
     (m : Mem) (a n : Nat) (lo : array.addr ≤ a) (hi : a + n ≤ array.addr + array.size) :
     fetch (mirror (relocate m writes)) a n = fetch (mirror m) a n := by
-  induction writes generalizing m with
-  | nil => rfl
-  | cons w ws ih =>
-    rw [relocate, List.foldl_cons, ← relocate, ih (fun v hv => apart v (List.mem_cons_of_mem _ hv))]
-    have sep := of_decide_eq_true (apart w (by simp))
-    let plan : Transfer.Plan := ⟨.fill, .q, false, BitVec.ofNat 64 w.1, 0, w.2⟩
-    clear ih
-    induction n generalizing a with
-    | zero => rfl
-    | succ n step =>
-      rw [fetch, fetch, step (a + 1) (by omega) (by omega)]
-      congr 1
-      apply congrArg UInt8.ofBitVec
-      apply Transfer.frame 1 plan m (BitVec.ofNat 64 a)
-      simp only [Transfer.writes, List.append_nil, Mem.span, plan]
-      intro hit
-      obtain ⟨j, hj, eq⟩ := List.mem_map.mp hit
-      have lt : j < 8 := List.mem_range.mp hj
-      rw [← BitVec.ofNat_add] at eq
-      have h := congrArg BitVec.toNat eq
-      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show w.1 + j < 2^64 by omega),
-        Nat.mod_eq_of_lt (show a < 2^64 by omega)] at h
-      omega
+  induction n generalizing a with
+  | zero => rfl
+  | succ n step =>
+    rw [fetch, fetch, step (a + 1) (by omega) (by omega)]
+    congr 1
+    apply relocate_byte
+    intro w hw
+    have sep := of_decide_eq_true (apart w hw)
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show a < 2^64 by omega)]
+    omega
 
 /-- This covers any sequence drawn from the certified sites, including prefixes
 and repeated bindings. Completeness of the list of loader writes is separate. -/
@@ -160,11 +169,13 @@ def Installed (client provider : File) (rows : List Row) : Prop :=
     rows.Perm order → ∀ r ∈ rows, r.site + 8 ≤ 2^64 ∧
       (install m bias order).readSize .q (BitVec.ofNat 64 r.site) = bias + BitVec.ofNat 64 r.pc
 
-theorem installed {client provider : File} {rows : List Row}
-    (imports : Imports client provider rows) (ok : checkSlots rows = true) :
-    Installed client provider rows := by
+theorem install_read {rows : List Row} (ok : checkSlots rows = true)
+    (m : Mem) (bias : Val) (order : List Row) (perm : rows.Perm order)
+    (r : Row) (hr : r ∈ rows) :
+    r.site + 8 ≤ 2^64 ∧
+      (install m bias order).readSize .q (BitVec.ofNat 64 r.site) = bias + BitVec.ofNat 64 r.pc := by
   simp only [checkSlots, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
-  refine ⟨imports, fun m bias order perm r hr => ⟨ok.1 r hr, ?_⟩⟩
+  refine ⟨ok.1 r hr, ?_⟩
   let word := fun s : Row => (BitVec.ofNat 64 s.site, bias + BitVec.ofNat 64 s.pc)
   have apart : ((order.map word).map Prod.fst).Pairwise Save.Separate := by
     rw [List.map_map]
@@ -172,6 +183,11 @@ theorem installed {client provider : File} {rows : List Row}
   rw [install_eq]
   simpa only [word, BitVec.zero_add] using
     Save.readWord 0#64 m (order.map word) apart (word r) (List.mem_map_of_mem (perm.mem_iff.mp hr))
+
+theorem installed {client provider : File} {rows : List Row}
+    (imports : Imports client provider rows) (ok : checkSlots rows = true) :
+    Installed client provider rows :=
+  ⟨imports, install_read ok⟩
 
 private theorem slot_byte {a b : Mem} {site : Nat} {q : Val}
     (hit : q ∈ Mem.span .q (BitVec.ofNat 64 site))
@@ -188,6 +204,36 @@ private theorem install_one (m : Mem) (bias : Val) (r : Row) :
   rw [install_eq, List.map_singleton, Save.write, BitVec.zero_add, Save.write]
   exact Solver.Machine.Arch.X86.readBack _ _ _
 
+/-- A schedule may repeat completed rows, but must cover all of them. -/
+def Covers (schedule done : List Row) : Prop :=
+  schedule ⊆ done ∧ done ⊆ schedule
+
+/-- At each byte, either the remaining writes still cover it or the current
+value already agrees with the completed batch. Each hit writes the same
+certified value, even if other rows have yet to be installed. -/
+theorem coveringReads {rows schedule : List Row} (cover : Covers schedule rows)
+    (m : Mem) (bias : Val)
+    (bound : ∀ r ∈ rows, (install m bias rows).readSize .q (BitVec.ofNat 64 r.site) =
+      bias + BitVec.ofNat 64 r.pc) (q : Val) :
+    (install m bias schedule).read q = (install m bias rows).read q := by
+  let outside := fun (xs : List Row) => ∀ r ∈ xs, q ∉ Mem.span .q (BitVec.ofNat 64 r.site)
+  suffices ∀ (xs : List Row), xs ⊆ rows → ∀ current : Mem,
+      (outside xs → current.read q = (install m bias rows).read q) →
+      (install current bias xs).read q = (install m bias rows).read q by
+    exact this schedule cover.1 m fun out =>
+      (install_frame m bias rows q (fun r hr => out r (cover.2 hr))).symm
+  intro xs
+  induction xs with
+  | nil => exact fun _ _ agree => agree (by simp [outside])
+  | cons r rs ih =>
+    intro sub current agree
+    apply ih (fun _ h => sub (.tail _ h)) (install current bias [r])
+    intro out
+    by_cases hit : q ∈ Mem.span .q (BitVec.ofNat 64 r.site)
+    · exact slot_byte hit ((install_one current bias r).trans (bound r (sub (.head _))).symm)
+    · rw [install_frame current bias [r] q (by simpa using hit)]
+      exact agree (by simp only [outside, List.forall_mem_cons]; exact ⟨hit, out⟩)
+
 /-- For a fixed initial memory and bias, every complete order produces
 the same byte reads. Retries may repeat or omit any of the rows. -/
 structure StableInstallation (client provider : File) (rows : List Row) : Prop where
@@ -199,25 +245,11 @@ structure StableInstallation (client provider : File) (rows : List Row) : Prop w
 theorem stableInstallation {client provider : File} {rows : List Row}
     (slots : Installed client provider rows) : StableInstallation client provider rows := by
   refine ⟨slots, fun m bias order retry perm subset q => ?_⟩
-  have bound := slots.2 m bias rows (.refl _)
-  have initial : (install m bias order).read q = (install m bias rows).read q := by
-    by_cases hit : ∃ r ∈ rows, q ∈ Mem.span .q (BitVec.ofNat 64 r.site)
-    · obtain ⟨r, hr, inside⟩ := hit
-      exact slot_byte inside ((slots.2 m bias order perm r hr).2.trans (bound r hr).2.symm)
-    · have out := fun r hr h => hit ⟨r, hr, h⟩
-      rw [install_frame m bias order q (fun r hr => out r (perm.mem_iff.mpr hr)),
-        install_frame m bias rows q out]
-  generalize install m bias order = current at initial ⊢
-  induction retry generalizing current with
-  | nil => exact initial
-  | cons r rs ih =>
-    change (install (install current bias [r]) bias rs).read q = _
-    apply ih (fun _ h => subset (.tail _ h))
-    by_cases hit : q ∈ Mem.span .q (BitVec.ofNat 64 r.site)
-    · apply slot_byte hit
-      exact (install_one current bias r).trans (bound r (subset (.head _))).2.symm
-    · rw [install_frame current bias [r] q (by simpa using hit)]
-      exact initial
+  have cover : Covers (order ++ retry) rows := by
+    refine ⟨fun _ h => ?_, fun _ h => List.mem_append_left _ (perm.mem_iff.mp h)⟩
+    exact (List.mem_append.mp h).elim perm.mem_iff.mpr (fun h => subset h)
+  have same := coveringReads cover m bias (fun r hr => (slots.2 m bias rows (.refl _) r hr).2) q
+  simpa only [install, installationWrites, List.map_append, relocate, List.foldl_append] using same
 
 /-- Keep the client at its link addresses and shift all provider segments
 by one common bias. File data, sizes and permissions stay unchanged. -/
@@ -234,7 +266,7 @@ private theorem lookup {client provider : File} {rows : List Row}
     · exact ⟨_, proof⟩
     · exact ih tail
 
-private theorem apart {xs ys : List Segment} {x y : Segment}
+theorem segments_apart {xs ys : List Segment} {x y : Segment}
     (ok : separated (xs ++ ys) = true) (hx : x ∈ xs) (hy : y ∈ ys) :
     disjoint x y = true := by
   induction xs with
@@ -288,7 +320,7 @@ theorem fetched {client provider : File} {c p : Image} {bias : Nat} {rows : List
     obtain ⟨clientImg, parsedClient, g, mem, _, start, stop⟩ := slot.2.1
     have : clientImg = c := Option.some.inj (parsedClient.symm.trans consumer)
     subst clientImg
-    have d := apart sep mem (show shifted.segment provider ∈
+    have d := segments_apart sep mem (show shifted.segment provider ∈
       p.segments.map (fun g => { g with base := g.base + bias }) from List.mem_map_of_mem member)
     simp only [disjoint, Bool.or_eq_true, decide_eq_true_eq] at d
     change g.base + g.size ≤ text.base + bias ∨ text.base + bias + text.size ≤ g.base at d

@@ -186,6 +186,16 @@ def strip_meta(s):
     return META.sub(lambda m: m.group(1) or "", s).strip()
 
 
+ATTACHMENT = re.compile(rf'{QUOTED}|(?:^|,)\s*!([-A-Za-z0-9_.$\\]+)(?=\s*!)')
+# These record provenance only. Any other attachment may constrain execution.
+DIAGNOSTIC = frozenset(("dbg", "DIAssignID", "annotation", "nosanitize"))
+
+
+def semantic_attachments(s):
+    """Name the attachments that `strip_meta` would otherwise lose."""
+    return [m[1] for m in ATTACHMENT.finditer(s) if m[1] and m[1] not in DIAGNOSTIC]
+
+
 def read_ty(s, i):
     """Read a type at position i; returns (ty string, new i)."""
     n = len(s)
@@ -759,7 +769,10 @@ def parse_one_insn(text, triple="", *, abi=None):
             ins["call_ranges"] = attrs
         return ins
     if kw in ("load", "store"):
-        return {"result": result, "op": kw, "raw": s}
+        ins = {"result": result, "op": kw, "raw": s}
+        if kw == "load" and (names := semantic_attachments(text)):
+            ins["attachments"] = names
+        return ins
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
@@ -992,6 +1005,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
             prev = blocks[-1][1][-1]
             if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
+            if prev["op"] == "load" and (names := semantic_attachments(st)):
+                prev.setdefault("attachments", []).extend(names)
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1743,34 +1758,29 @@ def iter_functions(text, *, asm_rules=None):
 
 
 def canon_fn(fn):
-    """Stable canonical text of a function's SSA body for hashing."""
-    out = []
-    regs = {}
-    cnt = 0
-    def norm_reg(v):
-        nonlocal cnt
-        if v is None or not v.startswith("%"):
-            return v
-        if v not in regs:
-            regs[v] = f"%r{cnt}"
-            cnt += 1
-        return regs[v]
+    """Stable canonical text of a function's SSA body for hashing.
+
+    Operands keep their LLVM names: numbering them by first use would give
+    `ret %a` and `ret %b` the same text. The first line binds the parameters
+    by position.
+    """
+    out = [json.dumps([fn.get("ptypes", []), fn.get("pnames", [])])]
     for lbl, insns in fn["blocks"]:
         out.append(f"{lbl}:")
         for ins in insns:
             if ins is None:
                 continue
-            out.append(canon_insn(ins, norm_reg))
+            out.append(canon_insn(ins))
     return "\n".join(out)
 
 
-def canon_insn(ins, norm):
+def canon_insn(ins):
     op = ins.get("op")
     if op == "alloca" and "ty" in ins:
         # Type and count are part of the canonical form: `alloca i32, i64 0`
         # and `alloca i8, i64 64` allocate different storage.
         return (f"{ins['result']} = alloca {ins.get('ty')}"
-                + (f", {ins.get('count_ty', 'i64')} {norm(ins.get('count'))}"
+                + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
@@ -1786,39 +1796,39 @@ def canon_insn(ins, norm):
     if op in ("br",):
         return f"{ins['result']} = br {ins['target']}"
     if op == "cbr":
-        return f"{ins['result']} = cbr {norm(ins['cond'])} {ins['t']} {ins['f']}"
+        return f"{ins['result']} = cbr {ins['cond']} {ins['t']} {ins['f']}"
     if op in ("ret", "unreachable"):
         v = ins.get("v")
-        return f"{ins['result']} = {op} {norm(v)}" if op == "ret" else "unreachable"
+        return f"{ins['result']} = {op} {v}" if op == "ret" else "unreachable"
     if op == "switch":
         cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
     if op in ("binop", "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
-        return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+        return f"{ins['result']} = {op} {fs} {ins.get('ty')} {ins['lhs']} {ins['rhs']}"
     if op == "icmp":
         flag = "samesign " if ins.get("samesign") else ""
-        return f"{ins['result']} = icmp {flag}{ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+        return f"{ins['result']} = icmp {flag}{ins['pred']} {ins.get('ty')} {ins['lhs']} {ins['rhs']}"
     if op == "select":
-        return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
+        return f"{ins['result']} = select {ins.get('ty')} {ins['cond']} {ins['t']} {ins['f']}"
     if op == "gep":
-        st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
+        st = ",".join(f"{ty}:{v}" for ty, v in ins.get('steps', []))
         if "byte_offset" in ins:
             st += f" byte_offset={ins['byte_offset']}"
-        return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
+        return f"{ins['result']} = gep {ins.get('elem')} {ins['base']} {st}"
     if op == "phi":
-        inc = ",".join(f"{norm(v)}:{l}" for v, l in ins.get("incoming", []))
+        inc = ",".join(f"{v}:{l}" for v, l in ins.get("incoming", []))
         return f"{ins['result']} = phi {ins.get('ty')} [{inc}]"
     if op in ("call",):
-        return f"{ins['result']} = call {ins.get('callee')}({','.join(norm(a) for a in ins.get('args', []))})"
+        return f"{ins['result']} = call {ins.get('callee')}({','.join(ins.get('args', []))})"
     if op == "callbr":
         return f"{ins['result']} = callbr {ins.get('callee')} -> {ins['t']} {ins.get('other')}"
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
         fs = "".join(k + " " for k in ("nsw", "nuw", "nneg") if ins.get("flags", {}).get(k))
-        return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
+        return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {ins.get('v')}"
     if op == "freeze":
-        return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
+        return f"{ins['result']} = freeze {ins['ty']} {ins.get('v')}"
     if op in ("load", "store"):
         return f"{ins['result']} = {op} {ins.get('raw')}"
     if op in ("extractvalue", "insertvalue"):

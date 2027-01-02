@@ -2419,13 +2419,25 @@ theorem switchTargets_sound {rt : Rt} {ty : Ty} {e : Env} {v : Val} {d l : Strin
       exact absurd hit (List.find?_eq_none.mp found c mem)
     · exact run ▸ List.mem_cons_self
 
+/-- The one word a selector can hold, when its interval is a singleton. -/
+def known : Value → Option Nat
+  | some (some s) => if s.lo = s.hi then some s.lo else none
+  | _ => none
+
+/-- A branch arm needs no incoming fact when the known selector cannot take it. -/
+def skips (v : Value) (arm : Bool) : Bool :=
+  match known v with
+  | some n => (n != 0) != arm
+  | none => false
+
 /-- For a callee we may only need the result of a successful return.
 Both successors still have to preserve its invariant. Only a row checking
 all of its own selectors can be used as a dispatch root. -/
 def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : Bool :=
   match term with
   | .cbr c yes no => (!cs.selectors || (read e 1 c).isSome) &&
-    arrives cs p yes (refineBranch e g c true) && arrives cs p no (refineBranch e g c false)
+    (skips (read e 1 c) true || arrives cs p yes (refineBranch e g c true)) &&
+    (skips (read e 1 c) false || arrives cs p no (refineBranch e g c false))
   | .switch v d cases => (!cs.selectors || (read e 64 v).isSome) &&
     (switchTargets (read e 64 v) d cases).all fun l => arrives cs p l e
   | .br l => arrives cs p l e
@@ -2508,6 +2520,24 @@ private theorem init_sound {u : Control} (ok : checkPlan fn cs = true)
       · simp [eq, satisfies, fit]
       · simpa [eq] using ih args (by simpa using len)
 
+private theorem known_sound {n x : Nat} (h : Holds r e)
+    (one : known (read e w v) = some n) (run : evalVal r w v = some x) : x = n := by
+  cases eq : read e w v with
+  | none => simp [eq, known] at one
+  | some b =>
+    cases b with
+    | none => simp [eq, known] at one
+    | some s =>
+      simp only [eq, known] at one
+      split at one <;> try contradiction
+      rename_i same
+      obtain ⟨y, hy, fy⟩ := operand h eq
+      have : y = x := by simpa [evalVal, hy, Scalar.concrete] using run
+      subst y
+      cases one
+      simp only [fit, Span.has] at fy
+      exact Nat.le_antisymm (same ▸ fy.2) fy.1
+
 private theorem jump_sound {l : String} {b : Block}
     (ok : checkPlan fn cs = true) (same : f.fn = fn) (h : Holds f.rt e) (hg : Implies f.rt g)
     (out : exitOK cs f.block.label e g f.block.term = true)
@@ -2527,15 +2557,25 @@ private theorem jump_sound {l : String} {b : Block}
     simp [SSA.targets] at target
     exact ⟨e, target.symm ▸ out, h⟩
   case switch => exact ⟨e, List.all_eq_true.mp out.2 l (switchTargets_sound h run), h⟩
-  case cbr =>
+  case cbr f_c _ _ =>
     simp [finish, Option.bind_eq_some_iff] at run
     obtain ⟨x, hx, rfl⟩ := run
     have kept := refine_sound h hg hx
+    have taken (arm : Bool) (eq : (x != 0) = arm) : skips (read e 1 f_c) arm = false := by
+      unfold skips
+      split
+      · rename_i n one
+        rw [← known_sound h one hx, eq, bne_self_eq_false]
+      · rfl
     split
     · rename_i zero
-      exact ⟨_, out.2, by simpa [zero] using kept⟩
+      have live := out.2
+      rw [taken false (by simp [zero]), Bool.false_or] at live
+      exact ⟨_, live, by simpa [zero] using kept⟩
     · rename_i nz
-      exact ⟨_, out.1.2, by rwa [bne_iff_ne.mpr nz] at kept⟩
+      have live := out.1.2
+      rw [taken true (bne_iff_ne.mpr nz), Bool.false_or] at live
+      exact ⟨_, live, by rwa [bne_iff_ne.mpr nz] at kept⟩
 
 def replyFits (cs : Plan) : EffectRequest → EffectResponse → Prop
   | .call n, .word v => ∀ b, summary cs n = some b →

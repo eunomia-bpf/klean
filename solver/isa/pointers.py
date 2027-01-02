@@ -115,6 +115,7 @@ def replay(elf, work, ranges, blocks, digest):
         entries[pc].update(names)
     slots, symbols = inventory(raw, entries)
     loads, lines = header(raw, elf)
+    lines.insert(0, "import Solver.EndToEnd.LinkedInterleave")
     # Only a unique extent can stand for the complete destination.
     extents = Counter(pc for pc, _ in ranges)
     checked = {int(r["pc"], 16): r for r in blocks
@@ -161,8 +162,18 @@ def replay(elf, work, ranges, blocks, digest):
                           f"  batchBounds {name} (by decide +kernel)",
                           f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                           'throwError "pointer bound audit failed"'])
+            # Lean rechecks each proposed fair exit against the graph policy.
+            flags = ", ".join(str("steps" in r).lower() for r in part)
+            exit_name = f"{name}_exit"
+            lines.extend([f"def exits{batches} : List Bool := [{flags}]",
+                          f"theorem {exit_name} : ∀ k (h : k < rows{batches}.length), "
+                          f"exits{batches}[k]? = some true → SlotExit image rows{batches}[k] :=",
+                          f"  batchExits {name} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{exit_name} do "
+                          'throwError "pointer exit audit failed"'])
             for k, row in enumerate(part):
                 if "steps" in row:
+                    row.update(exit_theorem=exit_name, exit_index=k)
                     row.update(bound_theorem=bound, bound_index=k)
                 receipts.append(dict(row, theorem=name))
             batches += 1
@@ -188,10 +199,13 @@ def replay(elf, work, ranges, blocks, digest):
                                "without interference",
                       tiers=tiers(bounded), largest=max((r["steps"] for r in bounded), default=0),
                       targets=len({r["pc"] for r in bounded}))
+    fair_exit = dict(property="The selected CPU leaves the range in every weakly fair run from "
+                              "the slot transfer, under interference preserving code and RIP",
+                     tiers=tiers(bounded), targets=len({r["pc"] for r in bounded}))
     return dict(unit="aligned absolute slot matching a sized function entry",
                 landing=tiers(receipts), write_exclusion=tiers(full), missed=missed,
                 targets=len({r["pc"] for r in receipts}), complete_targets=len({r["pc"] for r in full}),
-                step_bound=step_bound, landing_only=len(receipts) - len(full),
+                step_bound=step_bound, fair_exit=fair_exit, landing_only=len(receipts) - len(full),
                 with_body=sum(len(r["widths"]) > 2 for r in full),
                 exits=Counter(r["exit"] for r in full), batches=batches,
                 proof_sha256=sha256(code.encode()).hexdigest(),

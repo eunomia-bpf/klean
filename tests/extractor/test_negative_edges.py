@@ -158,5 +158,53 @@ class NegativeCheckerEdges(unittest.TestCase):
                         {"step_bounds": {**good, "ranks": {"entry": 1}}})])
 
 
+class NegativeTerminatorEdges(unittest.TestCase):
+    def test_ret_poison_and_undef_keep_their_kinds(self):
+        # `ret poison` / `ret undef` keep the value kind, so the Lean
+        # `finish` returns poison or the zero witness instead of a word.
+        self.assertIn("Term.ret (some (Val.poison))",
+                      emit(parse("  ret i32 poison")))
+        self.assertIn("Term.ret (some (Val.undef))",
+                      emit(parse("  ret i32 undef")))
+        self.assertIn("Term.ret (some ((Val.reg \"x\")))",
+                      emit(parse("  ret i32 %x")))
+
+    def test_store_through_undef_or_poison_keeps_pointer_kind(self):
+        # A store through `undef`/`poison` keeps the pointer kind, so the
+        # Lean `store` rejects the address instead of writing word 0. The
+        # untampered register pointer is the accepted counterpart.
+        self.assertIn("Instr.store (Ty.i 32) Val.undef (Val.reg \"x\") 0",
+                      emit(parse("  store i32 %x, ptr undef\n  ret i32 %x")))
+        self.assertIn("Instr.store (Ty.i 32) Val.poison (Val.reg \"x\") 0",
+                      emit(parse("  store i32 %x, ptr poison\n  ret i32 %x")))
+        self.assertIn('Instr.store (Ty.i 32) (Val.reg "p") (Val.reg "x") 0',
+                      emit(parse("  store i32 %x, ptr %p\n  ret i32 %x",
+                                 decl="define i32 @f(ptr %p, i32 %x)")))
+        fn = parse("  store i32 %x, ptr %p\n  ret i32 %x",
+                   decl="define i32 @f(ptr %p, i32 %x)")
+        self.assertIn("defined_stores", ssa.plans(fn))
+
+    def test_branch_to_undefined_label_is_not_ranked(self):
+        # A branch to a label with no block still emits the branch, but the
+        # step-bound search cannot rank a target it has no block for, so
+        # `step_bounds` is refused while `read_only` (no memory claim)
+        # remains.
+        fn = parse("  br label %nowhere")
+        self.assertNotIn("step_bounds", ssa.plans(fn))
+        self.assertIn("read_only", ssa.plans(fn))
+        # The untampered branch to a defined label is ranked.
+        fn = parse("  br label %done\ndone:\n  ret i32 %x")
+        self.assertIn("step_bounds", ssa.plans(fn))
+
+    def test_indirect_call_drops_plain_but_not_returning(self):
+        # An indirect call has no oracle entry, so the plain searches refuse
+        # it; only the returning search, which treats the callee as opaque,
+        # may propose a plan.
+        fn = parse("  %r = call i32 %fp(i32 %x)\n  ret i32 %r",
+                   decl="define i32 @f(i32 %x, ptr %fp)")
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertIn("returning_step_bounds", ssa.returning_plans(fn))
+
+
 if __name__ == "__main__":
     unittest.main()

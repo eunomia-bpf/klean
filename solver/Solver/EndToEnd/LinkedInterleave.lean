@@ -1,3 +1,4 @@
+import Solver.Core.Progress
 import Solver.Certificate.LinkedGraph
 import Solver.Certificate.LinkedBlock
 import Solver.Certificate.LinkedPointer
@@ -215,3 +216,134 @@ theorem replayInterleaved {f : File} {img : Image} {r : Mapping} {table slot pc 
   rw [LinkedPointer.fetch_mirror, len, fetch_slice valid mem loaded lo hi, slice]
 
 end Solver.EndToEnd.LinkedGraph
+
+/-! ### Fair exit through a loaded pointer slot
+
+The slot is read once, by the transfer that establishes the entry state.
+It must hold the destination at that cut only: later interference may rewrite
+it, like any other data outside the instruction windows. Progress needs weak
+fairness of the selected CPU after entry. -/
+namespace Solver.EndToEnd.LinkedGraph
+open Solver.Core Solver.Machine.Image X86
+open LinkedBlock (Block State cpu code mirror)
+open Solver.Isa.Jit.Expansion.X64 (fetch)
+
+variable {p : Platform} {i : CpuId} {g : Table}
+
+/-- The transitions of the selected CPU, as one fair action. -/
+def selected (p : Platform) (i : CpuId) (g : Table) : StepSet (LinkedBlock.platform p) :=
+  fun s l t => (machine p i g true).step s l t
+
+/-- A selected transfer which leaves the checked range. -/
+def exits (p : Platform) (i : CpuId) (g : Table) : StepSet (LinkedBlock.platform p) :=
+  fun s l t => (machine p i g true).step s l t ∧ code t i = []
+
+/-- In a forward graph, every weakly fair run from a checked state takes the
+exiting transfer, whatever the interference does to data and registers. -/
+theorem Good.fairExit {s : State p} (ok : Good g s i) (up : forwardTable g = true)
+    (more : code s i ≠ []) (r : Run (shared p i g true)) (init : r.state 0 = s)
+    (fair : r.WeaklyFair (selected p i g)) : ∃ n, r.Takes (exits p i g) n := by
+  obtain ⟨n, _, taken⟩ := r.eventually_takes Nat.lt_wfRel.wf (ι := Unit)
+    (fun _ => selected p i g) (fun _ => ()) (fun _ => fair)
+    (fun k u => Good g u i ∧ code u i ≠ [] ∧ remaining g u i = k) (exits p i g)
+    (fun _ u _ held => by
+      obtain ⟨v, step⟩ := progress held.1 held.2.1
+      exact ⟨.tau, v, .inl step, step⟩)
+    (fun k u l v _ held step => by
+      obtain ⟨good, alive, rank⟩ := held
+      by_cases own : (machine p i g true).step u l v
+      · by_cases done : code v i = []
+        · exact .inl ⟨own, done⟩
+        · exact .inr (.inl ⟨_, rank ▸ remaining_step good up own,
+            (advance good own).1, done, rfl⟩)
+      · have env : Keeps g i u v := step.resolve_left own
+        refine .inr (.inr ⟨⟨good.keeps env, env.control ▸ alive, ?_⟩, own⟩)
+        rw [← rank]
+        simp only [remaining, env.control, env.pc])
+    (n := 0) (k := remaining g s i) (by rw [init]; exact ⟨ok, more, rfl⟩)
+  exact ⟨n, taken⟩
+
+/-- The fairness premise is satisfiable from every state. -/
+theorem fair_run (p : Platform) (i : CpuId) (g : Table) (s : State p) :
+    ∃ r : Run (shared p i g true), r.state 0 = s ∧ r.WeaklyFair (selected p i g) := by
+  classical
+  let next (u : State p) : State p :=
+    if h : ∃ v, (machine p i g true).step u .tau v then Classical.choose h else u
+  let state (n : Nat) : State p := Nat.rec s (fun _ u => next u) n
+  have own : ∀ u, (∃ v, (machine p i g true).step u .tau v) →
+      (machine p i g true).step u .tau (next u) := fun u h => by
+    simp only [next, dite_eq_left h]
+    exact Classical.choose_spec h
+  refine ⟨⟨state, fun _ => .tau, fun n => ?_⟩, rfl, fun n enabled => ?_⟩
+  · by_cases h : ∃ v, (machine p i g true).step (state n) .tau v
+    · exact .inl (.inl (own _ h))
+    · exact .inr ⟨rfl, dite_eq_right h⟩
+  · obtain ⟨l, v, _, step⟩ := enabled n (Nat.le_refl _)
+    obtain rfl : l = .tau := step.1
+    have taken := own _ ⟨v, step⟩
+    exact ⟨n, Nat.le_refl _, .inl taken, taken⟩
+
+end Solver.EndToEnd.LinkedGraph
+
+namespace Solver.EndToEnd.LinkedPointer
+open Solver.Core Solver.Binary.Artifact Solver.Machine.Image X86
+open LinkedBlock (Block State code mirror)
+open Solver.Isa.Jit.Expansion.X64 (fetch)
+
+/-- From any memory in which the slot names the destination and the
+destination holds the checked bytes, every weakly fair interleaved run from the
+transfer leaves the range. -/
+def FairExit (slot pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId) (m : Mem),
+    (pointer slot).load (mirror m) 0 = pc →
+    (fetch (mirror m) pc xs.flatten.length).map UInt8.toBitVec = xs.flatten →
+    let g := LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+    let init := start m slot s i xs
+    (∃ r : Run (LinkedGraph.shared p i g true),
+      r.state 0 = init ∧ r.WeaklyFair (LinkedGraph.selected p i g)) ∧
+    ∀ r : Run (LinkedGraph.shared p i g true), r.state 0 = init →
+      r.WeaklyFair (LinkedGraph.selected p i g) → ∃ n, r.Takes (LinkedGraph.exits p i g) n
+
+/-- Back edges are rejected: they carry no exit guarantee. -/
+def Row.fairExit (r : Row) : Bool :=
+  LinkedGraph.accept r.pc r.body &&
+    LinkedGraph.forwardTable (LinkedGraph.layout (BitVec.ofNat 64 r.pc) r.body)
+
+theorem fairExit {slot pc : Nat} {xs : Block} (ok : LinkedGraph.accept pc xs = true)
+    (up : LinkedGraph.forwardTable (LinkedGraph.layout (BitVec.ofNat 64 pc) xs) = true) :
+    FairExit slot pc xs := by
+  intro p s i m target bytes g init
+  have good : LinkedGraph.Good g init i := by
+    simp only [init, start, target]
+    apply LinkedGraph.good_install s i m ok
+    rw [fetch_mirror, bytes]
+  have more : code init i ≠ [] := by
+    have ne : xs ≠ [] := fun h => by simp [LinkedGraph.accept, h] at ok
+    simpa only [init, start, LinkedBlock.code_install] using ne
+  exact ⟨LinkedGraph.fair_run p i g init, fun r first fair => good.fairExit up more r first fair⟩
+
+/-- The loaded image establishes both entry premises for the reported slot. -/
+def SlotExit (img : Image) (r : Row) : Prop :=
+  FairExit r.slot r.pc r.body ∧ ∀ prior, let m := store img prior
+    (pointer r.slot).load (mirror m) 0 = r.pc ∧
+    (fetch (mirror m) r.pc r.body.flatten.length).map UInt8.toBitVec = r.body.flatten
+
+theorem Receipt.slotExit {f : File} {img : Image} {r : Row} (receipt : Receipt f img r)
+    (ok : r.fairExit = true) : SlotExit img r := by
+  simp only [Row.fairExit, Bool.and_eq_true] at ok
+  have ne : r.body ≠ [] := fun h => by simp [LinkedGraph.accept, h] at ok
+  refine ⟨fairExit ok.1 ok.2, fun prior => ?_⟩
+  have h := receipt.2 prior
+  exact ⟨h.2.1, h.2.2.1 ne⟩
+
+theorem batchExits {f : File} {img : Image} {rows : List Row} {flags : List Bool}
+    (receipts : ∀ r ∈ rows, Receipt f img r)
+    (checked : rows.map Row.fairExit = flags) :
+    ∀ k (h : k < rows.length), flags[k]? = some true → SlotExit img rows[k] := by
+  subst flags
+  intro k h flag
+  apply (receipts _ (List.getElem_mem h)).slotExit
+  simpa only [List.getElem?_map, List.getElem?_eq_getElem h, Option.map_some,
+    Option.some.injEq] using flag
+
+end Solver.EndToEnd.LinkedPointer

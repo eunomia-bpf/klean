@@ -1030,6 +1030,45 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
     return [(l, ins) for l, ins in blocks]
 
 
+def name_entry_block(blocks, slot):
+    """Label the first block "entry", where replay starts.
+
+    `slot` is the numbered name of an unlabelled first block, else None.
+    Returns the LLVM operand phi nodes use for the first block when that name
+    is not "entry". A later block already called "entry" gets an unused name.
+    """
+    if not blocks:
+        return slot
+    labels = {label for label, _ in blocks}
+    if slot is None and blocks[0][0] != "entry":
+        slot = "%" + blocks[0][0]
+    if any(label == "entry" for label, _ in blocks[1:]):
+        fresh, n = "entry.1", 1
+        while fresh in labels:
+            n += 1
+            fresh = f"entry.{n}"
+
+        def rename(ref):
+            return "%" + fresh if ref == "%entry" else ref
+
+        blocks[1:] = [(fresh if label == "entry" else label, insns)
+                      for label, insns in blocks[1:]]
+        for _, insns in blocks:
+            for ins in insns:
+                op = ins["op"]
+                for key in {"br": ("target",), "cbr": ("t", "f"),
+                            "switch": ("default",), "callbr": ("t",)}.get(op, ()):
+                    ins[key] = rename(ins[key])
+                if op == "switch":
+                    ins["cases"] = [(value, rename(to)) for value, to in ins["cases"]]
+                elif op == "callbr":
+                    ins["other"] = [rename(to) for to in ins["other"]]
+                elif op == "phi":
+                    ins["incoming"] = [(value, rename(pred)) for value, pred in ins["incoming"]]
+    blocks[0] = ("entry", blocks[0][1])
+    return slot
+
+
 DEF_RE = re.compile(rf'^define\s+(.*?)@({SYMBOL})\((.*)\)\s*([^{{]*)\{{\s*$')
 
 
@@ -1721,11 +1760,12 @@ def iter_functions(text, *, asm_rules=None):
                     if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
                         next_slot += 1
             # LLVM numbers an unnamed entry after the unnamed arguments.
-            # Keep original phi labels in the AST and translate this one
-            # predecessor to the evaluator's synthetic "entry" at emission.
+            # Phi nodes keep the first block's LLVM name in the AST and have
+            # it translated to "entry" at emission.
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            entry_slot = name_entry_block(blocks, entry_slot)
             if asm_rules:
                 for _, block in blocks:
                     for ins in block:

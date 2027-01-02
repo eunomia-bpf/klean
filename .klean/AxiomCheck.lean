@@ -48,6 +48,7 @@ import Solver.EndToEnd.Boot
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedRoundTrip
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
@@ -591,6 +592,9 @@ run_meta do
     ``Solver.Isa.ScalarTemplate.Part.checked,
     ``Solver.Isa.ScalarTemplate.checked,
     ``Solver.Isa.ScalarTemplate.compare_checked,
+    ``Solver.Isa.ScalarTemplate.compare_zero,
+    ``Solver.Isa.ScalarTemplate.compare_mismatch,
+    ``Solver.Isa.ScalarTemplate.compare_match,
     ``Solver.Isa.ScalarTemplate.compare_finishes,
     ``Solver.Isa.ScalarTemplate.short_checked,
     ``Solver.Isa.ScalarTemplate.aligned,
@@ -1883,6 +1887,9 @@ run_meta do
     ``Solver.CallGraph.Relocation.Footprint.confined,
     ``Solver.CallGraph.Relocation.Footprint.closed,
     ``Solver.Binary.Artifact.linked,
+    ``Solver.EndToEnd.LinkedRoundTrip.walk,
+    ``Solver.EndToEnd.LinkedRoundTrip.roundTrip,
+    ``Solver.EndToEnd.LinkedRoundTrip.replay,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.loop_frame,
     ``Solver.Certificate.LinkedFlow.advance,

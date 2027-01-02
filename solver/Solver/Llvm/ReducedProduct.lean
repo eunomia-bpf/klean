@@ -1059,7 +1059,7 @@ theorem truncateValue_sound {s : Span} {fw tw : Nat} (fl : Flags)
     exact clip_sound (x := u) (b := none) trivial tw
 
 /-- Transfer a nonnegative signed interval through sign extension. Wider
-runtime words are deliberately left unbounded, since sext reads them raw. -/
+intervals may cross the source sign bit and are left unbounded. -/
 def signExtend (fw tw : Nat) : Bound → Bound
   | none => none
   | some s =>
@@ -1068,7 +1068,7 @@ def signExtend (fw tw : Nat) : Bound → Bound
     else none
 
 theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
-    fit (mask tw (signedOf fw x)) (signExtend fw tw b) := by
+    fit (mask tw (signedOf fw (maskU fw x))) (signExtend fw tw b) := by
   cases b with
   | none => trivial
   | some s =>
@@ -1078,7 +1078,9 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
     have src := Nat.lt_of_le_of_lt h.2 ok.1
     have dst := Nat.lt_of_le_of_lt h.2 ok.2
     have lt : x < 2^tw := Nat.lt_of_lt_of_le dst (Nat.pow_le_pow_right (by decide) (by omega))
-    rw [signedOf, ite_eq_left src, Address.mask_of_lt lt]
+    have narrow : maskU fw x = x :=
+      Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le src (Nat.pow_le_pow_right (by decide) (by omega)))
+    rw [narrow, signedOf, ite_eq_left src, Address.mask_of_lt lt]
     apply ((reduce_exact _ _).mpr ?_).1
     refine ⟨⟨Nat.zero_le _, Nat.le_sub_one_of_lt lt⟩, ?_⟩
     simp [Constraint.has, lt, signedOf, dst, h.1, h.2]

@@ -114,10 +114,10 @@ fail:
             fn, = field_contract.extract.iter_functions(text)
             body = StringIO()
             field_contract.extract.emit_lean_fn(body, fn)
-            count = len(row["sites"])
-            self.assertEqual(count, 2 if head else 1)
+            self.assertEqual(len(row["sites"]), 2 if head else 1)
+            sites = "[" + ", ".join(field_contract.scc.siteTerm(s) for s in row["sites"]) + "]"
             lines += [f"namespace Case{i}", body.getvalue().split("\ndef asmSites_")[0],
-                      f"example : Relocation.readsField fn_use 0 8 false (some {count}) = "
+                      f"example : Relocation.readsField fn_use {sites} 0 8 false = "
                       f"{'false' if head else 'true'} := by decide +kernel", f"end Case{i}"]
         result = self.check_lean("\n".join(lines))
         self.assertEqual(result.returncode, 0, result.stdout)

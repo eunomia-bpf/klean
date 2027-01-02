@@ -1,4 +1,4 @@
-"""Memory properties accept non-blank assembly only in the explicit store replay."""
+"""Arbitrary assembly templates reach only the step bound and explicit store replays."""
 
 from hashlib import sha1
 from pathlib import Path
@@ -36,7 +36,8 @@ class BarrierAdmission(unittest.TestCase):
         ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_instructions_are_rejected(self):
-        self.assertEqual(list(ssa.returning_plans(parse("mfence"))), [ssa.STEP_TEMPLATES])
+        self.assertEqual(sorted(ssa.returning_plans(parse("mfence"))),
+                         ["returning_step_bounds", ssa.STEP_TEMPLATES])
 
     def test_only_explicit_stores_cross_nonblank_assembly(self):
         source = """define void @write(ptr %p, i32 %x) {
@@ -60,10 +61,35 @@ entry:
             batch = candidates(source)
             (_, definition, plans), = batch
             self.assertIn('Callee.asm "mfence"', definition)
-            self.assertEqual(list(plans), [ssa.STEP_TEMPLATES, "reduced_stores"])
-            ssa.check(batch)
+            self.assertEqual(sorted(plans), ["reduced_stores", "returning_step_bounds", ssa.STEP_TEMPLATES])
+            self.assertTrue(plans["returning_step_bounds"]["assembly"])
+            with tempfile.NamedTemporaryFile() as guard:
+                ssa.check(batch, guard)
             self.assertEqual(candidates(source.replace(") {", ") returns_twice {")), [])
             self.assertEqual(candidates(source.replace("  store", "  %v = fneg float 1.0\n  store")), [])
+
+    def test_step_bound_keeps_assembly_transfers_and_loops_out(self):
+        loop, = K.parse_ll("""define void @spin(i1 %c) {
+entry:
+  br label %again
+again:
+  call void asm sideeffect "pause", ""()
+  br i1 %c, label %again, label %out
+out:
+  ret void
+}
+""")
+        self.assertIsNone(ssa.returning_step_plan(loop))
+        goto, = K.parse_ll("""define void @jump() {
+entry:
+  callbr void asm sideeffect "jmp ${0:l}", "!i"() to label %a [label %b]
+a:
+  ret void
+b:
+  ret void
+}
+""")
+        self.assertIsNone(ssa.returning_step_plan(goto))
 
 
 if __name__ == "__main__":

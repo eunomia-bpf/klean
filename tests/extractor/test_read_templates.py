@@ -27,6 +27,7 @@ class ReadTemplates(unittest.TestCase):
                          "bsrq $1,${0:q}"):
             fn = parse(template)
             plans = ssa.returning_plans(fn)
+            self.assertIn("returning_step_bounds", plans)
             self.assertEqual(plans[ssa.TEMPLATES], {"residual": ["binaryBinding"]})
             out = StringIO()
             K.emit_lean_fn(out, fn)
@@ -48,6 +49,7 @@ class ReadTemplates(unittest.TestCase):
                          "  ret i64 %v\n}\n")
         plans = ssa.returning_plans(fn)
         self.assertEqual(plans[ssa.TEMPLATES], {"residual": ["binaryBinding"]})
+        self.assertIn("returning_step_bounds", plans)
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -70,6 +72,7 @@ class ReadTemplates(unittest.TestCase):
                          "btsq $2,$1", "addq $1,$0", "notq $0", "setne $0", "nop;;pause",
                          "pause\\0A\\09movq %rax,(%rdi)"):
             self.assertNotIn(ssa.TEMPLATES, ssa.returning_plans(parse(template)))
+            self.assertIn("returning_step_bounds", ssa.returning_plans(parse(template)))
 
 
 if __name__ == "__main__":

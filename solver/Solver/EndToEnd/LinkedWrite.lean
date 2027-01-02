@@ -144,20 +144,47 @@ def Forwards (route : List Binary.Slice) (r : Inputs) (v : Invocation) : Prop :=
     t.stopped = false ∧ t.regs.get r.number = v.number ∧ t.regs.get r.fd = a.regs.get .rdi ∧
     t.regs.get r.address = a.regs.get .rsi ∧ t.regs.get r.length = a.regs.get .rdx
 
-/-- User code tests the returned count and reaches the final stub. -/
-def Continuation (x : Context p c) (cuts : List Binary.Slice)
-    (v : Invocation) (bias : Nat) : Prop :=
-  let b := Binary.Stub.shuffle (v.output.moves bias) x.arch
-  ∀ u, (SyscallEntry.returnMachine p x.space x.cfg x.i).step (x.w b) (.vis (.syscallReturn x.i)) u →
-    ∃ tr y, Steps (UserSegment.machine p x.space x.i cuts) u tr y ∧
-      (cpu y x.i).rip.toNat = bias + v.finish.pc ∧
-      (cpu y x.i).regs.get .rdi =
-        (if ((cpu u x.i).regs.get .rax).toNat = v.payload.length then 0 else 1) ∧
-      (cpu y x.i).stopped = false
+/-- Installed instructions at both ends of the caller path. The middle
+may cross images, return through the stack, and branch on runtime data. -/
+structure ReturnRoute where
+  resume : Binary.Slice
+  transfer : Binary.Slice
 
-def ExitRequest (x : Context p c) (cuts : List Binary.Slice)
+def ReturnRoute.Checked (q : ReturnRoute) (v : Invocation) (bias : Nat) : Prop :=
+  q.resume.pc = (v.output.resume bias).toNat ∧
+  (∃ op, Binary.decode q.resume.bytes = some (.user op)) ∧
+  UserSegment.Lands q.transfer [] (bias + v.finish.pc)
+
+/-- The runtime still owes a replayable intervening path and its status
+calculation. Neither the destination PC nor final liveness is an input. -/
+def Continuation (x : Context p c) (q : ReturnRoute) (v : Invocation) (u : LinkedBlock.State p) : Prop :=
+  ∃ middle a, SyscallEntry.BoundText x.space (tlb u x.i) u.memory middle ∧
+    UserSegment.run (q.resume :: middle ++ [q.transfer]) (cpu u x.i) = some a ∧
+    a.regs.get .rdi = (if ((cpu u x.i).regs.get .rax).toNat = v.payload.length then 0 else 1)
+
+/-- SYSRET supplies the running CPU. Fetch and execute the first instruction
+even without a witness for the caller's stack or subsequent branches. -/
+theorem resume_step {q : ReturnRoute} {v : Invocation} {bias : Nat}
+    {space : Privilege.Space} {cfg : Arch.X86.Config} {i : CpuId} {w u : LinkedBlock.State p}
+    (checked : q.Checked v bias)
+    (ret : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u)
+    (pc : (cpu u i).rip = v.output.resume bias)
+    (bound : SyscallEntry.BoundText space (tlb u i) u.memory [q.resume]) :
+    ∃ t, Steps (UserSegment.machine p space i [q.resume]) u [.tau] t := by
+  obtain ⟨start, ⟨op, dec⟩, _⟩ := checked
+  have result : UserSegment.run [q.resume] (cpu u i) = some (_root_.X86.step op (cpu u i)) := by
+    rw [UserSegment.run, ite_eq_left ⟨(congrArg BitVec.toNat pc).trans start.symm,
+      UserSegment.return_live ret⟩, dec]
+    rfl
+  obtain ⟨t, run, _⟩ := UserSegment.run_sound result bound (List.Subset.refl _)
+  exact ⟨t, run⟩
+
+def ExitRequest (x : Context p c) (q : ReturnRoute)
     (v : Invocation) (bias : Nat) (u : LinkedBlock.State p) : Prop :=
-  ∃ tr y z, Steps (SyscallEntry.stubMachine p x.space (tlb u x.i) cuts) u tr y ∧
+  ∃ middle y z,
+    let cuts := q.resume :: middle ++ [q.transfer]
+    Steps (SyscallEntry.stubMachine p x.space (tlb u x.i) cuts) u
+      (List.replicate cuts.length .tau) y ∧
     (y.cpus x.i).arch.mode = .user ∧
     Steps (SyscallEntry.stubMachine p x.space (tlb y x.i)
       (Binary.layout (bias + v.finish.pc) v.finish.chunks)) y
@@ -172,7 +199,7 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     (array : Symbol) (targets : List Symbol) (idx : Fin targets.length)
     (rows : List Binary.Import.Row) (row : Binary.Import.Row)
     (site : UserCopy.Site) (bias : Nat) (r : Inputs) (v : Invocation) (device : Config)
-    (l : Layout) (route : List Binary.Slice) : Prop :=
+    (l : Layout) (route : List Binary.Slice) (q : ReturnRoute) : Prop :=
   UserCopy.Receipt kernel site ∧
   _root_.X86.canonical (v.output.resume bias) = true ∧
   (∀ a, SyscallEntry.args (Binary.Stub.shuffle (v.output.moves bias) a) = r.read a) ∧
@@ -182,6 +209,7 @@ def Certificate (client lib kernel : File) (img : Image.Image)
   l.Valid site v.payload.length (v.output.resume bias) ∧
   installedText l pi lib text bias v.output ∧ installedText l pi lib text bias v.finish ∧
   installedCuts l pi lib text bias route ∧ Forwards route r v ∧
+  installedCuts l pi lib text bias [q.resume, q.transfer] ∧ q.Checked v bias ∧
   ∀ (prior : X86.Mem) (order : List Binary.Import.Row), rows.Perm order →
     let m := install (LinkedPointer.store img prior) (BitVec.ofNat 64 bias) order
     let app := (layout array.addr targets.length).load (mirror m) idx.val
@@ -199,13 +227,14 @@ def Certificate (client lib kernel : File) (img : Image.Image)
       (cpu wrapper x.i).rip = fn → UserSegment.follow x.i route wrapper = some x.s →
       x.arch.isa.rip.toNat = bias + v.output.pc → Prepared x v wrapper →
       Ready x b →
-      Continuation x cuts v bias →
       (cpu start x.i).rip.toNat = targets[idx].addr ∧
       (cpu wrapper x.i).rip = BitVec.ofNat 64 bias + BitVec.ofNat 64 row.pc ∧
       Steps (SyscallEntry.stubMachine p x.space (tlb start x.i) (cuts ++ route)) start
         (first ++ List.replicate route.length .tau) x.s ∧
       ∃ u, Completed x v.output.chunks (v.output.moves bias) v.number v.fd v.payload v.samples u ∧
-        (cpu u x.i).rip = v.output.resume bias ∧ ExitRequest x cuts v bias u
+        (cpu u x.i).rip = v.output.resume bias ∧
+        (∃ t, Steps (UserSegment.machine p x.space x.i [q.resume]) u [.tau] t) ∧
+        (Continuation x q v u → ExitRequest x q v bias u)
 
 theorem linked {client lib kernel : File} {img : Image.Image}
     {array : Symbol} {targets : List Symbol} (idx : Fin targets.length)
@@ -228,13 +257,15 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     (writeText : installedText l pi lib text bias v.output)
     (exitText : installedText l pi lib text bias v.finish)
     {route : List Binary.Slice} (routeText : installedCuts l pi lib text bias route)
-    (forward : Forwards route r v) :
-    Certificate client lib kernel img array targets idx rows row site bias r v c l route := by
+    (forward : Forwards route r v) {q : ReturnRoute}
+    (returnText : installedCuts l pi lib text bias [q.resume, q.transfer])
+    (checked : q.Checked v bias) :
+    Certificate client lib kernel img array targets idx rows row site bias r v c l route q := by
   refine ⟨copy, canonical, abi, fun i d => complete c i d _ _ enough, ?_⟩
   obtain ⟨_, _, img', _, parsed', verified⟩ := copy
   have same : img' = pi := Option.some.inj (parsed'.symm.trans parsed)
   subst img'
-  refine ⟨pi, text, parsed, sites, layout, writeText, exitText, routeText, forward, ?_⟩
+  refine ⟨pi, text, parsed, sites, layout, writeText, exitText, routeText, forward, returnText, checked, ?_⟩
   intro prior order perm m app fn
   have dispatchPC : app = targets[idx].addr := by
     apply dispatch.2.2 (LinkedPointer.store img prior) (dispatch.1.2.2.2.1 prior) _ _ idx.val idx.isLt
@@ -245,7 +276,7 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   have loaded := dispatch.1.2.2.2.1 prior
   refine ⟨dispatchPC, (dispatch.1.2.2.2.2 _ loaded idx.val idx.isLt).2.1, fnPC,
     binding, out, last, ?_⟩
-  intro p env cuts seed wrapper first x start b atApp left atFn follow pc prepared ready cont
+  intro p env cuts seed wrapper first x start b atApp left atFn follow pc prepared ready
   obtain ⟨descriptor, source⟩ := prepared
   let before := provider lib text bias (mirror m)
   have initial : tlb start x.i = (fun _ => none) := by
@@ -267,17 +298,36 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   change x.s.memory = Image.load pi before at memory
   refine ⟨atApp.trans dispatchPC, atFn.trans fnPC, path, u, done, ?_⟩
   obtain ⟨_, _, _, _, _, _, _, _, _, _, ret, resumedRam, _, resumed, amount, view, _⟩ := done
-  refine ⟨resumed.trans resume, ?_⟩
-  obtain ⟨tr, y, continuation, rip, status, live⟩ := cont u ret
-  obtain ⟨back, ramY, cacheY, mode, sce⟩ := UserSegment.replay continuation
-  have coldY : tlb y x.i = (fun _ => none) := by
-    rw [cacheY, UserSegment.return_cache ret]
+  have coldU : tlb u x.i = (fun _ => none) := by
+    rw [UserSegment.return_cache ret]
     refine Eq.trans ?_ (cold.trans initial)
     funext a; simp [Context.w, tlb, replaceCpu]
+  rw [cold, initial] at view
+  have edges : SyscallEntry.BoundText x.space (tlb u x.i) u.memory [q.resume, q.transfer] := by
+    rw [coldU, resumedRam]
+    apply preserve_text view
+    rw [memory]
+    exact bindCuts returnText (mirror m)
+  refine ⟨resumed.trans resume, resume_step checked ret (resumed.trans resume)
+    (fun _ h => edges _ (List.mem_append_left [q.transfer] h)), ?_⟩
+  intro cont
+  obtain ⟨middle, a, boundMiddle, result, status⟩ := cont
+  have textPath : SyscallEntry.BoundText x.space (tlb u x.i) u.memory
+      (q.resume :: middle ++ [q.transfer]) := by
+    intro cut h
+    rw [List.mem_append, List.mem_cons, List.mem_singleton] at h
+    rcases h with (rfl | h) | rfl
+    · exact edges _ (.head _)
+    · exact boundMiddle _ h
+    · exact edges _ (.tail _ (.head _))
+  obtain ⟨rip, live⟩ := checked.2.2.result result
+  obtain ⟨y, continuation, eq⟩ := UserSegment.run_sound result textPath (List.Subset.refl _)
+  subst a
+  obtain ⟨back, ramY, cacheY, mode, sce⟩ := UserSegment.replay continuation
+  have coldY := cacheY.trans coldU
   have bound : SyscallEntry.BoundText x.space (tlb y x.i) y.memory
       (Binary.layout (bias + v.finish.pc) v.finish.chunks) := by
     rw [coldY, ramY, resumedRam]
-    rw [cold, initial] at view
     apply preserve_text view
     rw [memory]
     exact bindText exitText (mirror m)
@@ -293,7 +343,7 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   obtain ⟨z, steps, arch, _⟩ := SyscallEntry.translated lifted enters (s := y) rfl bound
   obtain ⟨number, code⟩ := exitABI a
   have frame := (Binary.Stub.trap_frame ms a).2.2.2 .rdi (by decide) (by decide)
-  refine ⟨tr, y, z, back, mode.trans user, ?_, ?_, ?_⟩
+  refine ⟨middle, y, z, back, mode.trans user, ?_, ?_, ?_⟩
   · rw [← rip]
     simpa only [Binary.Stub.trace, ms, number] using steps
   · rw [arch]

@@ -465,4 +465,68 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
       cases r <;> first | rfl | contradiction
     · decide +kernel
 
+-- CMP RAX,12; JNE failure; XOR EDI,EDI; JMP finish.
+-- Short writes take a different edge and retain the nonzero status.
+private def cmpCount : Solver.Binary.Slice := ⟨0x1000, [0x48, 0x83, 0xf8, 12]⟩
+private def branch : Solver.Binary.Slice := ⟨0x1004, [0x75, 7]⟩
+private def clearStatus : Solver.Binary.Slice := ⟨0x1006, [0x31, 0xff]⟩
+private def transfer : Solver.Binary.Slice := ⟨0x1008, [0xeb, 8]⟩
+private def success := [cmpCount, branch, clearStatus, transfer]
+private def resultCpu (n : X86.Val) : X86.Cpu :=
+  { rip := 0x1000, regs := (({} : X86.Regs).set .rax n).set .rdi 1 }
+
+example : UserSegment.run success (resultCpu 11) = none := by rfl
+example : (UserSegment.run [cmpCount, branch] (resultCpu 11)).map
+    (fun a => (a.rip.toNat, a.regs.get .rdi)) = some (0x100d, 1) := by decide +kernel
+example : UserSegment.run [⟨0x1000, [0x0f, 5]⟩] (resultCpu 12) = none := by rfl
+
+example : UserSegment.Lands transfer [] 0x1012 := by
+  intro a
+  refine ⟨_, rfl, ?_⟩
+  simp only [X86.step, X86.Cpu.stopped, Option.isSome, Bool.false_eq_true, ↓reduceIte]
+  exact ⟨rfl, rfl⟩
+
+example : ¬ UserSegment.Lands transfer [] 0x1013 := by
+  intro h
+  obtain ⟨b, result, pc, _⟩ := h (resultCpu 12)
+  have actual : (UserSegment.run [transfer] { resultCpu 12 with rip := 0x1008 }).map
+      (fun a => a.rip.toNat) = some 0x1012 := by decide +kernel
+  change UserSegment.run [transfer] { resultCpu 12 with rip := 0x1008 } = some b at result
+  rw [result, Option.map_some, pc] at actual
+  contradiction
+
+-- The same computation must be fetched through the installed mapping.
+private def codeFile : Solver.Binary.Artifact.File := ⟨10, .leaf 0x08ebff3107750cf88348⟩
+private def codeText : Solver.Binary.Artifact.Mapping := ⟨0, 10, 0x800, 10, false⟩
+private def returnedState : LinkedBlock.State base :=
+  FullWrite.launch { entry with cpus := fun i => { entry.cpus i with arch :=
+      { before with isa := resultCpu 12 } } } 0 layout
+    (Image.load image (LinkedWrite.provider codeFile codeText 0x800 ram)) before.isa.mem
+
+example : ∃ y, Steps (UserSegment.machine base layout.space 0 success)
+    returnedState (List.replicate success.length .tau) y ∧
+    (LinkedBlock.cpu y 0).rip.toNat = 0x1012 ∧ (LinkedBlock.cpu y 0).regs.get .rdi = 0 ∧
+    (LinkedBlock.cpu y 0).stopped = false := by
+  have checked : LinkedWrite.installedCuts layout image codeFile codeText 0x800 success := by
+    unfold LinkedWrite.installedCuts TranslatedBlock.Maps
+    decide +kernel
+  have bound : SyscallEntry.BoundText layout.space (TranslatedBlock.tlb returnedState 0)
+      returnedState.memory success := by
+    rw [show TranslatedBlock.tlb returnedState 0 = (fun _ => none) by
+          funext v; simp [returnedState, FullWrite.launch, TranslatedBlock.tlb, replaceCpu]]
+    exact LinkedWrite.bindCuts checked ram
+  have result : (UserSegment.run success (LinkedBlock.cpu returnedState 0)).map
+      (fun a => (a.rip.toNat, a.regs.get .rdi, a.stopped)) = some (0x1012, 0, false) := by
+    decide +kernel
+  obtain ⟨a, run, good⟩ := Option.map_eq_some_iff.mp result
+  obtain ⟨y, path, eq⟩ := UserSegment.run_sound run bound (List.Subset.refl _)
+  refine ⟨y, path, ?_⟩
+  rw [eq]
+  simpa only [Prod.mk.injEq] using good
+
+example : ¬ LinkedWrite.installedCuts layout image codeFile codeText 0x800
+    [⟨0x1008, [0xeb, 9]⟩] := by
+  unfold LinkedWrite.installedCuts TranslatedBlock.Maps
+  decide +kernel
+
 end WritePathCheck

@@ -32,11 +32,21 @@ For a canonical ledger (one located at ``docs/whole-kernel-scoreboard.md``
 in a tree with ``usecases/linux/SUBSYSTEM_REPORT.md``), it also
 requires exactly one recognized inductive SSA loop-bound provenance
 anchor, validates the companion report's supersession notice
-against the ledger's current inline-assembly totals, and cross-checks
-the report's ``ConditionallyMachineVerified`` ``Current`` value
-against the ledger's canonical sequential-effects row. A non-canonical
-layout is a fixture: the anchor and companion-report checks do not
-apply to it, and that exemption is stated in the diagnostic-free path
+against the ledger's current inline-assembly totals, requires the
+three consolidation declarations (opening, Provenance refresh, and
+the ``Current `origin/main` HEAD`` provenance row) to resolve to the
+same commit, cross-checks the report's
+``ConditionallyMachineVerified`` ``Current`` value against the
+ledger's canonical sequential-effects row, and validates the #1015
+source-line audit table against a fresh measurement from the
+baseline `ddef730c` to the agreed consolidation revision (not the
+moving HEAD): all eight scopes exactly once, with matching file
+counts, physical lines, signed deltas and reduction percentages, and
+the vendored eDieSeL row keeping its `100% externalized` annotation.
+A non-canonical layout is
+a fixture: the anchor, supersession, companion-report, and
+consolidation checks do not apply to it, and that exemption is
+stated in the diagnostic-free path
 rather than silently disabling the checks.
 
 The loop-bound counts live on two separate series: the comparable
@@ -106,6 +116,42 @@ SERIES_LABEL_FIRST_RE = re.compile(
 INLINE_ASM_LABEL = "Canonical sequential effects"
 HISTORICAL_PRIV_ASM_TCB = 334
 HISTORICAL_INLINE_ASM_CLOSED = "10,732"
+# The one consolidation revision, published three ways: the opening
+# "consolidated at `X`", the Provenance refresh "consolidates
+# `origin/main` at revision `X`", and the provenance table's
+# "Current `origin/main` HEAD" row (commit cell). The current doc
+# keeps all three at the same commit; a check that only resolves
+# each id in history accepts a ledger whose declarations disagree.
+# The row form captures the label and the next backticked id on the
+# same table row.
+CONSOLIDATION_OPENING_RE = re.compile(r"consolidated at `([0-9a-f]{7,12})`",
+                                      re.IGNORECASE)
+CONSOLIDATION_REFRESH_RE = re.compile(
+    r"consolidates\s+`origin/main`\s+at revision `([0-9a-f]{7,12})`",
+    re.IGNORECASE)
+CONSOLIDATION_ROW_RE = re.compile(
+    r"Current `origin/main` HEAD[^\n|]*\|\s*`([0-9a-f]{7,12})`")
+# The #1015 audit table: one row per measured scope. Row labels are
+# matched after normalising backticked path fragments, so a label
+# wrapped in a link or a backtick does not hide a scope. The eighth
+# scope (vendored eDieSeL) carries the annotation `100% externalized`
+# in place of a reduction percentage.
+AUDIT_HEADER_RE = re.compile(
+    r"^\|\s*Scope at `([0-9a-f]{7,12})`\s*\|\s*Files\s*\|\s*Physical lines"
+    r"\s*\|\s*Delta\s*\|\s*Reduction\s*\|$")
+AUDIT_DELTA_RE = re.compile(r"^(?:([+−-])|(\+))?(\d[\d,]*)$")
+# (label, key in check_consolidation_loc.compare, has_reduction)
+AUDIT_SCOPES = (
+    ("Direct EndToEnd/*.lean", "end_to_end", True),
+    ("Recursive Linked*.lean", "linked_lean", True),
+    ("Linked with ISA bridge and Python", "linked_with_python", True),
+    ("Original eight with hosts, Lean", "original_eight_lean_with_hosts", True),
+    ("Original eight with hosts and Python", "original_eight_with_hosts", True),
+    ("Solver Lean", "solver_lean", True),
+    ("Vendored eDieSeL", "edsl", False),
+    ("Solver Lean excluding eDieSeL", "solver_ex_edsl", True),
+)
+AUDIT_BASE_RE = "ddef730c"
 
 
 def _fence_run(line):
@@ -576,6 +622,301 @@ def _report_current_machine_tier(report):
     return None
 
 
+def find_consolidation_declarations(text):
+    """``(form, sha, lineno)`` for each consolidation declaration in prose.
+
+    The three forms are the opening citation, the Provenance refresh
+    paragraph, and the ``Current `origin/main` HEAD`` provenance row.
+    Fenced examples and HTML comments are not prose, so a declaration
+    quoted there does not count.
+    """
+    declarations = []
+    for lineno, line in prose_lines(text):
+        for pattern, form in (
+                (CONSOLIDATION_OPENING_RE, "opening"),
+                (CONSOLIDATION_REFRESH_RE, "provenance refresh"),
+                (CONSOLIDATION_ROW_RE, "Current `origin/main` HEAD row")):
+            for match in pattern.finditer(line):
+                declarations.append((form, match.group(1), lineno))
+    return declarations
+
+
+def _resolve_commit(path, sha):
+    """Full commit id for `sha` in the file's repo, or None when absent.
+
+    Returns None when git cannot consult history at all (not a repo,
+    shallow clone, or a failed probe), matching :func:`check_git`'s
+    skip semantics: the resolution comparison is then deferred to
+    the git check, which reports the skip under --require-git-ok.
+    An id absent from a consultable history is unresolvable.
+    """
+    parent = str(Path(path).parent)
+
+    def run(*args):
+        return subprocess.run(["git", "-C", parent, *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True)
+
+    try:
+        probe = run("rev-parse", "--git-dir")
+    except OSError:
+        return None
+    if probe.returncode != 0:
+        return None
+    shallow = run("rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        return None
+    run = run("rev-parse", f"{sha}^{{commit}}")
+    return run.stdout.strip() if run.returncode == 0 and run.stdout.strip() else None
+
+
+def _history_consultable(path):
+    """True when git can resolve commits for the file's repository."""
+    return _resolve_commit(path, "HEAD") is not None
+
+
+def check_consolidation_revision(path, text=None):
+    """All consolidation declarations must name one and the same commit.
+
+    ``--require-ledger`` for a canonical layout: exactly one opening
+    declaration, one provenance-refresh declaration, and one
+    ``Current `origin/main` HEAD`` row, all resolving to the same
+    full commit. A missing, duplicated, or contradictory declaration
+    fails with a diagnostic naming the form and line. A valid
+    snapshot keeps passing after `main` advances: the check compares
+    declarations to each other, never to HEAD, so an old snapshot
+    stays consistent (and is refreshed by the next provenance
+    refresh, which moves all three together). A declaration that
+    does not resolve to a commit in history is ambiguous and fails.
+    """
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return [f"cannot read {path}: {exc}"]
+    declarations = find_consolidation_declarations(text)
+    by_form = {}
+    for form, sha, lineno in declarations:
+        by_form.setdefault(form, []).append((sha, lineno))
+    errors = []
+    for form in ("opening", "provenance refresh",
+                 "Current `origin/main` HEAD row"):
+        found = by_form.get(form, [])
+        if not found:
+            errors.append(f"missing consolidation {form} declaration: "
+                          "canonical ledger requires exactly one")
+        elif len(found) > 1:
+            lines = ", ".join(str(lineno) for _sha, lineno in found)
+            errors.append(f"ambiguous consolidation {form} declaration: "
+                          f"{len(found)} found at lines {lines}, "
+                          "canonical ledger requires exactly one")
+    if errors:
+        return errors
+    resolved = {}
+    unresolvable = []
+    for form, sha, lineno in declarations:
+        full = _resolve_commit(path, sha)
+        if full is None:
+            unresolvable.append((form, sha, lineno))
+        else:
+            resolved[form] = full
+    if unresolvable and _history_consultable(path):
+        # A consultable history means an unresolvable declaration
+        # names no commit: ambiguous, and fails here. When history
+        # cannot be consulted at all, defer to check_git, which
+        # reports the skip (failing only under --require-git-ok).
+        for form, sha, lineno in unresolvable:
+            errors.append(f"line {lineno}: consolidation {form} "
+                          f"declaration `{sha}` does not resolve to a "
+                          "commit in git history")
+    if len(set(resolved.values())) > 1:
+        detail = "; ".join(f"{form} `{sha}` at line {lineno}"
+                           for form, sha, lineno in declarations)
+        errors.append(f"contradictory consolidation revisions: {detail} "
+                      "do not resolve to the same commit")
+    return errors
+
+
+def _audit_scope_label(cell):
+    """Normalise an audit row label for scope matching."""
+    label = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", cell)
+    label = label.replace("`", "")
+    return re.sub(r"\s+", " ", label).strip()
+
+
+def _audit_pair(cell, what, lineno):
+    """Parse an `a → b` cell; returns (a, b) or a diagnostic string."""
+    parts = cell.split("→")
+    if len(parts) != 2:
+        return f"line {lineno}: audit {what} cell {cell!r} is not `a → b`"
+    try:
+        return (parse_number(parts[0]), parse_number(parts[1]))
+    except ValueError as exc:
+        return f"line {lineno}: audit {what} cell {cell!r}: {exc}"
+
+
+def _parse_audit_table(text):
+    """Parse the #1015 audit table, or return None if it is absent.
+
+    Returns (pin, [(lineno, label, files, lines, delta, reduction)]) where
+    a row value is a parsed number or a diagnostic string. An absent
+    table returns None; a table whose header is present but whose rows
+    are missing or unparseable still returns its parsed rows so the
+    caller can report each problem. The eDieSeL row's reduction is the
+    raw cell text (its `100% externalized` annotation).
+    """
+    lines = list(prose_lines(text))
+    for i, (lineno, line) in enumerate(lines):
+        header = AUDIT_HEADER_RE.match(line)
+        if not header:
+            continue
+        if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
+            return (header.group(1), [(
+                lineno, "header", "missing separator row",
+                None, None, None)])
+        rows = []
+        j = i + 2
+        while j < len(lines) and lines[j][1].startswith("|"):
+            rno, rline = lines[j]
+            cells = _cells(rline)
+            if len(cells) != 5:
+                rows.append((rno, _audit_scope_label(cells[0]) if cells else "",
+                             f"line {rno}: audit row has {len(cells)} cells, "
+                             "expected 5", None, None, None))
+                j += 1
+                continue
+            files = _audit_pair(cells[1], "Files", rno)
+            lines_pair = _audit_pair(cells[2], "Physical lines", rno)
+            match = AUDIT_DELTA_RE.match(cells[3].strip())
+            if not match:
+                delta = f"line {rno}: audit Delta cell {cells[3]!r} is not a signed integer"
+            else:
+                value = int(match.group(3).replace(",", ""))
+                delta = -value if match.group(1) in ("−", "-") else value
+            if _audit_scope_label(cells[0]) == "Vendored eDieSeL":
+                reduction = cells[4].strip()
+            else:
+                try:
+                    reduction = float(cells[4].strip().rstrip("%")
+                                      .replace("−", "-"))
+                except ValueError:
+                    reduction = (f"line {rno}: audit Reduction cell "
+                                 f"{cells[4]!r} is not a percentage")
+            rows.append((rno, _audit_scope_label(cells[0]),
+                         files, lines_pair, delta, reduction))
+            j += 1
+        return header.group(1), rows
+    return None
+
+
+def check_consolidation_audit(path, text=None, pin=None, base=None):
+    """Validate the #1015 source-line table against the pinned snapshot.
+
+    The table is measured from committed blobs at the ledger's
+    declared consolidation revision (the three agreed declarations),
+    never from the moving checkout HEAD, so a correct snapshot keeps
+    passing after `main` advances. Every one of the eight scopes
+    must appear exactly once, with the measured file counts, physical
+    lines, signed delta and reduction percentage (the eDieSeL row
+    must keep its `100% externalized` annotation and its measured
+    100% reduction). A stale count, a signed delta or percentage that
+    no longer follows from the measured endpoints, or a missing or
+    duplicated scope fails, naming the row and field. The check is
+    independent of whether the 25% deletion target is met.
+    """
+    if text is None:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            return [f"cannot read {path}: {exc}"]
+    declarations = find_consolidation_declarations(text)
+    if pin is None:
+        if len({sha for _form, sha, _lineno in declarations}) != 1:
+            return []  # disputed pin: check_consolidation_revision reports it
+        pin = declarations[0][1]
+    parsed = _parse_audit_table(text)
+    if parsed is None:
+        return [f"{path}: no #1015 audit table (header `| Scope at `<sha>` "
+                "| Files | Physical lines | Delta | Reduction |`): the "
+                "canonical ledger must publish the audit table"]
+    table_pin, rows = parsed
+    if table_pin != pin:
+        return [f"{path}: #1015 audit table is measured at `{table_pin}` "
+                f"but the consolidation revision is `{pin}`"]
+    by_label = {}
+    for row in rows:
+        by_label.setdefault(row[1], []).append(row)
+    errors = []
+    for label, key, has_reduction in AUDIT_SCOPES:
+        found = by_label.get(label, [])
+        if not found:
+            errors.append(f"{path}: #1015 audit table is missing the "
+                          f"{label!r} scope")
+        elif len(found) > 1:
+            lines = ", ".join(str(r[0]) for r in found)
+            errors.append(f"{path}: #1015 audit table has {len(found)} "
+                          f"{label!r} rows (lines {lines}): each scope "
+                          "must appear exactly once")
+    if errors:
+        return errors
+    for _rno, _label, files, lines_pair, delta, reduction in rows:
+        if isinstance(files, str) or isinstance(lines_pair, str) \
+                or isinstance(delta, str) or (isinstance(reduction, str)
+                                              and reduction.startswith("line ")):
+            errors.append(files if isinstance(files, str) else
+                          lines_pair if isinstance(lines_pair, str) else
+                          delta if isinstance(delta, str) else reduction)
+    if errors:
+        return errors
+    root = str(Path(path).resolve().parent.parent)
+    try:
+        import check_consolidation_loc as audit_mod
+    except ImportError:
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        try:
+            import check_consolidation_loc as audit_mod
+        except ImportError:
+            return [f"{path}: scripts/check_consolidation_loc.py is not "
+                    "importable; cannot validate the #1015 audit table"]
+    try:
+        measured = audit_mod.audit(base or AUDIT_BASE_RE, pin, root=root)
+    except subprocess.CalledProcessError as exc:
+        if _history_consultable(path):
+            return [f"{path}: cannot measure the #1015 audit table from "
+                    f"`{base or AUDIT_BASE_RE}` to `{pin}` "
+                    f"(git {exc.cmd!r} exited {exc.returncode})"]
+        return []  # unconsultable history: deferred to check_git
+    for label, key, has_reduction in AUDIT_SCOPES:
+        row = by_label[label][0]
+        want = measured[key]
+        for field, got, expected in (
+                ("Files", row[2], tuple(want["files"])),
+                ("Physical lines", row[3], tuple(want["loc"]))):
+            if got != expected:
+                errors.append(f"{path} line {row[0]}: #1015 audit row "
+                              f"{label!r} {field} {got} contradicts the "
+                              f"measurement at `{pin}`: {list(expected)}")
+        if row[4] != want["delta"]:
+            errors.append(f"{path} line {row[0]}: #1015 audit row "
+                          f"{label!r} Delta {row[4]} contradicts the "
+                          f"measurement at `{pin}`: {want['delta']} "
+                          f"(endpoints {want['loc'][0]} → {want['loc'][1]})")
+        if has_reduction:
+            if row[5] != want["reduction_pct"]:
+                errors.append(f"{path} line {row[0]}: #1015 audit row "
+                              f"{label!r} Reduction {row[5]}% contradicts "
+                              f"the measurement at `{pin}`: "
+                              f"{want['reduction_pct']}%")
+        elif row[5] != "100% externalized" or want["reduction_pct"] != 100.0:
+            errors.append(f"{path} line {row[0]}: #1015 audit row "
+                          f"{label!r} must keep the `100% externalized` "
+                          "annotation and the measured 100% reduction, "
+                          f"got {row[5]!r} / measured "
+                          f"{want['reduction_pct']}%")
+    return errors
+
+
 def check_subsystem_consistency(path):
     """Check SUBSYSTEM_REPORT.md against the ledger.
 
@@ -659,13 +1000,26 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
     errors = row_errors + link_errors + check_loop_bound_series(text)
     if require_ledger:
         errors += check_subsystem_consistency(path)
-        # The anchor is a canonical-ledger requirement: only enforce
-        # it for the canonical layout (docs/ beside usecases/linux/),
-        # the same layout gate check_subsystem_consistency uses.
-        # A fixture in any other layout is exempt, explicitly.
+        # Canonical-only requirements (anchor, consolidation revision)
+        # apply only to the canonical layout (docs/ beside
+        # usecases/linux/), the same layout gate
+        # check_subsystem_consistency uses. A fixture in any other
+        # layout is exempt, explicitly.
         if Path(path).parent.name == "docs" \
                 and (Path(path).parent.parent / "usecases" / "linux").is_dir():
             errors += check_loop_bound_anchor(text)
+            errors += check_consolidation_revision(path, text)
+            # The #1015 audit table is measured against the agreed
+            # consolidation revision (not the moving HEAD), so an old
+            # snapshot keeps passing after `main` advances. It is
+            # validated only where the table is published (a `Scope
+            # at` header); a canonical fixture without one keeps
+            # testing the declaration checks alone.
+            declarations = find_consolidation_declarations(text)
+            if len({sha for _form, sha, _lineno in declarations}) == 1 \
+                    and _parse_audit_table(text) is not None:
+                errors += check_consolidation_audit(path, text,
+                                                    declarations[0][1])
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

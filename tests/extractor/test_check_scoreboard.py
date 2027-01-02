@@ -199,6 +199,50 @@ class FindEdges(unittest.TestCase):
         self.assertEqual(
             cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
 
+    def test_shorter_delimiter_inside_longer_backtick_fence(self):
+        # A literal ``` line inside a ```` example must not end the fence:
+        # the edge after the example is prose, the one inside is not.
+        text = ("````\n```\n`aaaa111` → `bbbb222`\n```\n````\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_shorter_closer_does_not_close_fence(self):
+        text = ("````\n`aaaa111` → `bbbb222`\n```\n`cccc333` → `dddd444`\n"
+                "````\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+
+    def test_tilde_fenced_example_ignored(self):
+        self.assertEqual(
+            cs.find_edges("~~~\n`aaaa111` → `bbbb222`\n~~~\n"
+                          "`cccc333` → `dddd444`\n"),
+            [("cccc333", "dddd444")])
+
+    def test_tilde_fence_needs_matching_char_and_length(self):
+        text = ("~~~~\n```\n`aaaa111` → `bbbb222`\n~~~\n"
+                "`cccc333` → `dddd444`\n~~~~\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+
+    def test_opener_with_info_string(self):
+        self.assertEqual(
+            cs.find_edges("```python\n`aaaa111` → `bbbb222`\n```\n"
+                          "`cccc333` → `dddd444`\n"),
+            [("cccc333", "dddd444")])
+
+    def test_closer_with_info_string_does_not_close(self):
+        # A closing delimiter may not carry an info string, for either
+        # fence character; the fence runs until a bare closer.
+        text = ("~~~rust\n`aaaa111` → `bbbb222`\n~~~ rust\n"
+                "`cccc333` → `dddd444`\n~~~\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+        text = ("```python\n`aaaa111` → `bbbb222`\n``` python\n"
+                "`cccc333` → `dddd444`\n```\n`eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text), [("eeee555", "ffff666")])
+
+    def test_unclosed_fence_hides_remainder(self):
+        self.assertEqual(
+            cs.find_edges("`aaaa111` → `bbbb222`\n```\n`cccc333` → `dddd444`\n"),
+            [("aaaa111", "bbbb222")])
+
 
 class ProvenanceEdges(CheckGit):
     """Explicit `prereq` → `producer` edges must be strict ancestry."""
@@ -263,6 +307,40 @@ class ProvenanceEdges(CheckGit):
                             for e in report["errors"]), report["errors"])
         self.assertFalse(any("strict ancestor" in e
                              for e in report["errors"]), report["errors"])
+
+
+class FenceBoundaries(ProvenanceEdges):
+    """An invalid ancestry edge after a fenced example must still fail."""
+
+    def test_bad_edge_after_backtick_example_fails(self):
+        repo, first, second = self.make_two_commits()
+        # The valid edge lives inside the ```` example; the invalid
+        # (later → earlier) edge is real prose after it.
+        edge = ("````\n```\n" f"`{first[:8]}` → `{second[:8]}`\n```\n````\n"
+                f"`{second[:8]}` → `{first[:8]}`\n")
+        report = self.check(repo, first, second, edge)
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any(f"`{second[:8]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
+
+    def test_bad_edge_after_tilde_example_fails(self):
+        repo, first, second = self.make_two_commits()
+        edge = ("~~~\n" f"`{first[:8]}` → `{second[:8]}`\n~~~\n"
+                f"`{second[:8]}` → `{first[:8]}`\n")
+        report = self.check(repo, first, second, edge)
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("strict ancestor" in e for e in report["errors"]),
+            report["errors"])
+
+    def test_valid_edge_after_backtick_example_passes(self):
+        repo, first, second = self.make_two_commits()
+        edge = ("````\n```\n" f"`{second[:8]}` → `{first[:8]}`\n```\n````\n"
+                f"`{first[:8]}` → `{second[:8]}`\n")
+        report = self.check(repo, first, second, edge)
+        self.assertTrue(report["ok"], report["errors"])
 
 
 class RequireGitOk(CheckGit):

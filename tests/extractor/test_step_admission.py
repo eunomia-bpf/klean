@@ -124,11 +124,13 @@ class StepAdmission(unittest.TestCase):
 
     def test_unread_operands_are_bounded_by_shape(self):
         address = "ptr getelementptr (i32, ptr @g, i64 1)"
-        for entry in (f"load volatile i32, {address}\n  store i32 1, {address}",
-                      "store ptr @g, ptr %p\n  %x = add i64 0, ptrtoint (ptr @g to i64)",
-                      "store atomic i32 1, ptr %p seq_cst, align 4"):
-            with self.subTest(entry=entry):
-                [(row, definition, proposed)] = self.ssa_rows(straight(entry))
+        for entry, before in (
+                (f"load volatile i32, {address}", f"  store i32 1, {address}\n"),
+                ("add i64 0, ptrtoint (ptr @g to i64)", "  store ptr @g, ptr %p\n"),
+                (SCALAR, "  store atomic i32 1, ptr %p seq_cst, align 4\n")):
+            with self.subTest(entry=entry, before=before):
+                source = straight(entry, before)
+                [(row, definition, proposed)] = self.ssa_rows(source)
                 # The definition, and so its receipt identity, is not restated.
                 self.assertTrue(K.unresolved(definition))
                 self.assertEqual(definition.count("\ndef "), 0)
@@ -138,10 +140,21 @@ class StepAdmission(unittest.TestCase):
                     self.assertIn("StepBound.ForShape",
                                   ssa.certificate(0, "f", key, plan, unread=True))
                 ssa.check([(row, definition, bounds)])
+                for key, plan in bounds.items():
+                    receipt = ssa.published(row, definition, key, plan)
+                    self.assertEqual((receipt["form"], receipt["residual"]),
+                                     ("block_shape", ["sourceShape"]))
+                    self.assertEqual(receipt["definition_sha256"], row["definition_sha256"])
                 # The forward sweep still withholds its bounds.
                 for step_only in (False, True):
-                    plans, _ = self.forward_plans(straight(entry), step_only)
+                    plans, _ = self.forward_plans(source, step_only)
                     self.assertFalse({"StepBound", "CallerBound"} & plans)
+
+    def test_read_operands_close_the_bound(self):
+        [(row, definition, proposed)] = self.ssa_rows(straight(SCALAR))
+        receipt = ssa.published(row, definition, "step_bounds", proposed["step_bounds"])
+        self.assertEqual(receipt["residual"], [])
+        self.assertNotIn("form", receipt)
 
     def test_publication(self):
         self.assertEqual(self.published(latch(SCALAR)), ["StepBound"])

@@ -726,6 +726,20 @@ def check(batch, guard=None):
         fcntl.flock(guard, fcntl.LOCK_UN)
 
 
+def published(row, definition, key, plan):
+    """The receipt of one checked proposal.
+
+    A shape statement says nothing about the source unless the block counts and
+    successors are those of the source. Nothing here checks that, so the
+    assumption stays on the receipt and the row is not closed.
+    """
+    receipt = dict(row, residual=[])
+    receipt.update(plan)
+    if key in SHAPED and extract.unresolved(definition):
+        receipt.update(form="block_shape", residual=["sourceShape"])
+    return receipt
+
+
 def tiers(total, counts):
     if not 0 <= counts["closed"] <= counts["checked"] <= total:
         raise ValueError("inconsistent SSA counts")
@@ -744,10 +758,9 @@ def replay(work, build, pack, lock, inventory, units, selectors=None):
         inputs = candidates(work, build, pack, inventory["function_hashes"], selectors)
         for batch in cache.shards(inputs, 32):
             check(batch, guard)
-            for row, _, proposed in batch:
+            for row, definition, proposed in batch:
                 for key, plan in proposed.items():
-                    receipt = dict(row, residual=[])
-                    receipt.update(plan)
+                    receipt = published(row, definition, key, plan)
                     scope = units[row["unit"]].setdefault(key, Counter())
                     for counts in (totals[key], scope):
                         counts["checked"] += 1

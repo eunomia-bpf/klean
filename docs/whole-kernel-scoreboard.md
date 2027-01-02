@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `1d94edaf`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `245261b4`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -21,7 +21,7 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `324db143` | 16,979 | 3,402 | 3,402 | 352 |
+| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 433 |
 | [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions `7661c060` | 16,979 | 2,813 | 2,813 | 400 |
 | [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions `64468253` | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |
@@ -70,8 +70,8 @@ contracts. No totals here add those populations together.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
-- Of the 645 active certificates, **352** close on a guarded return at
-  `324db143`. The other 2,757 conditional Flow proofs concern transitive
+- Of the 645 active certificates, **433** close on a guarded return at
+  `90ec706e`. The other 2,757 conditional Flow proofs concern transitive
   resource preservation and are outside this denominator.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
   of one machine, with residual assumptions in its premises.
@@ -80,7 +80,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `1d94edaf`.
+This refresh consolidates `origin/main` at revision `245261b4`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh.
@@ -91,13 +91,13 @@ audit. The proof replays were not rerun for this refresh.
 | [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `f4086968` (#1936) | 2,229 strict and 2,374 body proofs |
 | Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
-| [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
+| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 433 / 645 guarded returns (67.13%), 3 interleaved examples |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `bcfcf5a3` (#1908) | 27 well-founded SCCs, 19 full bounds, 4 concrete returns, 431 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 direct jumps; 3 / 3 conditional successors |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
 | [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 edges, both successors checked at 3 conditional destinations |
-| Current `origin/main` HEAD | `1d94edaf` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `245261b4` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -181,14 +181,16 @@ acyclic functions.
 
 #### Guarded SSA preemption
 
-[The baseline](ssa-counter-return.md) at `babcadca` (#1436) closed 271/645
-(42.02%). [Guarded replay](../scripts/preempt_sweep.py) at `324db143`
-(#1750) closes **352/645 (54.57%)**, retaining all 271 receipts exactly
-and adding 81 with zero regressions. Of 16,979 extracted functions, 860
-are active, 215 lack a candidate and 293 of the 645 certified entries
-remain open. Each accepted path executes both GS updates through RET on
-a nonempty, nonzero, nonwrapping domain. One includes interleaving and
-351 cover sequential returns. The overlapping classes include 190 direct
+The [identity ledger](../tests/resource/preemption-identities.json) at
+`90ec706e` (#1955) extends **352** guarded returns at `324db143` (#1750)
+by **81** to **433/645 (67.13%)**. Of 860 active functions, 215 lack
+a candidate and 212 certified entries remain open. The property covers
+counter balance on a nonzero, nonwrapping return.
+The [three interleaved Iris and MoverLogic examples](../tests/resource/CounterReplay.lean)
+cover `bp_constraints_unlock`, `perf_lock_task_context` and `irq_has_action`.
+They add no extra identities to the total.
+
+The overlapping classes include 190 direct
 calls, 137 calls while held, 49 balanced nested updates, 64 locked paths,
 34 switches, four repeated conditions and 327 walks across more than two
 SSA blocks.
@@ -380,19 +382,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `1d94edaf` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head 1d94edaf`.
+at `245261b4` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 245261b4`.
 
-| Scope at `1d94edaf` | Files | Physical lines | Delta | Reduction |
+| Scope at `245261b4` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
 | Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |
 | Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,407 | +3,478 | −35.028704% |
 | Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
 | Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
-| Solver Lean | 417 → 278 | 94,199 → 91,165 | −3,034 | 3.220841% |
+| Solver Lean | 417 → 279 | 94,199 → 91,583 | −2,616 | 2.777100% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 91,165 | +20,514 | −29.035682% |
+| Solver Lean excluding eDieSeL | 295 → 279 | 70,651 → 91,583 | +20,932 | −29.627323% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

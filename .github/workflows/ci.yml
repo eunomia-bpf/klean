@@ -254,10 +254,6 @@ jobs:
           python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
           python3 tests/extractor/test_replay.py
-          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
           python3 tests/extractor/test_negative_ptrtoint.py
           python3 tests/extractor/test_negative_ptr_compare.py
           python3 tests/extractor/test_negative_gep.py

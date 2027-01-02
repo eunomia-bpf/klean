@@ -21,7 +21,7 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 433 |
+| [Preemption balance](#guarded-ssa-preemption), functions `1327b9f4` / `90ec706e` | 16,979 | 3,402 | 3,402 | 352 |
 | [Defined branch and switch selectors](../solver/Solver/Flow/Dispatch.lean), SSA functions `7661c060` | 16,979 | 2,813 | 2,813 | 400 |
 | [Write exclusion](../solver/Solver/Flow/ReadOnly.lean), SSA functions `64468253` | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls `16ac775f` | 16,979 | 241 | 241 | 241 |
@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
+| [Direct CALL round trips through scalar leaves](#direct-call-round-trips-through-scalar-leaves), linked x86-64 call sites `7ddec28d` (#829) | 48,056 | 2,455 | 2,455 | 2,455 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -70,7 +71,7 @@ contracts. No totals here add those populations together.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
-- Of the 645 active certificates, **433** close on a guarded return at
+- Of the 645 active certificates, **352** close on a guarded return at
   `90ec706e`. The other 2,757 conditional Flow proofs concern transitive
   resource preservation and are outside this denominator.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
@@ -95,7 +96,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `f4086968` (#1936) | 2,229 strict and 2,374 body proofs |
 | Inductive SSA loop bounds | `2d495ee8` (#1937) | 1,874 / 5,011 combined comparable; 3,688 expanded |
-| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 433 / 645 guarded returns (67.13%), 3 interleaved examples |
+| [Guarded SSA preemption](#guarded-ssa-preemption) | `90ec706e` (#1955) | 352 / 645 guarded returns (54.57%), 3 interleaved examples |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `bcfcf5a3` (#1908) | 27 well-founded SCCs, 19 full bounds, 4 concrete returns, 431 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
@@ -187,9 +188,9 @@ acyclic functions.
 #### Guarded SSA preemption
 
 The [identity ledger](../tests/resource/preemption-identities.json) at
-`90ec706e` (#1955) extends **352** guarded returns at `324db143` (#1750)
-by **81** to **433/645 (67.13%)**. Of 860 active functions, 215 lack
-a candidate and 212 certified entries remain open. The property covers
+`90ec706e` (#1955) extends **271** guarded returns at `324db143` (#1750)
+by **81** to **352/645 (54.57%)**. Of 860 active functions, 215 lack
+a candidate and 293 certified entries remain open. The property covers
 counter balance on a nonzero, nonwrapping return.
 The [three interleaved Iris and MoverLogic examples](../tests/resource/CounterReplay.lean)
 cover `bp_constraints_unlock`, `perf_lock_task_context` and `irq_has_action`.
@@ -643,6 +644,43 @@ property in a fresh output directory, run
 
 The SHA-256 of `continuation-writes.jsonl` is
 `48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
+
+### Direct CALL round trips through scalar leaves
+
+Of 48,056 direct CALL addresses (opcode `E8`) proposed by GNU objdump on the
+minimal linked `vmlinux` (SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+**2,455** closed, reaching 492 distinct callees. Of these, 767 sites reach 162
+callees that contain a branch or jump. The proposed callee instructions total
+23,988 summed over sites, at most 168 per site.
+
+[LinkedRoundTrip.replay](../solver/Solver/EndToEnd/LinkedRoundTrip.lean)
+binds the computed target to a sized ELF64 function symbol and reads the
+call, the callee instructions and the resumed window from one executable
+segment. The callee is register-only scalar code that leaves RSP alone.
+Conditional branches and direct jumps must lead to a checked instruction at a
+higher address inside the symbol, so loops are refused. From any live state at
+the site, the sequential linked machine has a run of CALL, callee path and RET,
+at most one step longer than the symbol size in bytes, and every run of the
+same length ends in the same state. It ends at the address after the CALL with
+RSP restored, the pushed word still in its slot, CALL's push as the only data
+write and a decodable instruction at the resumed address. The resumed
+instruction is not executed. The result does not establish that the site is
+reachable, that loads in the callee do not fault, or anything under
+interrupts or other processors, and it does not constrain the values the
+callee computes.
+
+Of the other sites, 43,085 have a callee that the proposer cannot keep inside
+this fragment, 279 have no single executable segment for both ends, 70 have no
+unique sized entry and 2,167 proposals fail the Lean predicate. To replay only
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --round-trips --work-dir "$WORK/round-trips"
+```
+
+The SHA-256 of `round-trips.jsonl` is
+`7fb127549637b9eaec74e7399720c3e3d60f3646400bcfc4c36de6886fe13c25`.
 
 ### Write exclusion through external conditional transfers
 

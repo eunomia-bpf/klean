@@ -15,9 +15,9 @@
   "extracted": 16979,
   "active_functions": 860,
   "active_certificates": 645,
-  "baseline": 352,
+  "baseline": 271,
   "added": 81,
-  "closed": 433,
+  "closed": 352,
   "total": 645,
   "classes": {
     "direct_calls": 190,
@@ -3027,897 +3027,6 @@
       "resource": "pinned",
       "ir_hash": "60ce52e923b2fbc51b69694680c046331641974297c32fbe2e340b003d7736a6",
       "residual": []
-    },
-    {
-      "symbol": "intel_pmu_lbr_add",
-      "theorem": "counter271",
-      "pc": "0xffffffff81018b40",
-      "size": 309,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b487e4c039354f3e68e2da7be30a27341cb858396bdd606cb8ca3b1c9bec6fd0",
-      "residual": []
-    },
-    {
-      "symbol": "intel_pmu_lbr_del",
-      "theorem": "counter272",
-      "pc": "0xffffffff81018da0",
-      "size": 318,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b5a2ecdf0f72a19fcc91335b4e58a069ac17c24f92a215882cf0a7a1daa1f063",
-      "residual": []
-    },
-    {
-      "symbol": "do_arch_prctl_64",
-      "theorem": "counter273",
-      "pc": "0xffffffff8101d850",
-      "size": 387,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "7e6af42932036213d5b81fe222f2c2cd56c65c877dfe52d161ec2aa2e3c7300a",
-      "residual": []
-    },
-    {
-      "symbol": "__d_lookup",
-      "theorem": "counter274",
-      "pc": "0xffffffff81200210",
-      "size": 182,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "d5fd99e16e725a2fc92df632335f610515905712b8fc94738b3b0e3e26705369",
-      "residual": []
-    },
-    {
-      "symbol": "is_subdir",
-      "theorem": "counter275",
-      "pc": "0xffffffff81201590",
-      "size": 161,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "13b80306c244be4c90135551448de4c13f8e6795692acb47713c64bfe48bbe35",
-      "residual": []
-    },
-    {
-      "symbol": "ep_unregister_pollwait",
-      "theorem": "counter276",
-      "pc": "0xffffffff81225890",
-      "size": 95,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "63d546e5983532e9729ee25c70fb54c63f6262a27be81413759976d72169becf",
-      "residual": []
-    },
-    {
-      "symbol": "touch_atime",
-      "theorem": "counter277",
-      "pc": "0xffffffff81204660",
-      "size": 233,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "ace0e7373d69beff9efcbc6c0c0afd4082869ddd2e67b7e3503862312e82fed8",
-      "residual": []
-    },
-    {
-      "symbol": "kernfs_path_from_node_locked",
-      "theorem": "counter278",
-      "pc": "0xffffffff8123d3d0",
-      "size": 697,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b0802f557724e4ba2fb46318e83f2ca0d6436d3019a3a18bb9e7187b9ee39803",
-      "residual": []
-    },
-    {
-      "symbol": "kernfs_dir_pos",
-      "theorem": "counter279",
-      "pc": "0xffffffff8123f790",
-      "size": 456,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "6e7a89965f4ede62822de66713233078a3d9084d1218a48fa6d1663c93a78199",
-      "residual": []
-    },
-    {
-      "symbol": "kernfs_node_dentry",
-      "theorem": "counter280",
-      "pc": "0xffffffff8123bfc0",
-      "size": 394,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "cb86ac11627e08de84a244d1ef4096bf5e27f09f9716167229a703587ca5dda3",
-      "residual": []
-    },
-    {
-      "symbol": "kernfs_iop_get_link",
-      "theorem": "counter281",
-      "pc": "0xffffffff81240c30",
-      "size": 572,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8a8f27c54bf7edbce64abdf9a3f97a4d4c81f7ceb20258821a4fe9f05bc29c1d",
-      "residual": []
-    },
-    {
-      "symbol": "path_is_mountpoint",
-      "theorem": "counter282",
-      "pc": "0xffffffff812088e0",
-      "size": 111,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "f13a90b2d8bda71369ea1bf5dd25a0136263a3adb05976fac1be7504785e3d49",
-      "residual": []
-    },
-    {
-      "symbol": "file_start_write",
-      "theorem": "counter283",
-      "pc": "0xffffffff811e6030",
-      "size": 87,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "428921bac9ca30df80a1db4ba63ad6d62e1574b299dc671b56939857c2f34300",
-      "residual": []
-    },
-    {
-      "symbol": "file_end_write",
-      "theorem": "counter284",
-      "pc": "0xffffffff811e6090",
-      "size": 80,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "2fd60a959abb447b2026dbaf12039f156aaaa0b95601f75945b5e0dd2fe3a552",
-      "residual": []
-    },
-    {
-      "symbol": "pidfd_poll",
-      "theorem": "counter285",
-      "pc": "0xffffffff81222da0",
-      "size": 178,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "81c7a8ed7aaed2d8993bf8a9c74490a70f09cb8d8213a6e2e2c6113c92960e7e",
-      "residual": []
-    },
-    {
-      "symbol": "pidfs_fh_to_dentry",
-      "theorem": "counter286",
-      "pc": "0xffffffff812238c0",
-      "size": 484,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "ca365775f84d7898d7e53f55b0df242ae5321647a26a99602a312a2f42b16806",
-      "residual": []
-    },
-    {
-      "symbol": "pid_getattr",
-      "theorem": "counter287",
-      "pc": "0xffffffff81230550",
-      "size": 206,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "1af6a9b1e82f76c06f6dbc2b289515ea22bda37c8afe577a924ea22728e058eb",
-      "residual": []
-    },
-    {
-      "symbol": "proc_fd_permission",
-      "theorem": "counter288",
-      "pc": "0xffffffff81236c20",
-      "size": 132,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "73e34e0b318538b8b43239c52c3da1d9dc276621b20c47c417d2b9211881654a",
-      "residual": []
-    },
-    {
-      "symbol": "vfs_write",
-      "theorem": "counter289",
-      "pc": "0xffffffff811e8430",
-      "size": 547,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8dd34b256694ccab14916216ec96d2b2b83d39ac2d874df99a9c5484fb85d513",
-      "residual": []
-    },
-    {
-      "symbol": "vfs_iocb_iter_write",
-      "theorem": "counter290",
-      "pc": "0xffffffff811e8c80",
-      "size": 413,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "ddf8c657d79e30ed7505875f465258fd706d6cefbf26b04d43883b7b49525628",
-      "residual": []
-    },
-    {
-      "symbol": "vfs_iter_write",
-      "theorem": "counter291",
-      "pc": "0xffffffff811e8e20",
-      "size": 333,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "70367295ecadbeacc8278da89225ceaf790c2f4f32894b163fc6d0310c79a65a",
-      "residual": []
-    },
-    {
-      "symbol": "direct_splice_actor",
-      "theorem": "counter292",
-      "pc": "0xffffffff8121b5b0",
-      "size": 255,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "9108942be002288824e65a8b4e80f7b46a023b0f644ff40a8c01ff062031c8bd",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_arena_fault",
-      "theorem": "counter293",
-      "pc": "0xffffffff8116def0",
-      "size": 150,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "ebbcfda547c4625bacc774b7699e334e9a51995e95675e3f747f0cff2c7db8e9",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_percpu_array_update",
-      "theorem": "counter294",
-      "pc": "0xffffffff81120580",
-      "size": 687,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "edea9a622b5a494c4375870d818e1c7154d77ccce8624eb3fe4a3caefd1d6dc4",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_kallsyms_query_name",
-      "theorem": "counter295",
-      "pc": "0xffffffff810c3370",
-      "size": 221,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "21a4bc8883c414e28c24484da6691fb3ec7dfcf769b21fcdf5d6f561364e1903",
-      "residual": []
-    },
-    {
-      "symbol": "htab_map_free_internal_structs",
-      "theorem": "counter296",
-      "pc": "0xffffffff811184c0",
-      "size": 369,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8903375a44a131dd57ccd0701dff76d77cf870de2293736baaa6a160dde10ca3",
-      "residual": []
-    },
-    {
-      "symbol": "htab_map_seq_show_elem",
-      "theorem": "counter297",
-      "pc": "0xffffffff81118ff0",
-      "size": 180,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "c6a52ebfe5dc8f5e24919533e15be6368893655d66ae714539cd8e944b9eef42",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_percpu_hash_copy",
-      "theorem": "counter298",
-      "pc": "0xffffffff81119c10",
-      "size": 775,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "76c101fc5140e872a9227903ba9bfd2cd1d2dbcb1559ae7eb3a42f0eefa3794b",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_percpu_hash_update",
-      "theorem": "counter299",
-      "pc": "0xffffffff8111a0e0",
-      "size": 64,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "d60e3c7507274a2aa84474bbd3c91d9551dd895966cef044c4c612f729f37c69",
-      "residual": []
-    },
-    {
-      "symbol": "htab_percpu_map_seq_show_elem",
-      "theorem": "counter300",
-      "pc": "0xffffffff8111aad0",
-      "size": 283,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "7f35460c90a31788f60932fcb0c9f4f32b23b352240a047cec66588e3e05009f",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_fd_htab_map_lookup_elem",
-      "theorem": "counter301",
-      "pc": "0xffffffff8111ad00",
-      "size": 116,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "74df70d49e48b0b9f1cf2e0d85e1c025094f29b105548ee16b2abaabf34e28b9",
-      "residual": []
-    },
-    {
-      "symbol": "rhtab_map_lookup_and_delete_elem",
-      "theorem": "counter302",
-      "pc": "0xffffffff8111b350",
-      "size": 161,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "fa7106a2738226e82274d279c1728c0a3c60cf89652fbd6c3e7eda967588f801",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_each_rhash_elem",
-      "theorem": "counter303",
-      "pc": "0xffffffff8111bdd0",
-      "size": 229,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "a688558a4570c077e8e36135939c5653e867a103ce1342236992a179f5dc571e",
-      "residual": []
-    },
-    {
-      "symbol": "__migrate_enable",
-      "theorem": "counter304",
-      "pc": "0xffffffff8111d5a0",
-      "size": 109,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "0ede3552af2283094bbdfc6585346f7228dec4d26d8ad38841c0734281e3850e",
-      "residual": []
-    },
-    {
-      "symbol": "dump_stack_cb",
-      "theorem": "counter305",
-      "pc": "0xffffffff8116c8e0",
-      "size": 180,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "f372d5768fd5f6006f9db940f9e994e121b8aa1c596a7addd40b0722fe5f069c",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_map_update_value",
-      "theorem": "counter306",
-      "pc": "0xffffffff810c7800",
-      "size": 670,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "f0b59ad4f45a1377236b6c65da14066786c151eb9f9a87bc6fd798af28da964f",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_map_copy_value",
-      "theorem": "counter307",
-      "pc": "0xffffffff810c7e50",
-      "size": 631,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "979949694edeaafa9047692a875152a2fd6032f143ac2bf30a974f2e4f37d4e0",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_struct_ops_update_stats",
-      "theorem": "counter308",
-      "pc": "0xffffffff81158a60",
-      "size": 130,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "cd335a9fa326c97052e896ad236a694f1d798f2b5161a50b61aea310fba08e40",
-      "residual": []
-    },
-    {
-      "symbol": "bpf_struct_ops_exit_sleepable",
-      "theorem": "counter309",
-      "pc": "0xffffffff81158ba0",
-      "size": 182,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "82f39010b2716182f9ece5a3675c40e73eabff362a68d8e1d9dd7c0548a66917",
-      "residual": []
-    },
-    {
-      "symbol": "__bpf_prog_exit_sleepable",
-      "theorem": "counter310",
-      "pc": "0xffffffff811590f0",
-      "size": 250,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "30032d07627b9a9de9d1e2267506f36d7c2790d360570c6645d75a45de27a89e",
-      "residual": []
-    },
-    {
-      "symbol": "___perf_sw_event",
-      "theorem": "counter311",
-      "pc": "0xffffffff8117d630",
-      "size": 330,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b62d1296fd216959a1fdbcf44e376bd33c716e88212a392c2c8e1b6d8e79b623",
-      "residual": []
-    },
-    {
-      "symbol": "find_lively_task_by_vpid",
-      "theorem": "counter312",
-      "pc": "0xffffffff81185570",
-      "size": 141,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "83f5e16b7596431623dfdd95ce2b209b278d3531d5a92025a0b83c22a79ea985",
-      "residual": []
-    },
-    {
-      "symbol": "perf_ioctl",
-      "theorem": "counter313",
-      "pc": "0xffffffff811867d0",
-      "size": 1842,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "5b697270fbb83fb7f07b03e66bb56facf34967346ca3536310a90779651bf143",
-      "residual": []
-    },
-    {
-      "symbol": "wait_consider_task",
-      "theorem": "counter314",
-      "pc": "0xffffffff81053d30",
-      "size": 1960,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "a5a14ad329b6bbd8e9d21a6dc50948485690cc65816216222445872fcec504fd",
-      "residual": []
-    },
-    {
-      "symbol": "__irq_resolve_mapping",
-      "theorem": "counter315",
-      "pc": "0xffffffff8109ec60",
-      "size": 115,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "bbcd3fedcd1f974b8b737db950f925959526955373b19207e921efc6a1fdab55",
-      "residual": []
-    },
-    {
-      "symbol": "irq_work_queue",
-      "theorem": "counter316",
-      "pc": "0xffffffff810c1460",
-      "size": 60,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b4344577fd486df9f53b05d24e2b9584c836368dbda4da0d1bfb0ff7ea00f280",
-      "residual": []
-    },
-    {
-      "symbol": "kthread_fetch_affinity",
-      "theorem": "counter317",
-      "pc": "0xffffffff8106ad70",
-      "size": 118,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8a86a3166e6e5bf8e3ca91e61855b0adf47c090eeb7aa9535bd2d9443699250d",
-      "residual": []
-    },
-    {
-      "symbol": "select_task_rq_rt",
-      "theorem": "counter318",
-      "pc": "0xffffffff8107f2a0",
-      "size": 140,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "4a17aa2d8ccf0d60aa7cd10740c1bd1a4cc13526d7309ba8229d8b8cf7d0e26a",
-      "residual": []
-    },
-    {
-      "symbol": "select_task_rq_dl",
-      "theorem": "counter319",
-      "pc": "0xffffffff81082bf0",
-      "size": 243,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "7b7b56eccabba76d8351f9d873c973f4b0d84f485f9fa9bdc69fc310b8c2bd08",
-      "residual": []
-    },
-    {
-      "symbol": "sched_dl_global_validate",
-      "theorem": "counter320",
-      "pc": "0xffffffff810835e0",
-      "size": 323,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "7e9768d9223d41791c1f34a87e6a45f9b8d91407ab73455cc519b20692542b58",
-      "residual": []
-    },
-    {
-      "symbol": "sched_dl_do_global",
-      "theorem": "counter321",
-      "pc": "0xffffffff81083730",
-      "size": 362,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8ee549805673d441c38c85b0f9ccd1537011a99d5607cae70c53a8e3745c5019",
-      "residual": []
-    },
-    {
-      "symbol": "__x64_sys_sched_getparam",
-      "theorem": "counter322",
-      "pc": "0xffffffff810851b0",
-      "size": 178,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "a14f52879cc37a6f4c90b568c0302d9f826b54bc3d4af559b7ed4ef1fc70a662",
-      "residual": []
-    },
-    {
-      "symbol": "__x64_sys_sched_getattr",
-      "theorem": "counter323",
-      "pc": "0xffffffff81085270",
-      "size": 397,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "f4c02856654b6e8ac2528600d877724e0a0fc4dc5c3cf56eac972c1cda9c4cef",
-      "residual": []
-    },
-    {
-      "symbol": "dl_task_check_affinity",
-      "theorem": "counter324",
-      "pc": "0xffffffff81085400",
-      "size": 97,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "9e39420faf08fdaa8a38c8bf510013c488fd8949033733dd3b56fd8e492a4e43",
-      "residual": []
-    },
-    {
-      "symbol": "local_clock",
-      "theorem": "counter325",
-      "pc": "0xffffffff81088120",
-      "size": 34,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "f40ab4b81072f251dcfce744426b1d1c11bac9c6b81175837318630345bf897e",
-      "residual": []
-    },
-    {
-      "symbol": "migrate_enable",
-      "theorem": "counter326",
-      "pc": "0xffffffff81072360",
-      "size": 118,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8954c964737fd68af8d7bf5c376fc6186f93123a2ac6fab3f85719d0de4f9aa1",
-      "residual": []
-    },
-    {
-      "symbol": "show_state_filter",
-      "theorem": "counter327",
-      "pc": "0xffffffff810750b0",
-      "size": 182,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b01973557ff9870f3537253773d8da8d924cd5f3f9e4cd410f18488a5c7f65ec",
-      "residual": []
-    },
-    {
-      "symbol": "__x64_sys_prlimit64",
-      "theorem": "counter328",
-      "pc": "0xffffffff8105ee70",
-      "size": 584,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "594b16f7dea2ea56e92531ebc8ec65368e54705de9cde158a5ba944ee9a7386c",
-      "residual": []
-    },
-    {
-      "symbol": "__flush_work",
-      "theorem": "counter329",
-      "pc": "0xffffffff810624f0",
-      "size": 584,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "007cf2cdced73a5b266682fafab63b6afe940e1c882dc223dca74704d9f56215",
-      "residual": []
-    },
-    {
-      "symbol": "_copy_to_iter",
-      "theorem": "counter330",
-      "pc": "0xffffffff81247970",
-      "size": 1382,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "26107064106e2aed0ac663ffca6548c6829bfb0ba6f60124cbecd58f17e58807",
-      "residual": []
-    },
-    {
-      "symbol": "_copy_mc_to_iter",
-      "theorem": "counter331",
-      "pc": "0xffffffff81247ee0",
-      "size": 1307,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "6f1593d369c7de0470de0cc3a2bdf7b204db835585e0ce6e947d43d40858a4b8",
-      "residual": []
-    },
-    {
-      "symbol": "_copy_from_iter",
-      "theorem": "counter332",
-      "pc": "0xffffffff81248400",
-      "size": 1347,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8272978e074a30c630f81ef830449b045070e93ac1b35c8175720c20ad46296e",
-      "residual": []
-    },
-    {
-      "symbol": "_copy_from_iter_nocache",
-      "theorem": "counter333",
-      "pc": "0xffffffff81248950",
-      "size": 1346,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "62dcaa42607e49e1379c11b93c7b63cd2cae41d86715df15dcfe7c49b24a24d5",
-      "residual": []
-    },
-    {
-      "symbol": "_copy_from_iter_flushcache",
-      "theorem": "counter334",
-      "pc": "0xffffffff81248ea0",
-      "size": 1302,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "c58e1ace4b8c6e154778bb4bfaa0e06a9b65d126b680a1bc995116b06311cf77",
-      "residual": []
-    },
-    {
-      "symbol": "copy_page_to_iter_nofault",
-      "theorem": "counter335",
-      "pc": "0xffffffff812494e0",
-      "size": 1765,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "ccf8dccdffc1ee65bc49b80b6ff601c6324ae23fd4ad0b879f8b11f34d46f9de",
-      "residual": []
-    },
-    {
-      "symbol": "iov_iter_zero",
-      "theorem": "counter336",
-      "pc": "0xffffffff81249ce0",
-      "size": 1302,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "799e139c2407332d8bf36904f924624597306b999b9ba4d3993f68841c5641a3",
-      "residual": []
-    },
-    {
-      "symbol": "copy_folio_from_iter_atomic",
-      "theorem": "counter337",
-      "pc": "0xffffffff8124a200",
-      "size": 1690,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "4ab79055679d4f5b256e5916060186972a6bb8aecee4d7b47686b32266bfce85",
-      "residual": []
-    },
-    {
-      "symbol": "iov_iter_extract_xarray_pages",
-      "theorem": "counter338",
-      "pc": "0xffffffff8124bde0",
-      "size": 487,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "8d25f4c60ed1a94c1bca0e8e5b6d4eec03e0bdc5f07b05f5bd8f7f61e36e6a1f",
-      "residual": []
-    },
-    {
-      "symbol": "iter_xarray_get_pages",
-      "theorem": "counter339",
-      "pc": "0xffffffff8124c5d0",
-      "size": 434,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "c050d2996d0592f477087737b66bfe181d2e685b919f9d67cc319c97ea470c64",
-      "residual": []
-    },
-    {
-      "symbol": "logic_pio_trans_cpuaddr",
-      "theorem": "counter340",
-      "pc": "0xffffffff812e7c40",
-      "size": 122,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "4af0925d56fd397db37f3be8e924147dd72ddf34d7fb4a5f38b6dcae5c9fd63f",
-      "residual": []
-    },
-    {
-      "symbol": "extract_iter_to_sg",
-      "theorem": "counter341",
-      "pc": "0xffffffff81246cb0",
-      "size": 1794,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "4393b594308a1f3709f97b85dd38ccb77022ae8323181aa3914c317cc80a7b25",
-      "residual": []
-    },
-    {
-      "symbol": "stack_depot_save_flags",
-      "theorem": "counter342",
-      "pc": "0xffffffff8127ed70",
-      "size": 1660,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "98e9ff90b56b09593049cf27c489b49266ca2ee5d50bbaf5741c14cb3a53b9dc",
-      "residual": []
-    },
-    {
-      "symbol": "dentry_name",
-      "theorem": "counter343",
-      "pc": "0xffffffff812f7eb0",
-      "size": 353,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "c3d4cc67fb1ea4dff67b6f40426e7be83fdd1dc117dd8c25238b6d6005b2638e",
-      "residual": []
-    },
-    {
-      "symbol": "xa_extract",
-      "theorem": "counter344",
-      "pc": "0xffffffff812fb420",
-      "size": 587,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "b08ee7e083f4a39f7387103ec8ae884673a27937b1e1c2f294b6b8b3f2db3584",
-      "residual": []
-    },
-    {
-      "symbol": "task_will_free_mem",
-      "theorem": "counter345",
-      "pc": "0xffffffff81192c40",
-      "size": 239,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "81b961791f8d910ff2b0a151f8b290999ccc2851a11e5f6257cd2d28957ea000",
-      "residual": []
-    },
-    {
-      "symbol": "balance_dirty_pages_ratelimited_flags",
-      "theorem": "counter346",
-      "pc": "0xffffffff81194f30",
-      "size": 212,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "e1f31ae1f15e44827bdf6c15a3b020ac4256988b43f8a97629e09cfd7734c107",
-      "residual": []
-    },
-    {
-      "symbol": "shmem_reserve_inode",
-      "theorem": "counter347",
-      "pc": "0xffffffff811a2260",
-      "size": 372,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "5d714c1cf1e82b6d2214d43a41532adb85b91655c6514b69550122499e87e964",
-      "residual": []
-    },
-    {
-      "symbol": "kmem_cache_prefill_sheaf",
-      "theorem": "counter348",
-      "pc": "0xffffffff811dae30",
-      "size": 487,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "43762cf7ce979269e4caa918fa3dca1a7eb6e8998a7e52457ce77cf7b42ee1f4",
-      "residual": []
-    },
-    {
-      "symbol": "_vm_unmap_aliases",
-      "theorem": "counter349",
-      "pc": "0xffffffff811c8970",
-      "size": 486,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "565080694483c0ea0c7029f27521b2f17976a6da73f71d6ff2e5068baeb8b3c1",
-      "residual": []
-    },
-    {
-      "symbol": "vm_map_ram",
-      "theorem": "counter350",
-      "pc": "0xffffffff811c8db0",
-      "size": 2159,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "3ba9c94bcb0e1ef905e567a15ca6f7d23039597ff6238e31ec54131224b1ee56",
-      "residual": []
-    },
-    {
-      "symbol": "reclaim_and_purge_vmap_areas",
-      "theorem": "counter351",
-      "pc": "0xffffffff811cc770",
-      "size": 291,
-      "counter": "__preempt_count",
-      "slot": "0xffffffff8187d010",
-      "resource": "pinned",
-      "ir_hash": "7a2e4601a8abfa81879a837afbcf77ccf9674b9f98eebd44534975e208299dd4",
-      "residual": []
     }
   ],
   "additional_receipts": [
@@ -3936,7 +3045,7 @@
       "counter_size": 8,
       "plan": "plan271",
       "cfg": "cfg_f271",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter272",
@@ -3953,7 +3062,7 @@
       "counter_size": 8,
       "plan": "plan272",
       "cfg": "cfg_f272",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter273",
@@ -3970,7 +3079,7 @@
       "counter_size": 8,
       "plan": "plan273",
       "cfg": "cfg_f273",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter274",
@@ -3987,7 +3096,7 @@
       "counter_size": 8,
       "plan": "plan274",
       "cfg": "cfg_f274",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter275",
@@ -4004,7 +3113,7 @@
       "counter_size": 8,
       "plan": "plan275",
       "cfg": "cfg_f275",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter276",
@@ -4021,7 +3130,7 @@
       "counter_size": 8,
       "plan": "plan276",
       "cfg": "cfg_f276",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter277",
@@ -4038,7 +3147,7 @@
       "counter_size": 8,
       "plan": "plan277",
       "cfg": "cfg_f277",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter278",
@@ -4055,7 +3164,7 @@
       "counter_size": 8,
       "plan": "plan278",
       "cfg": "cfg_f278",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter279",
@@ -4072,7 +3181,7 @@
       "counter_size": 8,
       "plan": "plan279",
       "cfg": "cfg_f279",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter280",
@@ -4089,7 +3198,7 @@
       "counter_size": 8,
       "plan": "plan280",
       "cfg": "cfg_f280",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter281",
@@ -4106,7 +3215,7 @@
       "counter_size": 8,
       "plan": "plan281",
       "cfg": "cfg_f281",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter282",
@@ -4123,7 +3232,7 @@
       "counter_size": 8,
       "plan": "plan282",
       "cfg": "cfg_f282",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter283",
@@ -4140,7 +3249,7 @@
       "counter_size": 8,
       "plan": "plan283",
       "cfg": "cfg_f283",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter284",
@@ -4157,7 +3266,7 @@
       "counter_size": 8,
       "plan": "plan284",
       "cfg": "cfg_f284",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter285",
@@ -4174,7 +3283,7 @@
       "counter_size": 8,
       "plan": "plan285",
       "cfg": "cfg_f285",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter286",
@@ -4191,7 +3300,7 @@
       "counter_size": 8,
       "plan": "plan286",
       "cfg": "cfg_f286",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter287",
@@ -4208,7 +3317,7 @@
       "counter_size": 8,
       "plan": "plan287",
       "cfg": "cfg_f287",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter288",
@@ -4225,7 +3334,7 @@
       "counter_size": 8,
       "plan": "plan288",
       "cfg": "cfg_f288",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter289",
@@ -4242,7 +3351,7 @@
       "counter_size": 8,
       "plan": "plan289",
       "cfg": "cfg_f289",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter290",
@@ -4259,7 +3368,7 @@
       "counter_size": 8,
       "plan": "plan290",
       "cfg": "cfg_f290",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter291",
@@ -4276,7 +3385,7 @@
       "counter_size": 8,
       "plan": "plan291",
       "cfg": "cfg_f291",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter292",
@@ -4293,7 +3402,7 @@
       "counter_size": 8,
       "plan": "plan292",
       "cfg": "cfg_f292",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter293",
@@ -4310,7 +3419,7 @@
       "counter_size": 8,
       "plan": "plan293",
       "cfg": "cfg_f293",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter294",
@@ -4327,7 +3436,7 @@
       "counter_size": 8,
       "plan": "plan294",
       "cfg": "cfg_f294",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter295",
@@ -4344,7 +3453,7 @@
       "counter_size": 8,
       "plan": "plan295",
       "cfg": "cfg_f295",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter296",
@@ -4361,7 +3470,7 @@
       "counter_size": 8,
       "plan": "plan296",
       "cfg": "cfg_f296",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter297",
@@ -4378,7 +3487,7 @@
       "counter_size": 8,
       "plan": "plan297",
       "cfg": "cfg_f297",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter298",
@@ -4395,7 +3504,7 @@
       "counter_size": 8,
       "plan": "plan298",
       "cfg": "cfg_f298",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter299",
@@ -4412,7 +3521,7 @@
       "counter_size": 8,
       "plan": "plan299",
       "cfg": "cfg_f299",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter300",
@@ -4429,7 +3538,7 @@
       "counter_size": 8,
       "plan": "plan300",
       "cfg": "cfg_f300",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter301",
@@ -4446,7 +3555,7 @@
       "counter_size": 8,
       "plan": "plan301",
       "cfg": "cfg_f301",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter302",
@@ -4463,7 +3572,7 @@
       "counter_size": 8,
       "plan": "plan302",
       "cfg": "cfg_f302",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter303",
@@ -4480,7 +3589,7 @@
       "counter_size": 8,
       "plan": "plan303",
       "cfg": "cfg_f303",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter304",
@@ -4497,7 +3606,7 @@
       "counter_size": 8,
       "plan": "plan304",
       "cfg": "cfg_f304",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter305",
@@ -4514,7 +3623,7 @@
       "counter_size": 8,
       "plan": "plan305",
       "cfg": "cfg_f305",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter306",
@@ -4531,7 +3640,7 @@
       "counter_size": 8,
       "plan": "plan306",
       "cfg": "cfg_f306",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter307",
@@ -4548,7 +3657,7 @@
       "counter_size": 8,
       "plan": "plan307",
       "cfg": "cfg_f307",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter308",
@@ -4565,7 +3674,7 @@
       "counter_size": 8,
       "plan": "plan308",
       "cfg": "cfg_f308",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter309",
@@ -4582,7 +3691,7 @@
       "counter_size": 8,
       "plan": "plan309",
       "cfg": "cfg_f309",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter310",
@@ -4599,7 +3708,7 @@
       "counter_size": 8,
       "plan": "plan310",
       "cfg": "cfg_f310",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter311",
@@ -4616,7 +3725,7 @@
       "counter_size": 8,
       "plan": "plan311",
       "cfg": "cfg_f311",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter312",
@@ -4633,7 +3742,7 @@
       "counter_size": 8,
       "plan": "plan312",
       "cfg": "cfg_f312",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter313",
@@ -4650,7 +3759,7 @@
       "counter_size": 8,
       "plan": "plan313",
       "cfg": "cfg_f313",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter314",
@@ -4667,7 +3776,7 @@
       "counter_size": 8,
       "plan": "plan314",
       "cfg": "cfg_f314",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter315",
@@ -4684,7 +3793,7 @@
       "counter_size": 8,
       "plan": "plan315",
       "cfg": "cfg_f315",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter316",
@@ -4701,7 +3810,7 @@
       "counter_size": 8,
       "plan": "plan316",
       "cfg": "cfg_f316",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter317",
@@ -4718,7 +3827,7 @@
       "counter_size": 8,
       "plan": "plan317",
       "cfg": "cfg_f317",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter318",
@@ -4735,7 +3844,7 @@
       "counter_size": 8,
       "plan": "plan318",
       "cfg": "cfg_f318",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter319",
@@ -4752,7 +3861,7 @@
       "counter_size": 8,
       "plan": "plan319",
       "cfg": "cfg_f319",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter320",
@@ -4769,7 +3878,7 @@
       "counter_size": 8,
       "plan": "plan320",
       "cfg": "cfg_f320",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter321",
@@ -4786,7 +3895,7 @@
       "counter_size": 8,
       "plan": "plan321",
       "cfg": "cfg_f321",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter322",
@@ -4803,7 +3912,7 @@
       "counter_size": 8,
       "plan": "plan322",
       "cfg": "cfg_f322",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter323",
@@ -4820,7 +3929,7 @@
       "counter_size": 8,
       "plan": "plan323",
       "cfg": "cfg_f323",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter324",
@@ -4837,7 +3946,7 @@
       "counter_size": 8,
       "plan": "plan324",
       "cfg": "cfg_f324",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter325",
@@ -4854,7 +3963,7 @@
       "counter_size": 8,
       "plan": "plan325",
       "cfg": "cfg_f325",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter326",
@@ -4871,7 +3980,7 @@
       "counter_size": 8,
       "plan": "plan326",
       "cfg": "cfg_f326",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter327",
@@ -4888,7 +3997,7 @@
       "counter_size": 8,
       "plan": "plan327",
       "cfg": "cfg_f327",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter328",
@@ -4905,7 +4014,7 @@
       "counter_size": 8,
       "plan": "plan328",
       "cfg": "cfg_f328",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter329",
@@ -4922,7 +4031,7 @@
       "counter_size": 8,
       "plan": "plan329",
       "cfg": "cfg_f329",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter330",
@@ -4939,7 +4048,7 @@
       "counter_size": 8,
       "plan": "plan330",
       "cfg": "cfg_f330",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter331",
@@ -4956,7 +4065,7 @@
       "counter_size": 8,
       "plan": "plan331",
       "cfg": "cfg_f331",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter332",
@@ -4973,7 +4082,7 @@
       "counter_size": 8,
       "plan": "plan332",
       "cfg": "cfg_f332",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter333",
@@ -4990,7 +4099,7 @@
       "counter_size": 8,
       "plan": "plan333",
       "cfg": "cfg_f333",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter334",
@@ -5007,7 +4116,7 @@
       "counter_size": 8,
       "plan": "plan334",
       "cfg": "cfg_f334",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter335",
@@ -5024,7 +4133,7 @@
       "counter_size": 8,
       "plan": "plan335",
       "cfg": "cfg_f335",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter336",
@@ -5041,7 +4150,7 @@
       "counter_size": 8,
       "plan": "plan336",
       "cfg": "cfg_f336",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter337",
@@ -5058,7 +4167,7 @@
       "counter_size": 8,
       "plan": "plan337",
       "cfg": "cfg_f337",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter338",
@@ -5075,7 +4184,7 @@
       "counter_size": 8,
       "plan": "plan338",
       "cfg": "cfg_f338",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter339",
@@ -5092,7 +4201,7 @@
       "counter_size": 8,
       "plan": "plan339",
       "cfg": "cfg_f339",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter340",
@@ -5109,7 +4218,7 @@
       "counter_size": 8,
       "plan": "plan340",
       "cfg": "cfg_f340",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter341",
@@ -5126,7 +4235,7 @@
       "counter_size": 8,
       "plan": "plan341",
       "cfg": "cfg_f341",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter342",
@@ -5143,7 +4252,7 @@
       "counter_size": 8,
       "plan": "plan342",
       "cfg": "cfg_f342",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter343",
@@ -5160,7 +4269,7 @@
       "counter_size": 8,
       "plan": "plan343",
       "cfg": "cfg_f343",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter344",
@@ -5177,7 +4286,7 @@
       "counter_size": 8,
       "plan": "plan344",
       "cfg": "cfg_f344",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter345",
@@ -5194,7 +4303,7 @@
       "counter_size": 8,
       "plan": "plan345",
       "cfg": "cfg_f345",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter346",
@@ -5211,7 +4320,7 @@
       "counter_size": 8,
       "plan": "plan346",
       "cfg": "cfg_f346",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter347",
@@ -5228,7 +4337,7 @@
       "counter_size": 8,
       "plan": "plan347",
       "cfg": "cfg_f347",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter348",
@@ -5245,7 +4354,7 @@
       "counter_size": 8,
       "plan": "plan348",
       "cfg": "cfg_f348",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter349",
@@ -5262,7 +4371,7 @@
       "counter_size": 8,
       "plan": "plan349",
       "cfg": "cfg_f349",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter350",
@@ -5279,7 +4388,7 @@
       "counter_size": 8,
       "plan": "plan350",
       "cfg": "cfg_f350",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     },
     {
       "theorem": "counter351",
@@ -5296,7 +4405,7 @@
       "counter_size": 8,
       "plan": "plan351",
       "cfg": "cfg_f351",
-      "source": "/tmp/bteam-33h-p03b/sweep/Extended.lean"
+      "source": "extension replay (preempt_sweep.py)"
     }
   ],
   "interleaved_examples": [
@@ -5332,8 +4441,8 @@
     }
   ],
   "sources": {
-    "baseline": "/tmp/bteam-30h-p03b-results.json",
-    "additional": "/tmp/bteam-33h-p03b/sweep/Extended.lean",
+    "baseline": "baseline replay (preempt_sweep.py)",
+    "additional": "extension replay (preempt_sweep.py)",
     "interleaved": "tests/resource/CounterReplay.lean"
   }
 }

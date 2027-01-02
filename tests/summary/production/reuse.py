@@ -142,6 +142,12 @@ BRANCHES = {
 }
 
 
+def fixtures():
+    """The (unit, symbol) subjects published in reuse.json, in order."""
+    return ([dict(unit="linux/" + unit, name=name) for unit, name in UNITS.items()]
+            + [dict(unit=unit, name=name) for unit, name in BRANCHES.items()])
+
+
 def priced(product):
     cuts = product.cuts
     ids = {edge: i for i, edge in enumerate(sorted(cuts))}
@@ -233,4 +239,6 @@ if __name__ == "__main__":
         text = (Path(sys.argv[1]) / unit).read_text()
         fn = next(fn for fn in rp.extract.iter_functions(text) if fn["name"] == name)
         rows.append(branch(unit, fn))
+    assert [(r["unit"], r["name"]) for r in rows] == [
+        (f["unit"], f["name"]) for f in fixtures()]
     (HERE / "reuse.json").write_text(json.dumps(rows, indent=2) + "\n")

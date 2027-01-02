@@ -9,6 +9,28 @@ A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal veri
 
 > **Frozen Project Docs**: Read [**STORY.md**](STORY.md) (vision & positioning), [**DESIGN.md**](DESIGN.md) (frozen architecture & schemas), and [**DECISIONS.md**](DECISIONS.md) (mandatory rules). `klean` strictly enforces **generic modeling and automatic solvers only** — hand-written per-target Lean models under `usecases/`, hand-copied CFG graphs, checked-in generated AST dumps, and manual per-function WP proof walls are prohibited and rejected by CI (`scripts/check_generic_only.py`).
 
+## Architecture at a Glance
+
+Leancc verifies **SSA-first, unboundedly**: core algorithmic verification
+(`MustReach`, `FrameContract`, `HeapInvariant` / `ListRep` / `TreeRep`,
+`ModuleCert`, `FieldContract`, `CounterSchedule`, `PatchEquiv`) runs primarily
+on architecture-independent LLVM SSA IR. The linked-binary layer is a thin,
+generic trusted-computing-base (TCB)-compression bridge — `Translation`,
+`CutpointTV.Universal.transfer`, and residual inline-assembly discharge —
+rather than a second program analysis in machine code (ADR-014). Only
+unbounded `∀` proofs checked by the Lean 4 kernel count as completion;
+heuristic search, SMT/CHC proposers, and bounded or fixed-input concrete
+replays are untrusted speedups or concrete witnesses only.
+
+Integration is **upstream-first**: parsers, decoders, and semantics come from
+permissive upstream libraries (`llvm-19-dev` C++ IR API, `pyelftools`,
+`capstone`, `z3-solver` as an untrusted proposer, `x86lean`, `LNSym`,
+`Iris-Lean`, `eDieSeL`), and regular expressions are prohibited for parsing
+LLVM IR, C, ELF, assembly, DWARF, or Lean source in `extractor/` and
+`solver/` (ADR-015). Unmodified loadable kernel modules are certified by
+`ModuleCert`, and confirmed upstream bug fixes live as verified patches under
+[`patches/`](patches/README.md).
+
 ## Documentation
 
 | Document | What it covers |
@@ -26,22 +48,34 @@ A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal veri
 | [`NOTICE`](NOTICE) | Attribution and third-party notices. |
 | [`patches/README.md`](patches/README.md) | Verified upstream bug patches: format and submission guidelines. |
 
-## M1 components
+## Machine-Readable Ledgers
 
-- `Klean/AxiomGate.lean` + `Klean/AxiomSelftest.lean`: only `propext`,
-  `Classical.choice`, `Quot.sound` allowed; `sorryAx`, `native_decide` and
-  custom axioms rejected.
-- `EnvSpec/`: pluggable external-symbol contracts (`Posix`, `LinuxKernel`) tagged
-  `verified` or `assumed`.
-- `Klean/Lifecycle.lean`: arbitrary-N lifecycle interleaving (`alloc`, `attach`,
-  `lookup`, `release`, `detach`, `rcuFree`) with `no_uaf`, `no_dangling_ref`,
-  reclaim/detach progress, rank monotonicity.
-- `Klean/Proofs/`: ProofCert WP proofs + transport for unmodified C programs
-  under `c/` (`bounds.c`, `ring.c`, `posix.c`).
-- `Klean/CLI.lean`: `klean onboard | lock-specs | check | evolve | repair`
-  over `.klean/` bundles (`Specs.lean`, `Proofs.lean`, `manifest.json`).
-- `c/falsify.sh`: compile an implementation + harness; a failing binary is the
-  runnable C counterexample reproducer.
+Committed, machine-readable verification ledgers under `docs/` (regenerate
+them from the solvers; do not hand-edit):
+
+| Ledger | Records |
+| --- | --- |
+| [`docs/cutpoint-tv-ledger.json`](docs/cutpoint-tv-ledger.json) | Cutpoint translation-validation (`CutpointTV`) certificates for extracted LLVM function bodies. |
+| [`docs/field-contract-ledger.json`](docs/field-contract-ledger.json) | Field-level dispatch contracts: receiver slots, SSA call ordinals, and memory/label frames. |
+| [`docs/indirect-scc-ledger.json`](docs/indirect-scc-ledger.json) | Indirect-call target and strongly-connected-component closure for linked artifacts. |
+| [`docs/lkm-module-cert-ledger.json`](docs/lkm-module-cert-ledger.json) | `ModuleCert` records for unmodified loadable kernel modules. |
+| [`docs/runtime-callback-closure-ledger.json`](docs/runtime-callback-closure-ledger.json) | Runtime callback closure: installed callbacks resolved to distinct callees. |
+| [`docs/cross-layer-unbounded-ledger.json`](docs/cross-layer-unbounded-ledger.json) | Cross-layer unbounded results linking write cutpoints to installed instruction fragments. |
+| [`docs/tv-identity-ledger.json`](docs/tv-identity-ledger.json) | Translation-validation identity keys (entry PCs, ELF symbol table and index, membership bits). |
+| [`docs/whole-kernel-scoreboard.md`](docs/whole-kernel-scoreboard.md) | Property-relative coverage ledger: `Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty` counts per property. |
+| [`docs/consolidation-loc-audit.md`](docs/consolidation-loc-audit.md) | Consolidation audit: comparable source-line counts for merged checkers and module ceilings. |
+
+## Historical / CLI Note (M1-era components)
+
+The original `Klean/` umbrella components remain as a backward-compatible CLI
+surface (`Klean/CLI.lean`: `klean onboard | lock-specs | check | evolve |
+repair` over `.klean/` bundles; `Klean/AxiomGate.lean` + `AxiomSelftest.lean`
+enforce the `{propext, Classical.choice, Quot.sound}` axiom set), alongside
+`EnvSpec/` pluggable external-symbol contracts tagged `verified` or
+`assumed`, `Klean/Lifecycle.lean` arbitrary-N lifecycle interleaving, and
+`Klean/Proofs/` ProofCert WP proofs for unmodified C programs under `c/`.
+New verification work targets `extractor/` + `solver/` per ADR-002 and
+ADR-014.
 
 ## Build
 

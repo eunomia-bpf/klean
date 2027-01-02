@@ -4,6 +4,31 @@ Concise guide for automated and human contributors in `eunomia-bpf/leancc`.
 Read [`STORY.md`](STORY.md), [`DESIGN.md`](DESIGN.md), and
 [`DECISIONS.md`](DECISIONS.md) before making architectural changes.
 
+## Engineering Priorities
+
+1. **SSA-first unbounded verification.** Core algorithmic proofs (`MustReach`,
+   `FrameContract`, `HeapInvariant` / `ListRep` / `TreeRep`, `ModuleCert`,
+   `FieldContract`, `CounterSchedule`, `PatchEquiv`) run primarily on
+   architecture-independent LLVM SSA IR; the linked-binary layer is a thin,
+   generic TCB-compression bridge (`Translation`,
+   `CutpointTV.Universal.transfer`, residual inline-assembly discharge), not a
+   second program analysis in machine code (ADR-014).
+2. **Upstream-first reuse, zero-regex policy.** Do not reinvent parsers,
+   decoders, SMT solvers, or standard IR semantics when a permissive upstream
+   library exists (`llvm-19-dev` C++ IR API, `pyelftools`, `capstone`,
+   `z3-solver` as an untrusted proposer, `x86lean`, `LNSym`, `Iris-Lean`,
+   `eDieSeL`). `import re` is prohibited for parsing LLVM IR, C, ELF,
+   assembly, DWARF, or Lean source in `extractor/` and `solver/`, enforced by
+   the anti-regex ratchet in `scripts/check_generic_only.py` (ADR-015).
+3. **Unbounded-proof-only standard.** Only unbounded `∀` proofs checked by the
+   Lean 4 kernel count as completion. Heuristic search, SMT/CHC proposers,
+   and bounded or fixed-input concrete replays are untrusted speedups or
+   concrete witnesses only — they never replace `∀` kernel proofs (ADR-014).
+4. **Docs and issue hygiene, cohesive vertical slices.** Keep documentation,
+   ADRs, and issues current with the tree; land features, their proofs, and
+   their tests together in one PR. Avoid repetitive provenance-refresh PRs
+   and micro-PR churn that split a single coherent change.
+
 ## Quick-Start Onboarding (5-Minute Orientation)
 
 Prerequisites: [`elan`](https://github.com/leanprover/elan) (pins
@@ -72,7 +97,7 @@ libraries, and future self-bootstrapping.
 - Every theorem registered in `.klean/AxiomCheck.lean` must depend **only** on
   standard Lean 4 axioms `{propext, Classical.choice, Quot.sound}`.
 - No checked-in generated `*Src.lean`, `*Prog.lean`, or `*Names.lean` dumps.
-- No `.gitmodules` and no `"type": "path"` entries in `lake-manifest.json`.
+- No `.gitmodules` entries beyond the single opt-in, shallow LLVM fork pin at `toolchain/llvm-project` (DECISIONS.md, ADR-016), and no `"type": "path"` entries in `lake-manifest.json`.
 - Target-code resilience: proofs must be produced automatically from fresh
   extraction so ordinary C/C++ changes in target projects re-verify in CI
   without rewriting manual proofs.

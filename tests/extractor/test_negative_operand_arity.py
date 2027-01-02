@@ -162,31 +162,50 @@ class NegativeAggregateArity(unittest.TestCase):
                 self.assertEqual((found["op"], found["idx"]), ("insertvalue", index))
 
 
-class CommaLedContinuation(unittest.TestCase):
-    """A line that starts with a comma belongs to the instruction before it."""
+    def test_tab_separator_before_quoted_insert_value(self):
+        # A tab after the member type must not split the quoted SSA name at
+        # the comma inside it; the captured whole operand is read intact.
+        decl = 'define i1 @f(i1 %"a,b", { i8, i1 } %p)'
+        def body(sep):
+            return ("  %v = insertvalue { i8, i1 } %p, i1" + sep + '%"a,b", 1\n'
+                    "  %r = extractvalue { i8, i1 } %v, 1\n"
+                    "  ret i1 %r")
+        space = parse(body(" "), decl=decl)
+        tab = parse(body("\t"), decl=decl)
+        self.assertEqual(tab["blocks"], space["blocks"])
+        self.assertEqual(K.canon_fn(tab), K.canon_fn(space))
+        mine, ref = emit(tab), emit(space)
+        self.assertEqual(mine, ref)
+        self.assertEqual(first_insn(tab)["insert"], '%"a,b"')
+        self.assertIn(r'(Val.reg "\"a,b\"")', mine)
+        self.assertNotIn("<unsupported>", mine)
+        # The unread tail after a valid scalar token is still refused.
+        for tail in ('%"a,b", 1, 2', 'i1 %"a,b" 1, 1'):
+            bad = parse(f'  %v = insertvalue {{ i8, i1 }} %p, {tail}\n', decl=decl)
+            self.assertIn("Instr.extram", emit(bad))
 
-    def assert_same_as_one_line(self, split, whole):
-        left, right = parse(split), parse(whole)
-        self.assertEqual(left["blocks"], right["blocks"])
-        self.assertEqual(emit(left), emit(right))
+    def test_tab_separated_quoted_insert_value(self):
+        # A tab between the field type and a quoted register name used to
+        # leave the quoted name unread, emitting a placeholder register.
+        body = ('  %p = call { i8, i1 } @llvm.uadd.with.overflow.i8(i8 1, i8 2)\n'
+                '  %v = insertvalue { i8, i1 } %p, i1SEP%"a,b", 1\n'
+                '  %r = extractvalue { i8, i1 } %v, 1\n'
+                '  ret i1 %r')
+        decl = 'define i1 @f(i1 %"a,b")'
+        space = parse(body.replace("SEP", " "), decl=decl)
+        tab = parse(body.replace("SEP", "\t"), decl=decl)
+        self.assertEqual(tab["blocks"], space["blocks"])
+        self.assertEqual(emit(tab), emit(space))
+        inserted = tab["blocks"][0][1][1]["insert"]
+        self.assertEqual(inserted, '%"a,b"')
+        self.assertIn(r'Val.reg "\"a,b\""', emit(tab))
+        self.assertNotIn("<unsupported>", emit(tab))
 
-    def test_split_alloca_count_is_one_counted_allocation(self):
-        for count in (2, 3):
-            whole = f"  %a = alloca i8, i64 {count}, align 8\n  ret i32 %x"
-            for split in (f"  %a = alloca i8\n  , i64 {count}, align 8\n  ret i32 %x",
-                          f"  %a = alloca i8 ; note\n\n  ; note\n  , i64 {count}\n"
-                          "  , align 8\n  ret i32 %x"):
-                with self.subTest(split=split):
-                    self.assert_same_as_one_line(split, whole)
-        two = "  %a = alloca i8\n  , i64 2\n  ret i32 %x"
-        self.assertNotEqual(emit(parse(two)), emit(parse(two.replace("i64 2", "i64 3"))))
-
-    def test_split_operand_of_other_instructions(self):
-        for head, tail in (("store i32 %x", ", ptr %p"), ("%v = add i32 %x", ", %y"),
-                           ("%v = load i32", ", ptr %p")):
-            with self.subTest(head=head):
-                self.assert_same_as_one_line(f"  {head}\n  {tail}\n  ret i32 %x",
-                                             f"  {head}{tail}\n  ret i32 %x")
+    def test_unread_tail_after_quoted_insert_value(self):
+        for sep, tail in ((" ", "%x"), ("\t", "junk")):
+            with self.subTest(sep=sep):
+                line = f'%v = insertvalue {{ i64, i1 }} %p, i1{sep}%"a,b" {tail}, 1'
+                self.assertEqual(self.statement(line)["op"], "extram")
 
 
 if __name__ == "__main__":

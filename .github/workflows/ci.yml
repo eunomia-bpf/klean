@@ -193,16 +193,20 @@ jobs:
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
           python3 tests/binary/test_import_addend.py
+          python3 tests/binary/test_address_move_rex.py
+          lake env lean -DwarningAsError=true tests/binary/address_move_rex.lean
           python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 -m unittest tests/summary/test_production_replay.py
           python3 tests/extractor/test_constant_operand.py
           python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_load_whitespace.py
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
+          python3 tests/extractor/test_indirectbr.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_call_fields.py
           python3 tests/extractor/test_read_templates.py
@@ -280,7 +284,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
-          python3 tests/extractor/test_linked_sites.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
@@ -300,9 +304,15 @@ jobs:
           python3 tests/resource/test_linked_counter.py
           python3 tests/resource/test_linked_resource.py
           python3 tests/resource/test_preempt_paths.py
+          python3 tests/resource/test_preemption_ledger.py
+      - name: LKM module certificate replay
+        run: |
+          python3 tests/resource/test_lkm_module_cert.py
+          python3 -m unittest tests/resource/test_module_cert_and_a2.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
+          lake env lean -DwarningAsError=true tests/boot/alternative.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
           lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean

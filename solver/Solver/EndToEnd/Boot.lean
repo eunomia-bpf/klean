@@ -1,4 +1,5 @@
-import Solver.Machine.Image
+import Solver.Core.Submachine
+import Solver.Machine.Relocation
 
 /-!
 Entry code of a linked image. A certificate lists, for each instruction address,
@@ -377,4 +378,247 @@ theorem elf_protected_safety {M : MachineSemantics P} {init : MachineState P}
   · exact early s h.1
   · exact body h reached exit s rest
 
+/-! Relocated entry bytes may be checked directly. If the sealed windows
+avoid every relocated field, the linked certificate works for any admissible
+table. Initial memory must still contain the relocated image. -/
+open Solver.Machine.Relocation
+
+/-- Entry safety when the certificate reads relocated instruction bytes. -/
+theorem elf_relocated_safety {M : MachineSemantics P} {init : MachineState P}
+    {file : ByteArray} {physical : Bool} {img out : Image} {rs : List Record} {fs : List Fix}
+    {before : PhysicalMemory} {keep : Nat → Bool} {reset : D.A} {c : Cert D}
+    {Safe : MachineState P → Prop}
+    (parsed : parse file physical = some img)
+    (relocated : relocate img rs = some (fs, out))
+    (ok : check D out keep reset c = true)
+    (memory : init.memory = load out before)
+    (protects : Protects M init out keep)
+    (runs : Executes D M init c)
+    (start : I.pc init = out.entry) (state : D.holds reset init)
+    (early : ∀ s, InEntry D c s → Safe s)
+    (body : ∀ h, Reachable M init h → AtExit D out keep c h →
+      ∀ s, Reachable M h s → Safe s) :
+    ∀ s, Reachable M init s → Safe s := by
+  have layout : Solver.Machine.Image.check out = true := by
+    obtain ⟨_, _, rfl⟩ := relocate_sound relocated
+    exact patch_check (parse_check parsed) fs
+  exact boot_safety D ok (memory ▸ (load_loaded layout before).sealed keep)
+    protects runs start state early body
+
+private theorem window_congr {a b : Image} {keep : Nat → Bool}
+    (h : ∀ x, sealedByte a keep x = sealedByte b keep x) (start n : Nat) :
+    window a keep start n = window b keep start n := by
+  induction n generalizing start with
+  | zero => rfl
+  | succ n ih => simp [window, h, ih]
+
+/-- A certificate whose bytes avoid every relocated field has the same verdict
+    before and after relocation. -/
+theorem check_relocated {img out : Image} {rs : List Record} {fs : List Fix}
+    (relocated : relocate img rs = some (fs, out)) {keep : Nat → Bool}
+    (clear : ∀ a, keep a = true → touched fs a = none) (reset : D.A) (c : Cert D) :
+    check D out keep reset c = check D img keep reset c := by
+  obtain ⟨_, ok, rfl⟩ := relocate_sound relocated
+  have same := window_congr (sealedByte_untouched ok clear)
+  have node : checkNode D (patch img fs) keep c = checkNode D img keep c := by
+    funext n
+    simp only [checkNode, same]
+  simp only [check, node]
+  rfl
+
+/-- Check once on the linked file, then conclude for any relocation of it. -/
+theorem elf_position_independent_safety {M : MachineSemantics P} {init : MachineState P}
+    {file : ByteArray} {physical : Bool} {img out : Image} {rs : List Record} {fs : List Fix}
+    {before : PhysicalMemory} {keep : Nat → Bool} {reset : D.A} {c : Cert D}
+    {Safe : MachineState P → Prop}
+    (parsed : parse file physical = some img)
+    (ok : check D img keep reset c = true)
+    (relocated : relocate img rs = some (fs, out))
+    (clear : ∀ a, keep a = true → touched fs a = none)
+    (memory : init.memory = load out before)
+    (protects : Protects M init out keep)
+    (runs : Executes D M init c)
+    (start : I.pc init = img.entry) (state : D.holds reset init)
+    (early : ∀ s, InEntry D c s → Safe s)
+    (body : ∀ h, Reachable M init h → AtExit D out keep c h →
+      ∀ s, Reachable M h s → Safe s) :
+    ∀ s, Reachable M init s → Safe s := by
+  have entry : out.entry = img.entry := by
+    obtain ⟨_, _, rfl⟩ := relocate_sound relocated
+    rfl
+  exact elf_relocated_safety D parsed relocated
+    ((check_relocated D relocated clear reset c).trans ok) memory protects runs
+    (start.trans entry.symm) state early body
+
 end Solver.EndToEnd.Boot
+
+/-! Processors boot from the same sealed image, potentially with different
+instruction sets and start addresses. A processor may stay parked indefinitely.
+Each can rely on the others' certificates while proving the joint invariant. -/
+namespace Solver.EndToEnd.Bringup
+open Solver.Core Solver.Machine.Image Solver.EndToEnd.Boot
+
+variable {P : Platform}
+
+/-- The machine restricted to steps taken from states satisfying `J`. -/
+def guard (M : MachineSemantics P) (J : MachineState P → Prop) : MachineSemantics P :=
+  ⟨fun s l t => J s ∧ M.step s l t⟩
+
+theorem reachable_trans {M : MachineSemantics P} {a b c : MachineState P}
+    (h : Reachable M a b) (k : Reachable M b c) : Reachable M a c :=
+  let ⟨_, h⟩ := h
+  let ⟨_, k⟩ := k
+  ⟨_, h.trans k⟩
+
+/-- If `J` holds wherever the restricted machine can go, the restriction removes
+    no execution. So premises may assume `J` without assuming it is invariant. -/
+theorem guard_complete {M : MachineSemantics P} {J : MachineState P → Prop}
+    {init : MachineState P} (holds : ∀ s, Reachable (guard M J) init s → J s) :
+    ∀ s, Reachable M init s → Reachable (guard M J) init s := by
+  apply Reachable.invariant_induction
+  · exact .refl _
+  · intro s l t reached step
+    exact reached.step ⟨holds s reached, step⟩
+
+theorem guard_sound {M : MachineSemantics P} {J : MachineState P → Prop}
+    {init : MachineState P} :
+    ∀ s, Reachable (guard M J) init s → Reachable M init s :=
+  fun _ reached => Reachable.of_subset (small := guard M J) (fun _ _ _ step => step.2) reached
+
+/-- One processor: its instruction set, certificate, start address, reset state
+    and the states in which it has not been released. -/
+structure Processor (P : Platform) where
+  isa : Isa P
+  domain : Domain isa
+  cert : Cert domain
+  start : Nat
+  reset : domain.A
+  dormant : MachineState P → Prop
+
+namespace Processor
+variable (p : Processor P)
+
+/-- The certificate is checked against the shared image from this start address. -/
+def check (img : Image) (keep : Nat → Bool) : Bool :=
+  Boot.check p.domain { img with entry := p.start } keep p.reset p.cert
+
+def Woken (s : MachineState P) : Prop :=
+  p.isa.pc s = p.start ∧ p.domain.holds p.reset s
+
+/-- A step from a parked state leaves the processor parked or at its start. -/
+def Wakes (M : MachineSemantics P) (init : MachineState P) : Prop :=
+  ∀ s l t, Reachable M init s → p.dormant s → M.step s l t →
+    p.dormant t ∨ p.Woken t
+
+/-- Parked, inside its entry code, or past a declared exit of it. -/
+def Status (img : Image) (keep : Nat → Bool) (M : MachineSemantics P)
+    (init s : MachineState P) : Prop :=
+  p.dormant s ∨ InEntry p.domain p.cert s ∨
+    ∃ h, Reachable M init h ∧ AtExit p.domain img keep p.cert h ∧ Reachable M h s
+
+/-- Track a witness on either side of the step that releases a processor. -/
+private theorem history {M : MachineSemantics P} {init : MachineState P}
+    {Gate : MachineState P → Prop} (first : p.dormant init ∨ Gate init)
+    (release : ∀ s l t, Reachable M init s → p.dormant s → M.step s l t →
+      p.dormant t ∨ Gate s ∨ Gate t) :
+    ∀ s, Reachable M init s →
+      p.dormant s ∨ ∃ g, Reachable M init g ∧ Gate g ∧ Reachable M g s := by
+  have both : ∀ s, Reachable M init s → Reachable M init s ∧
+      (p.dormant s ∨ ∃ g, Reachable M init g ∧ Gate g ∧ Reachable M g s) := by
+    apply Reachable.invariant_induction
+    · exact ⟨.refl _, first.imp_right fun h => ⟨init, .refl _, h, .refl _⟩⟩
+    rintro s l t ⟨reached, here⟩ step
+    refine ⟨reached.step step, ?_⟩
+    rcases here with parked | ⟨g, before, gate, rest⟩
+    · rcases release s l t reached parked step with still | gate | gate
+      · exact .inl still
+      · exact .inr ⟨s, reached, gate, (Reachable.refl s).step step⟩
+      · exact .inr ⟨t, reached.step step, gate, .refl _⟩
+    · exact .inr ⟨g, before, gate, rest.step step⟩
+  exact fun s reached => (both s reached).2
+
+theorem status {M : MachineSemantics P} {init : MachineState P} {img : Image}
+    {keep : Nat → Bool}
+    (ok : p.check img keep = true)
+    (loaded : Sealed img keep init.memory)
+    (protects : Protects M init img keep)
+    (runs : Executes p.domain M init p.cert)
+    (first : p.dormant init ∨ p.Woken init)
+    (wakes : p.Wakes M init) :
+    ∀ s, Reachable M init s → p.Status img keep M init s := by
+  intro s reached
+  rcases p.history first (fun x l y r h step =>
+      (wakes x l y r h step).imp_right Or.inr) s reached with parked | ⟨w, before, woken, rest⟩
+  · exact Or.inl parked
+  have later : ∀ {x}, Reachable M w x → Reachable M init x := reachable_trans before
+  refine Or.inr ?_
+  rcases reach_split p.domain (M := M) (init := w) (img := { img with entry := p.start })
+      ok (protects.reachable loaded w before)
+      (fun x l y r step => protects x l y (later r) step)
+      (fun x l y r here step => runs x l y (later r) here step)
+      woken.1 woken.2 s rest with inside | ⟨h, exit, at_, after⟩
+  · exact Or.inl inside
+  · exact Or.inr ⟨h, later exit, at_, after⟩
+
+theorem Status.unguard {img : Image} {keep : Nat → Bool} {M : MachineSemantics P}
+    {J : MachineState P → Prop} {init s : MachineState P}
+    (h : p.Status img keep (guard M J) init s) : p.Status img keep M init s := by
+  refine h.imp_right (Or.imp_right ?_)
+  rintro ⟨x, before, exit, after⟩
+  exact ⟨x, guard_sound _ before, exit, guard_sound _ after⟩
+
+/-- Whatever holds at every releasing step holds at some state before any state
+    in which an initially parked processor is no longer parked. -/
+theorem released_after {M : MachineSemantics P} {init : MachineState P}
+    {Gate : MachineState P → Prop} (parked : p.dormant init)
+    (release : ∀ s l t, Reachable M init s → p.dormant s → M.step s l t →
+      p.dormant t ∨ Gate s) :
+    ∀ s, Reachable M init s →
+      p.dormant s ∨ ∃ g, Reachable M init g ∧ Gate g ∧ Reachable M g s :=
+  p.history (.inl parked) fun s l t r h step => (release s l t r h step).imp_right Or.inl
+
+end Processor
+
+variable {ι : Type}
+
+/-- The sealed bytes are intact and every processor is accounted for. Premises of
+    the composition may use this of the state a step is taken from. -/
+def Joint (cpu : ι → Processor P) (img : Image) (keep : Nat → Bool)
+    (M : MachineSemantics P) (init s : MachineState P) : Prop :=
+  Sealed img keep s.memory ∧ ∀ i, (cpu i).Status img keep M init s
+
+/-- The certificates of all processors compose in every interleaving. -/
+theorem all_joint {M : MachineSemantics P} {init : MachineState P} {img : Image}
+    {keep : Nat → Bool} (cpu : ι → Processor P)
+    (ok : ∀ i, (cpu i).check img keep = true)
+    (loaded : Sealed img keep init.memory)
+    (protects : Protects (guard M (Joint cpu img keep M init)) init img keep)
+    (runs : ∀ i, Executes (cpu i).domain (guard M (Joint cpu img keep M init)) init (cpu i).cert)
+    (first : ∀ i, (cpu i).dormant init ∨ (cpu i).Woken init)
+    (wakes : ∀ i, (cpu i).Wakes (guard M (Joint cpu img keep M init)) init) :
+    ∀ s, Reachable M init s → Joint cpu img keep M init s := by
+  have inside : ∀ s, Reachable (guard M (Joint cpu img keep M init)) init s →
+      Joint cpu img keep M init s := fun s reached =>
+    ⟨protects.reachable loaded s reached, fun i =>
+      ((cpu i).status (ok i) loaded protects (runs i) (first i) (wakes i) s reached).unguard⟩
+  exact fun s reached => inside s (guard_complete inside s reached)
+
+/-- The same composition from the ELF file, concluding a safety property from the
+    joint position of the processors. -/
+theorem elf_bringup_safety {M : MachineSemantics P} {init : MachineState P}
+    {file : ByteArray} {physical : Bool} {img : Image} {before : PhysicalMemory}
+    {keep : Nat → Bool} {Safe : MachineState P → Prop} (cpu : ι → Processor P)
+    (parsed : parse file physical = some img)
+    (ok : ∀ i, (cpu i).check img keep = true)
+    (memory : init.memory = load img before)
+    (protects : Protects (guard M (Joint cpu img keep M init)) init img keep)
+    (runs : ∀ i, Executes (cpu i).domain (guard M (Joint cpu img keep M init)) init (cpu i).cert)
+    (first : ∀ i, (cpu i).dormant init ∨ (cpu i).Woken init)
+    (wakes : ∀ i, (cpu i).Wakes (guard M (Joint cpu img keep M init)) init)
+    (safe : ∀ s, Reachable M init s → Joint cpu img keep M init s → Safe s) :
+    ∀ s, Reachable M init s → Safe s := fun s reached =>
+  safe s reached (all_joint cpu ok
+    (memory ▸ (load_loaded (parse_check parsed) before).sealed keep)
+    protects runs first wakes s reached)
+
+end Solver.EndToEnd.Bringup

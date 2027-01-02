@@ -119,6 +119,13 @@ def result_range(fn):
     lo, hi = int(match[2]) % modulus, int(match[3]) % modulus
     return (lo, hi) if lo != hi else None
 
+def has_result_range(fn):
+    """True when the return type carries a range, regardless of noundef."""
+    head = fn["header"]
+    return (re.search(r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0])
+            is not None and fn["ret"] == "i" + re.search(
+                r"\brange\(i(1|8|16|32|64) (-?\d+), (-?\d+)\)", head.partition("@")[0]).group(1))
+
 
 def plain_reads(fn):
     """Straight-line scalar reads, excluding volatile, atomic and constant expressions."""
@@ -234,8 +241,8 @@ def body_candidates(elf, ir, loads, population=None):
         annotated = any(
             ins.get("attachments") for _, block in fn["blocks"] for ins in block if ins["op"] == "load")
         signature = poisonable_signature(fn)
-        interval = result_range(fn) if signature and not annotated else None
-        yield dict(name=name, body_only=signature or annotated, result_range=interval,
+        interval = result_range(fn) if not annotated else None
+        yield dict(name=name, body_only=signature or annotated or has_result_range(fn), result_range=interval,
                    unit=unit, pc=pc, size=size, segment=segment, table=table,
                    literal=literal, void=void, compare="icmp" in ops, select="select" in ops, load=ptr, obj=obj,
                    slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
@@ -442,8 +449,8 @@ def validate(path, ir, work, population=None):
             yield from replay(batch, work)
 
 
-def report(receipts, population=None):
-    """Count PCs once. Conditional jumps and moves can also occur in read proofs."""
+def _scoped_report(receipts):
+    """Count PCs once within one reporting scope."""
     by_kind = defaultdict(set)
     branching, flags, void = set(), set(), set()
     for row in receipts:
@@ -461,11 +468,29 @@ def report(receipts, population=None):
     symbolic = by_kind["universal_symbolic"] - constants - memory
     universal = constants | symbolic | memory
     specific = by_kind["specific_input"] - universal
-    return dict(population or {}, universal_const=len(constants), universal_symbolic=len(symbolic),
+    return dict(universal_const=len(constants), universal_symbolic=len(symbolic),
                 universal_branching=len(branching & universal), universal_memory=len(memory),
                 universal_setcc=len(flags & universal), universal_void=len(void & universal),
                 universal_total=len(universal), sample_only=len(specific),
                 contract_transfers=len(universal), receipts=len(receipts))
+
+
+def report(receipts, population=None):
+    """Count PCs once per scope. Projection-only receipts never enter default totals."""
+    default = [row for row in receipts if not row.get("body_only")]
+    body = [row for row in receipts if row.get("body_only")]
+    totals = _scoped_report(default)
+    body_totals = _scoped_report(body)
+    return dict(population or {}, **totals,
+                body_universal_const=body_totals["universal_const"],
+                body_universal_symbolic=body_totals["universal_symbolic"],
+                body_universal_branching=body_totals["universal_branching"],
+                body_universal_memory=body_totals["universal_memory"],
+                body_universal_setcc=body_totals["universal_setcc"],
+                body_universal_void=body_totals["universal_void"],
+                body_universal_total=body_totals["universal_total"],
+                body_sample_only=body_totals["sample_only"],
+                body_receipts=body_totals["receipts"])
 
 
 def main():

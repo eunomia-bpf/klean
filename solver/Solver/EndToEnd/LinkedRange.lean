@@ -175,3 +175,57 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
   exact ⟨cost ▸ verified ck ready, fun _ _ path => ((rule p i ck).replay ready path).1⟩
 
 end Solver.EndToEnd.LinkedRange
+
+/-! A taken back edge and its scalar header share the checked table and
+the original store. The header falls through and leaves the CPU live. -/
+namespace Solver.EndToEnd.LinkedBackedge
+open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
+open Solver.EndToEnd.LinkedGraph
+
+variable {p : Platform} {i : CpuId} {g : Table}
+
+theorem backedge_header {s t u : State p} {l : Label}
+    (ok : Good g s i)
+    (step : (machine p i g true).step s l t)
+    (back : (cpu t i).rip.toNat < (cpu s i).rip.toNat)
+    (headerScalar : ∀ b a, ((cpu t i).rip, b) ∈ g → decodeNode b = some a →
+      ∃ a', a = .scalar a' ∧ a'.terminal = false)
+    (headerStep : (machine p i g true).step t .tau u) :
+    (cpu u i).mem = (cpu s i).mem ∧ u.memory = s.memory ∧
+    (cpu t i).rip.toNat < (cpu s i).rip.toNat ∧
+    ∃ b a', ((cpu t i).rip, b) ∈ g ∧ decodeNode b = some (.scalar a') ∧
+      a'.terminal = false ∧
+      (cpu u i).rip = (cpu t i).rip + BitVec.ofNat 64 b.length ∧
+      (cpu u i).stopped = false := by
+  obtain ⟨goodT, memT, ramT, _⟩ := advance ok step
+  obtain ⟨_, more, b, a, mem, dec, check, rfl⟩ := checked_step goodT headerStep
+  obtain ⟨a', rfl, hterm⟩ := headerScalar b a mem dec
+  have live : (cpu t i).stopped = false := (goodT.2.2.2 more).1
+  have legal : a'.op.lockIllegal = false := by
+    simpa only [Bool.not_eq_true'] using (Bool.and_eq_true_iff.mp check).2
+  obtain ⟨same, next⟩ := Action.frame a' b.length (cpu t i) live legal
+  refine ⟨?_, ?_, back, b, a', mem, dec, hterm, ?_⟩
+  · simpa only [cpu_install, Node.run] using same.trans memT
+  · exact (congrArg mirror same).trans (goodT.1.symm.trans ramT)
+  · simpa only [cpu_install, Node.run] using next hterm
+
+/-- The header step exists whenever the invocation has not ended. -/
+theorem backedge_header_step {s t : State p}
+    (ok : Good g s i)
+    (step : (machine p i g true).step s l t)
+    (back : (cpu t i).rip.toNat < (cpu s i).rip.toNat)
+    (more : code t i ≠ [])
+    (headerScalar : ∀ b a, ((cpu t i).rip, b) ∈ g → decodeNode b = some a →
+      ∃ a', a = .scalar a' ∧ a'.terminal = false) :
+    ∃ u, (machine p i g true).step t .tau u ∧
+      (cpu u i).mem = (cpu s i).mem ∧ u.memory = s.memory ∧
+      (cpu t i).rip.toNat < (cpu s i).rip.toNat ∧
+      ∃ b a', ((cpu t i).rip, b) ∈ g ∧ decodeNode b = some (.scalar a') ∧
+        a'.terminal = false ∧
+        (cpu u i).rip = (cpu t i).rip + BitVec.ofNat 64 b.length ∧
+        (cpu u i).stopped = false := by
+  obtain ⟨goodT, _, _, _⟩ := advance ok step
+  obtain ⟨u, headerStep⟩ := progress goodT more
+  exact ⟨u, headerStep, backedge_header ok step back headerScalar headerStep⟩
+
+end Solver.EndToEnd.LinkedBackedge

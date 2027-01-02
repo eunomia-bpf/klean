@@ -63,6 +63,11 @@ example (i : Nat) (s : LinkedSlot) (h : linked[i]? = some s) :
       s.implementation ∈ table.targets :=
   Table.boundSlot (read := fun o => file.field o 8) (by decide +kernel) (by decide +kernel) i s h
 
+-- Neither an absent binding nor an empty slot list certifies dispatch.
+example : table.matches linked (fun o => if o == 192 then none else file.field o 8) = false := by
+  decide +kernel
+example : Table.matches ⟨[], [], []⟩ [] (fun _ => none) = false := by decide +kernel
+
 -- Valid targets in the wrong positions do not bind a linked column.
 example : table.matches linked (fun o => file.field (o + 8) 8) = false := by decide +kernel
 example : table.matches [⟨192, rightPC, rightPC⟩, ⟨184, leftPC, leftPC⟩, ⟨200, leftPC, leftPC⟩]
@@ -109,6 +114,12 @@ example : LinkedDispatch.matchesImport (program [rightPC, leftPC, leftPC]) 0 cal
     slot rows = false := by decide +kernel
 example : LinkedDispatch.matchesImport (program table.initial) 0 call
     slot rows.reverse = false := by decide +kernel
+
+example : LinkedDispatch.matchesImport (program []) 0 call slot [] = false := by decide +kernel
+example : LinkedDispatch.matchesImport (program table.initial) 0 { call with args := [.null] }
+    slot rows = false := by decide +kernel
+example : LinkedDispatch.matchesImport (program table.initial) 0 { call with ret := some (.i 32) }
+    slot rows = false := by decide +kernel
 
 private def read {p : Platform} (s : State p) (k : Nat) : Nat :=
   (pointer (slot k)).load s.memory 0

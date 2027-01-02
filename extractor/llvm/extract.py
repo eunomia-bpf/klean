@@ -656,12 +656,17 @@ def parse_alloca(body):
     return {"ty": ty, "count": count, "count_ty": count_ty, "align": align}
 
 
-def resolve_alloca_ty(ty, types):
-    """Expand a named type to its definition; leave other types as-is."""
-    seen = set()
-    while isinstance(ty, str) and ty.startswith("%") and ty in types and ty not in seen:
-        seen.add(ty)
-        ty = types[ty]
+def resolve_alloca_ty(ty, types, active=frozenset()):
+    """Expand named elements inside arrays and records, leaving cycles unresolved."""
+    if not isinstance(ty, str) or "%" not in ty:
+        return ty
+    if ty in types and ty not in active:
+        return resolve_alloca_ty(types[ty], types, active | {ty})
+    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
+        return f"[{m[1]} x {resolve_alloca_ty(m[2], types, active)}]"
+    if ty.startswith("{") and ty.endswith("}"):
+        fields = (resolve_alloca_ty(f.strip(), types, active) for f in split_top(ty[1:-1]))
+        return "{ " + ", ".join(fields) + " }"
     return ty
 
 

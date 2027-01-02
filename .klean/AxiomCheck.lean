@@ -37,9 +37,7 @@ import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
-import Solver.EndToEnd.Bringup
 import Solver.EndToEnd.CallResource
-import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
@@ -126,12 +124,9 @@ import Solver.Machine.Device.PolledIsolation
 import Solver.Machine.Device.PolledStream
 import Solver.Machine.Device.ReadyPrefix
 import Solver.EndToEnd.TranslatedBlock
-import Solver.EndToEnd.PagedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
-import Solver.EndToEnd.CopyReplay
-import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.PostedSplit
@@ -139,7 +134,6 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
-import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -581,6 +575,7 @@ run_meta do
     ``Klean.Llvm.Mem.loadLE_alloc,
     ``Klean.Llvm.Mem.lt_next,
     ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.applyInstr_voidCall,
     ``Klean.Llvm.applyInstr_varList,
     ``Klean.Llvm.runBlock_wf,
     ``Klean.Llvm.store_writes,
@@ -1649,6 +1644,10 @@ run_meta do
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Import.receipt,
+    ``Solver.CallGraph.Relocation.spaced,
+    ``Solver.CallGraph.Relocation.Spaced.join,
+    ``Solver.CallGraph.Relocation.Entry.uniqueOf,
+    ``Solver.CallGraph.Relocation.checkedCons,
     ``Solver.CallGraph.Relocation.Column.bound,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
@@ -1828,6 +1827,7 @@ run_meta do
     ``Solver.Certificate.CounterTransfer.reducible,
     ``Solver.Certificate.CounterTransfer.transfer,
     ``Solver.Certificate.CounterTransfer.connects_walk,
+    ``Solver.Certificate.CounterTransfer.Route.sound,
     ``Solver.Certificate.CounterTransfer.routed]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

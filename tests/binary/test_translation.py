@@ -209,7 +209,10 @@ join:
             population, universal_const=3, universal_symbolic=18, universal_branching=4,
             universal_memory=3, universal_setcc=1, universal_void=0,
             universal_total=24, sample_only=2, contract_transfers=24,
-            receipts=29)
+            receipts=29, body_universal_const=0, body_universal_symbolic=0,
+            body_universal_branching=0, body_universal_memory=0, body_universal_setcc=0,
+            body_universal_void=0, body_universal_total=0, body_sample_only=0,
+            body_receipts=0)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)
@@ -341,6 +344,36 @@ def test_result_ranges():
     }, "i32 %x")
     assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
         ("wrap", "universal_symbolic", (2**32 - 1, 2))]
+    # noundef must not hide a result range: a return of 1 satisfies [0,2),
+    # a return of 2 earns neither a universal nor a sample receipt, with
+    # and without noundef.
+    ok_term, bad_term = "  ret i32 1", "  ret i32 2"
+    rows = check_pairs({
+        "noundef_ok": ("noundef range(i32 0, 2) i32", "mov $1,%eax; ret", "mov $2,%eax; ret", ok_term),
+        "noundef_bad": ("noundef range(i32 0, 2) i32", "mov $2,%eax; ret", "mov $1,%eax; ret", bad_term),
+        "plain_ok": ("range(i32 0, 2) i32", "mov $1,%eax; ret", "mov $2,%eax; ret", ok_term),
+        "plain_bad": ("range(i32 0, 2) i32", "mov $2,%eax; ret", "mov $1,%eax; ret", bad_term),
+    }, "")
+    assert [(r["name"], r["kind"], r["bounds"]) for r in rows] == [
+        ("noundef_ok", "universal_constant", (0, 2)),
+        ("plain_ok", "universal_constant", (0, 2))]
+
+def test_report_partitions_body_only():
+    # One projection-only PC, one default PC, one PC in both scopes: the
+    # body-only receipt must not raise default transfers or sample counts.
+    receipts = [
+        {"pc": 0x1000, "kind": "universal_constant", "body_only": True},
+        {"pc": 0x2000, "kind": "universal_symbolic"},
+        {"pc": 0x3000, "kind": "universal_constant"},
+        {"pc": 0x3000, "kind": "universal_constant", "body_only": True},
+        {"pc": 0x4000, "kind": "specific_input", "body_only": True},
+        {"pc": 0x5000, "kind": "specific_input"},
+    ]
+    totals = tv.report(receipts)
+    assert totals["contract_transfers"] == 2
+    assert totals["universal_total"] == 2 and totals["sample_only"] == 1
+    assert totals["body_universal_total"] == 2 and totals["body_sample_only"] == 1
+    assert totals["body_universal_const"] == 2 and totals["body_receipts"] == 3
 
 
 if __name__ == "__main__":
@@ -351,3 +384,4 @@ if __name__ == "__main__":
     test_read_paths()
     test_scalar_guards_and_frames()
     test_result_ranges()
+    test_report_partitions_body_only()

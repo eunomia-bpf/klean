@@ -1069,7 +1069,8 @@ def linked (file : File) (f : Fn) (obj : Option Object) : Bool :=
       | .load _ (.reg _) _ => true
       | .binop _ _ _ x y | .icmp _ _ x y | .icmpSameSign _ _ x y => value x && value y
       | .select c _ x y => value c && value x && value y
-      | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .freeze _ v => value v
+      | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .freeze _ v
+      | .ptrtoint _ v => value v
       | .gep _ (.reg _) steps => steps.all fun step => value step.value
       | _ => false
 

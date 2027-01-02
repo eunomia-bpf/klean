@@ -547,7 +547,7 @@ exit:
         body = "  %a = ptrtoint ptr %p to i32\n  ret void"
         def emit(layout):
             return extract.emit_insn(function(body, layout)["blocks"][0][1][0])
-        self.assertIn("Instr.trunc 64 32", emit("e-p:64:64"))
+        self.assertIn("Instr.ptrtoint 32", emit("e-p:64:64"))
         for layout in ("e-p:32:32", "e-p:64:64-ni:0"):
             self.assertIn("Instr.extram", emit(layout))
 

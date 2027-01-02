@@ -349,7 +349,7 @@ private theorem StateBelow.havoc {r t : Rt} (h : StateBelow r t) (name : Option 
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. | .ptrtoint .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -360,7 +360,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked | insertvalue => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked | insertvalue | ptrtoint => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢

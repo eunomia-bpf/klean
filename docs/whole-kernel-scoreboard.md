@@ -366,7 +366,7 @@ at `fd5a8393` gives the following overlapping scopes relative to the
 | Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 89,733 | +19,082 | −27.008818% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
-sources (4,238 lines) into hosts now containing 5,122 lines. The totals
+sources (4,238 lines) into hosts now containing 5,254 lines. The totals
 already include those hosts. `523a60f0` externalized the 23,548 baseline
 eDieSeL lines. The 87-line saving with Python at `3a2c62e9` is already
 included. File removals, moves and externalization earn no extra credit.

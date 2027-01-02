@@ -682,17 +682,41 @@ def parse_alloca(body):
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
-    """Expand named elements inside arrays and records, leaving cycles unresolved."""
+    """Expand named elements inside arrays and records, leaving cycles unresolved.
+
+    Iterative so a deep named-type chain does not hit the recursion limit.
+    `active` is the chain of named types currently being expanded; a name
+    already on the chain is left unresolved, as before.
+    """
     if not isinstance(ty, str) or "%" not in ty:
         return ty
-    if ty in types and ty not in active:
-        return resolve_alloca_ty(types[ty], types, active | {ty})
-    if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
-        return f"[{m[1]} x {resolve_alloca_ty(m[2], types, active)}]"
-    if ty.startswith("{") and ty.endswith("}"):
-        fields = (resolve_alloca_ty(f.strip(), types, active) for f in split_top(ty[1:-1]))
-        return "{ " + ", ".join(fields) + " }"
-    return ty
+    # Stack of actions, evaluated last-in-first-out; each action appends
+    # exactly one result. Rebuild actions sit below their child actions
+    # so they run once every child result is on the stack.
+    stack = [("eval", ty, active)]
+    results = []
+    while stack:
+        action = stack.pop()
+        if action[0] == "array":
+            results.append(f"[{action[1]} x {results.pop()}]")
+        elif action[0] == "record":
+            fields = [results.pop() for _ in range(action[1])][::-1]
+            results.append("{ " + ", ".join(fields) + " }")
+        else:
+            _, payload, act = action
+            if payload in types and payload not in act:
+                stack.append(("eval", types[payload], act | {payload}))
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", payload):
+                stack.append(("array", m[1]))
+                stack.append(("eval", m[2], act))
+            elif payload.startswith("{") and payload.endswith("}"):
+                fields = split_top(payload[1:-1])
+                stack.append(("record", len(fields)))
+                for f in reversed(fields):
+                    stack.append(("eval", f.strip(), act))
+            else:
+                results.append(payload)
+    return results[0]
 
 
 PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")

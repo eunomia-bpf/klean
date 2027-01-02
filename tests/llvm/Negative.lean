@@ -182,13 +182,17 @@ example : runEntry wrongReturn 10 [3] = some 99 := by decide
   | none => false)
 -- memcpy with overlapping ranges is rejected.
 #guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
-  | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
-        [(.reg "p"), (.int 64 1), (.int 32 4), (.int 1 0)], none, false⟩)).isNone
+  | some st =>
+      match applyInstr st (some "q") (.gep (.i 8) (.reg "p") [⟨.i 64, .int 64 1⟩]) with
+      | some st' => (applyInstr st' none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
+          [(.reg "p"), (.reg "q"), (.int 32 4), (.int 1 0)], none, false⟩)).isNone
+      | none => false
   | none => false)
 -- memcpy of zero bytes from an unknown source is accepted (no access).
-#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+#guard (match applyInstr { empty with regs := [("far", .word 999)] } (some "p")
+    (.alloca (.i 32) none) with
   | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
-        [(.reg "p"), (.int 64 999), (.int 32 0), (.int 1 0)], none, false⟩)).isSome
+        [(.reg "p"), (.reg "far"), (.int 32 0), (.int 1 0)], none, false⟩)).isSome
   | none => false)
 -- memcpy with a poison length is rejected.
 #guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with

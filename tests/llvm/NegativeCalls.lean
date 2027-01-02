@@ -96,7 +96,7 @@ private def empty : Rt := { mem := Mem.empty }
 -- A memory intrinsic that returns a word is not a void call: the
 -- `ret.isNone` guard rejects it instead of treating it as a step.
 #guard (applyInstr empty none (.call ⟨.fn "llvm.memset.p0.i32",
-    [(.int 64 0), (.int 8 0), (.int 64 0), (.int 1 0)], some (.i 32), false⟩)).isNone
+    [.null, (.int 8 0), (.int 32 0), (.int 1 0)], some (.i 32), false⟩)).isNone
 -- A `lifetime.end` marker with no argument has no object to forget, so
 -- it rejects rather than stepping over.
 #guard (applyInstr empty none (.call ⟨.fn "llvm.lifetime.end.p0", [], some (.i 1), false⟩)).isNone

@@ -2539,6 +2539,22 @@ def assumption(ins):
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
 
 
+MEMORY_INTRINSIC = re.compile(
+    r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
+
+
+def mistyped_memory_call(ins):
+    """A byte-modeled memory intrinsic whose declared operand types differ
+    from its overload. The emitted operands no longer carry a register's
+    type, so this is the last place to see them. The evaluator itself
+    rejects a wrong argument count."""
+    match = not ins["indirect"] and MEMORY_INTRINSIC.fullmatch(ins["callee"])
+    if not match or len(ins["arg_tys"]) != 4:
+        return False
+    types = ["ptr" if ty == "ptr addrspace(0)" else ty for ty in ins["arg_tys"]]
+    return types != ["ptr", "i8" if match[1] else "ptr", match[2], "i1"]
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2782,6 +2798,9 @@ def emit_insn(ins, entry_slot=None):
         # Runs no code. Dropping the condition keeps every defined execution,
         # and a result-free step keeps statement positions.
         res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+    elif op == "call" and mistyped_memory_call(ins):
+        # Not a call either: no summary or external response may continue it.
+        body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

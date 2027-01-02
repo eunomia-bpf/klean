@@ -18,7 +18,6 @@ import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
-import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -30,13 +29,11 @@ import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
-import Solver.EndToEnd.Refinement
+import Solver.Certificate.Path
 import Solver.Flow.CallFrame
 import Solver.Core.Simulation
-import Solver.EndToEnd.RelyGuarantee
+import Solver.Core.Order
 import Solver.EndToEnd.Boot
-import Solver.EndToEnd.CallResource
-import Solver.EndToEnd.Deadlock
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedRange
@@ -49,9 +46,8 @@ import Solver.Certificate.LockCmpxchg
 import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
-import Solver.EndToEnd.StepBound
+import Solver.Flow.StepBound
 import Solver.Flow.DefinedStores
-import Solver.EndToEnd.LoadFrame
 import Solver.Flow.AccessOrder
 import Solver.EndToEnd.PrivateSlot
 import Solver.Flow.Balance
@@ -127,7 +123,6 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
-import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -332,6 +327,7 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.LinkedWrite.nonempty,
     ``Solver.EndToEnd.LinkedWrite.closed,
+    ``Solver.EndToEnd.LinkedWrite.closedOutput,
     ``Solver.EndToEnd.UserSegment.opAt_decode,
     ``Solver.EndToEnd.UserSegment.run_one,
     ``Solver.EndToEnd.UserSegment.pushes,
@@ -342,6 +338,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     ``Solver.EndToEnd.FullWrite.leg_sound,
     ``Solver.EndToEnd.FullWrite.ServicePath.sound,
+    ``Solver.EndToEnd.FullWrite.Checkpoint.sound,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -1396,11 +1393,18 @@ run_meta do
     ``Solver.Certificate.InductiveBound.Linear.distanceStep_sound,
     ``Solver.Certificate.InductiveBound.Linear.directEntry,
     ``Solver.Certificate.InductiveBound.Sentinel.verified,
+    ``Solver.Certificate.InductiveBound.joinSegments,
+    ``Solver.Certificate.InductiveBound.ascendingRow,
+    ``Solver.Certificate.InductiveBound.Sentinel.complete,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.verified,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.responding,
+    ``Solver.Certificate.InductiveBound.Linear.Offset.returning,
     ``Solver.Certificate.LoopBound.Direct.Local.drop,
     ``Solver.Certificate.LoopBound.Direct.Steps.bound,
     ``Solver.Certificate.LoopBound.Direct.Prefix.bound,
     ``Solver.Certificate.LoopBound.Direct.resume_word,
     ``Solver.Certificate.LoopBound.Direct.verified,
+    ``Solver.Certificate.LoopBound.Direct.Pair.verified,
     ``Solver.Certificate.InductiveBound.Linear.copies_sound,
     ``Solver.Certificate.InductiveBound.Linear.needs_sound,
     ``Solver.Certificate.InductiveBound.Linear.demanded_sound,
@@ -1811,6 +1815,7 @@ run_meta do
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
     ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,
     ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,

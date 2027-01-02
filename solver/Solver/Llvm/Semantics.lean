@@ -961,7 +961,7 @@ def writesVarList (callee : String) : Bool :=
     "llvm.va_copy".toList.isPrefixOf callee.toList
 
 inductive MemIntrinsic where
-  | set | copy | move
+  | set | copy | copyInline | move
   deriving DecidableEq
 
 /-- Only default-address-space overloads have byte semantics. The second
@@ -971,7 +971,7 @@ def MemIntrinsic.parse (name : String) : Option (MemIntrinsic × Nat) := do
     | ["llvm", "memset", "p0", ty] => some (MemIntrinsic.set, ty)
     | ["llvm", "memset", "inline", "p0", ty] => some (.set, ty)
     | ["llvm", "memcpy", "p0", "p0", ty] => some (.copy, ty)
-    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copy, ty)
+    | ["llvm", "memcpy", "inline", "p0", "p0", ty] => some (.copyInline, ty)
     | ["llvm", "memmove", "p0", "p0", ty] => some (.move, ty)
     | _ => none
   match ty with
@@ -1005,15 +1005,18 @@ def MemIntrinsic.literalsFit (op : MemIntrinsic) (w : Nat) (dst src len volatile
     len.literalFits w && volatile.literalFits 1
 
 /-- Memory after a memory intrinsic. Literal operands must have the overload's
-types. Pointers, length and volatile flag must be
-defined. A zero length accesses nothing. `memcpy` ranges must be equal or
-disjoint; `memmove` has no such condition. -/
+types. Pointers, length and volatile flag must be defined. The length is
+masked to the overload width before any footprint decision, so a register
+carrying `2 ^ 32 + 2` behaves as length 2 under an `i32` overload. A zero
+length accesses nothing. Ordinary `memcpy` ranges must be equal or disjoint;
+inline `memcpy` ranges must be disjoint, since the inline form has no
+equal-range exception; `memmove` has no such condition. -/
 def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let (op, w) ← MemIntrinsic.parse name
   let [dst, src, len, volatile] := args | none
   guard (op.literalsFit w dst src len volatile)
   let d ← evalVal r 64 dst
-  let n ← evalVal r w len
+  let n ← (evalVal r w len).map (maskU w)
   let _ ← evalVal r 1 volatile
   match op with
   | .set =>
@@ -1022,10 +1025,11 @@ def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
     r.mem.fill (blockOf d) (ofsOf d) n <| match v with
       | .word x => (UInt8.ofNat x, true, false)
       | .poison => (0, true, true)
-  | .copy | .move =>
+  | .copy | .copyInline | .move =>
     let s ← evalVal r 64 src
     if n = 0 then return r.mem
-    guard (op = .move ∨ blockOf d ≠ blockOf s ∨ ofsOf d = ofsOf s ∨
+    guard (op = .move ∨ blockOf d ≠ blockOf s ∨
+      (op = .copy ∧ ofsOf d = ofsOf s) ∨
       ofsOf d + n ≤ ofsOf s ∨ ofsOf s + n ≤ ofsOf d)
     r.mem.copy (blockOf d) (ofsOf d) (blockOf s) (ofsOf s) n
 

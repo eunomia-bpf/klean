@@ -335,6 +335,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
     proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    # Snapshot before the replay loop pops accepted proposals out of `whole`.
+    internal_jump_proposals = len(whole)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -431,7 +433,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     conditional, external = replay_exits(
         elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True,
+                                  internal_jump_proposals=internal_jump_proposals)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -565,7 +568,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
         unit="distinct STT_FUNC range with an external conditional edge")
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, bounds, internal_jump_proposals=None):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
@@ -618,7 +621,10 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     report = receipt_report(proof, ledger, rows, len(ranges), property=prop,
                             unit="distinct nonempty STT_FUNC range")
     if bounds:
-        report["unit"] += " containing an internal direct jump"
+        # `Extracted` counts the full STT_FUNC inventory; the internal-JMP
+        # proposals are a separate, smaller population, recorded before
+        # replay consumed them.
+        report["internal_jump_proposals"] = internal_jump_proposals
         report["largest"] = max((r["steps"] for r in rows), default=0)
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])

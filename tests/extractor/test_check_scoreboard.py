@@ -567,7 +567,7 @@ class SubsystemConsistency(unittest.TestCase):
         self.path.write_text(
             "# T\n\n"
             + table("| Canonical sequential effects, inline assembly sites "
-                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n"), encoding="utf-8")
+                    "| 22,069 | 21,851 | 17,722 | 15,174 |\n"), encoding="utf-8")
 
     def check(self, report_text):
         self.report.write_text(report_text, encoding="utf-8")
@@ -579,7 +579,7 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertIn("superseded", errors[0])
 
     def test_missing_historical_priv_asm_count_fails(self):
-        errors = self.check("10,732 closed, superseded by 300 / 12,427.\n")
+        errors = self.check("10,732 closed, superseded by 218 / 15,174.\n")
         self.assertEqual(len(errors), 1)
         self.assertIn("334", errors[0])
 
@@ -587,21 +587,21 @@ class SubsystemConsistency(unittest.TestCase):
         errors = self.check(
             "334 PrivAsmTCB, 10,732 closed. An old note was superseded.\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("current 300", errors[0])
+        self.assertIn("current 218", errors[0])
 
     def test_wrong_current_totals_fail(self):
         errors = self.check(
-            "334 PrivAsmTCB, 10,732 closed, superseded by 301 / 12,426.\n")
+            "334 PrivAsmTCB, 10,732 closed, superseded by 219 / 15,173.\n")
         self.assertEqual(len(errors), 1)
-        self.assertIn("current 300", errors[0])
+        self.assertIn("current 218", errors[0])
 
     def test_correct_notice_passes(self):
         self.assertEqual(self.check(
-            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
-            "PrivAsmTCB and 12,427 closed.\n"), [])
+            "334 PrivAsmTCB, 10,732 closed, superseded by 218 remaining "
+            "PrivAsmTCB and 15,174 closed.\n"), [])
 
     def test_retired_totals_and_missing_report_pass(self):
-        self.assertEqual(self.check("Current: 300 PrivAsmTCB, 12,427 closed.\n"), [])
+        self.assertEqual(self.check("Current: 218 PrivAsmTCB, 15,174 closed.\n"), [])
         self.report.unlink()
         self.assertEqual(cs.check_subsystem_consistency(self.path), [])
 
@@ -612,34 +612,34 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertEqual(cs.check_subsystem_consistency(plain), [])
 
     # -- Machine-tier Current cross-check (#1735): the fixture ledger's
-    # canonical row is 22,069 | 21,769 | 15,818 | 12,427.
+    # canonical row is 22,069 | 21,851 | 17,722 | 15,174.
 
     CURRENT_TABLE = (
         "| Measure | Earlier report | After #1430 | Current |\n"
         "| --- | ---: | ---: | ---: |\n"
-        "| LocallyCertified | 21,735 | 21,769 | 21,769 |\n"
+        "| LocallyCertified | 21,735 | 21,769 | 21,851 |\n"
         "| ConditionallyMachineVerified | 15,818 | 15,818 | {current} |\n"
-        "| ClosedForProperty | 10,732 | 12,427 | 12,427 |\n")
+        "| ClosedForProperty | 10,732 | 12,427 | 15,174 |\n")
 
-    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
-              "PrivAsmTCB and 12,427 closed.\n")
+    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 218 remaining "
+              "PrivAsmTCB and 15,174 closed.\n")
 
     def test_matching_current_machine_tier_passes(self):
         self.assertEqual(
-            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            self.check(self.CURRENT_TABLE.format(current="17,722") + self.NOTICE),
             [])
 
     def test_stale_current_machine_tier_fails(self):
         errors = self.check(self.CURRENT_TABLE.format(current="14,000") + self.NOTICE)
         self.assertEqual(len(errors), 1)
         self.assertIn("line 4", errors[0])
-        self.assertIn("15,818", errors[0])
+        self.assertIn("17,722", errors[0])
 
     def test_historical_columns_do_not_matter(self):
         # A historical column holding the ledger's value (or any stale
         # total) is fine; only Current is cross-checked.
         self.assertEqual(
-            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            self.check(self.CURRENT_TABLE.format(current="17,722") + self.NOTICE),
             [])
 
     def test_current_table_without_machine_row_fails(self):
@@ -666,10 +666,21 @@ class SubsystemConsistency(unittest.TestCase):
         self.assertEqual(self.check(self.NOTICE), [])
 
     def test_tracked_current_machine_tier_matches(self):
-        # Real report: Current 17,086 against the real ledger row.
+        # Real report: newest (This replay) 17,722 against the ledger row.
         self.assertEqual(
             cs.check_subsystem_consistency(
                 ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
+    def test_this_replay_supersedes_current(self):
+        # A fresher `This replay` column wins over the older `Current`
+        # one: the ledger row carries the replay value, not `Current`.
+        table = (
+            "| Measure | Current | This replay |\n"
+            "| --- | ---: | ---: |\n"
+            "| LocallyCertified | 21,820 | 21,851 |\n"
+            "| ConditionallyMachineVerified | 17,086 | 17,722 |\n"
+            "| ClosedForProperty | 14,278 | 15,174 |\n")
+        self.assertEqual(self.check(table + self.NOTICE), [])
 
     def test_tracked_report_is_marked(self):
         self.assertEqual(

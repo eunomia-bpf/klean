@@ -902,12 +902,19 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   match term with
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
-  | .br t | .callbr _ t _ => return .jump t
+  | .br t => return .jump t
   | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
   | .switch v d cases =>
       let w ← evalVal r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
+  -- The template chooses the destination and may have effects. Neither is
+  -- modeled here, so the fallthrough label is not a sound default.
+  | .callbr .. => failure
   | .unreachable => failure
+
+/-- An unmodeled assembly branch cannot produce a successor or a result. -/
+theorem finish_callbr (r : Rt) (ret : Ty) (c : Call) (t f : String) :
+    finish r ret (.callbr c t f) = none := rfl
 
 def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with

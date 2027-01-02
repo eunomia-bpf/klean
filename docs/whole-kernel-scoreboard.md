@@ -42,7 +42,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -119,7 +119,7 @@ Every finite execution has a matching graph trace. Every reachable
 nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-`LinkedBound.Closed.bounded` gives each straight-line range a step bound on
+`LinkedBlock.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
@@ -154,7 +154,7 @@ counts graph paths without testing flag feasibility.
 ### Store range execution
 
 Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
-also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWrites.lean)
 theorem, **414** on the minimal image. The longest has 66 instructions. From a
 live entry and for each `k` up to the recorded count, the selected processor
 has exactly one execution of `k` steps. It preserves bytes outside the spans of

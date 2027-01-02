@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `b7ab47aa`. The [33-hour refresh](#provenance-refresh)
+This scoreboard is consolidated at `7d846e19`. The [33-hour refresh](#provenance-refresh)
 counts only theorems checked by the Lean 4 kernel. Heuristic searches
 and unverified proposals earn no credit. Universal (∀) results quantify
 over inputs satisfying their premises. The two BusyBox executions and
@@ -81,7 +81,7 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `b7ab47aa`.
+This refresh consolidates `origin/main` at revision `7d846e19`.
 The rows cite the revisions that produced each result. The final row
 pins the verification snapshot for the committed ledgers and source-line
 audit. The proof replays were not rerun for this refresh, except for
@@ -104,7 +104,7 @@ The `5f942f10` (`#2069`) replay is recorded in
 | [Installed callback slots under peer writes](#installed-callback-slots-under-peer-writes) | `5afc1c0b` (#2071) | 245 installation sites, 12 callees, 2 fields; counter schedules preserved under peer writes |
 | [Ranked total correctness for portable musl string scans](#ranked-total-correctness-for-portable-musl-string-scans) | `5f942f10` (#2069) | Universal `MustReach` termination for extracted `strlen` and `__strchrnul`, plus a cutpoint-certificate soundness theorem |
 | [Verified patch equivalence calculus](#verified-patch-equivalence-calculus) | `eb6340c5` (#2213) | 16 generic theorems in `Solver.Certificate.PatchEquiv`, one unbounded stream bound; first verified upstream patch: musl 1.2.5 `iconv` EUC-KR/UTF-8 bounds |
-| Current `origin/main` HEAD | `b7ab47aa` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
+| Current `origin/main` HEAD | `7d846e19` | Verification snapshot for [#1015](#comparable-source-lines-for-1015), 19 EndToEnd and 23 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -450,10 +450,10 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `b7ab47aa` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce with `--head b7ab47aa`.
+at `7d846e19` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce with `--head 7d846e19`.
 
-| Scope at `b7ab47aa` | Files | Physical lines | Delta | Reduction |
+| Scope at `7d846e19` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
 | Direct `EndToEnd/*.lean` | 59 → 19 | 14,576 → 15,455 | +879 | −6.030461% |
 | Recursive `Linked*.lean` | 35 → 23 | 8,157 → 11,413 | +3,256 | −39.916636% |

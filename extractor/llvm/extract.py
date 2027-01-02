@@ -783,6 +783,9 @@ def parse_one_insn(text, triple="", *, abi=None):
 
     if kw == "icmp":
         rest = s[len("icmp"):].strip()
+        samesign = re.match(r"samesign\s+", rest)
+        if samesign:
+            rest = rest[samesign.end():]
         m = re.match(r"^(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(.*)$", rest)
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
@@ -791,8 +794,11 @@ def parse_one_insn(text, triple="", *, abi=None):
         if len(parts) != 2 or not all(p.strip() for p in parts):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # Operands are untyped here. Preserve complete constant expressions.
-        return {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
-                "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        cmp = {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
+               "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        if samesign:
+            cmp["samesign"] = True
+        return cmp
     if kw == "select":
         rest = s[len("select"):].strip()
         m = re.match(r"^(i1|<[0-9]+ x i1>)\s+(.*)$", rest)
@@ -1737,7 +1743,8 @@ def canon_insn(ins, norm):
         fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
         return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "icmp":
-        return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+        flag = "samesign " if ins.get("samesign") else ""
+        return f"{ins['result']} = icmp {flag}{ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "select":
         return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
@@ -1969,13 +1976,15 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
         operands = icmp_operands(ins)
-        if operands is None:
+        # The sign of a packed pointer word is not the sign of its address.
+        if operands is None or ins.get("samesign") and PTR_TYPE.fullmatch(ins["ty"]):
             body = 'Instr.extram "unsupported comparison" 0 Val.poison Val.poison'
         else:
             w = iw(ins["ty"])
             ty = "IcmpType.ptr" if PTR_TYPE.fullmatch(ins["ty"]) else w
             lhs, rhs = (lean_val(v, w) for v in operands)
-            body = f"Instr.icmp (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
+            ctor = "icmpSameSign" if ins.get("samesign") else "icmp"
+            body = f"Instr.{ctor} (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
     elif op == "select":
         body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
@@ -2113,9 +2122,9 @@ def emit_block(blk, fn):
                         f"{json.dumps(ins['default'].lstrip('%'))} [{cs}]")
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
-                other = (ins.get("other") or [t])[0].lstrip("%")
+                others = [label.lstrip("%") for label in ins.get("other") or []]
                 call = lean_asm_call(ins) if "site" in ins else lean_call(ins)
-                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
+                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(others)}"
             else:
                 term = "Term.unreachable"
             continue

@@ -138,6 +138,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -196,6 +197,9 @@ run_meta do
     ``Solver.Certificate.RipLea.verified,
     ``Solver.Certificate.RipLea.Verified.step,
     ``Solver.Certificate.RipLea.relocated,
+    ``Solver.EndToEnd.StepBound.verifiedBranching,
+    ``Solver.EndToEnd.StepBound.VerifiedBranching.bound,
+    ``Solver.EndToEnd.StepBound.branchingErasure,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,
@@ -326,6 +330,9 @@ run_meta do
     ``Solver.Machine.PageWalk.unmap_shootdown,
     ``Solver.Machine.PageWalk.space_user,
     ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
+    ``Solver.EndToEnd.TranslatedBlock.next_replay,
     ``Solver.Core.Chain.tail,
     ``Solver.Core.Movers.reduced_reachable,
     ``Solver.Core.Movers.reduction,
@@ -1387,6 +1394,8 @@ run_meta do
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.compareInt_signed_of_sameSign,
+    ``Klean.Llvm.Poison.sameSign_below_icmp,
     ``Klean.Llvm.Poison.apply_below,
     ``Klean.Llvm.Poison.run_below,
     ``Klean.Llvm.Poison.result_independent,

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from io import StringIO
+import tempfile
 import sys
 import unittest
 
@@ -75,6 +76,36 @@ class LoweredAdmission(unittest.TestCase):
                           ["returning_read_only", "returning_step_bounds"]])
         ssa.check(batch)
 
+    def test_asm_goto_steps(self):
+        fn = parse("""  callbr void asm sideeffect "", "!i,!i"() to label %out [label %one, label %far]
+out:
+  ret i64 0
+one:
+  ret i64 1
+far:
+  br label %out
+""")
+        self.assertEqual(ssa.plans(fn), {})
+        plans = ssa.returning_plans(fn)
+        self.assertEqual(plans, {ssa.GOTOS: dict(ranks={"far": 1, "entry": 2}, limit=3)})
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        self.assertIn('"out" ["one", "far"]', definition)
+        row = dict(name=fn["name"])
+        with tempfile.NamedTemporaryFile() as guard:
+            ssa.check([(row, definition, plans)], guard)
+            with self.assertRaises(Exception):
+                short = dict(plans[ssa.GOTOS], limit=2)
+                ssa.check([(row, definition, {ssa.GOTOS: short})], guard)
+        # An output has no recorded destination register, so it is not resumed.
+        output = parse("""  %v = callbr i32 asm "", "=r,!i"() to label %out [label %one]
+out:
+  ret i64 0
+one:
+  ret i64 1
+""")
+        self.assertEqual(ssa.returning_plans(output), {})
     def test_inserted_pair_field_is_admitted(self):
         fn = parse(INSERTED)
         out = StringIO()

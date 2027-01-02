@@ -5,7 +5,8 @@ records the remaining budget *after* each block's terminator. The checker
 uses the actual dispatch lookup and the lengths of the emitted bodies.
 
 `VerifiedReturning` covers functions that make calls: each return to the
-selected CPU counts as one of its own steps, and callee steps are excluded. -/
+selected CPU counts as one of its own steps, and callee steps are excluded.
+`VerifiedBranching` adds the labels taken by `asm goto`. -/
 namespace Solver.EndToEnd.StepBound
 open Solver.EndToEnd.SSA
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
@@ -40,6 +41,29 @@ private def decreases (r : Ranks) (f : Frame) : Outcome → Prop
   | .tau x => drops r f x
   | .ret v => drops r f (.halted v)
   | .vis _ k => ∀ res, drops r f (k res)
+
+/-- An output-free `asm goto` resumes at one of its labels. The assembly may
+change memory and devices, but it cannot rebind SSA registers. One with
+outputs has no step here, since the syntax does not record where they go. -/
+inductive AsmGoto {p : Platform} {d : DeviceSpec} (c : CpuId) :
+    System p d → Label → System p d → Prop where
+  | resume (s u : System p d) (f : Frame) (a : Call) (text : String)
+      (effect : Bool) (t : String) (others : List String) (dest : String) (b : Block) (rt : Rt)
+      (pc : (s.cpus c).control = .running f)
+      (empty : f.block.body = [])
+      (term : f.block.term = .callbr a t others)
+      (assembly : a.callee = .asm text effect)
+      (outputFree : a.ret = none)
+      (listed : dest ∈ t :: others)
+      (found : f.fn.blocks.find? (fun x => x.label == dest) = some b)
+      (keeps : ∀ m, rt.get m = f.rt.get m) :
+      AsmGoto c s .tau (setControl u c (.running ⟨f.fn, b, rt.arrive f.block.label⟩))
+
+/-- The returning-call machine together with the branches of `asm goto`. The
+terminator's own fault step also remains, so this over-approximates. -/
+def branching (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
+    MachineSemantics (Dispatch.Target p d) :=
+  ⟨fun s l u => (Dispatch.returning p d b c).step s l u ∨ AsmGoto c s l u⟩
 
 private theorem faulted (r : Ranks) (f : Frame) (why : String) :
     drops r f (.faulted why) := by
@@ -119,36 +143,75 @@ private theorem resumed (step : Dispatch.CallReturn c s l t) (ok : valid r (s.cp
     refine ⟨ok, ?_⟩
     simp [remaining, Effect.resume, cost, body, Nat.add_assoc]
 
-/-! Both machines use the same instrumented transition. The only difference
-is whether a return from a callee also consumes a unit of credit. -/
-private def counts (returns : Bool) (b : Binding) (c : CpuId) (s : System p d) :=
-  if returns then own b c s else selected b c s
-
-variable {returns : Bool}
-
-private theorem counts_drop (run : counts returns b c s l t) (ok : valid r (s.cpus c).control) :
+private theorem branched (step : AsmGoto c s l t) (ok : valid r (s.cpus c).control) :
     valid r (t.cpus c).control ∧ remaining r (t.cpus c).control < remaining r (s.cpus c).control := by
-  cases returns
-  · exact cpu run ok
-  · exact Or.elim (show own b c s l t from run) (fun h => cpu h ok) (fun h => resumed h ok)
+  cases step with
+  | resume u f a text effect t others dest blk rt pc empty term assembly outputFree listed
+      found keeps =>
+    rw [pc] at ok ⊢
+    obtain ⟨all, here⟩ := ok
+    have edge := List.all_eq_true.mp here dest (by rw [term]; exact listed)
+    simp only [found, Option.any_some, decide_eq_true_eq] at edge
+    simp only [setControl, ↓reduceIte]
+    refine ⟨⟨all, List.all_eq_true.mp all blk (List.mem_of_find?_eq_some found)⟩, ?_⟩
+    change cost r blk < cost r f.block
+    unfold cost at *
+    omega
 
-private theorem split_step (h : (Dispatch.invocation returns p d b c).step s l t) :
-    (t.cpus c).control = (s.cpus c).control ∨ counts returns b c s l t := by
-  cases returns
+/-- The machines share one instrumented transition. They differ in which
+transitions of the selected invocation consume a unit of credit. -/
+private inductive Mode where
+  | cpu
+  | returning
+  | branching
+
+private def machine : Mode → (p : Platform) → (d : DeviceSpec) → Binding → CpuId →
+    MachineSemantics (Dispatch.Target p d)
+  | .cpu => fun p d b _ => Hardware.machine p d b
+  | .returning => Dispatch.returning
+  | .branching => branching
+
+private def counts : Mode → Binding → CpuId → System p d → Label → System p d → Prop
+  | .cpu => selected
+  | .returning => own
+  | .branching => fun b c s l t => own b c s l t ∨ AsmGoto c s l t
+
+variable {mode : Mode}
+
+private theorem own_drop (run : own b c s l t) (ok : valid r (s.cpus c).control) :
+    valid r (t.cpus c).control ∧ remaining r (t.cpus c).control < remaining r (s.cpus c).control :=
+  run.elim (fun h => cpu h ok) (fun h => resumed h ok)
+
+private theorem counts_drop (run : counts mode b c s l t) (ok : valid r (s.cpus c).control) :
+    valid r (t.cpus c).control ∧ remaining r (t.cpus c).control < remaining r (s.cpus c).control := by
+  cases mode
+  · exact cpu run ok
+  · exact own_drop run ok
+  · exact Or.elim (show own b c s l t ∨ AsmGoto c s l t from run)
+      (fun h => own_drop h ok) (fun h => branched h ok)
+
+private theorem split_returning (h : (Dispatch.returning p d b c).step s l t) :
+    (t.cpus c).control = (s.cpus c).control ∨ own b c s l t :=
+  Or.elim h (fun hw => (frame hw c).imp_right (fun run => Or.inl run))
+    (fun ret => .inr (.inr ret))
+
+private theorem split_step (h : (machine mode p d b c).step s l t) :
+    (t.cpus c).control = (s.cpus c).control ∨ counts mode b c s l t := by
+  cases mode
   · exact frame h c
-  · change (Dispatch.returning p d b c).step s l t at h
-    exact Or.elim h (fun hw => (frame hw c).imp_right (fun run => Or.inl run))
-      (fun ret => .inr (.inr ret))
+  · exact split_returning h
+  · exact Or.elim (show (Dispatch.returning p d b c).step s l t ∨ AsmGoto c s l t from h)
+      (fun h => (split_returning h).imp_right Or.inl) (fun h => .inr (.inr h))
 
 /-- Count by transition, since the label alone cannot identify the CPU. -/
-private def instrument (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
+private def instrument (mode : Mode) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
     (a : System p d × Nat) (l : Label) (z : System p d × Nat) : Prop :=
-  (Dispatch.invocation returns p d b c).step a.1 l z.1 ∧
+  (machine mode p d b c).step a.1 l z.1 ∧
     (((z.1.cpus c).control = (a.1.cpus c).control ∧ z.2 = a.2) ∨
-     (counts returns b c a.1 l z.1 ∧ z.2 = a.2 + 1))
+     (counts mode b c a.1 l z.1 ∧ z.2 = a.2 + 1))
 
-private theorem erase (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
-    GhostErasure (Dispatch.invocation returns p d b c).step (instrument returns p d b c) where
+private theorem erase (mode : Mode) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
+    GhostErasure (machine mode p d b c).step (instrument mode p d b c) where
   sound _ _ _ _ _ h := h.1
   complete s n l t step := by
     rcases split_step step with eq | run
@@ -156,7 +219,7 @@ private theorem erase (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Bind
     · exact ⟨n + 1, step, .inr ⟨run, rfl⟩⟩
 
 private theorem budget {a z : System p d × Nat} {tr : Trace}
-    (path : InstSteps (instrument returns p d b c) a tr z) (ok : valid r (a.1.cpus c).control) :
+    (path : InstSteps (instrument mode p d b c) a tr z) (ok : valid r (a.1.cpus c).control) :
     z.2 + remaining r (z.1.cpus c).control ≤ a.2 + remaining r (a.1.cpus c).control := by
   induction path with
   | refl => exact Nat.le_refl _
@@ -168,12 +231,12 @@ private theorem budget {a z : System p d × Nat} {tr : Trace}
       have tail := ih after
       omega
 
-private def limits (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
+private def limits (mode : Mode) (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
     (r : Ranks) (limit : Nat) : Contract (DMA.platform (platform p) d) where
   pre s := remaining r (s.cpus c).control = limit
-  post s := (∀ l t, counts returns b c s l t →
+  post s := (∀ l t, counts mode b c s l t →
       remaining r (t.cpus c).control < remaining r (s.cpus c).control) ∧
-    ∀ tr t n, InstSteps (instrument returns p d b c) (s, 0) tr (t, n) →
+    ∀ tr t n, InstSteps (instrument mode p d b c) (s, 0) tr (t, n) →
       n + remaining r (t.cpus c).control ≤ remaining r (s.cpus c).control
   rely _ _ := True
   guarantee s t := remaining r (t.cpus c).control ≤ remaining r (s.cpus c).control
@@ -181,14 +244,14 @@ private def limits (returns : Bool) (p : Platform) (d : DeviceSpec) (b : Binding
 
 /-- Entry must exist for every argument list and runtime. The contract
 applies to any initial machine with that control, including pending DMA. -/
-private def Checked (returns : Bool) (f : Fn) (r : Ranks) (limit : Nat) : Prop :=
+private def Checked (mode : Mode) (f : Fn) (r : Ranks) (limit : Nat) : Prop :=
   ∀ (args : List Word) (rt : Rt), ∃ x, enter f args rt = some x ∧
     ∀ (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) (s : System p d),
       (s.cpus c).control = x →
-      ContractSatisfied (Dispatch.invocation returns p d b c) s (limits returns p d b c r limit)
+      ContractSatisfied (machine mode p d b c) s (limits mode p d b c r limit)
 
-private theorem sound (returns : Bool) {f : Fn} {limit : Nat} (ok : check f r limit = true) :
-    Checked returns f r limit := by
+private theorem sound (mode : Mode) {f : Fn} {limit : Nat} (ok : check f r limit = true) :
+    Checked mode f r limit := by
   intro args rt
   obtain ⟨entry, all⟩ := Bool.and_eq_true_iff.mp ok
   cases found : f.blocks.find? (fun a => a.label == "entry") with
@@ -201,7 +264,7 @@ private theorem sound (returns : Bool) {f : Fn} {limit : Nat} (ok : check f r li
     have start : valid r (s.cpus c).control := by
       rw [pc]
       exact ⟨all, List.all_eq_true.mp all blk (List.mem_of_find?_eq_some found)⟩
-    have inv := View.frameLift_sound (M := Dispatch.invocation returns p d b c) (Inv := valid r)
+    have inv := View.frameLift_sound (M := machine mode p d b c) (Inv := valid r)
       (fun u => (u.cpus c).control)
       (fun a _ z => valid r a → valid r z)
       (fun _ _ _ h => (split_step h).imp_right fun run v => (counts_drop run v).1)
@@ -221,19 +284,19 @@ private theorem sound (returns : Bool) {f : Fn} {limit : Nat} (ok : check f r li
       simpa using budget path (inv a reach)
 
 def counted (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
-  instrument false p d b c
+  instrument .cpu p d b c
 
 theorem erasure (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
     GhostErasure (Hardware.machine p d b).step (counted p d b c) :=
-  erase false p d b c
+  erase .cpu p d b c
 
 def contract (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
-  limits false p d b c
+  limits .cpu p d b c
 
-def Verified (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked false f r limit
+def Verified (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked .cpu f r limit
 
 theorem verified {f : Fn} {limit : Nat} (ok : check f r limit = true) :
-    Verified f r limit := sound false ok
+    Verified f r limit := sound .cpu ok
 
 theorem Verified.satisfied {f : Fn} {limit : Nat} {args : List Word} {rt : Rt}
     (proof : Verified f r limit) (entry : enter f args rt = some (s.cpus c).control) :
@@ -279,27 +342,56 @@ theorem Verified.discharge {f : Fn} {limit : Nat} {args : List Word} {rt : Rt}
   exact Solver.EndToEnd.discharge caller (proof.satisfied entry)
 
 def countedReturning (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
-  instrument true p d b c
+  instrument .returning p d b c
 
 theorem returningErasure (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
     GhostErasure (Dispatch.returning p d b c).step (countedReturning p d b c) :=
-  erase true p d b c
+  erase .returning p d b c
 
 def returningContract (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
-  limits true p d b c
+  limits .returning p d b c
 
 /-- The bound of `Verified` on the machine where calls may return. Termination
 of callees and the fact that a call returns are not claimed. -/
-def VerifiedReturning (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked true f r limit
+def VerifiedReturning (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked .returning f r limit
 
 theorem verifiedReturning {f : Fn} {limit : Nat} (ok : check f r limit = true) :
-    VerifiedReturning f r limit := sound true ok
+    VerifiedReturning f r limit := sound .returning ok
 
 /-- Every counted prefix, including returns from calls, fits the entry bound. -/
 theorem VerifiedReturning.bound {f : Fn} {limit n : Nat} {args : List Word} {rt : Rt}
     {tr : Trace} (proof : VerifiedReturning f r limit)
     (entry : enter f args rt = some (s.cpus c).control)
     (path : InstSteps (countedReturning p d b c) (s, 0) tr (t, n)) : n ≤ limit := by
+  obtain ⟨x, start, all⟩ := proof args rt
+  have sat := all p d b c s (Option.some.inj (entry.symm.trans start))
+  have budgetLeft := (sat.reachPost s (Reachable.refl s)).2 tr t n path
+  have initial : remaining r (s.cpus c).control = limit := sat.initPre
+  omega
+
+def countedBranching (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
+  instrument .branching p d b c
+
+theorem branchingErasure (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
+    GhostErasure (branching p d b c).step (countedBranching p d b c) :=
+  erase .branching p d b c
+
+def branchingContract (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :=
+  limits .branching p d b c
+
+/-- The bound of `VerifiedReturning` on the machine that also takes `asm goto`
+branches. Each branch counts once; the assembly's instructions do not. -/
+def VerifiedBranching (f : Fn) (r : Ranks) (limit : Nat) : Prop := Checked .branching f r limit
+
+theorem verifiedBranching {f : Fn} {limit : Nat} (ok : check f r limit = true) :
+    VerifiedBranching f r limit := sound .branching ok
+
+/-- Every counted prefix, including call returns and `asm goto` branches, fits
+the entry bound. -/
+theorem VerifiedBranching.bound {f : Fn} {limit n : Nat} {args : List Word} {rt : Rt}
+    {tr : Trace} (proof : VerifiedBranching f r limit)
+    (entry : enter f args rt = some (s.cpus c).control)
+    (path : InstSteps (countedBranching p d b c) (s, 0) tr (t, n)) : n ≤ limit := by
   obtain ⟨x, start, all⟩ := proof args rt
   have sat := all p d b c s (Option.some.inj (entry.symm.trans start))
   have budgetLeft := (sat.reachPost s (Reachable.refl s)).2 tr t n path

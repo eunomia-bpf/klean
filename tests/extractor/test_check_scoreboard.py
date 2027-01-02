@@ -746,23 +746,59 @@ class ConsolidationAudit(unittest.TestCase):
                   for label, files, loc, delta, red in rows]
         return "\n".join(lines) + "\n"
 
-    def write(self, pin, rows=None, declaration_pin=None):
+    def write(self, pin, rows=None, declaration_pin=None, subtotal="measured"):
         decl = (declaration_pin or pin)[:8]
-        self.path.write_text(
-            "# T\n\n"
+        if subtotal == "measured":
+            subtotal = self.measured_subtotal(pin)
+        text = ("# T\n\n"
             f"This scoreboard is consolidated at `{decl}`.\n\n"
             + table("| Row | 10 | 5 | 5 | 1 |\n")
             + f"\nThis refresh consolidates `origin/main` at revision `{decl}`.\n\n"
             + "| Consolidated area | Commit | Headline result |\n"
             + "| --- | --- | --- |\n"
             + f"| Current `origin/main` HEAD | `{decl}` (PR #1) | S |\n\n"
-            + self.table(pin, rows), encoding="utf-8")
+            + self.table(pin, rows))
+        if subtotal is not None:
+            text += (f"The audit follows {subtotal[0]} relocated sources "
+                     f"({subtotal[1]:,} lines) into hosts now containing "
+                     f"{subtotal[2]:,} lines.\n")
+        self.path.write_text(text, encoding="utf-8")
         return self.path
 
-    def audit(self, pin=None, rows=None, declaration_pin=None):
-        self.write(pin or self.pin, rows, declaration_pin)
+    def measured_subtotal(self, pin):
+        """The (count, source lines, head host lines) triple measured
+        from the fixture baseline to `pin`, via the audit's own
+        relocation records."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        moves = audit_mod.audit(self.base, pin, root=str(self.root))["relocated"]
+        return (len(moves),
+                sum(m["source_loc"] for m in moves.values()),
+                sum(m["host_loc"][1] for m in moves.values()))
+
+    def audit(self, pin=None, rows=None, declaration_pin=None, subtotal="measured"):
+        self.write(pin or self.pin, rows, declaration_pin, subtotal)
         return cs.check_consolidation_audit(self.path, pin=(pin or self.pin)[:8],
                                        base=self.base[:8])
+
+    def measured_rows(self, pin=None):
+        """Table rows derived from the fixture's actual measurement
+        (baseline -> pin), so only the subtotal under test can fail."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        measured = audit_mod.audit(self.base, pin or self.pin,
+                                   root=str(self.root))
+        labels = {label: (key, has_red) for label, key, has_red in cs.AUDIT_SCOPES}
+        rows = []
+        for label, _files, _loc, _delta, _red in self.BASE_ROWS:
+            key, has_red = labels[label.replace("`", "")]
+            m = measured[key]
+            rows.append((label, f"{m['files'][0]} → {m['files'][1]}",
+                         f"{m['loc'][0]:,} → {m['loc'][1]:,}",
+                         f"{m['delta']:+d}".replace("-", "−"),
+                         (f"{m['reduction_pct']:.6f}%".replace("-", "−")
+                          if has_red else "100% externalized")))
+        return rows
 
     def test_measured_table_passes_and_survives_main_advancing(self):
         # Build the table from the fixture's actual measurement
@@ -841,6 +877,33 @@ class ConsolidationAudit(unittest.TestCase):
         errors = cs.check_consolidation_audit(self.path, pin=self.base[:8],
                                               base=self.base[:8])
         self.assertTrue(any("measured at" in e and "consolidation revision" in e
+                            for e in errors), errors)
+
+    def test_relocation_subtotal_passes_and_survives_main_advancing(self):
+        # The fixture moves one 10-line source into a 12-line host;
+        # the subtotal (1 / 10 / 12) must be accepted from the pin,
+        # and stay accepted after a later commit grows the host.
+        self.assertEqual(self.measured_subtotal(self.pin), (1, 10, 12))
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+        self.commit({"solver/Solver/Certificate/LinkedBlock.lean": "x\n" * 99})
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+
+    def test_stale_relocation_subtotal_fails_naming_field(self):
+        # All eight table rows still match the measurement; only the
+        # prose subtotal is stale, and each wrong field must fail
+        # naming that field and the expected value.
+        for bad, field, want in (((2, 10, 12), "relocated sources", "1"),
+                                 ((1, 11, 12), "source lines", "10"),
+                                 ((1, 10, 11), "host lines", "12")):
+            with self.subTest(bad=bad):
+                errors = self.audit(rows=self.measured_rows(), subtotal=bad)
+                self.assertTrue(any("relocation subtotal" in e and field in e
+                                    and f": {want}" in e for e in errors),
+                                (bad, errors))
+
+    def test_missing_relocation_subtotal_fails(self):
+        errors = self.audit(rows=self.measured_rows(), subtotal=None)
+        self.assertTrue(any("missing the relocation subtotal" in e
                             for e in errors), errors)
 
     def test_absent_table_fails(self):

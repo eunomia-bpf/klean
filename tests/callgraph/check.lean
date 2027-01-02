@@ -410,3 +410,11 @@ example : storeAfterReturn (indexedStore (.reg "p") .poison) (ptrOf 1 32) =
     some (.storePoison 32 4) := rfl
 
 end CallGraphTests
+
+-- Self-call recognition follows LLVM symbol identity, not the printed spelling.
+example : ["walk", "\"walk\"", "\"w\\61lk\""].all (Solver.CallGraph.SymbolName.same "walk") = true := by
+  decide +kernel
+example : Solver.CallGraph.SymbolName.same "walk" "work" = false := by decide +kernel
+-- An unquoted number is a slot, distinct from the quoted name with its digits.
+example : Solver.CallGraph.SymbolName.same "0" "\"0\"" = false := by decide +kernel
+example : Solver.CallGraph.SymbolName.same "\"0\"" "\"\\30\"" = true := by decide +kernel

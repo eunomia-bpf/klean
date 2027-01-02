@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "tests/resource/preempt.toml"
 sys.path.insert(0, str(ROOT / "solver" / "flow"))
+from resource_tx import blockers
 from summary import load_pack
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n@__preempt_count = external global i64\n'
 
@@ -539,6 +540,41 @@ out:
         self.assertTrue(by_name["restores"]["assumed_callees"])
         self.assertIn("narrow-restore-bound", by_name["restoring"]["assumptions"])
         self.assertEqual(report["stats"]["assumed_callees_by_kind"].get("narrow-restore-bound"), 3)
+
+    def test_blockers_deep_chain_and_choice_cycle(self):
+        def row(unit, name, callees, reason=None, summary_=False):
+            r = {"unit": unit, "name": name,
+                 "blocks": [{"acts": [("call", j) for j in callees]}]}
+            if reason:
+                r["reason"] = reason
+            if summary_:
+                r["summary"] = (0, 0, [0], [])
+            return r
+
+        # 2,000 unsummarized callers in a chain ending at one root cause:
+        # the recursive forward search raised RecursionError on this.
+        rows = [row("c.ll", "deep_root", [], reason="unmodeled counter update")]
+        for k in range(2000):
+            rows.append(row("c.ll", f"f{k}", [k + 2 if k < 1999 else 0]))
+        self.assertEqual(blockers(rows), [
+            {"unit": "c.ll", "name": "deep_root",
+             "reason": "unmodeled counter update", "affected": 2000}])
+
+        # A cycle through a synthetic choice row: each defined caller is
+        # counted once, the choice row is traversed but not counted, and
+        # reachability continues through a summarized caller.
+        rows = [
+            row("c.ll", "root", [], reason="unmodeled counter update"),
+            row("*", "leaf", [0]),
+            row("c.ll", "a", [1, 3]),
+            row("c.ll", "b", [1, 2]),
+            row("c.ll", "c", [2, 3]),
+            row("c.ll", "summarized", [1], summary_=True),
+            row("c.ll", "via_summary", [5]),
+        ]
+        self.assertEqual(blockers(rows), [
+            {"unit": "c.ll", "name": "root",
+             "reason": "unmodeled counter update", "affected": 4}])
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

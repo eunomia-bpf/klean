@@ -196,7 +196,7 @@ inductive Run : Rt → List Stmt → Rt → Prop where
   | nil (r) : Run r [] r
   | cons {r t u st rest} : Transfer st r t → Run t rest u → Run r (st :: rest) u
 
-theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
     (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
@@ -303,21 +303,34 @@ theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
           cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · exact fun _ => stopped ..
 
+theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+    {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
+    (h : Valid r a) (hg : Reduced.Implies r g)
+    (_localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
+    (go : ∀ t, Run r body t → Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
+      ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
+      fn.blocks.find? (·.label == l) = some b →
+        Within n (.running ⟨fn, b, t.arrive p⟩)) :
+    Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) :=
+  block_effects h hg go
+
 theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
+    (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
     (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
       ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
     Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
-  exact block_run h hg (fun t _ => go t)
+  exact block_run h hg localCalls (fun t _ => go t)
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
   ∀ b, fn.blocks.find? (·.label == v.label) = some b →
     ∀ r, Holds r v.regs → Within (limit - v.spent) (.running ⟨fn, b, r.arrive v.pred⟩)
 
 private theorem explore_sound {fn : Fn} {fuel peak limit : Nat} {pending : List Visit}
+    (inside : Cutpoint.internalBody fn = true)
     (ok : explore fn fuel peak pending = some limit) :
     peak ≤ limit ∧ ∀ v ∈ pending, Covered fn limit v := by
   induction fuel generalizing pending peak with
@@ -338,10 +351,15 @@ private theorem explore_sound {fn : Fn} {fuel peak limit : Nat} {pending : List 
       rcases List.mem_cons.mp mem with rfl | old
       · intro blk hit r hr
         cases Option.some.inj (found.symm.trans hit)
+        have body := (Bool.and_eq_true_iff.mp
+          (List.all_eq_true.mp inside b (List.mem_of_find?_eq_some found))).2
         have valid : Valid (r.arrive u.pred) ⟨u.regs, some (.phi u.pred u.regs)⟩ := ⟨hr, rfl, hr⟩
         rw [show limit - u.spent = limit - cost u b + b.body.length + 1 by
           unfold cost at *; omega]
         apply block_sound (g := none) valid trivial
+        · intro st mem c eq
+          have hs := List.all_eq_true.mp body st mem
+          rwa [eq] at hs
         · intro t holds _ l run blk hit
           have live := successors_sound holds run
           exact all ⟨b.label, l, _, cost u b⟩ (List.mem_append_left _
@@ -463,18 +481,33 @@ def contract (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId)
   guarantee s t := ∀ n, Within n (s.cpus c).control → ∃ m ≤ n, Within m (t.cpus c).control
   traceSafe _ := True
 
-def Verified (fn : Fn) (limit : Nat) : Prop :=
-  Cutpoint.internalBody fn = true ∧
+/-- The selected CPU budget counts the caller's instructions. The precondition
+quantifies over every continuation response, even when a direct call is visible. -/
+def CallerBound (fn : Fn) (limit : Nat) : Prop :=
   ∀ (args : List Word) (rt : Rt), ∃ u, enter fn args rt = some u ∧
     ∀ (p : Platform) (d : DeviceSpec) (bind : Binding) (c : CpuId) (s : System p d),
       (s.cpus c).control = u →
       ContractSatisfied (Hardware.machine p d bind) s (contract p d bind c limit)
 
-theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+def Verified (fn : Fn) (limit : Nat) : Prop :=
+  Cutpoint.internalBody fn = true ∧ CallerBound fn limit
+
+/-- Only named calls can actually resume in the effect semantics. -/
+def directBody (fn : Fn) : Bool :=
+  fn.blocks.all fun b => localTerm b.term && b.body.all fun st =>
+    match st.body with
+    | .call c => match c.callee with | .fn _ => true | _ => false
+    | .extram .. => false
+    | _ => true
+
+def Responding (fn : Fn) (limit : Nat) : Prop :=
+  directBody fn = true ∧ CallerBound fn limit ∧
+    ∀ args rt, ∃ u, enter fn args rt = some u ∧ Within limit u
+
+theorem caller_of_within {fn : Fn}
     {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
     (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
-    Verified fn limit := by
-  refine ⟨inside, ?_⟩
+    CallerBound fn limit := by
   intro args rt
   let u := Control.running ⟨fn, b, entryState fn args rt⟩
   refine ⟨u, by simp [u, enter, found], ?_⟩
@@ -571,6 +604,12 @@ theorem VerifiedReturning.bound {fn : Fn} {args : List Word} {rt : Rt} {tr : Tra
   obtain ⟨m, _, total⟩ := post tr t n path
   omega
 
+theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+    {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
+    (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
+    Verified fn limit :=
+  ⟨inside, caller_of_within found within⟩
+
 theorem verified {fn : Fn} {fuel : Nat} (ok : bound fn fuel = some limit) :
     Verified fn limit := by
   unfold bound at ok
@@ -579,9 +618,9 @@ theorem verified {fn : Fn} {fuel : Nat} (ok : bound fn fuel = some limit) :
   cases found : fn.blocks.find? (·.label == "entry") with
   | none => cases fuel <;> simp [explore, initial, found] at ok
   | some b =>
-    apply verified_of_within inside found
-    intro args rt
-    exact (explore_sound ok).2 initial List.mem_cons_self b found
+  apply verified_of_within inside found
+  intro args rt
+  exact (explore_sound inside ok).2 initial List.mem_cons_self b found
       (entryState fn args rt) (fun _ => trivial)
 
 /-- A control-preserving interleaving cannot hide a selected step. -/

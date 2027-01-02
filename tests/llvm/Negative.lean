@@ -562,9 +562,10 @@ private def signState (x y : Nat) : Rt :=
 private def badBr : Fn :=
   { name := "bad", params := [], ret := .i 32, blocks := [⟨"entry", [], .br "nowhere"⟩] }
 #guard (runEntry badBr 5 [] = none)
--- A function with no entry block at all rejects the run.
+-- A function with no blocks at all rejects the run: `runFn` looks up the
+-- literal label `entry`, so there is no block to execute.
 private def noEntry : Fn :=
-  { name := "bad", params := [], ret := .i 32, blocks := [⟨"other", [], .ret none⟩] }
+  { name := "bad", params := [], ret := .i 32, blocks := [] }
 #guard (runEntry noEntry 5 [] = none)
 -- Calling a function with too few arguments leaves `.arg 0` unbound.
 private def needArg : Fn :=

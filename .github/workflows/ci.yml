@@ -220,6 +220,7 @@ jobs:
           python3 tests/extractor/test_negative_gep_index.py
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_alloca_countbits.py
           python3 tests/extractor/test_negative_cast_boundaries.py
           python3 tests/extractor/test_negative_intrinsics.py
           python3 tests/extractor/test_negative_checked.py

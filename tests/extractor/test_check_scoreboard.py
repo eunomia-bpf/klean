@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -911,6 +912,36 @@ class RequireLedgerCanonical(unittest.TestCase):
         report = cs.check_scoreboard(
             ROOT / "docs" / "whole-kernel-scoreboard.md", require_ledger=True)
         self.assertTrue(report["ok"], report["errors"])
+
+    def test_tracked_ledger_with_unrecognized_audit_header_fails(self):
+        # Renaming only the `Scope at` header leaves all eight rows
+        # visible, but the tracked ledger must publish a
+        # recognizable table, so the missing-table diagnostic fires
+        # instead of the audit being silently skipped.
+        tracked = ROOT / "docs" / "whole-kernel-scoreboard.md"
+        text = tracked.read_text(encoding="utf-8")
+        self.assertIn("| Scope at `", text)
+        renamed = self.path
+        renamed.parent.mkdir(parents=True, exist_ok=True)
+        renamed.write_text(text.replace("| Scope at `", "| Scope as of `",
+                                        1), encoding="utf-8")
+        with unittest.mock.patch.object(cs, "DEFAULT_PATH", renamed):
+            report = cs.check_scoreboard(renamed, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no #1015 audit table" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_tracked_ledger_without_audit_table_fails(self):
+        tracked = ROOT / "docs" / "whole-kernel-scoreboard.md"
+        text = tracked.read_text(encoding="utf-8")
+        removed = self.path
+        removed.parent.mkdir(parents=True, exist_ok=True)
+        removed.write_text(text.split("| Scope at")[0], encoding="utf-8")
+        with unittest.mock.patch.object(cs, "DEFAULT_PATH", removed):
+            report = cs.check_scoreboard(removed, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no #1015 audit table" in e
+                            for e in report["errors"]), report["errors"])
 
 
 class RequireLedger(unittest.TestCase):

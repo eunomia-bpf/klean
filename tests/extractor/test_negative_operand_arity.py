@@ -71,6 +71,16 @@ class NegativeCastArity(unittest.TestCase):
         self.assertEqual(first_insn(fn)["op"], "extram")
         self.assertIn("Instr.extram", emit(fn))
 
+    def test_separator_inside_a_constant_expression(self):
+        fn = parse("  %v = ptrtoint ptr inttoptr (i64 42 to ptr) to i64\n  ret i64 %v",
+                   decl="define i64 @f()")
+        self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
+
+    def test_separator_inside_a_quoted_name(self):
+        fn = parse('  %v = zext i32 %"a to b" to i64\n  ret i64 %v',
+                   decl='define i64 @f(i32 %"a to b")')
+        self.assertIn(r'Instr.zext 32 64 (Val.reg "\"a to b\"")', emit(fn))
+
     def test_single_operand_stays_a_cast(self):
         fn = parse("  %v = zext i32 %x to i64\n  ret i32 %v")
         self.assertEqual(first_insn(fn)["op"], "zext")

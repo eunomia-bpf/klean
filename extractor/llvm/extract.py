@@ -1120,12 +1120,16 @@ def parse_one_insn(text, triple="", *, abi=None):
         # not be dropped and trailing tokens must not shift the target.
         if len(split_top(after)) != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
-        if not mto:
+        # The separator is the only `to` outside quotes and brackets; a
+        # quoted name or a constant expression may spell another inside.
+        words = split_top(after.replace("\t", " "), " ")
+        if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v = flow_operand(mto.group(1), abi, ty1)
-        ty2, k = read_ty(mto.group(2), 0)
-        if not ty2 or mto.group(2)[k:].strip():
+        at = words.index("to")
+        operand, target = " ".join(words[:at]).strip(), " ".join(words[at + 1:]).strip()
+        v = flow_operand(operand, abi, ty1)
+        ty2, k = read_ty(target, 0)
+        if not operand or not ty2 or target[k:].strip():
             return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:

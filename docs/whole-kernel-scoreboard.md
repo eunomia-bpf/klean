@@ -26,7 +26,7 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
+| [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
@@ -1084,6 +1084,34 @@ the load, including RIP advance and shadow retirement. Each receipt passes
 the axiom audit before counting. The join uses the extraction and symbol
 inventory as provenance. It does not establish compiler correctness,
 reachability, runtime text patching, address translation or fault behavior.
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost. The earlier column
+includes the [divider-clearing alternative](#divider-clearing-alternative).
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,735 | 21,753 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 334 | 316 |
+| IsaContractDebt | 202 | 184 |
+| Functions with every site discharged | 5,263 | 5,274 |
+
+The other tables in this section describe earlier revisions. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
 
 ### Register instructions
 

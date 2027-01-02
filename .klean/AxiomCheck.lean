@@ -51,6 +51,7 @@ import Solver.Flow.SSA
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
+import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
 import Solver.Flow.StepBound
@@ -116,7 +117,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -458,6 +459,10 @@ run_meta do
     ``Solver.Certificate.LockCmpxchg.sub_zero,
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
+    ``Solver.Isa.LockedAtomic.atomic,
+    ``Solver.Isa.LockedAtomic.realizable,
+    ``Solver.Isa.LockedAtomic.step_mem,
+    ``Solver.Isa.LockedAtomic.receipt,
     ``Solver.Isa.ReadTemplate.frame,
     ``Solver.Isa.ReadTemplate.witness_encodes,
     ``Solver.Isa.ReadTemplate.EncodesList_witness,

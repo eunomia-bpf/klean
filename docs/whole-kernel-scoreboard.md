@@ -32,7 +32,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
+| [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -46,7 +46,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -158,7 +158,7 @@ requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
 with the disassembly. The kernel checks each literal address, byte list
 and partition with `LinkedBlock.replay` or
-[`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
+[`LinkedGraph.replay`](../solver/Solver/Certificate/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
@@ -239,7 +239,7 @@ with the 3,053 first-transfer receipts above.
 
 [`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
 the full function extent and bytes against an executable ELF mapping.
-The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
 taken target is canonical and uses the retired RIP to decide whether the
 branch left the symbol. Every live state can step and every step preserves
@@ -1146,19 +1146,32 @@ The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
-proofs and two `cmpxchg16b` sites use the system interface. Concurrent
-atomicity and ordering remain open.
+proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
+also have atomicity receipts in the x86-TSO word model. Ordering between
+cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
 The same sites have different proof obligations in the two rows below.
 The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
-and 534 exchange-and-add sites. None establishes atomicity under interference.
-These counts are subsets of the 22,069 sites and do not increase that total.
+and 534 exchange-and-add sites. None of them alone establishes atomicity under
+interference. These counts are subsets of the 22,069 sites and do not increase that total.
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+
+`Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
+compare-exchange and 534 exchange-and-add sites through 30 instruction
+receipts. For every interleaving of other processors between LOCK and unlock,
+the value read is the one in shared memory when the lock was taken, and shared
+memory changes only by the store the decoded instruction computes from it.
+Peers may keep buffering stores while the lock is held. The status is
+conditional on two assumptions: processors implement LOCK as the
+[x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
+model does, and accesses to one cell all use its address and width. Accesses
+that overlap at other widths, page translation and device memory are outside
+the model. No source-level lock or ordering property follows.
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the

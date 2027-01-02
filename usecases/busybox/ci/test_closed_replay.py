@@ -48,7 +48,9 @@ class ClosedReplayTest(unittest.TestCase):
                 elf.write(after)
             source = replay.proof(paths, self.images, self.rows, self.names, self.witness[0])
             result = replay.lean(source, directory, "Tampered.lean")
-        self.assertEqual(result.returncode, 1, result.stdout)
+        # replay.lean redirects stderr to stdout. A resource failure proves nothing.
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("excessive memory consumption", result.stdout.lower())
         self.assertIn("error: (kernel) application type mismatch", result.stdout)
         self.assertIn("decide ((route.check boot).isSome = true)", result.stdout)
         print(f"{pc:#x} Lean exit {result.returncode}, route rejected", flush=True)

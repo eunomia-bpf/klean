@@ -3,6 +3,8 @@
 The boot layout and observation offsets below describe the BusyBox, musl
 1.2.5 and Linux 7.4 fixture. Exploration proposes instruction lengths only.
 The proof embeds all three files again and starts from the initial state.
+It stops in kernel mode with RDI = 0 at __x64_sys_exit_group + 13
+(0xffffffff8105336d in this fixture), before executing call do_group_exit.
 """
 import argparse
 import json
@@ -87,6 +89,11 @@ def bootOf (client library kernel : LinkedWrite.Object) : Boot where
 """
 
 
+def exit_call_pc(kernel):
+    """Address of the call instruction, before control enters do_group_exit."""
+    return kernel["__x64_sys_exit_group"] + 13
+
+
 def probe(paths, images, rows, names):
     """Search for decoded lengths using the loadable prefix of each file."""
     lines = ["import Solver.EndToEnd.LinkedWrite", OPEN]
@@ -141,7 +148,7 @@ def explore : IO Unit := do""")
       break
 #eval explore
 """)
-    return "\n".join(lines).replace("DESTINATION", str(names[2]["__x64_sys_exit_group"] + 13))
+    return "\n".join(lines).replace("DESTINATION", str(exit_call_pc(names[2])))
 
 
 def route(trace, names):
@@ -173,7 +180,7 @@ def route : Route where
   finish := {widths[status:terminate]}
   exitNumber := 231
   terminate := {widths[terminate:]}
-  destination := {kernel['__x64_sys_exit_group'] + 13}
+  destination := {exit_call_pc(kernel)}
 """, counts
 
 
@@ -257,7 +264,8 @@ def discover(paths, directory):
 
 def replay(paths, directory, witness):
     proposal, counts = witness
-    source = proof(paths, *inputs(paths), proposal)
+    images, rows, names = inputs(paths)
+    source = proof(paths, images, rows, names, proposal)
     result = lean(source, directory, "Closed.lean")
     if result.returncode:
         raise RuntimeError(result.stdout)
@@ -273,7 +281,8 @@ def replay(paths, directory, witness):
             "InitialEnv fixes argv, TLS, allocator, stdio, task, stacks and descriptor table",
             "fd 1 is /dev/null with null_fops.write = write_null",
             "Unpatched linked vmlinux, sequential execution without interrupts",
-            "Supervisor handoff in __x64_sys_exit_group before do_group_exit and task teardown",
+            f"Stopped at __x64_sys_exit_group + 13 ({exit_call_pc(names[2]):#x}) "
+            "in kernel mode with RDI = 0, before executing call do_group_exit",
         ],
     }
 

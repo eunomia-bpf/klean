@@ -676,10 +676,10 @@ def Object.read (o : Object) (a : Nat) : Option UInt8 := do
   let (r, _) ← o.loads.find? fun (r, _) => r.base ≤ a && a < r.base + r.size
   return if a < r.base + r.len then o.file.data.read (r.off + (a - r.base)) else 0
 
-def platform : Platform :=
+def closedPlatform : Platform :=
   ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
 
-abbrev Snapshot := LinkedBlock.State platform
+abbrev Snapshot := LinkedBlock.State closedPlatform
 
 structure Boot where
   client : Object
@@ -777,7 +777,7 @@ def Route.check (q : Route) (b : Boot) : Option Snapshot := do
 /-- One connected execution. Its final observation is the supervisor
 handoff of the exit status, before task teardown. -/
 def Closed (b : Boot) (q : Route) : Prop :=
-  let machine := UserSegment.Physical.machine platform b.map 0
+  let machine := UserSegment.Physical.machine closedPlatform b.map 0
   ∃ s₀ a s u v y z : Snapshot,
     InitialEnv b s₀ ∧ Steps machine s₀ (silent q.dispatch) a ∧ (cpu a 0).rip.toNat = q.app ∧
     Steps machine a (silent q.request) s ∧

@@ -39,6 +39,13 @@ its counter plus a literal delta. Success establishes equality to the
 expected operand, including after a retry. The projection records the
 no-wrap premise for nonzero deltas. Failure never changes the counter.
 
+Acquire and release actions are projections of a whole-word add onto the bits
+outside the flag mask. An instruction whose counter bits are not a low field of
+its access width leaves no summary. The projection also needs every height to
+stay within that field: for a summarized function entered at count B, this is
+`B + peak <= counter_limit`, the narrowest field among the accepted adds. The
+replayed theorem does not state this premise about the machine word.
+
 Under the same conditions on its result, a compare-and-exchange which writes
 `(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
 counter to `K` on the success edge.
@@ -150,6 +157,21 @@ def atomic_flags(line, bound, flags, masks):
         r"i64 (-?\d+) (?:monotonic|acquire|release|acq_rel|seq_cst)(?:, align \d+)?\s*", line)
     return (match and match[2] in bound
             and flags_only(match[1], 64, int(match[3]), flags | masks.get(match[2], 0)))
+
+
+def counter_field(width, flags):
+    """The largest counter value of a `width`-bit word, or None unless the bits
+    outside `flags` form a nonempty low field. Only then is a whole-word add the
+    same add on the projected counter (`Solver.Resource.counterField_add`)."""
+    low = ((1 << width) - 1) & ~flags
+    return low if low and not low & (low + 1) else None
+
+
+def site_field(site, name, flags):
+    """`counter_field` at the narrowest access this instruction makes to `name`."""
+    widths = [int(m[1]) for o in site["operands"] if names_global(o, name)
+              and (m := re.search(r"elementtype\(i(\d+)\)", o))]
+    return counter_field(min(widths), flags) if widths else None
 
 
 def parameter_add(site, selector, fn, defs, bound):
@@ -389,6 +411,11 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             for i in b:
                 if "site" in i and (found := write_of(i, b, defs, bound, flags, masks)):
                     writes.setdefault(k, set()).add((id(i), found))
+                    if found[0][0] in ("acq", "rel") and found[0][1]:
+                        # `exchange_delta` has already required a low field.
+                        name = extract.asm_selector(i["site"])[1]
+                        field = counter_field(64, flags | masks.get(name, 0))
+                        row["field"] = min(field, row.get("field", field))
         saved = {name for _, (act, name, _, _) in
                  ((k, w) for k, ids in writes.items() for _, w in ids) if name}
         if len(saved) > 1:
@@ -411,6 +438,18 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                 row["reason"] = "unsupported control flow"
                 break
             acts = []
+
+            def additive(site, selector, found):
+                """Whether these actions of one instruction project faithfully."""
+                if selector[0] != "asm_globals" or selector[1] not in bound or not any(
+                        kind in ("acq", "rel", "parameter") for kind, _ in found):
+                    return True
+                field = site_field(site, selector[1], flags | masks.get(selector[1], 0))
+                if field is None:
+                    return False
+                row["field"] = min(field, row.get("field", field))
+                return True
+
             for ins in block:
                 if "site" in ins:
                     selector = extract.asm_selector(ins["site"])
@@ -448,7 +487,11 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                     if found is None:
                         row["reason"] = "rule is not a counter action"
                         break
-                    acts += [(a, 1) for a in found]
+                    found = [(a, 1) for a in found]
+                    if "site" in ins and not additive(ins["site"], selector, found):
+                        row["reason"] = "unmodeled counter update"
+                        break
+                    acts += found
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
                         name = next(n for n in bound if any(names_global(o, n)
@@ -456,7 +499,7 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         found = update(ins["site"], selector, bound, flags | masks.get(name, 0))
                         if found is None and (param := parameter_add(ins["site"], selector, fn, defs, bound)):
                             found = [("parameter", param)]
-                        if found is None:
+                        if found is None or not additive(ins["site"], selector, found):
                             row["reason"] = "unmodeled counter update"
                             break
                         acts += found
@@ -1210,6 +1253,8 @@ def main():
     active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
+        # Entry counts B with B + peak at most this keep every add in the field.
+        counter_limit=min((r["field"] for r in rows if "field" in r), default=None),
         split=sum("split" in r for r in certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),

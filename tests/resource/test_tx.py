@@ -435,6 +435,35 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {"lock": (0, 1, [1]), "flag_set": (0, 0, [0])})
         self.assertEqual(report["stats"]["flag_mask"], 9223372036854775808)
 
+    def test_sparse_flag_mask_rejects_adds(self):
+        # With flag bit 1, adding 1 to the word 1 gives 2, whose counter bits
+        # are 0. No add projects onto such a field, while and/or still do.
+        bare = ('[asm_globals]\n__preempt_count = "preempt"\n\n'
+                '[asm.preemptInc]\nacquire = "pinned"\n\n'
+                '[asm.preemptDec]\nrelease = "pinned"\n')
+        units = {"f.ll": straight("unit", INC) + straight("weighted", site("addq", 512))
+                 + straight("released", site("subq", 1))
+                 + straight("parameter", "  %d = sub i32 1, %arg\n  %wide = sext i32 %d to i64\n",
+                            site("addq", "%wide")).replace("i64 %v", "i32 %arg")
+                 + straight("caller", "  call void @parameter(i1 true, i32 0)\n")
+                 + straight("flag_set", flag_site("or", 2))}
+        for extra, pack in ((("--flag-mask", "0x2"), bare),
+                            ((), bare + "\n[flag_masks]\n__preempt_count = 2\n")):
+            code, report = self.run_tool("--propose-only", *extra, units=units, pack=pack)
+            self.assertEqual(code, 0)
+            self.assertEqual([f["name"] for f in report["functions"]], ["flag_set"])
+            self.assertIsNone(report["stats"]["counter_limit"])
+
+    def test_counter_limit(self):
+        # Flag bit 63 leaves a 63-bit field; a caller entering at B needs
+        # B + peak within it.
+        units = {"f.ll": straight("up", INC) + straight("down", DEC)}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["stats"]["counter_limit"], 2**63 - 1)
+        self.assertEqual({f["name"]: (f["req"], f["peak"]) for f in report["functions"]},
+                         {"up": (0, 1), "down": (1, 0)})
+
     def test_cmpxchg_recognition(self):
         # An unrecognized cmpxchg before a recognized one in the same block
         # must not be silently skipped: the function gets no summary.

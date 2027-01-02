@@ -141,7 +141,7 @@ private def one (k : Direction) : Plan := #[
 
 private def walk (stride : Int) (src : String) (stop : Val) :=
   single .ptr ⟨some "next", .gep (.i 8) (.reg "x") [⟨.i 64, .int 64 stride⟩]⟩
-    ⟨some "off", .zext 64 64 (.reg src) false⟩ (.icmp .ult 64 (.reg "off") stop)
+    ⟨some "off", .ptrtoint 64 (.reg src)⟩ (.icmp .ult 64 (.reg "off") stop)
 
 example : LoopBound.Verified (walk 1 "x" (.reg "n")) limit :=
   verified (a := one 0) (by decide +kernel)

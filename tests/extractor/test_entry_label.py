@@ -51,7 +51,59 @@ join:
 }
 """
 
-FIXTURES = {"later": LATER, "named": NAMED, "unlabelled": UNLABELLED}
+# A terminator ends its block, so the second return starts the implicit `%0`.
+IMPLICIT = """define i32 @implicit(i1 %c) {
+entry:
+  br i1 %c, label %left, label %0
+left:
+  ret i32 7
+  ret i32 9
+}
+"""
+
+# The unnamed argument, first block and unwritten result take `%0` to `%2`.
+# The implicit blocks after the branch are `%4`, `%5` and `%6`, and the phi
+# names the first two. The branch is broken after a comma.
+NUMBERED = """define i32 @numbered(i1 %0) {
+  add i32 3, 4
+  %3 = add i32 7, 0
+  br i1 %0, label %4,
+    label %5
+  br label %6
+  br label %6
+  %7 = phi i32 [ %3, %4 ], [ 9, %5 ]
+  ret i32 %7
+}
+"""
+
+FIXTURES = {"later": LATER, "named": NAMED, "unlabelled": UNLABELLED,
+            "implicit": IMPLICIT, "numbered": NUMBERED}
+
+# Replay does not model `indirectbr`; the next block's return must not replace it.
+JUMP = """define i32 @jump(ptr %p) {
+  indirectbr ptr %p, [label %1]
+  ret i32 7
+}
+"""
+
+# Calls without a written name take a number only when they return a value.
+CALLS = """declare i32 @g()
+declare void @h(ptr)
+define void @calls(ptr %0) personality ptr null {
+  call void @h(ptr %0)
+  tail call noundef i32 @g()
+  fence seq_cst
+  store i32 0, ptr %0
+  load i32, ptr %0
+  invoke i32 @g()
+    to label %5
+    unwind label %6
+  ret void
+  landingpad { ptr, i32 }
+    cleanup
+  ret void
+}
+"""
 
 
 def parse(text):
@@ -68,9 +120,16 @@ class EntryLabelTest(unittest.TestCase):
         self.assertEqual([l for l, _ in parse(UNLABELLED)["blocks"]],
                          ["entry", "entry.2", "entry.1", "join"])
 
+    def test_implicit_blocks_take_llvm_numbers(self):
+        for text, labels in ((IMPLICIT, ["entry", "left", "0"]),
+                             (NUMBERED, ["entry", "4", "5", "6"]),
+                             (JUMP, ["entry", "1"]),
+                             (CALLS, ["entry", "5", "6"])):
+            self.assertEqual([label for label, _ in parse(text)["blocks"]], labels)
+
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
-        for name, text in FIXTURES.items():
+        for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS).items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")
@@ -87,6 +146,13 @@ class EntryLabelTest(unittest.TestCase):
                           f"#guard (Effect.runLocal fn_{name} 8 "
                           f"(entryState fn_{name} [{arg}] {{ mem := Mem.empty }}))"
                           f".bind Scalar.concrete == some {result}\n")
+        fn = StringIO()
+        K.emit_lean_fn(fn, parse(JUMP))
+        out.write(fn.getvalue().partition("\ndef asmSites_")[0] + "\n")
+        out.write("#guard (runEntry fn_jump 8 [1]).isNone\n"
+                  "#guard ((Effect.runLocal fn_jump 8 "
+                  "(entryState fn_jump [1] { mem := Mem.empty }))"
+                  ".bind Scalar.concrete).isNone\n")
         # No block, and a taken edge with no block, still give no result.
         out.write('def empty : Fn := { name := "e", params := [], ret := .i 32, blocks := [] }\n'
                   "#guard (runEntry empty 8 []).isNone\n"

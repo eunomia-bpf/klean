@@ -1157,7 +1157,7 @@ cannot replace this integer guard. -/
 def pointerStep (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   match xs[d.update]?, xs[xs.length - 2]? with
   | some ⟨some out, .gep elem (.reg ptr) [⟨_, .int _ n⟩]⟩,
-    some ⟨some off, .zext 64 64 (.reg src) false⟩ =>
+    some ⟨some off, .ptrtoint 64 (.reg src)⟩ =>
     let delta := n * (allocSize elem : Int)
     decide (d.dir = .up) && d.bits == 64 && decide (0 < delta) && out == z.key &&
       copies d.pred d.key ptr (xs.take d.update) && kept out (xs.drop (d.update+1)) &&
@@ -1226,12 +1226,18 @@ theorem pointerStep_sound {s : Signal} (run : Run (r.arrive d.pred) xs t) (seen 
   have exec := step.scalar rfl
   simp only [applyInstr, evalScalar, copies_sound pre source, Option.bind_eq_bind,
     Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at exec
-  obtain ⟨x, read, rfl⟩ := exec
+  obtain ⟨x, read, y, cast, rfl⟩ := exec
   change t.get off = some (.word v) at get
   have hv := get
   rw [kept_sound post stable] at hv
-  cases x <;> simp [Rt.bindResult, Loop.get_set_self, evalZext, Scalar.map, maskU] at hv
-  rename_i x
+  simp only [Rt.bindResult, Loop.get_set_self, Option.some.injEq] at hv
+  subst y
+  cases x with
+  | poison => simp [evalPtrtoint] at cast
+  | word x =>
+  simp only [evalPtrtoint] at cast
+  split at cast <;> try contradiction
+  simp only [Option.some.injEq, Scalar.word.injEq] at cast
   subst v
   simp only [Point.value, size, get, maskU, Nat.mod_mod] at space
   obtain ⟨a', b', pre', step', post'⟩ := atStep run gep

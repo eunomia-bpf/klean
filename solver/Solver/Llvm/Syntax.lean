@@ -135,6 +135,9 @@ inductive Instr where
   | extram (op : String) (bits : Bits) (lhs rhs : Val)
   /-- `icmp samesign` on integers: poison when the operand signs differ. -/
   | icmpSameSign (pred : IcmpPred) (bits : Bits) (lhs rhs : Val)
+  /-- `ptrtoint` from a 64-bit integral pointer. Only flat words have a
+  modeled integer address; a block-tagged pointer stops the replay. -/
+  | ptrtoint (toBits : Bits) (v : Val)
   deriving Repr, Inhabited, BEq
 
 /-- Block terminators. -/

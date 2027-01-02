@@ -33,8 +33,7 @@ class BarrierAdmission(unittest.TestCase):
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
-        with tempfile.NamedTemporaryFile() as guard:
-            ssa.check([(dict(name=fn["name"]), definition, plans)], guard)
+        ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_instructions_are_rejected(self):
         self.assertEqual(ssa.returning_plans(parse("mfence")), {})
@@ -62,8 +61,7 @@ entry:
             (_, definition, plans), = batch
             self.assertIn('Callee.asm "mfence"', definition)
             self.assertEqual(list(plans), ["reduced_stores"])
-            with tempfile.NamedTemporaryFile() as guard:
-                ssa.check(batch, guard)
+            ssa.check(batch)
             self.assertEqual(candidates(source.replace(") {", ") returns_twice {")), [])
             self.assertEqual(candidates(source.replace("  store", "  %v = fneg float 1.0\n  store")), [])
 

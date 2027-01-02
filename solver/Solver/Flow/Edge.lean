@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Flow
+import Solver.Flow.Balance
 
 /-!
 # Resource effects that depend on the outcome of a transfer

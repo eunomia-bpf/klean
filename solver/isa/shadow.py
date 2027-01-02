@@ -36,6 +36,7 @@ run_cmd do
   let f ← IO.FS.readBinFile (← IO.getEnv "KLEAN_ELF").get!
   let some img := parse f false | throwError "invalid ELF image"
   let mut byBase : Std.HashMap Nat (Array (Nat × Bool × List UInt8)) := {}
+  let mut haltsByBase : Std.HashMap Nat (Array Nat) := {}
   for line in ← IO.FS.lines (← IO.getEnv "KLEAN_SPANS").get! do
     let some [pc, n] := (line.splitOn " ").mapM String.toNat?
       | throwError "invalid proposed window"
@@ -44,6 +45,11 @@ run_cmd do
       continue
     let some seg := find img pc | throwError "missing segment"
     let some (b :: bs) := window img (fun _ => true) pc (n+1) | throwError "missing bytes"
+    if b == 0xfb && bs == [0xf4] then
+      let hs := haltsByBase.getD seg.base #[]
+      haltsByBase := haltsByBase.insert seg.base (hs.push pc)
+      IO.println s!"halting {pc} {(b :: bs).map UInt8.toNat}"
+      continue
     unless (b == byte true || b == byte false) && ordinary bs do
       IO.println s!"open {pc} successor"
       continue
@@ -61,6 +67,10 @@ run_cmd do
         addDecl (.defnDecl {
           name := Name.mkSimple s!"items{seg.base}", levelParams := []
           type := toTypeExpr (List (Nat × Bool × List UInt8)), value := toExpr ws
+          hints := .regular 1, safety := .safe })
+        addDecl (.defnDecl {
+          name := Name.mkSimple s!"halts{seg.base}", levelParams := []
+          type := toTypeExpr (List Nat), value := toExpr (haltsByBase.getD seg.base #[]).toList
           hints := .regular 1, safety := .safe })
 
 """
@@ -102,6 +112,13 @@ def certificate(elf):
         yield "    (by decide +kernel) _ (List.all_eq_true.mp ok w hw)"
         yield f"  simp [segments, text{base}, Mapping.segment]"
         yield f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``audited{base} do throwError \"axiom audit failed\""
+        yield f"theorem woken{base} : ∀ pc ∈ halts{base}, HaltClosed binary pc := by"
+        yield f"  have ok : halts{base}.all (haltCheck binary text{base}) = true := by decide +kernel"
+        yield "  intro pc hpc"
+        yield f"  apply halt_verified (r := text{base}) parsed (by decide +kernel)"
+        yield "    (by decide +kernel) _ (List.all_eq_true.mp ok pc hpc)"
+        yield f"  simp [segments, text{base}, Mapping.segment]"
+        yield f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``woken{base} do throwError \"axiom audit failed\""
     yield 'run_cmd IO.println "audited"'
 
 
@@ -146,7 +163,7 @@ def replay(elf, work):
         print(result.stdout[-4000:], file=sys.stderr)
         raise ValueError("linked certificate or axiom audit failed")
     total = len(windows)
-    debt, counts, rows = Counter(), Counter(), []
+    debt, counts, rows, halts = Counter(), Counter(), [], []
     for line in lines[:-1]:
         label, address, data = line.split(" ", 2)
         pc = int(address)
@@ -154,22 +171,35 @@ def replay(elf, work):
         if label == "open" and data in ("successor", "executable_window"):
             debt[data] += 1
             continue
+        if label == "halting" and first + tail == b"\xfb\xf4" == bytes(json.loads(data)):
+            halts.append(dict(pc=hex(pc), bytes="fbf4", residual=[]))
+            continue
         if label != "checked" or not tail or bytes(json.loads(data)) != first + tail:
             raise ValueError("proposed and checked bytes disagree")
         op = "sti" if first == b"\xfb" else "cli"
         counts[op] += 1
         rows.append(dict(pc=hex(pc), op=op, bytes=(first + tail).hex(), residual=[]))
-    if windows or len(rows) + debt.total() != total or digest(elf) != original:
+    if windows or len(rows) + len(halts) + debt.total() != total or digest(elf) != original:
         raise ValueError("incomplete replay or changed executable")
     receipts = work / "shadow.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    woken = work / "halt-wake.jsonl"
+    woken.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in halts))
     report = dict(property="Maskable interrupt admission across IF update and successor",
                   unit="distinct proposed CLI or STI address", elf_sha256=original,
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   spans_sha256=digest(spans), closed_by_opcode=counts, open_windows=debt,
                   theorem="Solver.Machine.Interrupt.Shadow.verified",
                   tiers=dict(Extracted=total, LocallyCertified=len(rows),
-                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)),
+                  halt_wake=dict(
+                      property="STI shadow, retained request and wake-up after HLT",
+                      unit="distinct adjacent STI and HLT address",
+                      theorem="Solver.Machine.Interrupt.Shadow.halt_verified",
+                      receipts_sha256=digest(woken),
+                      tiers=dict(Extracted=len(halts), LocallyCertified=len(halts),
+                                 ConditionallyMachineVerified=len(halts),
+                                 ClosedForProperty=len(halts))))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

@@ -410,6 +410,86 @@ def points_to(fn, tables):
     return result
 
 
+def callback_arms(fn, ins, definitions):
+    """Return (value, null replacement) for each incoming SSA alternative.
+
+    For a pointer default idiom, a literal null flowing in through a wrapper
+    selects the other arm. Keep that arm even for a known non-null actual.
+    Other null, poison and missing operands are never function addresses.
+    """
+    if ins.get("ty") != "ptr":
+        return []
+    if ins["op"] == "phi":
+        import forward
+
+        label = next(b for b, _, item in extract.instructions(fn) if item is ins)
+        expected = set()
+        for i, (src, block) in enumerate(fn["blocks"]):
+            if not block or block[-1]["op"] not in forward.TERMS:
+                return []
+            if label in forward.edges(block[-1]):
+                expected.add(fn["entry_slot"] if not i and fn["entry_slot"] else "%" + src)
+        if sorted(expected) != sorted(src for _, src in ins["incoming"]):
+            return []
+        return [(v, None) for v, _ in ins["incoming"]]
+    if ins["op"] != "select":
+        return []
+    a, b = ins["t"], ins["f"]
+    test = definitions.get(ins["cond"], {})
+    if (test.get("op") == "icmp" and test["ty"] == "ptr" and
+            test["pred"] in ("eq", "ne") and test["rhs"] == "null"):
+        default, value = (a, b) if test["pred"] == "eq" else (b, a)
+        if test["lhs"] == value and re.fullmatch(rf"@{extract.SYMBOL}", default):
+            return [(default, None), (value, default)]
+    return [(a, None), (b, None)]
+
+
+def installations(units):
+    """Find null slots with exactly one syntactic installer, never a
+    replacement or publication. Even a matching slot requires a load guard.
+    Reject duplicate names across units instead of merging local objects."""
+    names = {m[1] for text in units.values() for m, tokens in _globals(text)
+             if m[3] == "global" and m[4].split(",")[0] == "ptr null"
+             and tokens & {"internal", "private", "hidden"}}
+    if not names:
+        return {}
+    definitions, stores, loads = {}, {}, defaultdict(set)
+    declarations, rejected = defaultdict(set), set()
+    refs = re.compile(rf"@{extract.SYMBOL}")
+    for unit, text in units.items():
+        for line in text.splitlines():
+            if "@" not in line or line.startswith("!") or line.lstrip().startswith("#"):
+                continue
+            for name in refs.findall(line):
+                if name not in names or name in rejected:
+                    continue
+                lhs = re.escape(name)
+                definition = re.match(rf"^{lhs} = (internal|private|hidden) (?:local_unnamed_addr )?"
+                                      r"global ptr null(?:,|$)", line)
+                if definition and name not in definitions:
+                    definitions[name] = unit, definition[1] == "hidden"
+                elif re.match(rf"^{lhs} = external hidden (?:local_unnamed_addr )?global ptr(?:,|$)", line):
+                    declarations[name].add(unit)
+                elif re.match(rf"\s*%{extract.SYMBOL} = load ptr, ptr {lhs}(?:,|$)", line):
+                    loads[name].add(unit)
+                elif name not in stores and (m := re.match(
+                        rf"\s*store ptr @({extract.SYMBOL}), ptr {lhs}(?:,|$)", line)):
+                    stores[name] = CallbackTarget(unit, m[1])
+                else:
+                    rejected.add(name)
+    result = {}
+    for name in (definitions.keys() & stores.keys() & loads.keys()) - rejected:
+        unit, hidden = definitions[name]
+        uses = loads[name] | {stores[name].unit}
+        external = uses - {unit}
+        if external and (not hidden or not external.issubset(declarations[name])):
+            continue
+        if all(target_layout(units[u]) == target_layout(units[unit]) for u in uses):
+            for u in loads[name]:
+                result[u, name] = stores[name]
+    return result
+
+
 # Search reads the proposed widths once. The final declarations independently
 # reduce the file literal, decode every accepted edge and bind all data reads.
 LINKED_SCAN = r"""

@@ -1,5 +1,7 @@
 import Solver.CallGraph.SccSummary
 import Solver.Llvm.Private
+import Solver.Llvm.Symbolic.Reader
+import Solver.Llvm.Summary
 
 /-! A call borrows a field for the duration of one activation. The block
 classification and the projection of machine steps (including interference)
@@ -112,19 +114,46 @@ theorem frameRule {X : Type} {spec : Summary P X} {borrow : X → Borrow P}
   exact ⟨pre, fun u l v hr h => ⟨sat.stepGuar u l v hr h, (keep v (hr.step h)).trans (keep u hr).symm⟩,
     fun u hr => ⟨sat.reachPost u hr, keep u hr⟩, sat.traceOk⟩
 
-/-- Each incoming edge supplies either a scalar function argument or a
-freshly initialized slot. IDs are implementation indices, never addresses. -/
+/-- Each incoming edge supplies a scalar argument, a borrowed field
+or a guarded installation. IDs are implementation indices, never addresses. -/
 inductive Source where
   | arg (target : Nat)
+  | installed (target : Nat)
   | field (target : Nat) (slot : Region) (extent : Nat) (writes : List Write)
 
 def Source.target : Source → Nat
-  | .arg j | .field j .. => j
+  | .arg j | .installed j | .field j .. => j
 
 def Source.check : Source → Bool
-  | .arg _ => true
+  | .arg _ | .installed _ => true
   | .field _ r extent writes =>
     decide (0 < r.width ∧ r.offset + r.width ≤ extent) && writes.all (Write.apart r)
+
+/-- A null-initialized slot can only be installed with one relocation.
+Every machine step, including interference, must preserve the observation
+or perform this full, non-poisoning store. The guard tests the loaded SSA
+value, so subsequent changes need no stability premise. -/
+def Installs (a : Borrow P) (M : MachineSemantics P) (stored : Nat) : Prop :=
+  ∀ s l u, M.step s l u → a.read u = a.read s ∨
+    ∃ m : Mem, m.Wf ∧ m.storeLE a.block a.slot.offset a.slot.width stored false = some (a.project u)
+
+theorem guarded {a : Borrow P} {stored : Nat} {init s : MachineState P}
+    (width : 0 < a.slot.width) (zero : a.read init = (some 0, false))
+    (steps : Installs a M stored) (hr : Reachable M init s)
+    (taken : (a.read s).1 ≠ some 0) :
+    a.read s = (some (stored % 2 ^ (8 * a.slot.width)), false) := by
+  let inv := fun u => a.read u = (some 0, false) ∨
+    a.read u = (some (stored % 2 ^ (8 * a.slot.width)), false)
+  have stable : ∀ u l v, inv u → M.step u l v → inv v := by
+    intro u l v h step
+    rcases steps u l v step with eq | ⟨m, wf, store⟩
+    · unfold inv
+      rw [eq]
+      exact h
+    · right
+      rw [Borrow.read, Mem.loadLE_storeLE_same wf store, Mem.hasPoison_storeLE_same wf width store]
+  exact (Reachable.invariant_induction (Inv := inv) (.inl zero) stable s hr).resolve_left
+    (fun eq => taken (congrArg Prod.fst eq))
 
 /-- Bind the actual argument or the address stored by the caller. In the
 field case the observation is a load at *any* reachable point of the
@@ -132,6 +161,11 @@ borrow. No hypothesis states that the field still contains its initializer. -/
 inductive Supplies (M : MachineSemantics P) (decode : Nat → Option Nat) :
     Source → Option Nat × Bool → Prop where
   | arg {j address} : decode address = some j → Supplies M decode (.arg j) (some address, false)
+  | installed {j stored} (a : Borrow P) (init s : MachineState P) :
+      0 < a.slot.width → a.read init = (some 0, false) → Installs a M stored →
+      Reachable M init s → (a.read s).1 ≠ some 0 →
+      decode (stored % 2 ^ (8 * a.slot.width)) = some j →
+      Supplies M decode (.installed j) (a.read s)
   | field {j extent stored} (a : Borrow P) (init s : MachineState P) (before : Mem) :
       a.bound M → before.Wf → before.size a.block = extent →
       before.storeLE a.block a.slot.offset a.slot.width stored false = some (a.project init) →
@@ -144,6 +178,8 @@ theorem loaded {src : Source} {decode value} (ok : src.check = true)
     ∃ address, value = (some address, false) ∧ decode address = some src.target := by
   cases actual with
   | arg h => exact ⟨_, rfl, h⟩
+  | installed _ _ _ width zero steps hr taken dec =>
+    exact ⟨_, guarded width zero steps hr taken, dec⟩
   | field a init s before bound wf _ store relocation hr =>
     simp only [Source.check, Bool.and_eq_true, decide_eq_true_eq] at ok
     refine ⟨_, ?_, relocation⟩
@@ -182,16 +218,20 @@ theorem verified {sources : List Source} {t : Table} (ok : check sources t = tru
 /-- Specialize one known-site obligation of TablesBound. The caller
 binds observations to incoming edges and the address decoder. The index
 and stability witnesses are supplied by the frame proof. -/
-def Discharged (sources : List Source) (t : Table) : Prop :=
+def Dispatch (observed : ∀ {P : Platform}, MachineSemantics P → (Nat → Option Nat) →
+    Option Nat × Bool → Prop) (t : Table) : Prop :=
   ∀ {P : Platform} (M : MachineSemantics P) (init : MachineState P)
     (decode : Nat → Option Nat) (value : MachineState P → Option (Option Nat × Bool))
     (hit : Nat → Prop),
-    (∀ s v, Reachable M init s → value s = some v → ∃ src ∈ sources, Supplies M decode src v) →
+    (∀ s v, Reachable M init s → value s = some v → observed M decode v) →
     (∀ j, hit j → ∃ s, Reachable M init s ∧ ((value s).bind Prod.fst).bind decode = some j) →
     ∃ read owns, ∃ actual : MachineState P → Option Nat, Binding M init t read owns ∧
       (∀ s j, Reachable M init s → actual s = some j →
         ∃ i, i < t.initial.length ∧ read s i = j) ∧
       ∀ j, hit j → ∃ s, Reachable M init s ∧ actual s = some j
+
+def Discharged (sources : List Source) (t : Table) : Prop :=
+  Dispatch (fun M decode v => ∃ src ∈ sources, Supplies M decode src v) t
 
 theorem discharge {sources : List Source} {t : Table} (ok : check sources t = true) :
     Discharged sources t := by
@@ -205,5 +245,130 @@ theorem discharge {sources : List Source} {t : Table} (ok : check sources t = tr
     obtain ⟨a, k, eq, dec, _, i, hi, same⟩ := valid decode v (bound s v hr h)
     simp [h, eq, dec] at taken
     exact ⟨i, hi, (same s).trans taken⟩
+
+/-- A port receives local sources and values forwarded from other ports.
+Edges point back to the possible producers, including recursive calls.
+The projection must account for every incoming edge and the actual arm of
+each phi or select. Forwarding preserves both the address and poison bit. -/
+structure Port where
+  inputs : List Source
+  parents : List Nat
+
+inductive Arrives (ports : List Port) (M : MachineSemantics P) (decode : Nat → Option Nat)
+    (v : Option Nat × Bool) : Nat → Prop where
+  | input {i p src} : ports[i]? = some p → src ∈ p.inputs → Supplies M decode src v →
+      Arrives ports M decode v i
+  | forward {i j p} : ports[i]? = some p → j ∈ p.parents → Arrives ports M decode v j →
+      Arrives ports M decode v i
+
+/-- Every finite execution has an originating supply, regardless of cycles
+in the forwarding graph. A back edge alone cannot introduce a value. -/
+theorem origin {ports : List Port} {decode v i} (path : Arrives ports M decode v i) :
+    ∃ src ∈ ports.flatMap Port.inputs, Supplies M decode src v := by
+  induction path with
+  | input atPort member supplied =>
+    exact ⟨_, List.mem_flatMap.mpr ⟨_, List.mem_of_getElem? atPort, member⟩, supplied⟩
+  | forward _ _ _ ih => exact ih
+
+def checkPorts (ports : List Port) (t : Table) : Bool :=
+  !ports.isEmpty && ports.all (fun p =>
+    !(p.inputs.isEmpty && p.parents.isEmpty) && p.parents.all (· < ports.length)) &&
+    check (ports.flatMap Port.inputs) t
+
+def Routed (ports : List Port) (t : Table) : Prop :=
+  Dispatch (fun M decode v => Arrives ports M decode v 0) t
+
+theorem route {ports : List Port} {t : Table} (ok : checkPorts ports t = true) :
+    Routed ports t := by
+  intro P M init decode value hit bound occurs
+  exact discharge (sources := ports.flatMap Port.inputs) (Bool.and_eq_true_iff.mp ok).2
+    M init decode value hit (fun s v hr h => origin (bound s v hr h)) occurs
+
+open Klean.Llvm.Symbolic.Reader (Plan Ready FrameAt)
+open Klean.Llvm.Symbolic.Call Klean.Llvm.Symbolic.Closed Klean.Llvm.Effect
+
+/-- Evidence for each field may start at a different store. All borrows
+end in the same memory at invocation. Neither the bytes nor their poison
+status at that point are assumptions. -/
+def Initialized (M : MachineSemantics P) (plan : Plan) (m : Mem) (base : Word) : Prop :=
+  blockOf base ≠ 0 ∧ ∀ d w, (d, w) ∈ plan.fields →
+    ∃ (a : Borrow P) (init s : MachineState P) (before : Mem) (value : Nat),
+      a.block = blockOf base ∧ a.slot.offset = ofsOf base + d ∧
+      a.slot.width = typeSize (.i w) ∧ 0 < a.slot.width ∧
+      a.slot.offset < 2 ^ 64 ∧ a.slot.offset < m.size a.block ∧
+      before.Wf ∧ before.storeLE a.block a.slot.offset a.slot.width value false =
+        some (a.project init) ∧ a.bound M ∧ a.writes.all (Write.apart a.slot) = true ∧
+      Reachable M init s ∧ a.project s = m
+
+theorem initialized {plan m base ptr} (written : Initialized M plan m base)
+    {order} (alias : comparePtr order .eq base ptr = true) : Ready plan m ptr := by
+  obtain ⟨block, offset⟩ := (comparePtr_identity order base ptr).1.mp alias
+  refine ⟨block ▸ written.1, ?_⟩
+  intro d w field
+  obtain ⟨a, init, s, before, v, b, pos, width, positive, small, inside, wf, store,
+    bound, apart, hr, same⟩ := written.2 d w field
+  have keep := preserve bound apart (Mem.storeLE_spec wf store).1 s hr
+  rw [Borrow.read, Borrow.read, same, Mem.loadLE_storeLE_same wf store,
+    Mem.hasPoison_storeLE_same wf positive store] at keep
+  dsimp only
+  rw [← block, ← offset, ← b, ← pos, ← width]
+  exact ⟨small, inside, by rw [(Prod.mk.inj keep).1]; rfl, (Prod.mk.inj keep).2⟩
+
+/-- A caller supplies the object binding. Every scalar import is answered
+by an executed definition. The frame survives to the return instruction. -/
+def ReaderPath (deps : List Fn) (plan : Plan) (f : Fn) : Prop :=
+  ∀ {P : Platform} (M : MachineSemantics P) (init : String → List Word → Rt)
+    (args : List Word) (r : Rt) (base ptr : Word),
+    Initialized M plan r.mem base → comparePtr r.ptrOrder .eq base ptr = true →
+    FrameAt plan r.mem ptr (entryState f args r) →
+    ∀ (p : Platform) (resolve : Resolve) (c : CpuId),
+      ∃ depth blk, f.blocks.find? (fun b => b.label == "entry") = some blk ∧
+        Wp (find (select deps)) (linked (find (select deps)) init depth) f f.blocks.length
+          (entryState f args r) "entry" (fun t v => FrameAt plan r.mem ptr t ∧
+            (signature f).post args v) ∧
+        ∀ s : Effect.State p, (s.cpus c).control = .running ⟨f, blk, entryState f args r⟩ →
+          ∃ x trace, x < 2 ^ f.ret.bits ∧
+            Steps (Effect.machine p resolve
+              (answer p (find (select deps)) (linked (find (select deps)) init depth)) c)
+              s trace (setControl s c (.halted (.word x)))
+
+theorem reader {deps plan f} (ok : Symbolic.Reader.check deps plan f = true) :
+    ReaderPath deps plan f := by
+  intro P M init args r base ptr written alias frame p resolve c
+  obtain ⟨depth, run⟩ := Symbolic.Reader.verified ok (find (select deps))
+    (fun _ _ h => h) init args r ptr (initialized written alias) frame
+  obtain ⟨blk, entry, path⟩ :=
+    Wp.machine (p := p) (resolve := resolve) (linked_exact depth) c run
+  refine ⟨depth, blk, entry, run, fun s pc => ?_⟩
+  obtain ⟨_, _, trace, ⟨_, x, rfl, fits⟩, steps⟩ := path s pc
+  exact ⟨x, trace, fits, steps⟩
+
+/-- At a direct call site the actual words select the borrowed object.
+Return to the saved register file with only the destination rebound.
+The continuation may use the entire caller memory, including other fields. -/
+def Invokes (deps : List Fn) (plan : Plan) (f : Fn) (dst : Option String) (c : Call) : Prop :=
+  ∀ (prog : String → Option Fn) (init : String → List Word → Rt)
+    (caller : Rt) (args : List Word) (ptr : Word),
+    (∀ n g, find (select deps) n = some g → prog n = some g) →
+    prog f.name = some f → argWords caller f c.args = some args →
+    (init f.name args).mem = caller.mem → Ready plan caller.mem ptr →
+    FrameAt plan caller.mem ptr (entryState f args (init f.name args)) →
+    ∀ (rest : List Stmt) (Q : Rt → Prop),
+      (∀ depth x, x < 2 ^ f.ret.bits → Body prog (linked prog init (depth + 1))
+        (caller.bindResult dst (.word x)) rest Q) →
+      ∃ depth, Body prog (linked prog init (depth + 1)) caller (⟨dst, .call c⟩ :: rest) Q
+
+theorem invoke {deps plan f dst} {c : Call} (ok : Symbolic.Reader.check deps plan f = true)
+    (direct : c.callee = .fn f.name) (plain : scalarCall c = none)
+    (ret : c.ret = some f.ret) (width : f.ret.bits ≤ 64) : Invokes deps plan f dst c := by
+  intro prog init caller args ptr extends_ target actual mem ready frame rest Q k
+  rw [← mem] at ready frame
+  obtain ⟨depth, run⟩ := Symbolic.Reader.verified ok prog extends_ init args _ ptr ready frame
+  refine ⟨depth, ?_⟩
+  simp only [Body, site, direct, plain, ret, Option.getD_some]
+  refine ⟨f, args, target, actual, rfl, f, f.blocks.length, target, ?_⟩
+  refine Wp.mono (linked_mono _) (fun _ _ _ h => h) ?_ run
+  rintro t _ ⟨_, x, rfl, fits⟩
+  exact ⟨_, by simp [receive, fits, width], k depth x fits⟩
 
 end Solver.CallGraph.ObjectFrame

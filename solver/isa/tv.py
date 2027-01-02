@@ -1,0 +1,186 @@
+"""Check scalar SSA returns against complete named ELF64 functions at link addresses.
+
+Run after building Solver.Certificate.Translation. Supply the same build's
+unmodified linked image and extracted .ll directory. Constant proofs quantify
+over entry CPUs. Other receipts name individual ABI inputs, never an input domain.
+"""
+import argparse
+from collections import defaultdict
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import elf_projection
+import linked_value
+import translated
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "solver/flow"))
+sys.path.insert(0, str(ROOT / "extractor/elf"))
+import cache
+from extract_asm_regions import Elf
+from summary import extract
+
+
+def candidates(elf, ir, loads):
+    rows, addresses, sources = [], defaultdict(set), defaultdict(list)
+    for (pc, size), symbols in sorted(elf.functions.items()):
+        names = {name.decode(): (table, slot) for name, table, slot in sorted(symbols)}
+        for name in names:
+            addresses[name].add((pc, size))
+        rows.append(dict(pc=pc, size=size, symbols=names))
+    for unit, path in cache.inputs(ir, None):
+        for fn in extract.iter_functions(path.read_text()):
+            if fn["name"] in addresses:
+                sources[fn["name"]].append((unit, fn))
+
+    base, widths = elf_projection.boundaries(elf.path)
+    for row, name, (unit, fn) in linked_value.unique_pairs(rows, addresses, sources):
+        if not re.fullmatch(r"i(1|8|16|32|64)", fn["ret"]):
+            continue
+        if any(not re.fullmatch(r"ptr|i(1|8|16|32|64)", ty) for ty in fn["ptypes"]):
+            continue
+        ops = [ins["op"] for _, insns in fn["blocks"] for ins in insns]
+        if set(ops) & {"load", "store", "call", "call_asm", "extram", "callbr", "switch"}:
+            continue
+        pc, size = row["pc"], row["size"]
+        segment = translated.executable(loads, pc, size)
+        if segment is None or not base <= pc < pc + size <= base + len(widths):
+            continue
+        chunks, pos = [], pc
+        while pos < pc + size:
+            width = ord(widths[pos-base]) - 65
+            if not width or pos + width > pc + size:
+                break
+            chunks.append(list(elf.text[pos-elf.base:pos-elf.base+width]))
+            pos += width
+        if pos != pc + size:
+            continue
+        table, slot = row["symbols"][name]
+        body = linked_value.emit_definition(fn, extract)
+        if extract.UNSUPPORTED in body:
+            continue
+        yield dict(name=name, unit=unit, pc=pc, size=size, segment=segment, table=table,
+                   slot=slot, chunks=chunks, blocks=len(fn["blocks"]), branch="cbr" in ops,
+                   fuel=max(len(ops), len(chunks)), body=body)
+
+
+PRELUDE = """import Solver.Certificate.Translation
+open Klean.Llvm Solver.Certificate.LinkedValue Solver.Certificate.Translation
+set_option maxRecDepth 32768
+set_option maxHeartbeats 0
+
+def sample (pc seed : Nat) : X86.Cpu :=
+  let arg := fun i => BitVec.ofNat 64 (if seed == 1 then seed + i else seed)
+  { rip := BitVec.ofNat 64 pc
+    regs := { rsp := 0x1008, rdi := arg 0, rsi := arg 1,
+              rdx := arg 2, rcx := arg 3,
+              r8 := arg 4, r9 := arg 5 } }
+"""
+
+
+def lean(source, work, **env):
+    proc = subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "--stdin"],
+                          input=source, text=True, cwd=ROOT, capture_output=True,
+                          env=dict(os.environ, LEAN_NUM_THREADS="1", LEAN_PATH=os.pathsep.join(
+                              filter(None, (str(work), os.getenv("LEAN_PATH")))), **env))
+    if proc.returncode:
+        raise RuntimeError(proc.stdout + proc.stderr)
+    return proc.stdout
+
+
+def declarations(i, row):
+    return (f"namespace Input{i}\n{row['body']}\ndef code : Chunks := {row['chunks']}\n"
+            f"end Input{i}\n")
+
+
+def arguments(i, row):
+    return f"Input{i}.fn_{extract.lean_symbol(row['name'])} {row['pc']} Input{i}.code"
+
+
+def propose(batch, work):
+    """Use the executable checker to search. Only the later kernel proofs count."""
+    code = [PRELUDE]
+    for i, row in enumerate(batch):
+        args = arguments(i, row)
+        fn, pc, chunks = args.split()
+        code.append(declarations(i, row))
+        code.append(f"""run_cmd do
+  if let some (.ret v) := Solver.Certificate.LinkedValue.check {pc} none {chunks} then
+    if returns {fn} v then
+      IO.println s!"tv [{i},null,[],{{v}}]"
+      return
+  for seed in [0, 1, 18446744073709551615] do
+    if let some (ns, v) := checkInput {args} {row['fuel']} (sample {pc} seed) then
+      IO.println s!"tv [{i},{{seed}},{{ns}},{{v}}]"
+""")
+    for line in lean("".join(code), work).splitlines():
+        if line.startswith("tv "):
+            i, seed, widths, value = json.loads(line[3:])
+            yield batch[i], seed, widths, value
+
+
+def replay(batch, work):
+    code = [cache.AUDIT_IMPORT, "import ElfData\n", PRELUDE]
+    for i, (row, seed, widths, value) in enumerate(batch):
+        args = arguments(i, row)
+        code.append(declarations(i, row))
+        seg = row["segment"]
+        code.append(f"""theorem bytes_{i} : Installed binary {args} :=
+  install (tab := {row['table']}) (slot := {row['slot']}) virtParsed virt{seg}Valid virt{seg}Mem
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
+""")
+        if seed is None:
+            prop, rule = f"Constant binary {args} {value}", "constant"
+        else:
+            cpu = f"(sample {row['pc']} {seed})"
+            prop = f"ClosedForProperty binary {args} {row['fuel']} {cpu} {widths} {value}"
+            rule = "closed"
+        code.append(f"theorem cert_{i} : {prop} := {rule} bytes_{i} (by decide +kernel)\n")
+    lean("".join(code) + cache.AUDIT.format(len(batch)), work)
+    for row, seed, widths, value in batch:
+        receipt = {k: v for k, v in row.items() if k != "body"}
+        yield dict(receipt, seed=seed, widths=widths, value=value,
+                   theorem="Solver.Certificate.Translation." + ("constant" if seed is None else "closed"))
+
+
+def validate(path, ir, work):
+    elf = Elf(path)
+    header, loads, _ = translated.layout(elf.data)
+    image = work / "ElfData.lean"
+    with image.open("w") as out:
+        translated.emit(out, header, loads)
+    subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", f"--root={work}",
+                    "-o", image.with_suffix(".olean"), image], cwd=ROOT, check=True,
+                   env=dict(os.environ, LEANCC_ELF=str(path), LEAN_NUM_THREADS="1"))
+    for rows in cache.shards(candidates(elf, ir, loads), 48):
+        for batch in cache.shards(propose(rows, work), 24):
+            yield from replay(batch, work)
+
+
+def report(receipts):
+    all_inputs = {r["pc"] for r in receipts if r["seed"] is None}
+    samples = {r["pc"] for r in receipts if r["seed"] is not None}
+    return dict(functions=len(all_inputs | samples), constant_returns=len(all_inputs),
+                sampled_only=len(samples - all_inputs), receipts=len(receipts),
+                multi_block=len({r["pc"] for r in receipts if r["blocks"] > 1}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("elf", type=Path)
+    parser.add_argument("ir", type=Path)
+    parser.add_argument("--receipts", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
+        rows = list(validate(args.elf.resolve(), args.ir.resolve(), Path(tmp)))
+    args.receipts.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    print(json.dumps(report(rows)))
+
+
+if __name__ == "__main__":
+    main()

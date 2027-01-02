@@ -52,44 +52,90 @@ it). A visit tracks the predecessor, word facts and steps spent. Unknown
 selectors retain every successor. Exhaustion earns no bound. The JSONL
 StepBound plan for a successful search records `visits` and `limit`.
 For induction it records `rows`, `induction` (number of ranked headers)
-and `limit`. Both proofs establish `LoopBound.Verified` for arbitrary
+and `limit`. Both search methods establish `LoopBound.Verified` for arbitrary
 argument lists and runtimes. The checker seeds a first-parameter
 word fact only when an empty argument list faults immediately. Other CPUs and device steps
 do not consume the budget. The bound permits faults and gives no guarantee
-of scheduling, successful return or linked execution. For private execution
+of scheduling, successful return or linked execution. For the contracting case,
 `InductiveBound.defined_iff` shows that the same limit suffices whenever
 a successful replay exists.
 
+Linear ranking handles single-latch strongly connected components,
+including multiple such components in one function. After removing
+the proposed latches, the remaining edges must have a finite block
+budget. A certificate uses two sets of incoming edges. The first
+traversal assumes nothing about the counter. On subsequent traversals
+a row has credit `base + scale * rank`. Ordinary edges preserve the
+word and spend base credit. A strict edge lowers the rank and can
+spend one scale unit, enough for another traversal. Exits reserve the
+full cost of their successors, including any later loops.
+
+For an increasing counter the rank is `2^width - x`. A positive
+`add nuw` followed by an integer comparison on its result can continue
+only with a concrete, strictly larger word. Overflow yields poison
+and cannot justify a jump. For a countdown the rank is `x`. The
+continuing branch must establish a lower bound covering the next
+decrement. This admits both `sub` and negative `add`, including strides
+greater than one. The checker follows predecessor-specific parallel
+phi copies and checks for intervening redefinitions. An arbitrary load
+cannot establish the counter's value. The bounds use the full word
+range and may be much larger than a tight trip count.
+
+The proposer requires the update and the final comparison in the
+latch. It leaves nested cycles, pointer-only recurrences and unrelated
+selectors to other searches. Linear certificates additionally have
+`ranking: "linear"` and prove `LoopBound.Verified` for arbitrary
+argument lists. They give a bound on steps, including faulting runs.
+
 ### Replaying the release snapshots
 
-Use the Clang 19.1.7 IR directories from the musl and BusyBox use cases.
-Run this on the parent and on the change, with the same IR and separate
-output names. The direct driver below takes the same path as
-`klean-solve flow --cutpoints`.
+Use the same Clang 19.1.7 IR for each pair of runs. The Linux snapshot
+uses the x86-64 minimal build. Run once per IR directory and budget
+with distinct output names. The property filter keeps unrelated
+selector and store obligations out of this measurement.
 
 ```sh
-python3 solver/flow/solve.py --work-dir "$IR" --cutpoints "$OUT.json"
-python3 - "$OUT.jsonl" <<'PYTHON'
-import json, sys
-for line in open(sys.argv[1]):
-    row = json.loads(line)
-    step = row["plans"].get("StepBound")
-    if isinstance(step, dict):
-        print(row["name"], step["limit"], step.get("induction", 0))
+for visits in 0 384; do
+    LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+        --step-only --loop-visits "$visits" --cutpoints "$OUT-$visits.json"
+done
+```
+
+To reproduce the baseline on `95bb6780`, which predates the filter,
+use its original solver and replay with the same property projection.
+
+```sh
+PYTHONPATH=solver/flow LEAN_NUM_THREADS=1 python3 - "$IR" "$OUT" <<'PYTHON'
+from pathlib import Path
+import sys
+import forward
+
+def steps(fn, loop_visits):
+    step = forward.solve(fn, loop_visits=loop_visits).get("StepBound")
+    return {"StepBound": step} if step else {}
+
+forward.search = steps
+for visits in (0, 384):
+    forward.replay(Path(sys.argv[1]), None, Path(f"{sys.argv[2]}-{visits}.json"),
+                   loop_visits=visits)
 PYTHON
 ```
 
-Count functions by translation unit and name. A cyclic CFG has a cycle
-among its emitted blocks. Here every non-static receipt is cyclic.
+Count audited JSONL receipts by translation unit and function name.
+The first two result columns give StepBound `ClosedForProperty`.
+The last counts only functions with `plans.StepBound.induction` at
+zero visits. A function with several ranked headers counts once.
 
-| Snapshot | IR files | Extracted | Cyclic | StepBound closed | Cyclic closed | By induction |
+| Snapshot | IR files | Extracted | Cyclic | 0 visits | 384 visits | By induction |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| musl 1.2.5 | 1,317 | 1,843 | 362 | 249 → 250 | 2 → 3 | 1 |
-| BusyBox 1.37.0 | 148 | 676 | 224 | 26 → 28 | 3 → 5 | 2 |
+| musl 1.2.5 | 1,317 | 1,843 | 362 | 248 → 261 | 250 → 262 | 1 → 14 |
+| BusyBox 1.37.0 | 148 | 676 | 224 | 25 → 27 | 28 → 29 | 2 → 4 |
+| Linux 7.4 | 773 | 16,979 | 4,425 | 2,143 → 2,242 | 2,161 → 2,247 | 0 → 99 |
 
-The additions are `l64a` (72 steps), `smart_ulltoa4` (76) and
-`smart_ulltoa5` (79). Every previously certified bound is unchanged.
-These counts concern one SSA property.
+All prior step receipts remain covered. Of 114 new inductive proofs,
+77 cover a multi-block loop and 15 replace a bounded search at 384
+visits. The original contracting proofs for `l64a`, `smart_ulltoa4`
+and `smart_ulltoa5` retain their limits.
 
 ## Invariants and returns
 
@@ -170,22 +216,38 @@ shorter execution can supply a result. A higher rank gives no value fact.
 
 The default `klean-solve flow scc --work-dir IR --json graph.json --out-lean replay.lean`
 and its `--memory` variant join the direct callers of local and hidden definitions.
-A callback can arrive in a parameter or in a fixed field of an entry allocation.
-The field needs a dominating initializer. Publishing the pointer, missing a caller,
-or writing even one overlapping byte leaves the site open.
+The analysis follows pointer parameters through wrappers, recursive forwarding,
+phi nodes and selects. A null input needs a matching default selection. Unknown
+arms, missing callers, address taking and incompatible signatures keep the
+whole site open. Use `--closed-dso` only when the snapshot includes **every**
+caller of its `dso_local` definitions. That linkage alone does not imply a
+closed caller set. The report records this premise as `stats.assumes_closed_dso`.
 
-`stats.callback_sites` is a subset of `resolved_indirect`. Each such site lists
-`callback_inputs` in table order, with the supplying implementation, call position
-and argument index. For fields the report also gives the allocation, byte offset,
-extent, initializer and separate writes. The table enumerates alternatives across
-invocations. Its indices have no physical address interpretation.
+A callback stored in an entry allocation needs a dominating initializer.
+A recursive call can pass the same record and update disjoint bytes.
+If a callback receives the record, every possible destination for that
+argument must be a local, non-capturing reader. Escapes or even one byte
+of overlap keep the site open.
 
-`ObjectFrame.discharge` checks these alternatives against the same table used by
-the SCC graph. Given an initializing store and a projection of intervening steps
-to the write footprint, the proof preserves both the bytes and poison status.
-Binding actual invocations to the incoming edges, mapping addresses to
-implementations and justifying that projection (including interference) remain
-obligations. These counts give no linked execution or return-range credit.
+A separate case covers a null-initialized local or hidden pointer with
+one direct installation. Every incoming edge to the call block must test
+that the loaded register is non-null. A second store, unknown use or
+publication invalidates the proposal. The machine projection must justify
+that every step preserves the observation or installs that exact relocation.
+
+`stats.callback_sites` is a subset of `resolved_indirect`. For each such site
+`callback_ports` lists pairs of input count and parent indices, starting with
+the called value at port zero. Consecutive slices of `callback_inputs` give
+each port's inputs in table order. Direct arguments identify the supplying
+call. Fields record the allocation, offset, extent, initializer and separate
+writes. Guarded installations record the slot and tests.
+
+`ObjectFrame.route` proves that each finite forwarding path originates at
+one of the checked inputs. It uses `ObjectFrame.discharge` on the same table
+as the SCC graph. Table indices enumerate alternatives across invocations.
+Binding actual edges, guards, address decoding and machine steps (including
+interference) to this projection remains an obligation. These counts give
+no linked execution or return-range credit.
 
 ## Indirect return ranges
 

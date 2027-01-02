@@ -287,4 +287,58 @@ theorem verified {f : File} {r : Artifact.Mapping} {pc : Nat} {on : Bool} {bs : 
   obtain rfl := List.mem_singleton.mp hy
   exact raw.2
 
+/-- STI immediately followed by HLT, outside the ordinary successors. -/
+def haltCheck (f : File) (r : Artifact.Mapping) (pc : Nat) : Bool :=
+  decide (r.base ≤ pc ∧ pc + 2 ≤ r.base + r.len ∧ pc + 1 < 2^64) &&
+  (f.slice (r.off + (pc - r.base)) 2 == [0xfb, 0xf4])
+
+/-- Starting with IF clear in normal context, controller activity after STI
+cannot reach this CPU, and a winning request wakes it after HLT. -/
+def HaltClosed (f : File) (pc : Nat) : Prop :=
+  executable f = true ∧ ∃ img, Image.parse f.bytes false = some img ∧
+    (∃ r : Artifact.Mapping, r.ok f ∧ r.segment f ∈ img.segments ∧
+      r.base ≤ pc ∧ pc + 2 ≤ r.base + r.len) ∧
+    (∀ before, Image.fetch (Image.load img before) pc 2 = [0xfb, 0xf4]) ∧
+    ∀ (q : Platform) (cfg : Arch.X86.Config) (n : Nat)
+      (gate : Nat → Arch.X86.State → Arch.X86.Gate)
+      (bad : Nat → Arch.X86.State → Arch.X86.State)
+      (a : MachineState (Arch.X86.Halt.system q)) (j : CpuId) (dev : DeviceId) (v : Nat),
+      let cpu : Arch.X86.State := (a.cpus j).arch
+      let s := { a with memory := Image.load img a.memory }
+      let ports := Arch.X86.Halt.ports (p := q) n gate bad
+      cpu.isa.rip.toNat = pc → Arch.X86.Halt.ready (a.cpus j) → irqEnabled (a.cpus j).arch = false →
+      j < n → a.irq.inService j = [] →
+      Arch.X86.Halt.selected (Controller.raise a.irq dev v) j dev v →
+      Arch.X86.Halt.Wake (Arch.X86.Halt.fetched cfg ports) s j dev v ∧
+      ∀ tr u, Steps (Arch.X86.Halt.controller ports)
+          (replaceCpu s j (Arch.X86.Halt.enable cfg j (s.cpus j))) tr u →
+        u.cpus j = Arch.X86.Halt.enable cfg j (s.cpus j) ∧
+        ∀ d w, (∀ k, a.irq.routing d w k = true → k = j) →
+          a.irq.pending d w = true → u.irq.pending d w = true
+
+theorem halt_verified {f : File} {r : Artifact.Mapping} {pc : Nat} {img : Image.Image}
+    (parsed : Image.parse f.bytes false = some img) (arch : executable f = true)
+    (valid : r.ok f) (member : r.segment f ∈ img.segments)
+    (ok : haltCheck f r pc = true) : HaltClosed f pc := by
+  simp only [haltCheck, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨lo, hi, fits⟩, bytes⟩ := ok
+  have loaded : ∀ before, Image.fetch (Image.load img before) pc 2 = [0xfb, 0xf4] :=
+    fun before => (fetch_slice valid member
+      (Image.load_loaded (Image.parse_check parsed) before) lo hi).trans bytes
+  refine ⟨arch, img, parsed, ⟨r, valid, member, lo, hi⟩, loaded, ?_⟩
+  intro q cfg n gate bad a j dev v cpu s ports rip ready off online idle wins
+  have raw := loaded a.memory
+  simp only [Image.fetch, List.cons.injEq, and_true] at raw
+  refine ⟨Arch.X86.Halt.fetched_wake cfg n gate bad s j dev v fits rip raw.1 raw.2
+    ready off online wins, ?_⟩
+  intro tr u run
+  have cpuAt : (replaceCpu s j (Arch.X86.Halt.enable cfg j (s.cpus j))).cpus j =
+      Arch.X86.Halt.enable cfg j (s.cpus j) := by simp [replaceCpu]
+  have blocked : ports.shadow ((replaceCpu s j
+      (Arch.X86.Halt.enable cfg j (s.cpus j))).cpus j) = true := by
+    rw [cpuAt]
+    exact congrArg Bool.not off
+  obtain ⟨same, keep⟩ := Arch.X86.Halt.shadowed_run blocked idle run
+  exact ⟨same.trans cpuAt, keep⟩
+
 end Solver.Machine.Interrupt.Shadow

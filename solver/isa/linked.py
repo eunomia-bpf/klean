@@ -69,18 +69,26 @@ def disassemble(elf, *, entries_only=False):
     # Lean's Binary.decode rejects prefixed PUSH/CALL encodings (e.g.
     # ``67 50``, ``48 67 e8``), so stripped mnemonics must not admit them.
     # Prefixed direct CALLs are still inventoried (as residuals) with the
-    # merged span; ``callw`` (``66 e8``) is not admitted: GNU objdump's
-    # default splits it after four bytes while ``-M intel64`` consumes six,
-    # and the checked decoder rejects ``66 e8`` outright. ``lock call``
-    # (``f0 e8``) likewise stays a residual, never a checked call.
+    # merged span. ``callw`` (``66 e8``) is likewise inventoried as a
+    # residual: GNU objdump's default prints it as a four-byte row while
+    # ``-M intel64`` consumes six bytes, and the checked decoder rejects
+    # ``66 e8`` outright, so it must not acquire a checked receipt.
+    # ``lock call`` (``f0 e8``) stays a residual, never a checked call.
     insns = {}
     calls, stops = set(), set()
     ports = {}
     jumps = {}
     branches = {}
-    pending = None  # (addr, bytearray) of an unmerged prefix-only row
+    pending = None  # [addr, bytearray, section] of an unmerged prefix-only run
+    section = None  # Current objdump section header; pending never crosses one.
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
+            if line.startswith("Disassembly of section"):
+                pending = None
+                section = line
+            if "\t" not in line and line.rstrip().endswith(":") and "<" in line:
+                pending = None  # Symbol header: independently decoded boundary.
+                continue
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
@@ -88,24 +96,32 @@ def disassemble(elf, *, entries_only=False):
                 raw_words = cols[2].split()
                 if _is_prefix_only(raw_words):
                     if pending is None:
-                        pending = (addr, bytearray(raw))
-                    else:
+                        pending = [addr, bytearray(raw), section]
+                    elif pending[2] == section and addr == pending[0] + len(pending[1]):
                         pending[1] += raw
+                    else:
+                        pending = [addr, bytearray(raw), section]
                     continue
-                if pending is not None:
-                    addr, prefix_bytes = pending
+                merged = False
+                if pending is not None and pending[2] == section and addr == pending[0] + len(pending[1]):
+                    addr, prefix_bytes = pending[0], pending[1]
                     raw = bytes(prefix_bytes) + raw
-                    pending = None
+                    merged = True
+                pending = None
                 words = split_mnemonic(raw_words)
-                prefixed = words != raw_words
-                if not prefixed and words and words[0].startswith(("call", "ret", "j", "loop")):
+                prefixed = merged or words != raw_words
+                if words and words[0].startswith(("call", "ret", "j", "loop")):
+                    # Discovery only: every normalized control transfer is a
+                    # continuation boundary, including prefixed ones such as
+                    # ``bnd call``. Admission to calls below is separate.
                     stops.add(addr)
-                    if len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
-                        calls.add(addr)
-                elif prefixed and "lock" not in raw_words and len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
-                    # Inventory prefixed direct calls with the merged span;
-                    # Lean rechecking rejects them, so they remain residuals.
-                    calls.add(addr)
+                    if len(words) > 1 and words[0] in ("call", "callq", "callw") and not words[1].startswith("*"):
+                        if not prefixed or "lock" not in raw_words:
+                            # Unprefixed calls are candidates; prefixed direct
+                            # calls and callw are inventoried as residuals.
+                            # Lean rechecking rejects them. ``lock call`` is
+                            # invalid and never inventoried.
+                            calls.add(addr)
                 if entries_only:
                     if raw_words and raw_words[0] in ("push", "sub", "endbr64"):
                         insns[addr] = raw, raw_words

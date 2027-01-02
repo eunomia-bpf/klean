@@ -42,11 +42,31 @@ class DisassembleTests(unittest.TestCase):
         self.assertEqual(sorted(v[1] for v in entries.values()),
                          [["push", "%rax"], ["sub", "$0x8,%rsp"]])
 
-    def test_callw_and_lock_call_not_calls(self):
+    def test_callw_residual_lock_call_omitted(self):
         elf = build(".text\n.globl f\nf: .byte 0x66,0xe8,0x01,0x00,0x00,0x00\n ret\n"
                     ".globl g\ng: .byte 0xf0,0xe8,0x01,0x00,0x00,0x00\n ret\n")
         _, _, _, _, calls, _ = linked.disassemble(elf)
-        self.assertEqual(calls, set())
+        # callw (66 e8) is a valid but unchecked direct CALL: inventoried as
+        # a residual, not admitted. lock call (f0 e8) is invalid: omitted.
+        self.assertEqual(len(calls), 1)
+
+    def test_double_rex_w_call_keeps_first_byte(self):
+        elf = build(".text\n.globl f\nf: .byte 0x48,0x48,0x67,0xe8,0x01,0x00,0x00,0x00\n ret\n")
+        insns, _, _, _, calls, _ = linked.disassemble(elf)
+        (addr,) = calls
+        self.assertEqual(insns[addr], bytes([0x48, 0x48, 0x67, 0xe8, 1, 0, 0, 0]))
+        self.assertEqual(addr, 0x401000)
+
+    def test_lone_prefix_not_joined_across_symbol(self):
+        elf = build(".text\n.globl f\nf: .byte 0x48\n.globl g\ng: .byte 0xe8,0x01,0x00,0x00,0x00\n ret\n")
+        _, _, _, _, calls, _ = linked.disassemble(elf)
+        self.assertEqual(calls, {0x401001})
+
+    def test_bnd_call_is_stop_boundary(self):
+        elf = build(".text\n.globl f\nf: .byte 0xf2,0xe8,0x01,0x00,0x00,0x00\n ret\n")
+        _, _, _, _, calls, stops = linked.disassemble(elf)
+        self.assertEqual(calls, {0x401000})
+        self.assertEqual(stops, {0x401000, 0x401006})
 
 
 if __name__ == "__main__":

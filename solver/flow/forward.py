@@ -101,8 +101,11 @@ def intrinsic(ins):
         return False
     if lifetime_marker(ins):
         return True
-    # The emitter writes an assumption as a step which changes nothing.
-    if ins.get("callee") == "llvm.assume":
+    # The emitter writes an assumption as a step which changes nothing,
+    # unless a `range` constraint on its operand is recorded, in which
+    # case the emitter refuses it and no plan may assume it either.
+    if ins.get("callee") == "llvm.assume" and not ins.get("call_ranges") \
+            and not ins.get("ret_promises"):
         return True
     match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|uadd\.sat|usub\.sat|sadd\.sat|ssub\.sat|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
                          ins.get("callee") or "")

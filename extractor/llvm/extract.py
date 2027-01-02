@@ -630,6 +630,25 @@ def intrinsic_ranges(text):
     return ranges
 
 
+def valid_assume(result, prefix, inputs):
+    """True when a `llvm.assume` call has the one form the no-op step
+    models: result-free, `void`, exactly one `i1` operand fully consumed
+    by its type and value, and no `range` constraint. A constraint is
+    checked only by the declaration or metadata that carries it, and
+    neither is modeled, so a constrained operand must not lower to the
+    unrestricted guard. The call prefix is the original token text, so
+    the return type and operand attributes are still visible here."""
+    if result is not None or len(inputs) != 1:
+        return False
+    if re.search(r"\brange\s*\(", prefix):
+        return False
+    ty, _ = read_ty(prefix, 0)
+    # Full match: the operand is exactly `i1` and one value. A `range`
+    # attribute between type and value, or any trailing token, fails.
+    return ty == "void" and re.fullmatch(
+        rf"i1\s+(?:%{SYMBOL}|true|false|poison|undef)", inputs[0]) is not None
+
+
 def parse_call(body, result, op):
     """Keep direct symbols distinct from SSA and constant pointer operands."""
     for match in CALL_TARGET.finditer(body):
@@ -681,6 +700,15 @@ def parse_call(body, result, op):
         ret, _ = read_ty(prefix, 0)
         if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
             call["ret_ty"] = ret
+        if (op == "call" and direct and operand == "@llvm.assume"
+                and not valid_assume(result, prefix, inputs)):
+            # `llvm.assume` states a fact only as a result-free
+            # `void (i1)` call with exactly one fully consumed operand.
+            # Anything else -- no operand, two operands, a trailing
+            # token, a wider type, a result or a non-void return -- is
+            # malformed IR, so it stays `extram` rather than dropping to
+            # the no-op step that would hide the error.
+            return {"result": result, "op": "extram", "raw": body}
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -3126,9 +3154,15 @@ def emit_insn(ins, entry_slot=None):
                     for v in ins["members"]]
         body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
     elif op == "call" and assumption(ins):
-        # Runs no code. Dropping the condition keeps every defined execution,
-        # and a result-free step keeps statement positions.
-        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+        if ins.get("call_ranges") or ins.get("ret_promises"):
+            # A `range` constraint on the operand (from a declaration or
+            # `!range` metadata) is not modeled: the no-op step would
+            # admit executions the constraint excludes.
+            body = 'Instr.extram "assume operand constraint" 0 Val.undef Val.undef'
+        else:
+            # Runs no code. Dropping the condition keeps every defined execution,
+            # and a result-free step keeps statement positions.
+            res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
     elif op == "call" and mistyped_memory_call(ins):
         # Not a call either: no summary or external response may continue it.
         body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'

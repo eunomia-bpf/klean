@@ -163,6 +163,44 @@ example : check (after ⟨⟨0, 1, [], [2]⟩, reset.blocks⟩) = false := by de
 example : check (after ⟨⟨0, 1, [0], []⟩,
     [⟨[.save, .call 1, .restore], [], true, [0], [], []⟩]⟩) = true := by decide
 
+/-! Integer flag-mask guards at a concrete word width. The proposer's
+`flags_only` checks only the low `width` bits, so the `Nat` lemmas take
+that width and its truncated masked equality. -/
+
+-- Bit 63 is the flag and the low 63 bits are the counter.
+example : (2 ^ 63 - 1) &&& Solver.Resource.counterBits 64 (2 ^ 63) =
+    Solver.Resource.counterBits 64 (2 ^ 63) := by decide
+
+-- Clearing bit 62 of the counter breaks the and guard.
+example : (2 ^ 63 - 1 ^^^ 2 ^ 62) &&& Solver.Resource.counterBits 64 (2 ^ 63) ≠
+    Solver.Resource.counterBits 64 (2 ^ 63) := by decide
+
+-- The preserved counter bit survives an admitted and, and a cleared bit is
+-- witnessed by an input that sets only that bit.
+example (x : Nat) :
+    (x &&& (2 ^ 63 - 1)).testBit 62 = x.testBit 62 :=
+  Solver.Resource.andMask_preserves_testBit
+    (by decide : (2 ^ 63 - 1) &&& Solver.Resource.counterBits 64 (2 ^ 63) =
+      Solver.Resource.counterBits 64 (2 ^ 63)) 62 (by decide) (by decide)
+
+example : ((2 ^ 62) &&& (2 ^ 63 - 1 ^^^ 2 ^ 62)).testBit 62 = false ∧
+    (2 ^ 62 : Nat).testBit 62 = true := by decide
+
+-- An out-of-width operand bit is ignored by the or guard, as `flags_only`
+-- masks it away; an in-width counter bit still breaks the guard.
+example : (2 ^ 64 : Nat) &&& Solver.Resource.counterBits 64 (2 ^ 63) = 0 := by decide
+example : (1 : Nat) &&& Solver.Resource.counterBits 64 (2 ^ 63) ≠ 0 := by decide
+
+example (x : Nat) :
+    (x ||| 2 ^ 64).testBit 62 = x.testBit 62 :=
+  Solver.Resource.orMask_preserves_testBit
+    (by decide : (2 ^ 64 : Nat) &&& Solver.Resource.counterBits 64 (2 ^ 63) = 0)
+    62 (by decide) (by decide)
+
+-- Setting a counter bit through the or is visible to the projection.
+example : ((2 ^ 62) ||| 1).testBit 0 = true ∧ (2 ^ 62 : Nat).testBit 0 = false := by
+  decide
+
 /-- The entry value is discarded on the machine too. -/
 example : Steps (after reset) ⟨7, false, [⟨0, 0, [.call 1, .acq 1], none⟩]⟩ ⟨2, false, []⟩ :=
   .tail (.tail (.tail (.tail (.tail (.refl _)

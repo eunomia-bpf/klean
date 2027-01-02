@@ -18,6 +18,9 @@ import extract as K
 BUNDLE = ' [ "nonnull"(ptr null) ]'
 # LLVM also accepts a space between the tag and its operands.
 SPACED_BUNDLE = ' [ "nonnull" (ptr null) ]'
+# The list may also open on a later line, with or without an attribute group.
+SPLIT_BUNDLES = ['\n  #0' + BUNDLE, '\n ' + BUNDLE, ' #0\n ' + BUNDLE,
+                 '\n  #0\n  ; note\n  [\n    "nonnull"(ptr null) ]']
 
 
 def parse(callee, condition="%c", bundle=""):
@@ -63,6 +66,7 @@ class Assume(unittest.TestCase):
                  ("poison", "", [0], "none"), ("undef", "", [0], "none"),
                  ("%bad", "", [0], "none"), ("true", BUNDLE, [0], "none"),
                  ("true", SPACED_BUNDLE, [0], "none")]
+        cases += [("true", bundle, [0], "none") for bundle in SPLIT_BUNDLES]
         source = ["import Solver.Llvm.Semantics", "open Klean.Llvm"]
         for i, (condition, bundle, args, want) in enumerate(cases):
             source.append(f"namespace Case{i}\n{returning(condition, bundle)}\n"
@@ -81,10 +85,32 @@ class Assume(unittest.TestCase):
         self.assertFalse(forward.intrinsic(fn["blocks"][0][1][1]))
         self.assertNotIn("read_only", ssa.plans(fn))
 
+    def test_split_layouts_keep_the_bundle(self):
+        joined = parse("llvm.assume", "true", BUNDLE)["blocks"][0][1]
+        for bundle in SPLIT_BUNDLES:
+            with self.subTest(bundle=bundle):
+                split = parse("llvm.assume", "true", bundle)["blocks"][0][1]
+                self.assertEqual(len(joined), len(split))
+                self.assertEqual(joined[1]["bundles"], split[1]["bundles"])
+        # A lone attribute group adds neither a bundle nor an instruction.
+        plain = parse("llvm.assume", "true", "\n  #0")["blocks"][0][1]
+        self.assertEqual(parse("llvm.assume", "true")["blocks"][0][1], plain)
+
+    def test_incomplete_calls_are_unsupported(self):
+        for call in ("void @llvm.assume()", "void @llvm.assume(i1 true, i1 false)",
+                     "void @llvm.assume(i1 true false)", "void @llvm.assume(i8 %x)",
+                     "void @llvm.assume(i1 range(i1 0, 1) true)",
+                     "void @llvm.assume(i1 true) false", "i1 @llvm.assume(i1 true)"):
+            with self.subTest(call=call):
+                fn, = K.parse_ll(f"define void @run(i8 %x) {{\nentry:\n  call {call}\n  ret void\n}}\n")
+                self.assertIn('Instr.extram "unsupported assumption"', definition(fn))
+                self.assertFalse(forward.intrinsic(fn["blocks"][0][1][0]))
+
     def test_dispatch_declines_unsupported(self):
         for condition, bundle, admitted in (("%c", "", True), ("true", "", True),
                                             ("true", BUNDLE, False),
                                             ("true", SPACED_BUNDLE, False), ("1", "", False),
+                                            *(("true", b, False) for b in SPLIT_BUNDLES),
                                             ("0", "", False)):
             with self.subTest(condition=condition, bundle=bundle):
                 fn, = K.parse_ll("define void @run(i64 %x) {\nentry:\n"

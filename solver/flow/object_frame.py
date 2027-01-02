@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import re
 
 from summary import extract
+from barrier import is_barrier
 from indirect_targets import CallbackTarget, Targets, callback_arms, installations
 
 
@@ -79,7 +80,7 @@ def stack_field(fn, layout, base, offset, call):
     init, writes = None, []
     for block, i, ins in extract.instructions(fn):
         op = ins["op"]
-        if "site" in ins and ins["site"].get("kind") != "emptyMemoryClobber":
+        if "site" in ins and not is_barrier(ins):
             return None
         if op == "call" and base in ins["args"]:
             callee = ins.get("callee")

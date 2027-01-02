@@ -34,14 +34,15 @@ def static_slots(units, ambiguous):
         for m, tokens in indirect._globals(text):
             name, _, kind, item = m.groups()
             key = identity(name)
-            if kind != "global" or key in ambiguous or tokens & (
+            # A numbered slot has no name another unit could import.
+            if kind != "global" or name[1:].isdigit() or key in ambiguous or tokens & (
                     indirect.LOCAL_LINKAGES | {"thread_local", "externally_initialized", "addrspace"}):
                 continue
             if "external" in tokens:
-                types[key][unit] = extract.read_ty(item, 0)[0]
+                types[key][unit] = name, extract.read_ty(item, 0)[0]
             elif "ptr @" in item and "dso_local" in tokens and not tokens & indirect.INTERPOSABLE_LINKAGES:
                 definitions[key] = (unit, name, m[0])
-                types[key][unit] = extract.read_ty(item, 0)[0]
+                types[key][unit] = name, extract.read_ty(item, 0)[0]
 
     # Only exact, constant byte addresses are accepted. A reference in
     # another initializer, a call argument or a computed address escapes.
@@ -114,10 +115,10 @@ def static_slots(units, ambiguous):
             target, = slot.initial
             ref = indirect.ImportedTarget(source, name, module, target)
             entries[key] = indirect.Targets.single(ref, key)
-        for unit, ty in types[key_name].items():
+        for unit, (local_name, ty) in types[key_name].items():
             other, dst, _ = schema(unit)
             if entries and abi == other and indirect._same_types(roots[name], ty, src, dst):
-                imports[unit].append((name, ty, entries))
+                imports[unit].append((local_name, ty, indirect.respell(entries, local_name)))
     return imports
 
 
@@ -159,7 +160,7 @@ def ranked_plan(fn, cfg, previous):
                 return dict(previous, order=labels, loop=(header, latch, (1 << width) - 1))
         return previous
 
-    calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if scc.self_call(fn["name"], ins.get("callee"))]
     if not calls or len({b for b, _ in calls}) != len(calls) or any(
             i.get("indirect") for _, _, i in extract.instructions(fn)):
         return None

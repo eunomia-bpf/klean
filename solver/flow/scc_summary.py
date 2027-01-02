@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 
+import barrier
 import indirect_targets as indirect
 import object_frame
 import summary
@@ -54,6 +55,12 @@ from summary import digest, extract
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = "callgraph-3"
+
+
+def self_call(name, callee):
+    """Whether a direct callee spells the function `name`. LLVM spells one
+    object several ways. Ranked.project applies the same rule in Lean."""
+    return callee is not None and extract.symbol_identity(callee) == extract.symbol_identity(name)
 
 
 def ssa_body(fn, layout, edges):
@@ -101,7 +108,7 @@ def ssa_body(fn, layout, edges):
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-    if not marker or extract.has_extram(definition) or extract.UNSUPPORTED in definition:
+    if not marker or extract.has_extram(definition) or extract.open_operand(definition):
         return None
     # The emitter narrows a register immediately before a narrow switch.
     cfg = []
@@ -216,7 +223,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                    callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
-        if body and not memory and any(s["operand"] == "@" + fn["name"] for s in imports):
+        if body and not memory and any(not s["indirect"] and s["operand"].startswith("@")
+                                           and self_call(fn["name"], s["operand"][1:]) for s in imports):
             row["recursion"] = (recursion_plan(fn, body[1]) or guarded_reset(fn, body[1])
                                 or structural_plan(fn, body[1]))
         if memory and body:
@@ -297,13 +305,16 @@ def resolve(rows, rules, frames, *, symbols=None):
     """Local linkage wins. A unique definition and matching ABI are necessary
     even for direct calls. Actual linkage remains in the binding premise."""
     public, local, abis = defaultdict(list), {}, {}
+    ruled = {name for kind, name in rules if kind == "calls"}
     for i, row in enumerate(rows):
-        key = row["unit"], row["name"]
+        identity = extract.symbol_identity(row["name"])
+        key = row["unit"], identity
         if key in local:
-            raise ValueError(f"duplicate definition: {key}")
+            raise ValueError(f'duplicate definition: {(row["unit"], row["name"])}')
         local[key] = i
-        if not row["local"]:
-            public[row["name"]].append(i)
+        # Only its own unit can name a numbered slot.
+        if not row["local"] and not identity[0]:
+            public[identity].append(i)
         row["abi_id"] = abis.setdefault(digest(row["abi"]), len(abis))
 
     graph = {}
@@ -325,24 +336,26 @@ def resolve(rows, rules, frames, *, symbols=None):
                         sources.add((unit, ref.table, ref.module))
                     else:
                         unit, name = row["unit"], ref
-                    if symbols and site["indirect"] and (unit, name) in symbols.aliases:
+                    alias_key = unit, extract.symbol_identity(name)
+                    if symbols and site["indirect"] and alias_key in symbols.aliases:
                         _, (ret, _), *args = sig[1]
                         types = f"{ret} ({', '.join(ty for ty, _ in args)})"
                         binding = symbols.alias_chain(unit, name, types)
-                        if not binding or (unit, binding[0]) not in local:
+                        if not binding or (unit, extract.symbol_identity(binding[0])) not in local:
                             break
                         name, chain = binding
                         aliases.update((unit, n, t) for n, t in chain.items())
-                    idx = local.get((unit, name))
-                    if idx is None or not rows[idx]["local"]:
+                    identity = extract.symbol_identity(name)
+                    idx = local.get((unit, identity))
+                    if idx is None or not (rows[idx]["local"] or identity[0]):
                         # A ptr relocation can name data, an ifunc or an
                         # unsupported alias. Only import declared functions.
-                        if symbols and (name in symbols.conflicts or
-                                        (idx is None and (unit, name) not in symbols.declarations)):
+                        if symbols and (identity in symbols.conflicts or
+                                        (idx is None and (unit, identity) not in symbols.declarations)):
                             break
-                        if len(public[name]) != 1:
+                        if len(public.get(identity, ())) != 1:
                             break
-                        idx = public[name][0]
+                        idx = public[identity][0]
                     if rows[idx]["abi"] != sig:
                         break
                     resolved[ref] = idx
@@ -357,8 +370,8 @@ def resolve(rows, rules, frames, *, symbols=None):
                     if aliases:
                         site["aliases"] = [dict(unit=u, name=n, target=t) for u, n, t in sorted(aliases)]
                     edges.update(ids)
-                    if (any(("calls", rows[j]["name"]) in rules for j in ids) or
-                            any(("calls", n) in rules for _, n, _ in aliases)):
+                    called = [rows[j]["name"] for j in ids] + [n for _, n, _ in aliases]
+                    if any(extract.global_name(n) in ruled for n in called):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site.pop("callback_inputs", None)
@@ -634,7 +647,7 @@ def guarded_reset(fn, cfg):
     """Check the additional two-stage and parameter reset shapes."""
     blocks = dict(fn["blocks"])
     defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
-    calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if self_call(fn["name"], ins.get("callee"))]
     if len(calls) != 1:
         return None
     target, call = calls[0]
@@ -701,7 +714,7 @@ def structural_plan(fn, cfg):
                 return None
             if ins.get("result"):
                 defs[ins["result"]] = ins
-            if ins.get("callee") == fn["name"]:
+            if self_call(fn["name"], ins.get("callee")):
                 calls.append(ins["args"])
                 count += 1
         if count > 2:
@@ -737,7 +750,7 @@ def recursion_plan(fn, cfg):
                 defs[ins["result"]] = ins
             if ins.get("indirect"):
                 return None
-            if ins.get("callee") == fn["name"]:
+            if self_call(fn["name"], ins.get("callee")):
                 if label in calls:
                     return None
                 calls[label] = ins["args"]
@@ -1136,7 +1149,7 @@ def result_plan(functions, rows):
 
         linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
         cuts = rp.infer(linked_fn, {ports[k]: v for k, v in bounds.items()})
-        if cuts is not None and extract.UNSUPPORTED not in rp.declaration(linked_fn):
+        if cuts is not None and not extract.open_operand(rp.declaration(linked_fn)):
             linked[i] = (imports, cuts, bounds)
     for i in selectors.keys() | returns.keys() | linked.keys():
         rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
@@ -1304,7 +1317,7 @@ def dispatch_main(ap, args, paths, rules):
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
+    sources = [__file__, barrier.__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
                summary.flow.__file__, ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Flow/SSA.lean", ROOT / "solver/Solver/Flow/Dispatch.lean",
                *sorted((ROOT / "solver/Solver/Llvm").glob("*.lean")),
@@ -1689,7 +1702,7 @@ def snapshot_inputs(units, elf):
                 extract.emit_lean_fn(out, fn)
                 definition = out.getvalue().split("\ndef asmSites_")[0]
                 cfg = []
-                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and extract.UNSUPPORTED not in definition:
+                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and not extract.open_operand(definition):
                     label, block = fn["blocks"][0]
                     if label == "entry" and block and block[-1]["op"] == "ret":
                         cfg = [(label, len(block), [])]
@@ -1864,7 +1877,7 @@ def main():
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, forward.__file__, indirect.__file__, object_frame.__file__,
+    sources = [__file__, barrier.__file__, forward.__file__, indirect.__file__, object_frame.__file__,
                summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",

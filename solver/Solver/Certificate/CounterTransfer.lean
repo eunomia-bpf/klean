@@ -220,13 +220,4 @@ theorem Route.sound {r : Route} {cfg : Cfg} {inv : Inv} {key : String}
   obtain ⟨_, done, rfl⟩ := finish last
   exact ⟨walk, safe, done, cert, acts⟩
 
-theorem routed {r : Route} {cfg : Cfg} {inv : Inv} {key : String} {i : Tid}
-    {s h u v : MachineState P} {pc : MachineState P → Option Nat} {count : MachineState P → Nat}
-    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
-    (entry : pc s = some 0) (branch : pc u = some 1) (ret : pc v = none)
-    (up : count h = count s + 1) (down : count u = count s) (kept : count v = count u) :
-    Routed r cfg key i s h u v pc count := by
-  obtain ⟨walk, safe, done, cert, acts⟩ := Route.sound checked ok
-  exact ⟨walk, safe, done, transfer cert acts entry branch ret up down kept⟩
-
 end Solver.Certificate.CounterTransfer

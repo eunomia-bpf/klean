@@ -198,6 +198,45 @@ class FindEdges(unittest.TestCase):
     def test_edges_inside_fences_ignored(self):
         self.assertEqual(
             cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
+    def test_edges_inside_html_comments_ignored(self):
+        self.assertEqual(
+            cs.find_edges("<!--\n`aaaa111` → `bbbb222`\n-->\n"
+                          "`cccc333` → `dddd444`\n"),
+            [("cccc333", "dddd444")])
+        self.assertEqual(
+            cs.find_edges("<!-- `aaaa111` → `bbbb222` -->\n"), [])
+
+    def test_visible_edge_after_inline_comment_same_line(self):
+        text = ("<!-- note --> `aaaa111` → `bbbb222` "
+                "<!-- `cccc333` → `dddd444` -->\n")
+        self.assertEqual(cs.find_edges(text), [("aaaa111", "bbbb222")])
+
+    def test_comment_reopening_after_close_same_line(self):
+        text = ("<!-- a --> `aaaa111` → `bbbb222` <!-- `cccc333` → "
+                "`dddd444` --> `eeee555` → `ffff666`\n")
+        self.assertEqual(cs.find_edges(text),
+                         [("aaaa111", "bbbb222"), ("eeee555", "ffff666")])
+
+    def test_unclosed_html_comment_hides_remainder(self):
+        self.assertEqual(
+            cs.find_edges("`aaaa111` → `bbbb222`\n<!--\n`cccc333` → `dddd444`\n"),
+            [("aaaa111", "bbbb222")])
+
+    def test_inline_comment_close_keeps_visible_line_numbers(self):
+        # The visible edge after a multi-line comment keeps its own
+        # line number in the prose scan, so error reports stay accurate.
+        lines = list(cs.prose_lines("<!--\nhidden\n--> `aaaa111` → `bbbb222`\n"))
+        self.assertEqual(lines[2], (3, " `aaaa111` → `bbbb222`"))
+
+    def test_comment_only_sha_not_a_citation(self):
+        text = "<!-- `aaaa111` -->\nVisible `bbbb222`.\n"
+        self.assertEqual(cs.find_shas(text), ["bbbb222"])
+
+    def test_fence_marker_inside_html_comment_is_not_a_fence(self):
+        # A ``` line inside a comment must not hide following prose.
+        text = ("<!--\n```\n`aaaa111` → `bbbb222`\n-->\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
 
     def test_shorter_delimiter_inside_longer_backtick_fence(self):
         # A literal ``` line inside a ```` example must not end the fence:
@@ -308,6 +347,30 @@ class ProvenanceEdges(CheckGit):
                             f"`{first[:7]}` → `{second[:8]}`")
         self.assertTrue(report["ok"], report["errors"])
         self.assertEqual(report["git"]["status"], "ok")
+
+    def test_hidden_reversed_edge_in_html_comment_passes(self):
+        # `acd4551c` → `d970dd5b` style: a reversed edge hidden in a
+        # comment is not a published claim, so the ancestry check must
+        # not see it. The same edge in visible prose must fail.
+        repo, first, second = self.make_two_commits()
+        hidden = ("<!--\n"
+                  f"`{second[:8]}` → `{first[:8]}`\n"
+                  "-->\n")
+        report = self.check(repo, first, second, hidden)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
+    def test_visible_reversed_edge_still_fails_after_comment_handling(self):
+        repo, first, second = self.make_two_commits()
+        edge = ("<!-- harmless -->\n"
+                f"`{second[:8]}` → `{first[:8]}`\n")
+        report = self.check(repo, first, second, edge)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "failed")
+        self.assertTrue(
+            any(f"`{second[:8]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
 
     def test_prose_building_on_creates_no_edge(self):
         repo, first, second = self.make_two_commits()
@@ -548,10 +611,307 @@ class SubsystemConsistency(unittest.TestCase):
         self.report.write_text("334 PrivAsmTCB, 10,732 closed.\n", encoding="utf-8")
         self.assertEqual(cs.check_subsystem_consistency(plain), [])
 
+    # -- Machine-tier Current cross-check (#1735): the fixture ledger's
+    # canonical row is 22,069 | 21,769 | 15,818 | 12,427.
+
+    CURRENT_TABLE = (
+        "| Measure | Earlier report | After #1430 | Current |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| LocallyCertified | 21,735 | 21,769 | 21,769 |\n"
+        "| ConditionallyMachineVerified | 15,818 | 15,818 | {current} |\n"
+        "| ClosedForProperty | 10,732 | 12,427 | 12,427 |\n")
+
+    NOTICE = ("334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+              "PrivAsmTCB and 12,427 closed.\n")
+
+    def test_matching_current_machine_tier_passes(self):
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_stale_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="14,000") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+        self.assertIn("15,818", errors[0])
+
+    def test_historical_columns_do_not_matter(self):
+        # A historical column holding the ledger's value (or any stale
+        # total) is fine; only Current is cross-checked.
+        self.assertEqual(
+            self.check(self.CURRENT_TABLE.format(current="15,818") + self.NOTICE),
+            [])
+
+    def test_current_table_without_machine_row_fails(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n| ClosedForProperty | 12,427 |\n"
+            + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ConditionallyMachineVerified", errors[0])
+
+    def test_duplicate_machine_rows_fail(self):
+        errors = self.check(
+            "| Measure | Current |\n| --- | ---: |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n"
+            "| ConditionallyMachineVerified | 15,818 |\n" + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("ambiguous", errors[0])
+
+    def test_unparseable_current_machine_tier_fails(self):
+        errors = self.check(self.CURRENT_TABLE.format(current="many") + self.NOTICE)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 4", errors[0])
+
+    def test_no_current_table_skips_cross_check(self):
+        self.assertEqual(self.check(self.NOTICE), [])
+
+    def test_tracked_current_machine_tier_matches(self):
+        # Real report: Current 17,086 against the real ledger row.
+        self.assertEqual(
+            cs.check_subsystem_consistency(
+                ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
     def test_tracked_report_is_marked(self):
         self.assertEqual(
             cs.check_subsystem_consistency(
                 ROOT / "docs" / "whole-kernel-scoreboard.md"), [])
+
+
+class ConsolidationAudit(unittest.TestCase):
+    """The #1015 table must match a measurement at the pinned revision.
+
+    Builds a real repo holding the baseline tree and a pinned tree
+    (solver/ only), plus a second commit that changes solver lines
+    after the pin. The fixture table is derived from
+    check_consolidation_loc.compare on those two trees, so a correct
+    table passes while main advances; tampering with a count, a
+    signed delta, a percentage, or the eDieSeL annotation, or
+    dropping/duplicating a scope, fails naming the row and field.
+    """
+
+    BASE_ROWS = [
+        ("Direct `EndToEnd/*.lean`", "59 → 18", "14,576 → 14,538", "−38", "0.260703%"),
+        ("Recursive `Linked*.lean`", "35 → 22", "8,157 → 10,355", "+2,198", "−26.946181%"),
+        ("Linked with ISA bridge and Python", "42 → 29", "9,929 → 12,420", "+2,491", "−25.088126%"),
+        ("Original eight with hosts, Lean", "11 → 8", "2,709 → 2,942", "+233", "−8.600960%"),
+        ("Original eight with hosts and Python", "12 → 9", "3,365 → 3,589", "+224", "−6.656761%"),
+        ("Solver Lean", "417 → 277", "94,199 → 89,362", "−4,837", "5.134874%"),
+        ("Vendored eDieSeL", "122 → 0", "23,548 → 0", "−23,548", "100% externalized"),
+        ("Solver Lean excluding eDieSeL", "295 → 277", "70,651 → 89,362", "+18,711", "−26.483702%"),
+    ]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.base = self.commit({"solver/Solver/EndToEnd/LinkedBlock.lean": "x\n" * 10,
+                                 "solver/Solver/Flow/SSA.lean": "y\n" * 5,
+                                 "solver/Solver/ThirdParty/EDSL/Word.lean": "z\n" * 7,
+                                 "solver/Solver/ThirdParty/EDSL.lean": "w\n" * 3,
+                                 "solver/isa/Linked.lean": "q\n" * 2})
+        # Pin: EDSL externalised, one file moved into a host.
+        self.pin = self.commit({"solver/Solver/EndToEnd/LinkedBlock.lean": None,
+                                "solver/Solver/Certificate/LinkedBlock.lean": "x\n" * 12,
+                                "solver/Solver/Flow/SSA.lean": "y\n" * 4,
+                                "solver/Solver/ThirdParty/EDSL/Word.lean": None,
+                                "solver/Solver/ThirdParty/EDSL.lean": None})
+        (self.root / "docs").mkdir()
+        (self.root / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.root / "docs" / "whole-kernel-scoreboard.md"
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args],
+                              check=True, capture_output=True, text=True)
+
+    def commit(self, files):
+        for name, content in files.items():
+            target = self.root / name
+            if content is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def table(self, pin, rows=None):
+        rows = self.BASE_ROWS if rows is None else rows
+        lines = [f"| Scope at `{pin[:8]}` | Files | Physical lines | Delta | Reduction |",
+                 "| --- | ---: | ---: | ---: | ---: |"]
+        lines += [f"| {label} | {files} | {loc} | {delta} | {red} |"
+                  for label, files, loc, delta, red in rows]
+        return "\n".join(lines) + "\n"
+
+    def write(self, pin, rows=None, declaration_pin=None, subtotal="measured"):
+        decl = (declaration_pin or pin)[:8]
+        if subtotal == "measured":
+            subtotal = self.measured_subtotal(pin)
+        text = ("# T\n\n"
+            f"This scoreboard is consolidated at `{decl}`.\n\n"
+            + table("| Row | 10 | 5 | 5 | 1 |\n")
+            + f"\nThis refresh consolidates `origin/main` at revision `{decl}`.\n\n"
+            + "| Consolidated area | Commit | Headline result |\n"
+            + "| --- | --- | --- |\n"
+            + f"| Current `origin/main` HEAD | `{decl}` (PR #1) | S |\n\n"
+            + self.table(pin, rows))
+        if subtotal is not None:
+            text += (f"The audit follows {subtotal[0]} relocated sources "
+                     f"({subtotal[1]:,} lines) into hosts now containing "
+                     f"{subtotal[2]:,} lines.\n")
+        self.path.write_text(text, encoding="utf-8")
+        return self.path
+
+    def measured_subtotal(self, pin):
+        """The (count, source lines, head host lines) triple measured
+        from the fixture baseline to `pin`, via the audit's own
+        relocation records."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        moves = audit_mod.audit(self.base, pin, root=str(self.root))["relocated"]
+        return (len(moves),
+                sum(m["source_loc"] for m in moves.values()),
+                sum(m["host_loc"][1] for m in moves.values()))
+
+    def audit(self, pin=None, rows=None, declaration_pin=None, subtotal="measured"):
+        self.write(pin or self.pin, rows, declaration_pin, subtotal)
+        return cs.check_consolidation_audit(self.path, pin=(pin or self.pin)[:8],
+                                       base=self.base[:8])
+
+    def measured_rows(self, pin=None):
+        """Table rows derived from the fixture's actual measurement
+        (baseline -> pin), so only the subtotal under test can fail."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        measured = audit_mod.audit(self.base, pin or self.pin,
+                                   root=str(self.root))
+        labels = {label: (key, has_red) for label, key, has_red in cs.AUDIT_SCOPES}
+        rows = []
+        for label, _files, _loc, _delta, _red in self.BASE_ROWS:
+            key, has_red = labels[label.replace("`", "")]
+            m = measured[key]
+            rows.append((label, f"{m['files'][0]} → {m['files'][1]}",
+                         f"{m['loc'][0]:,} → {m['loc'][1]:,}",
+                         f"{m['delta']:+d}".replace("-", "−"),
+                         (f"{m['reduction_pct']:.6f}%".replace("-", "−")
+                          if has_red else "100% externalized")))
+        return rows
+
+    def test_measured_table_passes_and_survives_main_advancing(self):
+        # Build the table from the fixture's actual measurement
+        # (baseline -> pin): the check must accept what the
+        # measurement says, and keep accepting it after a later
+        # commit changes solver lines past the pin.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import check_consolidation_loc as audit_mod
+        measured = audit_mod.audit(self.base, self.pin, root=str(self.root))
+        labels = {label: (key, has_red) for label, key, has_red in cs.AUDIT_SCOPES}
+        rows = []
+        for label, _files, _loc, _delta, _red in self.BASE_ROWS:
+            key, has_red = labels[label.replace("`", "")]
+            m = measured[key]
+            rows.append((label, f"{m['files'][0]} → {m['files'][1]}",
+                         f"{m['loc'][0]:,} → {m['loc'][1]:,}",
+                         f"{m['delta']:+d}".replace("-", "−"),
+                         (f"{m['reduction_pct']:.6f}%".replace("-", "−")
+                          if has_red else "100% externalized")))
+        self.assertEqual(self.audit(rows=rows), [])
+        self.commit({"solver/Solver/Flow/SSA.lean": "y\n" * 99})
+        self.assertEqual(self.audit(rows=rows), [])
+
+    def test_tracked_table_passes_at_pin(self):
+        # Derive the pin from the doc's own consolidation declarations
+        # so this stays true when the ledger is refreshed to a new
+        # origin/main revision.
+        path = ROOT / "docs" / "whole-kernel-scoreboard.md"
+        text = path.read_text(encoding="utf-8")
+        declarations = cs.find_consolidation_declarations(text)
+        self.assertTrue(declarations)
+        pins = {sha for _form, sha, _lineno in declarations}
+        self.assertEqual(len(pins), 1, declarations)
+        self.assertEqual(cs.check_consolidation_audit(
+            path, text, declarations[0][1]), [])
+
+    def test_stale_count_fails_naming_row_and_field(self):
+        rows = [r if r[0] != "Solver Lean" else
+                ("Solver Lean", r[1], "94,199 → 89,352", r[3], r[4])
+                for r in self.BASE_ROWS]
+        # Measured on the fixture trees this differs too; the
+        # diagnostic must name the row and the Physical lines field.
+        errors = self.audit(rows=rows)
+        self.assertTrue(any("Solver Lean" in e and "Physical lines" in e
+                            for e in errors), errors)
+
+    def test_stale_delta_and_percentage_fail(self):
+        for idx, bad in ((3, "−4,847"), (4, "5.134875%")):
+            rows = [r if r[0] != "Solver Lean" else
+                    tuple(bad if i == idx else v for i, v in enumerate(r))
+                    for r in self.BASE_ROWS]
+            errors = self.audit(rows=rows)
+            field = "Delta" if idx == 3 else "Reduction"
+            self.assertTrue(any("Solver Lean" in e and field in e
+                                for e in errors), (idx, errors))
+
+    def test_missing_and_duplicate_scope_fail(self):
+        errors = self.audit(rows=[r for r in self.BASE_ROWS
+                                  if r[0] != "Solver Lean excluding eDieSeL"])
+        self.assertTrue(any("missing" in e and "Solver Lean excluding eDieSeL" in e
+                            for e in errors), errors)
+        errors = self.audit(rows=self.BASE_ROWS + [self.BASE_ROWS[5]])
+        self.assertTrue(any("exactly once" in e and "Solver Lean" in e
+                            for e in errors), errors)
+
+    def test_edsl_annotation_must_be_kept(self):
+        rows = [r if r[0] != "Vendored eDieSeL" else
+                ("Vendored eDieSeL", r[1], r[2], r[3], "100%")
+                for r in self.BASE_ROWS]
+        errors = self.audit(rows=rows)
+        self.assertTrue(any("Vendored eDieSeL" in e and "100% externalized" in e
+                            for e in errors), errors)
+
+    def test_table_pin_must_match_declaration(self):
+        self.write(self.pin, declaration_pin=self.base)
+        errors = cs.check_consolidation_audit(self.path, pin=self.base[:8],
+                                              base=self.base[:8])
+        self.assertTrue(any("measured at" in e and "consolidation revision" in e
+                            for e in errors), errors)
+
+    def test_relocation_subtotal_passes_and_survives_main_advancing(self):
+        # The fixture moves one 10-line source into a 12-line host;
+        # the subtotal (1 / 10 / 12) must be accepted from the pin,
+        # and stay accepted after a later commit grows the host.
+        self.assertEqual(self.measured_subtotal(self.pin), (1, 10, 12))
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+        self.commit({"solver/Solver/Certificate/LinkedBlock.lean": "x\n" * 99})
+        self.assertEqual(self.audit(rows=self.measured_rows()), [])
+
+    def test_stale_relocation_subtotal_fails_naming_field(self):
+        # All eight table rows still match the measurement; only the
+        # prose subtotal is stale, and each wrong field must fail
+        # naming that field and the expected value.
+        for bad, field, want in (((2, 10, 12), "relocated sources", "1"),
+                                 ((1, 11, 12), "source lines", "10"),
+                                 ((1, 10, 11), "host lines", "12")):
+            with self.subTest(bad=bad):
+                errors = self.audit(rows=self.measured_rows(), subtotal=bad)
+                self.assertTrue(any("relocation subtotal" in e and field in e
+                                    and f": {want}" in e for e in errors),
+                                (bad, errors))
+
+    def test_missing_relocation_subtotal_fails(self):
+        errors = self.audit(rows=self.measured_rows(), subtotal=None)
+        self.assertTrue(any("missing the relocation subtotal" in e
+                            for e in errors), errors)
+
+    def test_absent_table_fails(self):
+        self.write(self.pin)
+        self.path.write_text(self.path.read_text(encoding="utf-8")
+                             .split("| Scope at")[0], encoding="utf-8")
+        errors = cs.check_consolidation_audit(self.path, pin=self.pin[:8])
+        self.assertTrue(any("no #1015 audit table" in e for e in errors), errors)
 
 
 class RequireLedgerCanonical(unittest.TestCase):
@@ -572,8 +932,14 @@ class RequireLedgerCanonical(unittest.TestCase):
     def write_ledger(self, body):
         self.path.write_text(
             "# T\n\n"
+            "This scoreboard is consolidated at `abc1234`.\n\n"
             + table("| Canonical sequential effects, inline assembly sites "
                     "| 22,069 | 21,769 | 15,818 | 12,427 |\n")
+            + "\nThis refresh consolidates `origin/main` at revision "
+              "`abc1234`.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            "| Current `origin/main` HEAD | `abc1234` (PR #1) | S |\n"
             + "\nCited `abc1234`.\n" + body, encoding="utf-8")
         return self.path
 
@@ -666,6 +1032,177 @@ class RequireLedger(unittest.TestCase):
         self.assertEqual(cs.main(
             [str(self.write("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
                             + "\nCited `abc1234`.\n")), "--require-ledger"]), 0)
+
+
+class ConsolidationRevision(unittest.TestCase):
+    """The three consolidation declarations must name one commit.
+
+    Builds a canonical-layout fixture inside a real repo so each
+    declaration resolves (or not) against actual history; the
+    two-commit repo makes a stale opening distinguishable from a
+    current one. The metric table, loop-bound anchor, and
+    supersession notice are all valid, so only the consolidation
+    check can fail.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "f.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "init"], check=True)
+        self.first = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+        (self.repo / "docs").mkdir()
+        (self.repo / "usecases" / "linux").mkdir(parents=True)
+        self.path = self.repo / "docs" / "whole-kernel-scoreboard.md"
+        (self.repo / "usecases" / "linux" / "SUBSYSTEM_REPORT.md").write_text(
+            "334 PrivAsmTCB, 10,732 closed, superseded by 300 remaining "
+            "PrivAsmTCB and 12,427 closed.\n", encoding="utf-8")
+
+    def make_second(self):
+        (self.repo / "f.txt").write_text("v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "commit", "-qm", "second"], check=True)
+        return subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+            capture_output=True, text=True).stdout.strip()
+
+    def anchor(self):
+        # The loop-bound anchor must cite a commit in this fixture
+        # repo, or --require-git-ok fails for an unrelated reason.
+        return ("| Inductive SSA loop bounds | `" + self.first[:8] +
+                "` (PR #1) | 871 / 5,011 combined comparable; "
+                "1,219 expanded |\n")
+
+    def write(self, opening, refresh, row):
+        self.path.write_text(
+            "# Whole-kernel scoreboard\n\n"
+            f"This scoreboard is consolidated at `{opening}` (PR #1, "
+            "the current `origin/main` HEAD).\n\n"
+            + table("| Canonical sequential effects, inline assembly sites "
+                    "| 22,069 | 21,769 | 15,818 | 12,427 |\n")
+            + "\n### Provenance refresh\n\n"
+            f"This refresh consolidates `origin/main` at revision `{refresh}` "
+            "(PR #1) as the provenance index.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            f"| Current `origin/main` HEAD (no count changed) | `{row}` "
+            "(PR #1) | Snapshot |\n"
+            + self.anchor(), encoding="utf-8")
+        return self.path
+
+    def check(self, opening, refresh, row):
+        return cs.check_scoreboard(
+            self.write(opening, refresh, row),
+            check_git_flag=True, require_git_ok=True, require_ledger=True)
+
+    def test_all_declarations_agree_passes(self):
+        report = self.check(self.first[:8], self.first[:8], self.first[:8])
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_agreement_survives_main_advancing(self):
+        # A snapshot at the first commit stays consistent after a
+        # second commit lands on main: the check compares the
+        # declarations to each other, never to HEAD.
+        second = self.make_second()
+        report = self.check(self.first[:8], self.first[:8], self.first[:8])
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertNotEqual(second, self.first)
+
+    def test_stale_opening_fails_naming_both(self):
+        second = self.make_second()
+        report = self.check(self.first[:8], second[:8], second[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("contradictory consolidation revisions" in e
+                            and f"`{self.first[:8]}`" in e
+                            and f"`{second[:8]}`" in e for e in report["errors"]),
+                        report["errors"])
+
+    def test_stale_provenance_row_fails(self):
+        second = self.make_second()
+        report = self.check(second[:8], second[:8], self.first[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("contradictory consolidation revisions" in e
+                            and "Current `origin/main` HEAD row" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_different_abbreviation_lengths_agree(self):
+        report = self.check(self.first[:7], self.first[:8], self.first[:12])
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_unknown_declaration_fails(self):
+        report = self.check("0000000", self.first[:8], self.first[:8])
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("does not resolve" in e and "`0000000`" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_missing_declaration_fails(self):
+        # No provenance-refresh paragraph: only opening + row.
+        self.path.write_text(
+            "# T\n\n"
+            f"This scoreboard is consolidated at `{self.first[:8]}`.\n\n"
+            "| Consolidated area | Commit | Headline result |\n"
+            "| --- | --- | --- |\n"
+            f"| Current `origin/main` HEAD | `{self.first[:8]}` (PR #1) | S |\n",
+            encoding="utf-8")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("missing consolidation provenance refresh"
+                            in e for e in report["errors"]), report["errors"])
+
+    def test_duplicate_declaration_fails(self):
+        self.write(self.first[:8], self.first[:8], self.first[:8])
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\nAlso consolidated at `{self.first[:8]}`.\n")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("ambiguous consolidation opening" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_declaration_in_fence_or_comment_does_not_count(self):
+        second = self.make_second()
+        self.write(self.first[:8], self.first[:8], self.first[:8])
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(f"\n```\nconsolidated at `{second[:8]}`\n```\n"
+                         f"<!-- consolidated at `{second[:8]}` -->\n")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_find_declarations_reports_forms_and_lines(self):
+        text = ("# T\n\nThis scoreboard is consolidated at `aaaa111`.\n\n"
+                "This refresh consolidates `origin/main` at revision "
+                "`bbbb222`.\n\n"
+                "| Current `origin/main` HEAD (x) | `cccc333` (PR #1) | S |\n")
+        self.assertEqual(cs.find_consolidation_declarations(text), [
+            ("opening", "aaaa111", 3),
+            ("provenance refresh", "bbbb222", 5),
+            ("Current `origin/main` HEAD row", "cccc333", 7),
+        ])
+
+    def test_non_canonical_layout_is_exempt(self):
+        plain = self.root / "scoreboard.md"
+        plain.write_text("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
+                         + "\nCited `abc1234`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(plain, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertFalse(any("consolidation" in e
+                             for e in report["errors"]), report["errors"])
+
+    def test_tracked_ledger_passes(self):
+        report = cs.check_scoreboard(
+            ROOT / "docs" / "whole-kernel-scoreboard.md",
+            check_git_flag=True, require_git_ok=True, require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
 
 
 class CheckScoreboard(unittest.TestCase):

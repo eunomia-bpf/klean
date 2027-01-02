@@ -16,7 +16,15 @@ def straightStatement (st : Stmt) : Bool :=
   | .call { callee := .asm template _, .. } => StraightTemplate.straight template
   | _ => true
 
-def straightTemplates (f : Fn) : Bool := f.blocks.all fun b => b.body.all straightStatement
+/-- A `callbr` terminator chooses its successor in assembly, so its block
+cannot be counted as one straight step through to a fixed successor. -/
+def straightTerminator (t : Term) : Bool :=
+  match t with
+  | .callbr _ _ _ => false
+  | _ => true
+
+def straightTemplates (f : Fn) : Bool :=
+  f.blocks.all fun b => b.body.all straightStatement && straightTerminator b.term
 
 def VerifiedTemplates (f : Fn) (r : Ranks) (limit : Nat) : Prop :=
   straightTemplates f = true ∧ VerifiedReturning f r limit

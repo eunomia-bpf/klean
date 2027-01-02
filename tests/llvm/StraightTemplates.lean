@@ -36,3 +36,20 @@ example : StraightTemplate.straight "lock;" = false := by decide +kernel
 example : StraightTemplate.straight "lock\\0Aincl $0" = true := by decide +kernel
 
 example : StepBound.straightTemplates (calls "call foo") = false := by decide +kernel
+
+/-! A rankable `asm goto` still fails the straight-template predicate: the
+rank check bounds `Dispatch.returning`, but a `callbr` terminator does not
+run straight through to a fixed successor. -/
+def asmGoto : Fn :=
+  { name := "asmGoto", params := [], ret := .void, blocks := [
+      { label := "entry", body := [],
+        term := .callbr { callee := .asm "" true, args := [], ret := none } "out" ["out", "far"] },
+      { label := "out", body := [], term := .ret none },
+      { label := "far", body := [], term := .br "out" }] }
+
+example : StepBound.check asmGoto [("entry", 2), ("far", 1)] 3 = true := by decide +kernel
+example : StepBound.straightTemplates asmGoto = false := by decide +kernel
+example : StepBound.straightTerminator
+    (.callbr { callee := .asm "" true, args := [], ret := none } "out" ["out"]) = false := by
+  decide +kernel
+example : StepBound.straightTerminator (.br "out") = true := by decide +kernel

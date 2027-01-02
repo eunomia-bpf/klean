@@ -50,7 +50,7 @@ private def counter (op : BinOp) (fl : Flags) (step : Int) (q : IcmpPred)
       .cbr (.reg cond) "head" "exit"⟩,
     ⟨"exit", [], .ret (some (.reg "next"))⟩] }
 
-private def plan (k : Nat) : Plan := #[
+private def plan (k : Direction) : Plan := #[
   ⟨"", "entry", 1292, 0, "", 0, 0, 0, 1, 0, none⟩,
   ⟨"entry", "head", 1291, 0, "", 0, 0, 0, 2, 0, none⟩,
   ⟨"head", "body", 1289, 0, "", 0, 0, 0, 3, 4, none⟩,
@@ -64,6 +64,17 @@ example : LoopBound.Verified (counter .sub {} 1 .ne 0) 1292 :=
   verified (a := plan 1) (by decide +kernel)
 example : LoopBound.Verified (counter .add {} (-4) .ugt 3) 1292 :=
   verified (a := plan 4) (by decide +kernel)
+
+-- The signed variant uses the actual nsw flag and the signed direction.
+-- Overflow can fault on a poisoned branch, so this is a step bound only.
+example : LoopBound.Verified (counter .add {nsw := true} 1 .slt 20) 1292 :=
+  verified (a := plan (.signed true)) (by decide +kernel)
+example : LoopBound.Verified (counter .add {nsw := true} (-2) .ne 0) 1292 :=
+  verified (a := plan (.signed false)) (by decide +kernel)
+example : check (counter .add {} 2 .ne 9) (plan (.signed true)) 1292 = false :=
+  by decide +kernel
+example : check (counter .add {nsw := true} (-2) .ne 0) (plan (.signed true)) 1292 = false :=
+  by decide +kernel
 
 -- Even steps cannot hit an odd target. A missing guard, a stale phi
 -- input, a zero increment and a short stride guard each invalidate replay.
@@ -80,13 +91,13 @@ example : check (counter .sub {} 4 .sge 3) (plan 4) 1292 = false := by decide +k
 
 -- The inner axis is reset on every outer trip. Repeating either old
 -- counter instead would make a reachable cycle with no progress.
-private def nested (outer inner : String) : Fn :=
+private def nested (outer inner : String) (stride : Int := 1) : Fn :=
   { name := "nested", params := [], ret := .void, blocks := [
     ⟨"entry", [], .br "outer"⟩,
     ⟨"outer", [⟨some "i", .phi (.i 8) [(.int 8 0, "entry"), (.reg outer, "latch")]⟩], .br "inner"⟩,
     ⟨"inner", [
       ⟨some "j", .phi (.i 8) [(.int 8 4, "outer"), (.reg inner, "inner")]⟩,
-      ⟨some "dec", .binop .sub {} 8 (.reg "j") (.int 8 1)⟩,
+      ⟨some "dec", .binop .sub {} 8 (.reg "j") (.int 8 stride)⟩,
       ⟨some "again", .icmp .ne 8 (.reg "dec") (.int 8 0)⟩],
       .cbr (.reg "again") "inner" "latch"⟩,
     ⟨"latch", [
@@ -111,6 +122,7 @@ example : LoopBound.Verified (nested "inc" "dec") 267548 :=
   verified (a := pairPlan 1037) (by decide +kernel)
 example : check (nested "i" "dec") (pairPlan 1037) 267548 = false := by decide +kernel
 example : check (nested "inc" "j") (pairPlan 1037) 267548 = false := by decide +kernel
+example : check (nested "inc" "dec" 0) (pairPlan 1037) 267548 = false := by decide +kernel
 example : check (nested "inc" "dec") (pairPlan 1036) 267548 = false := by decide +kernel
 
 private def single (ty : Ty) (first second : Stmt) (guard : Instr) : Fn :=
@@ -121,7 +133,7 @@ private def single (ty : Ty) (first second : Stmt) (guard : Instr) : Fn :=
     ⟨"exit", [], .ret none⟩] }
 
 private def limit : Nat := 5 * 2^64 + 12
-private def one (k : Nat) : Plan := #[
+private def one (k : Direction) : Plan := #[
   ⟨"", "entry", limit, 0, "", 0, 0, 0, 1, 0, none⟩,
   ⟨"entry", "loop", limit-1, 0, "", 0, 0, 0, 2, 3, none⟩,
   ⟨"loop", "loop", 6, 5, "next", 64, k, 1, 2, 3, none⟩,
@@ -158,3 +170,101 @@ example : LoopBound.Responding (withCall (.fn "f") "v") limit :=
 example : check (withCall (.fn "f") "v") (one 1) limit = false := by decide +kernel
 example : responding (withCall (.fn "f") "next") (one 1) limit = false := by decide +kernel
 example : responding (withCall (.indirect (.reg "f")) "v") (one 1) limit = false := by decide +kernel
+
+-- The end can be an arbitrary displacement from the base, but it must
+-- be derived from that base. A two-byte step can miss an odd end.
+private def rangeWalk (base : String) (stride : Int) (back : String := "next") : Fn :=
+  { name := "rangeWalk", params := [("p", .ptr), ("q", .ptr), ("n", .i 64)],
+    ret := .void, blocks := [
+      ⟨"entry", [⟨some "end", .gep (.i 8) (.reg base) [⟨.i 64, .reg "n"⟩]⟩], .br "head"⟩,
+      ⟨"head", [
+        ⟨some "cur", .phi .ptr [(.reg "p", "entry"), (.reg back, "body")]⟩,
+        ⟨some "done", .icmp .eq .ptr (.reg "cur") (.reg "end")⟩],
+        .cbr (.reg "done") "exit" "body"⟩,
+      ⟨"body", [⟨some "next", .gep (.i 8) (.reg "cur") [⟨.i 64, .int 64 stride⟩]⟩],
+        .br "head"⟩,
+      ⟨"exit", [], .ret none⟩] }
+
+private def walkPlan : Walk.Plan := ⟨"head", "body", "exit", "p", "end", "cur", "next", 0, 0⟩
+private def walkLimit := 5 * (2^64 + 1) + 3
+
+example : LoopBound.Verified (rangeWalk "p" 1) walkLimit :=
+  Walk.verified (w := walkPlan) (by decide +kernel)
+example : Walk.check (rangeWalk "q" 1) walkPlan walkLimit = false := by decide +kernel
+example : Walk.check (rangeWalk "p" 2) walkPlan walkLimit = false := by decide +kernel
+example : Walk.check (rangeWalk "p" 0) walkPlan walkLimit = false := by decide +kernel
+example : Walk.check (rangeWalk "p" 1 "cur") walkPlan walkLimit = false := by decide +kernel
+example : Walk.check (rangeWalk "p" 1) walkPlan (walkLimit - 1) = false := by decide +kernel
+
+-- Both arms must pay for the same decrease. The bypass arm instead
+-- carries the original word back to the header indefinitely.
+private def diamond (right : String) (stride : Int) (fork : Term) : Fn :=
+  { name := "diamond", params := [("cond", .i 1)], ret := .void, blocks := [
+    ⟨"entry", [], .br "head"⟩,
+    ⟨"head", [
+      ⟨some "i", .phi (.i 8) ([(.int 8 7, "entry"), (.reg "next", "join")] ++
+        if right = "head" then [(.reg "i", "right")] else [])⟩,
+      ⟨some "more", .icmp .ne 8 (.reg "i") (.int 8 0)⟩],
+      .cbr (.reg "more") "fork" "exit"⟩,
+    ⟨"fork", [], fork⟩, ⟨"left", [], .br "join"⟩, ⟨"right", [], .br right⟩,
+    ⟨"join", [⟨some "next", .binop .sub {} 8 (.reg "i") (.int 8 stride)⟩], .br "head"⟩,
+    ⟨"exit", [], .ret none⟩] }
+
+private def diamondPlan : Plan := #[
+  ⟨"", "entry", 2064, 0, "", 0, 0, 0, 1, 0, none⟩,
+  ⟨"entry", "head", 2063, 0, "", 0, 0, 0, 2, 3, none⟩,
+  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 4, 5, none⟩,
+  ⟨"head", "exit", 1, 0, "", 0, 0, 0, 0, 0, none⟩,
+  ⟨"fork", "left", 2059, 0, "", 0, 0, 0, 6, 0, none⟩,
+  ⟨"fork", "right", 2059, 0, "", 0, 0, 0, 7, 0, none⟩,
+  ⟨"left", "join", 2058, 0, "", 0, 0, 0, 8, 0, none⟩,
+  ⟨"right", "join", 2058, 0, "", 0, 0, 0, 8, 0, none⟩,
+  ⟨"join", "head", 8, 8, "next", 8, .down 0, 0, 9, 3, none⟩,
+  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 10, 11, none⟩,
+  ⟨"fork", "left", 4, 8, "i", 8, 1, 0, 12, 0, none⟩,
+  ⟨"fork", "right", 4, 8, "i", 8, 1, 0, 13, 0, none⟩,
+  ⟨"left", "join", 3, 8, "i", 8, 1, 0, 8, 0, none⟩,
+  ⟨"right", "join", 3, 8, "i", 8, 1, 0, 8, 0, none⟩]
+
+private def forkTerm := Term.cbr (.reg "cond") "left" "right"
+example : LoopBound.Verified (diamond "join" 1 forkTerm) 2064 :=
+  verified (a := diamondPlan) (by decide +kernel)
+example : check (diamond "head" 1 forkTerm) diamondPlan 2064 = false := by decide +kernel
+example : check (diamond "join" 2 forkTerm) diamondPlan 2064 = false := by decide +kernel
+private def switchPlan := (diamondPlan.set! 2
+  ⟨"head", "fork", 2060, 0, "", 0, 0, 0, 5 + 14 * 4, 0, none⟩).set! 9
+  ⟨"head", "fork", 5, 8, "i", 8, 1, 0, 11 + 14 * 10, 0, none⟩
+example : check (diamond "join" 1 (.switch (.reg "i") "right" [⟨1, "left"⟩]))
+    switchPlan 2064 = true := by decide +kernel
+example : check (diamond "join" 1 (.switch (.reg "i") "fork" [⟨1, "left"⟩]))
+    switchPlan 2064 = false := by decide +kernel
+
+-- A short-circuit branch proves a positive floor only when the
+-- continued side forces the comparison through both operations.
+private def combined (op : BinOp) : List Stmt := [
+  ⟨some "more", .icmp .ne 8 (.reg "i") (.int 8 0)⟩,
+  ⟨some "go", .select (.reg "cond") (.i 1) (.reg "more") (.int 1 0)⟩,
+  ⟨some "ok", .binop op {} 1 (.reg "cond") (.reg "go")⟩]
+
+example : guarded (diamondPlan[9]'(by decide)) (combined .and) (some (.reg "ok", true)) = true :=
+  by decide +kernel
+example : guarded (diamondPlan[9]'(by decide)) (combined .or) (some (.reg "ok", true)) = false :=
+  by decide +kernel
+
+-- A prefix call does not make a cycle external, and it still prevents
+-- the stronger whole-function internal classification.
+private def prefixCall : Fn :=
+  let fn := nested "inc" "dec"
+  {fn with blocks := ⟨"entry", [⟨none, .call ⟨.fn "visit", [], none, false⟩⟩],
+    .br "outer"⟩ :: fn.blocks.drop 1}
+
+example : Cutpoint.internalBody prefixCall = false := by decide +kernel
+example : LoopBound.LocalCycles prefixCall :=
+  LoopBound.localCycles_of_check (levels := [("entry", 1)]) (by decide +kernel)
+example : LoopBound.checkCycles prefixCall [] = false := by decide +kernel
+
+-- A call on a self-edge cannot be assigned an acyclic level.
+example : LoopBound.checkCycles (withCall (.fn "f") "v") [("entry", 2), ("loop", 1)] = false :=
+  by decide +kernel
+example : LoopBound.LocalCycles (nested "inc" "dec") :=
+  LoopBound.localCycles_of_check (levels := []) (by decide +kernel)

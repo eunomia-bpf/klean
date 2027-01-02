@@ -182,6 +182,7 @@ jobs:
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_private_slot_sweep.py
+          python3 tests/extractor/test_operand_bundles.py
           python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_entry_label.py
@@ -190,6 +191,10 @@ jobs:
           python3 tests/extractor/test_negative.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
+          python3 tests/extractor/test_negative_undef_poison.py
+          python3 tests/extractor/test_negative_returns.py
+          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -197,7 +202,9 @@ jobs:
       - name: Layered component refinement checks
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
       - name: Replay linked x86-64 function ranges
-        run: python3 tests/boot/linked.py
+        run: |
+          python3 tests/boot/linked.py
+          python3 tests/boot/linked_range_binding.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition

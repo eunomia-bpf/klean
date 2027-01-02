@@ -301,6 +301,20 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
           cases res <;> first | exact tail r write stored trivial | exact stopped ..
         · exact fun _ => stopped ..
 
+/-- Discharge a block against an arbitrary postcondition on each actual
+jump. The continuation receives the executed instruction trace. -/
+theorem within_block {fn : Fn} {b : Block} {r : Rt} {n : Nat}
+    (cost : b.body.length < n)
+    (go : ∀ t, Run r b.body t → ∀ l, finish t fn.ret b.term = some (.jump l) →
+      ∀ dst, fn.blocks.find? (·.label == l) = some dst →
+        Within (n - (b.body.length + 1)) (.running ⟨fn, dst, t.arrive b.label⟩)) :
+    Within n (.running ⟨fn, b, r⟩) := by
+  let k := n - (b.body.length + 1)
+  have valid : Valid r ⟨[], none⟩ := ⟨fun _ => trivial, trivial⟩
+  have h := block_effects (fn := fn) (p := b.label) (term := b.term)
+    (body := b.body) (n := k) (g := none) valid trivial (fun t run _ _ => go t run)
+  rwa [show k + b.body.length + 1 = n by unfold k; omega] at h
+
 theorem block_run {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
     (h : Valid r a) (hg : Reduced.Implies r g)
@@ -481,6 +495,41 @@ def CallerBound (fn : Fn) (limit : Nat) : Prop :=
 
 def Verified (fn : Fn) (limit : Nat) : Prop :=
   Cutpoint.internalBody fn = true ∧ CallerBound fn limit
+
+/-- Structural locality of the loop bodies, independent of calls on
+acyclic prefixes, suffixes and paths between components. -/
+inductive Path (fn : Fn) : String → String → Prop where
+  | refl (l : String) : Path fn l l
+  | step {b : Block} {l dst : String} : b ∈ fn.blocks → l ∈ SSA.targets b.term →
+      Path fn l dst → Path fn b.label dst
+
+def LocalCycles (fn : Fn) : Prop :=
+  ∀ b ∈ fn.blocks, ∀ l ∈ SSA.targets b.term, Path fn l b.label →
+    Cutpoint.internalBody {fn with blocks := [b]} = true
+
+/-- Edges cannot increase the component number. Every edge leaving a
+block with an external effect call must strictly decrease it. -/
+def checkCycles (fn : Fn) (levels : List (String × Nat)) : Bool :=
+  let level := fun l => (levels.lookup l).getD 0
+  fn.blocks.all fun b =>
+    (SSA.targets b.term).all fun l =>
+      decide (level l ≤ level b.label) &&
+        (decide (level l < level b.label) || Cutpoint.internalBody {fn with blocks := [b]})
+
+theorem localCycles_of_check {fn : Fn} {levels : List (String × Nat)}
+    (ok : checkCycles fn levels = true) : LocalCycles fn := by
+  let level := fun l => (levels.lookup l).getD 0
+  have edge : ∀ b ∈ fn.blocks, ∀ l ∈ SSA.targets b.term,
+      level l ≤ level b.label ∧ (level l < level b.label ∨
+        Cutpoint.internalBody {fn with blocks := [b]} = true) := by
+    simpa only [checkCycles, List.all_eq_true, Bool.and_eq_true, Bool.or_eq_true,
+      decide_eq_true_eq] using ok
+  have mono {src dst} (path : Path fn src dst) : level dst ≤ level src := by
+    induction path with
+    | refl => exact Nat.le_refl _
+    | step mem out _ ih => exact Nat.le_trans ih (edge _ mem _ out).1
+  intro b mem l out back
+  exact (edge b mem l out).2.resolve_left (Nat.not_lt.mpr (mono back))
 
 /-- Only named calls can actually resume in the effect semantics. -/
 def directBody (fn : Fn) : Bool :=

@@ -458,6 +458,21 @@ def signed_guard(s, width, cut, below):
     return Span(pieces[0].lo, pieces[-1].hi) if pieces else s
 
 
+def signed_increment(update, test):
+    """Direction of a constant nsw addition observed by the branch."""
+    if (update["op"] != "add" or not update.get("flags", {}).get("nsw")
+            or update["ty"] != test["ty"] or not update["ty"].startswith("i")
+            or not update["ty"][1:].isdigit()
+            or test["lhs"] not in (update["lhs"], update["result"])
+            or not update["rhs"].lstrip("-").isdigit()):
+        return None
+    width = int(update["ty"][1:])
+    step = int(update["rhs"]) % (1 << width)
+    if not step:
+        return None
+    return step < 1 << (width - 1)
+
+
 def counter_floor(update, test, side):
     """Zero denotes a defined no-wrap increase. Otherwise the continuing
     branch must imply at least one full stride before the next decrement."""

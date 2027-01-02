@@ -1,3 +1,4 @@
+import Solver.Certificate.PatchEquiv
 import Solver.Isa.ScalarTemplate
 import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
@@ -2319,3 +2320,27 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} symbolic translation statements)"
+
+
+run_cmd do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Certificate.PatchEquiv.RangeGuard.c_le,
+    ``Solver.Certificate.PatchEquiv.RangeGuard.d_bound,
+    ``Solver.Certificate.PatchEquiv.RangeGuard.c_lt_hiBad_or,
+    ``Solver.Certificate.PatchEquiv.cntLe_le_length,
+    ``Solver.Certificate.PatchEquiv.cntLe_mono,
+    ``Solver.Certificate.PatchEquiv.shift_upper_bound,
+    ``Solver.Certificate.PatchEquiv.shift_mono,
+    ``Solver.Certificate.PatchEquiv.shift_of_guard,
+    ``Solver.Certificate.PatchEquiv.out_le_out_add,
+    ``Solver.Certificate.PatchEquiv.out_add_le_out_add_outb,
+    ``Solver.Certificate.PatchEquiv.out_add_le_out_add_maxStep,
+    ``Solver.Certificate.PatchEquiv.outb_sub_lt,
+    ``Solver.Certificate.PatchEquiv.outb_sub_le,
+    ``Solver.Certificate.PatchEquiv.capacity_preserved,
+    ``Solver.Certificate.PatchEquiv.pre_fix_underflow_witness,
+    ``Solver.Certificate.PatchEquiv.stream_advance_total]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} generic patch equivalence statements)"

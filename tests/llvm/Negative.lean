@@ -80,7 +80,7 @@ example : evalBinary .add {} 32 .poison (.word 4) = some .poison := by decide
   | some st => st.get "i" == some (.word 1) && st.phiRegs == some [] | none => false)
 
 -- An unmodelled `callbr` terminator produces no successor.
-#guard (finish empty .void (.callbr ⟨.fn "x", [], none, false⟩ "t" "f")).isNone
+#guard (finish empty .void (.callbr ⟨.fn "x", [], none, false⟩ "t" ["f"])).isNone
 -- `unreachable` produces no successor.
 #guard (finish empty .void .unreachable).isNone
 -- A poison branch condition is UB, not a default branch.
@@ -117,3 +117,283 @@ private def wrongReturn : Fn :=
   { count with blocks := count.blocks.map fun b => if b.label = "done" then
       ⟨"done", [], .ret (some (.int 32 99))⟩ else b }
 example : runEntry wrongReturn 10 [3] = some 99 := by decide
+
+-- A checked pair's fields read back; an out-of-range index is unmodelled.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => (match applyInstr st (some "a") (.extractvalue (.reg "p") 0) with
+      | some st' => st'.get "a" == some (.word 3) | none => false)
+  | none => false)
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => (match applyInstr st (some "b") (.extractvalue (.reg "p") 1) with
+      | some st' => st'.get "b" == some (.word 0) | none => false)
+  | none => false)
+-- Out-of-range projection: havoc with default choice 0 is `.word 0`.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => (match applyInstr st (some "a") (.extractvalue (.reg "p") 2) with
+      | some st' => st'.get "a" == some (.word 0) | none => false)
+  | none => false)
+-- Extracting from a non-pair register is also unmodelled (havoc).
+#guard (match applyInstr empty (some "a") (.extractvalue (.reg "missing") 0) with
+  | some st => st.get "a" == some (.word 0) | none => false)
+-- insertvalue replaces field 0 and keeps field 1.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st =>
+      match applyInstr st (some "q") (.insertvalue (.reg "p") (.int 64 9) 0) with
+      | some st' =>
+          match applyInstr st' (some "a") (.extractvalue (.reg "q") 0) with
+          | some st'' => (match applyInstr st'' (some "b") (.extractvalue (.reg "q") 1) with
+              | some st''' => st'''.get "a" == some (.word 9) && st'''.get "b" == some (.word 0) | none => false)
+          | none => false
+      | none => false
+  | none => false)
+-- insertvalue out of range is unmodelled (havoc).
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => (match applyInstr st (some "q") (.insertvalue (.reg "p") (.int 64 9) 5) with
+      | some st' => st'.get "q" == some (.word 0) | none => false)
+  | none => false)
+-- insertvalue into a non-pair is unmodelled.
+#guard (match applyInstr empty (some "q") (.insertvalue (.reg "missing") (.int 64 9) 0) with
+  | some st => st.get "q" == some (.word 0) | none => false)
+-- insertvalue with unbound inserted value is rejected.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => (applyInstr st (some "q") (.insertvalue (.reg "p") (.reg "missing") 0)).isNone
+  | none => false)
+
+-- freeze of a concrete value keeps it; freeze of undef is poison first.
+#guard (match applyInstr empty (some "v") (.freeze (.i 8) (.int 8 7)) with
+  | some st => st.get "v" == some (.word 7) | none => false)
+#guard (match applyInstr empty (some "v") (.freeze (.i 8) .undef) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (applyInstr empty (some "v") (.freeze (.i 8) (.reg "missing"))).isNone
+-- freeze masks the choice to the width: choice 300 at width 8 gives 44.
+#guard (match applyInstr { empty with choices := fun _ => 300 } (some "v") (.freeze (.i 8) .poison) with
+  | some st => st.get "v" == some (.word 44) | none => false)
+-- freeze of a non-poison value with a nonzero choice keeps the value.
+#guard (match applyInstr { empty with choices := fun _ => 9 } (some "v") (.freeze (.i 8) (.int 8 3)) with
+  | some st => st.get "v" == some (.word 3) | none => false)
+
+-- Memory intrinsics: memset writes, poison byte poisons the load.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st =>
+      match applyInstr st none (.call ⟨.fn "llvm.memset.p0.i32", [(.reg "p"), (.int 8 65), (.int 32 4), (.int 1 0)], none, false⟩) with
+      | some st' => (match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some (.word 1094795585) | none => false)
+      | none => false
+  | none => false)
+-- memcpy with overlapping ranges is rejected.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
+  | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
+        [(.reg "p"), (.int 64 1), (.int 32 4), (.int 1 0)], none, false⟩)).isNone
+  | none => false)
+-- memcpy of zero bytes from an unknown source is accepted (no access).
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
+        [(.reg "p"), (.int 64 999), (.int 32 0), (.int 1 0)], none, false⟩)).isSome
+  | none => false)
+-- memcpy with a poison length is rejected.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => (applyInstr st none (.call ⟨.fn "llvm.memcpy.p0.p0.i32",
+        [(.reg "p"), (.reg "p"), .poison, (.int 1 0)], none, false⟩)).isNone
+  | none => false)
+-- A returning memory intrinsic is rejected (ret must be none).
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => (applyInstr st none (.call ⟨.fn "llvm.memset.p0.i32",
+        [(.reg "p"), (.int 8 65), (.int 32 4), (.int 1 0)], some (.i 32), false⟩)).isNone
+  | none => false)
+-- Unknown llvm.mem.* is rejected rather than falling through to void.
+#guard (applyInstr empty none (.call ⟨.fn "llvm.memset.p1.i32",
+  [(.int 64 0), (.int 8 65), (.int 32 1), (.int 1 0)], none, false⟩)).isNone
+-- memmove with overlapping ranges is allowed (no disjointness guard): a
+-- 4-byte move from the second element of a 2-element alloca onto the first.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
+  | some st =>
+      match applyInstr st (some "q") (.gep (.i 32) (.reg "p") [⟨.i 64, .int 64 1⟩]) with
+      | some st' =>
+          match applyInstr st' none (.store (.i 32) (.reg "q") (.int 32 42) 4) with
+          | some st'' =>
+              match applyInstr st'' none (.call ⟨.fn "llvm.memmove.p0.p0.i32",
+                  [(.reg "p"), (.reg "q"), (.int 32 4), (.int 1 0)], none, false⟩) with
+              | some st''' => (match applyInstr st''' (some "v") (.load (.i 32) (.reg "p") 4) with
+                  | some st'''' => st''''.get "v" == some (.word 42) | none => false)
+              | none => false
+          | none => false
+      | none => false
+  | none => false)
+-- memset with a poison byte poisons subsequent loads.
+#guard (match applyInstr empty (some "p") (.alloca (.i 8) none) with
+  | some st =>
+      match applyInstr st none (.call ⟨.fn "llvm.memset.p0.i32",
+          [(.reg "p"), .poison, (.int 32 1), (.int 1 0)], none, false⟩) with
+      | some st' => (match applyInstr st' (some "v") (.load (.i 8) (.reg "p") 1) with
+          | some st'' => st''.get "v" == some .poison | none => false)
+      | none => false
+  | none => false)
+
+-- GEP: negative first index on a null base is rejected (o != startOfs after masking).
+#guard (applyInstr empty (some "q") (.gep (.i 32) .null [⟨.i 64, .int 64 (-1)⟩])).isNone
+#guard (match applyInstr empty (some "q") (.gep (.i 32) .null [⟨.i 64, .int 64 0⟩]) with
+  | some st => st.get "q" == some (.word 0) | none => false)
+-- GEP with a poison index defers to poison.
+#guard (match applyInstr empty (some "q") (.gep (.i 32) (.int 64 0) [⟨.i 64, .poison⟩]) with
+  | some st => st.get "q" == some .poison | none => false)
+-- GEP out of an allocated block is rejected.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => (applyInstr st (some "q") (.gep (.i 32) (.reg "p") [⟨.i 64, .int 64 1⟩])).isNone
+  | none => false)
+-- GEP into a valid second element of a 2-element alloca is accepted.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
+  | some st => (applyInstr st (some "q") (.gep (.i 32) (.reg "p") [⟨.i 64, .int 64 1⟩])).isSome
+  | none => false)
+-- GEP with a negative field index is rejected.
+#guard (applyInstr empty (some "q") (.gep (.agg [.i 32, .i 32]) (.int 64 0)
+  [⟨.i 64, .int 64 0⟩, ⟨.i 32, .int 32 (-1)⟩])).isNone
+-- GEP with an out-of-range field index is rejected.
+#guard (applyInstr empty (some "q") (.gep (.agg [.i 32, .i 32]) (.int 64 0)
+  [⟨.i 64, .int 64 0⟩, ⟨.i 32, .int 32 2⟩])).isNone
+-- GEP into a scalar type with a second index is rejected.
+#guard (applyInstr empty (some "q") (.gep (.i 32) (.int 64 0)
+  [⟨.i 64, .int 64 0⟩, ⟨.i 32, .int 32 0⟩])).isNone
+
+-- Alloca with an unbound count is rejected; alloca with count zero makes an empty block.
+#guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.reg "missing")))).isNone
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 0))) with
+  | some st => (applyInstr st (some "v") (.load (.i 32) (.reg "p") 4)).isNone
+  | none => false)
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 2))) with
+  | some st => (applyInstr st (some "q") (.gep (.i 32) (.reg "p") [⟨.i 64, .int 64 1⟩])).isSome
+  | none => false)
+
+-- cbr with an unbound condition is rejected; with a word condition it branches.
+#guard (finish empty .void (.cbr (.reg "missing") "a" "b")).isNone
+#guard (match finish { empty with regs := [("c", .word 0)] } .void (.cbr (.reg "c") "a" "b") with
+  | some (.jump "b") => true | _ => false)
+#guard (match finish { empty with regs := [("c", .word 5)] } .void (.cbr (.reg "c") "a" "b") with
+  | some (.jump "a") => true | _ => false)
+-- ret with an unbound value is rejected; ret void gives word 0.
+#guard (match finish empty .void (.ret none) with
+  | some (.done (.word 0)) => true | _ => false)
+#guard (match finish empty (.i 32) (.ret (some (.int 32 7))) with
+  | some (.done (.word 7)) => true | _ => false)
+#guard (finish empty (.i 32) (.ret (some (.reg "missing")))).isNone
+#guard (finish empty (.i 32) (.ret (some .poison))).isSome
+
+-- checked with width zero is rejected.
+#guard (applyInstr empty (some "p") (.checked .add true 0 (.int 0 1) (.int 0 1))).isNone
+-- checked with an unbound operand is rejected.
+#guard (applyInstr empty (some "p") (.checked .add true 8 (.reg "missing") (.int 8 1))).isNone
+-- checked with a poison operand yields a poison pair.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 .poison (.int 8 1)) with
+  | some st => st.pairs == [("p", (.poison, .poison))] | none => false)
+-- unsigned checked sub underflow reports overflow.
+#guard (match applyInstr empty (some "p") (.checked .sub false 8 (.int 8 0) (.int 8 1)) with
+  | some st => st.pairs == [("p", (.word 255, .word 1))] | none => false)
+-- signed checked add without overflow reports no overflow.
+#guard (match applyInstr empty (some "p") (.checked .add true 8 (.int 8 1) (.int 8 2)) with
+  | some st => st.pairs == [("p", (.word 3, .word 0))] | none => false)
+
+-- Scalar intrinsic calls: ctpop of a word, poison propagates, wrong arity fails.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [(.int 32 7)], some (.i 32), false⟩) with
+  | some st => st.get "v" == some (.word 3) | none => false)
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [.poison], some (.i 32), false⟩) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [(.int 32 7), (.int 32 1)], some (.i 32), false⟩)).isNone
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.iX", [(.int 32 7)], some (.i 32), false⟩)).isNone
+-- ctz with is_zero_undef flag 1 on zero is poison; with flag 0 gives width.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.cttz.i8", [(.int 8 0), (.int 1 1)], some (.i 8), false⟩) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.cttz.i8", [(.int 8 0), (.int 1 0)], some (.i 8), false⟩) with
+  | some st => st.get "v" == some (.word 8) | none => false)
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.cttz.i8", [(.int 8 8), (.int 1 2)], some (.i 8), false⟩)).isNone
+-- A scalar intrinsic with an unbound argument is rejected.
+#guard (applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [(.reg "missing")], some (.i 32), false⟩)).isNone
+-- umin/smax with poison defers to poison.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.umin.i32", [.poison, (.int 32 1)], some (.i 32), false⟩) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.smax.i32", [(.int 32 5), (.int 32 9)], some (.i 32), false⟩) with
+  | some st => st.get "v" == some (.word 9) | none => false)
+-- abs of the signed minimum with is_int_min_undef is poison.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.abs.i8", [(.int 8 128), (.int 1 1)], some (.i 8), false⟩) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.abs.i8", [(.int 8 128), (.int 1 0)], some (.i 8), false⟩) with
+  | some st => st.get "v" == some (.word 128) | none => false)
+-- saturating add clamps.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.uadd.sat.i8", [(.int 8 250), (.int 8 10)], some (.i 8), false⟩) with
+  | some st => st.get "v" == some (.word 255) | none => false)
+
+-- A call with a poisoned argument to an llvm.* function binds poison; to a
+-- non-llvm function it is rejected.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.donothing", [.poison], none, false⟩) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (applyInstr empty (some "v") (.call ⟨.fn "ext", [.poison], some (.i 32), false⟩)).isNone
+-- A void external call leaves the register unchanged.
+#guard (match applyInstr { empty with regs := [("x", .word 5)] } (some "v")
+    (.call ⟨.fn "ext", [(.reg "x")], none, false⟩) with
+  | some st => st.get "x" == some (.word 5) && st.get "v" == none | none => false)
+-- A returning call with a poisoned argument but a void return still rejects.
+#guard (applyInstr empty none (.call ⟨.fn "ext", [.poison], some (.i 32), false⟩)).isNone
+
+-- Store of a poison value is accepted but poisons bytes; store to unbound ptr rejects.
+#guard (applyInstr empty none (.store (.i 32) (.reg "missing") (.int 32 1) 4)).isNone
+#guard (applyInstr empty none (.store (.i 32) (.int 64 0) (.reg "missing") 4)).isNone
+-- Load from an unbound pointer rejects.
+#guard (applyInstr empty (some "v") (.load (.i 32) (.reg "missing") 4)).isNone
+-- Load from a poison pointer rejects.
+#guard (applyInstr empty (some "v") (.load (.i 32) .poison 4)).isNone
+
+-- sext of an unbound value rejects; sext of a word sign-extends.
+#guard (applyInstr empty (some "v") (.sext 8 32 (.reg "missing"))).isNone
+#guard (match applyInstr empty (some "v") (.sext 8 32 (.int 8 255)) with
+  | some st => st.get "v" == some (.word (2^32 - 1)) | none => false)
+-- zext with nneg=false of a word masks.
+#guard (match applyInstr empty (some "v") (.zext 8 32 (.int 8 255) false) with
+  | some st => st.get "v" == some (.word 255) | none => false)
+#guard (applyInstr empty (some "v") (.zext 8 32 (.reg "missing") false)).isNone
+#guard (match applyInstr empty (some "v") (.zext 8 32 .poison false) with
+  | some st => st.get "v" == some .poison | none => false)
+
+-- phi with duplicate incoming labels: first match wins.
+#guard (match applyInstr { empty with pred := "entry" } (some "i")
+    (.phi (.i 32) [(.int 32 0, "entry"), (.int 32 1, "entry")]) with
+  | some st => st.get "i" == some (.word 0) | none => false)
+-- phi with an unbound incoming value rejects.
+#guard (applyInstr { empty with pred := "entry" } (some "i")
+    (.phi (.i 32) [(.reg "missing", "entry")])).isNone
+-- phi with a poison incoming value binds poison.
+#guard (match applyInstr { empty with pred := "entry" } (some "i")
+    (.phi (.i 32) [(.poison, "entry")]) with
+  | some st => st.get "i" == some .poison | none => false)
+
+-- icmp with an unbound operand rejects.
+#guard (applyInstr empty (some "c") (.icmp .ult 32 (.reg "missing") (.int 32 1))).isNone
+-- icmp signed/unsigned distinction.
+#guard (match applyInstr empty (some "c") (.icmp .slt 8 (.int 8 255) (.int 8 1)) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+#guard (match applyInstr empty (some "c") (.icmp .ult 8 (.int 8 255) (.int 8 1)) with
+  | some st => st.get "c" == some (.word 0) | none => false)
+
+-- select with an unbound condition rejects.
+#guard (applyInstr empty (some "v") (.select (.reg "missing") (.i 32) (.int 32 1) (.int 32 2))).isNone
+-- select with a poison condition and an unbound arm rejects.
+#guard (applyInstr empty (some "v") (.select .poison (.i 32) (.reg "missing") (.int 32 2))).isNone
+
+-- switch on a word that masks to a case wins; case values are masked to 64.
+#guard (match finish empty (.i 32) (.switch (.int 64 1) "d" [⟨(2^64 + 1), "big"⟩]) with
+  | some (.jump "big") => true | _ => false)
+-- switch with an unbound value rejects.
+#guard (finish empty (.i 32) (.switch (.reg "missing") "d" [])).isNone
+
+-- evalBinary divisions: urem/srem by zero none; poison divisor none; exact urem remainder poison.
+example : evalBinary .urem {} 8 (.word 5) (.word 0) = none := by decide
+example : evalBinary .srem {} 8 (.word 5) (.word 0) = none := by decide
+example : evalBinary .urem { exact := true } 8 (.word 7) (.word 3) = some (.word 1) := by decide
+example : evalBinary .srem { exact := true } 8 (.word 7) (.word 3) = some (.word 1) := by decide
+example : evalBinary .udiv { exact := true } 8 (.word 6) (.word 3) = some (.word 2) := by decide
+example : evalBinary .sdiv { exact := true } 8 (.word 8) (.word 255) = some (.word 248) := by decide
+example : evalBinary .ashr { exact := true } 8 (.word 3) (.word 1) = some .poison := by decide
+example : evalBinary .shl { nuw := true } 8 (.word 128) (.word 1) = some .poison := by decide
+example : evalBinary .shl { nsw := true } 8 (.word 64) (.word 1) = some .poison := by decide
+example : evalBinary .lshr {} 8 (.word 255) (.word 8) = some .poison := by decide
+example : evalBinary .sub { nsw := true } 8 (.word 128) (.word 1) = some .poison := by decide
+example : evalBinary .mul { nsw := true } 8 (.word 16) (.word 16) = some .poison := by decide
+example : evalBinary .and {} 8 .poison (.word 1) = some .poison := by decide
+example : evalBinary .xor {} 8 (.word 1) .poison = some .poison := by decide

@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Closure
+import Solver.EndToEnd
 
 /-! A two-contract ledger: ordered discharges close it, circular ones do not. -/
 open Solver.Core Solver.EndToEnd

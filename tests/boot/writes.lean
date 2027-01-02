@@ -1,4 +1,4 @@
-import Solver.EndToEnd.BootWrites
+import Solver.EndToEnd.Boot
 
 /-! A store in the entry code, checked against its own instruction bytes. Code
 after the exit may rewrite those bytes, so protection over all executions is

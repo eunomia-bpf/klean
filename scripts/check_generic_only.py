@@ -128,6 +128,32 @@ def lean_code_lines(lines, *, keep_strings=False):
             yield lineno, "".join(code_parts)
 
 
+# Old module names used by CallGraph and Llvm may only forward to their
+# lower-layer implementation. Remove each edge when its caller migrates.
+FORWARDERS = {
+    "CallGraph/Linked": {"LinkedPointer"},
+    "CallGraph/LinkedDispatch": {"LinkedPointer"},
+    "CallGraph/Memory": {"AccessOrder", "DefinedStores"},
+    "CallGraph/Ownership": {"CallFrame"},
+    "CallGraph/ReadOnly": {"ReadOnly"},
+    "Llvm/ReducedProduct": {"SSA", "Dispatch", "DefinedStores"},
+}
+LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Flow", "Binary", "CallGraph", "Certificate"}
+
+
+def check_layer(module, code):
+    allowed = FORWARDERS.get(module, set()).copy()
+    for match in re.finditer(r"\bimport\s+(?:all\s+)?Solver\.EndToEnd\b([\w.]*)", code):
+        name = match[1].removeprefix(".")
+        if name in allowed:
+            allowed.remove(name)
+            layer = "Certificate" if name == "LinkedPointer" else "Flow"
+            target = ROOT / f"solver/Solver/EndToEnd/{name}.lean"
+            if target.is_file() and target.read_text().strip() == f"import Solver.{layer}.{name}":
+                continue
+        yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
+
+
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -137,7 +163,12 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
         if rel.endswith("AxiomSelftest.lean"):
             continue
         source_lines = lean_file.read_text(encoding="utf-8").splitlines()
-        for lineno, code in lean_code_lines(source_lines):
+        lines = list(lean_code_lines(source_lines))
+        if rel.startswith("solver/Solver/"):
+            module = rel.removeprefix("solver/Solver/").removesuffix(".lean")
+            if module.split("/")[0] in LOWER:
+                ERRORS.extend(check_layer(module, "\n".join(code for _, code in lines)))
+        for lineno, code in lines:
             if bad_kw.search(code):
                 ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
 

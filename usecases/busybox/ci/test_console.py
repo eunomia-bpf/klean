@@ -29,6 +29,25 @@ class ConsoleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 console.fragment("provider", "entry", 0x210B)
 
+    def test_handler_layout(self):
+        # The last segment has zero-filled space beyond its file bytes.
+        loads = [(1, 0x8000, 0x1000, 9, 9, 5), (10, 0x9000, 0x2000, 1, 0x100, 6)]
+        raw = bytes.fromhex("00 90 f3 0f 1e fa 90 48 0f 07 00")
+        self.assertEqual(console.handler_layout(raw, loads, 0x8001, 8, 12),
+                         dict(segment=0, va=0x8000, pa=0x1000, limit=0x210c,
+                              scratch=0x2100, entry=0x8001, leave=0x8006))
+        for entry, size in ((0x8000, 9), (0x8001, 7), (0x8001, 9), (0x9000, 1)):
+            with self.subTest(entry=entry, size=size), self.assertRaises(ValueError):
+                console.handler_layout(raw, loads, entry, size, 12)
+
+    def test_handler_rejects_ambiguous_return_and_wrap(self):
+        raw = bytes.fromhex("f3 0f 1e fa 48 0f 07 48 0f 07")
+        loads = [(0, 2**64 - len(raw), 0x1000, len(raw), len(raw), 5)]
+        with self.assertRaisesRegex(ValueError, "one SYSRETQ"):
+            console.handler_layout(raw, loads, loads[0][1], len(raw), 12)
+        with self.assertRaisesRegex(ValueError, "wraps"):
+            console.handler_layout(raw, loads, loads[0][1], 7, 12)
+
     def test_upstream_console(self):
         names = ("BUSYBOX", "MUSL_LIBC", "VMLINUX", "BUSYBOX_IR")
         if not all(os.environ.get(name) for name in names):
@@ -39,6 +58,11 @@ class ConsoleTest(unittest.TestCase):
         evidence = report["evidence"]
         self.assertEqual(report["host"]["stdout"], "hello world\n")
         self.assertEqual(report["tiers"]["ClosedForProperty"], 0)
+        layout = evidence["layout"]
+        self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
+        self.assertLessEqual(layout["va"], layout["entry"])
+        self.assertLessEqual(layout["entry"] + 4, layout["leave"])
+        self.assertLessEqual(layout["pa"] + layout["leave"] - layout["va"] + 3, layout["scratch"])
         self.assertEqual(evidence["output"]["bias"], evidence["finish"]["bias"])
         for name, ip in zip(("output", "finish"), report["host"]["resume_ips"], strict=True):
             fragment = evidence[name]

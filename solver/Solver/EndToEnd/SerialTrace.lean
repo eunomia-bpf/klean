@@ -1,6 +1,6 @@
 import Solver.Machine.Device.SerialPort
 import Solver.Certificate.LinkedPort
-import Solver.EndToEnd.LinkedGraph
+import Solver.Certificate.LinkedGraph
 import Solver.Binary.Artifact
 
 /-! A polling driver invoking linked instruction fragments. The driver

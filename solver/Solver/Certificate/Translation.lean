@@ -2548,6 +2548,14 @@ macro "tv_symbolic" : tactic => `(tactic|
           | (simp_all [Word, Load.external, ptrOf, lowSub, zeroTest, truncNat, X86.Size.bits, maskU, mask,
                 BitVec.and_self, Nat.and_comm, Nat.or_comm] <;>
                first | omega | exact Nat.lt_of_le_of_lt Nat.and_le_left (by decide))
+          | (first
+              | (rw [show _ % 2^64 = _ from Nat.mod_eq_of_lt _])
+              | (rw [← (Load.external_eq_iff ..).mpr])
+              | (rw [(Load.external_eq_iff ..).mp])
+              | (rw [Load.external_eq_iff]))
+            <;> (simp_all [Word, Load.external, ptrOf, lowSub, zeroTest, truncNat, X86.Size.bits, maskU, mask,
+                BitVec.and_self, Nat.and_comm, Nat.or_comm] <;>
+               first | omega | exact Nat.lt_of_le_of_lt Nat.and_le_left (by decide) | rfl)
           | omega)
      | tv_fields))
 end Symbolic

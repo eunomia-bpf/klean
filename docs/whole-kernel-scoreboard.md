@@ -2,8 +2,8 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `a74402b6` (PR #1747, the current
-`origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
+This scoreboard is consolidated at `ee226d6e` (PR #1775, the current
+`origin/main` HEAD), superseding the `a74402b6` (PR #1747)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
@@ -52,8 +52,11 @@ provenance refresh (`d427886e`, PR #1773), guarded counter
 replay extended and comparable consolidation changes measured
 (`324db143`, PR #1750) and linked indirect calls, conditional
 memory paths and framed transfers validated (`a74402b6`,
-PR #1747). Of these only `aee449b2` changes a count cited
-here: the inline-assembly
+PR #1747), a scoreboard provenance refresh (`f0d9b891`,
+PR #1786), all negative soundness tests wired into CI
+(`03e26b12`, PR #1565) and constant global addresses read
+as `ptrtoint` operands (`ee226d6e`, PR #1775). Of these
+only `aee449b2` changes a count cited here: the inline-assembly
 inventory it moves (21,820 / 17,086 / 14,278, 249 remaining) is
 the row refreshed below. The header revision cited before the
 earlier refresh, bc8d092b, does not resolve in this repository's
@@ -137,9 +140,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `a74402b6`
-(PR #1747) as the provenance index, superseding the `66703b0a`
-(PR #1765) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `ee226d6e`
+(PR #1775) as the provenance index, superseding the `a74402b6`
+(PR #1747) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -161,7 +164,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `a74402b6` (PR #1747) | Linked indirect calls, conditional memory paths and framed transfers validated; no scoreboard count re-measured since `aee449b2` (PR #1705) |
+| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `ee226d6e` (PR #1775) | Constant global addresses read as `ptrtoint` operands; no scoreboard count re-measured since `aee449b2` (PR #1705) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |

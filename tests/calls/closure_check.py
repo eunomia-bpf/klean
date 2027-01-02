@@ -165,9 +165,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     "--ir", src, "--json", report], cwd=ROOT, check=True)
     raw = json.loads(report.read_text())
 raw_status = {row["name"]: row["status"] for row in raw["functions"]}
+# The merged return-type guard runs first and reports the same three
+# functions; their shape alone would also reject them.
 assert raw_status == {"void_ok": "closed", "int_ok": "closed",
-                      "void_in_int": "return-shape", "value_in_void": "return-shape",
-                      "mixed_return": "return-shape", "calls_bad": "not-closed"}, raw_status
+                      "void_in_int": "return-type", "value_in_void": "return-type",
+                      "mixed_return": "return-type", "calls_bad": "not-closed"}, raw_status
 assert raw["coverage"]["ClosedForProperty"] == 2, raw["coverage"]
 
 

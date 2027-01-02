@@ -878,7 +878,7 @@ def pointer_operand(ty, value):
         return "blockaddress:" + m.group(1)
     if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
         return value
-    m = re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value)
+    m = re.fullmatch(rf"inttoptr\s*\(\s*i([1-9]\d*)\s+(-?\d+)\s+to\s+{re.escape(ty)}\s*\)", value)
     if m:
         return str(int(m[2]) % (1 << min(64, int(m[1]))))
     return None

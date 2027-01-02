@@ -85,6 +85,28 @@ def poisonable_signature(fn):
     return any(_poisonable(piece) for piece in extract.split_top(header[open_paren + 1:close]))
 
 
+# Translation.arguments reads parameter i from the i-th System V integer register,
+# then from the stack. These attributes place a value elsewhere.
+MOVES_ARGUMENT = {"nest", "byval", "inreg", "inalloca", "preallocated", "alignstack",
+                  "swiftself", "swifterror", "swiftasync"}
+
+
+def positional_abi(fn):
+    """True when the signature keeps the argument placement the replay assumes."""
+    # Names and strings may spell an attribute.
+    header = re.sub(r'([%@])(?:"[^"]*"|[-.$\w]+)', r"\1", fn["header"])
+    header = re.sub(r'"[^"]*"', "", header)
+    at = header.find("@")
+    open_paren = header.find("(", at)
+    close = extract.closing_paren(header, open_paren + 1) if open_paren >= 0 else None
+    if at < 0 or close is None:
+        return False
+    # Only the C convention and `fastcc`, which x86-64 lowers the same way.
+    conventions = re.findall(r"\b(?:cc *[0-9]+|\w+cc)\b", header[:at])
+    return (set(conventions) <= {"ccc", "fastcc"}
+            and MOVES_ARGUMENT.isdisjoint(re.findall(r"\w+", header[open_paren + 1:close])))
+
+
 def direct_load(fn):
     """One plain scalar load from an SSA register or named object.
 
@@ -131,7 +153,7 @@ def candidates(elf, ir, loads, population=None):
     objects = linked_array.symbols(elf, wanted, strict=False) if wanted else {}
     base, widths = elf_projection.boundaries(elf.path)
     for row, name, (unit, fn) in pairs:
-        if poisonable_signature(fn):
+        if not positional_abi(fn) or poisonable_signature(fn):
             continue
         if not re.fullmatch(r"ptr|i(1|8|16|32|64)", fn["ret"]):
             continue

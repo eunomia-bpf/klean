@@ -704,6 +704,36 @@ def flow_operand(piece, abi, ty=None):
 DEBUG_CALL = re.compile(r"(?:tail )?call void @llvm\.dbg\.(?:value|declare|assign|label)\(")
 
 
+# `[ "tag"(` outside a quoted string opens the operand bundles of a call.
+BUNDLES = re.compile(rf'(\[)\s*(?={QUOTED}\()|{QUOTED}')
+
+
+def operand_bundles(text):
+    """`[tag, operands]` for each bundle of a call, invoke or callbr."""
+    start = next((m.end(1) for m in BUNDLES.finditer(text) if m[1]), None)
+    bundles = []
+    head = re.compile(rf"[\s,]*({QUOTED})\(")
+    while start is not None and (m := head.match(text, start)):
+        end = closing_paren(text, m.end())
+        if end is None:
+            bundles.append([text[start:].strip(), []])
+            break
+        operands = [a.strip() for a in split_top(text[m.end():end]) if a.strip()]
+        bundles.append([m[1][1:-1], operands])
+        start = end + 1
+    return bundles
+
+
+def with_bundles(ins, text):
+    """Keep operand bundles. No consumer models their effects, so the call
+    becomes unsupported; bundles of `llvm.assume` only state facts."""
+    if bundles := operand_bundles(text):
+        ins["bundles"] = bundles
+        if ins["op"] != "extram" and ins.get("callee") != "llvm.assume":
+            ins["call_op"], ins["op"] = ins["op"], "extram"
+    return ins
+
+
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
@@ -754,12 +784,12 @@ def parse_one_insn(text, triple="", *, abi=None):
             if not match:
                 return {"result": result, "op": "extram", "raw": s[:200]}
             other.append(match[1])
-        asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
-        if asm:
-            return {**asm, "t": t, "other": other}
-        return {**parse_call(head[len("callbr"):].strip(), result, kw), "t": t, "other": other}
+        body = head[len("callbr"):].strip()
+        ins = (parse_inline_asm(body, result, triple, callbr=True)
+               or parse_call(body, result, kw))
+        return with_bundles({**ins, "t": t, "other": other}, head)
     if kw == "invoke":
-        return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
+        return with_bundles({**parse_call(s[len(kw):].strip(), result, kw), "raw": s}, s)
     if kw == "call":
         body = s[len(kw):].strip()
         ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
@@ -767,7 +797,7 @@ def parse_one_insn(text, triple="", *, abi=None):
         # attributes disappear from the compact operand representation.
         if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
             ins["call_ranges"] = attrs
-        return ins
+        return with_bundles(ins, body)
     if kw in ("load", "store"):
         ins = {"result": result, "op": kw, "raw": s}
         if kw == "load" and (names := semantic_attachments(text)):
@@ -1028,6 +1058,45 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
     if buf is not None:
         push_insn(buf)
     return [(l, ins) for l, ins in blocks]
+
+
+def name_entry_block(blocks, slot):
+    """Label the first block "entry", where replay starts.
+
+    `slot` is the numbered name of an unlabelled first block, else None.
+    Returns the LLVM operand phi nodes use for the first block when that name
+    is not "entry". A later block already called "entry" gets an unused name.
+    """
+    if not blocks:
+        return slot
+    labels = {label for label, _ in blocks}
+    if slot is None and blocks[0][0] != "entry":
+        slot = "%" + blocks[0][0]
+    if any(label == "entry" for label, _ in blocks[1:]):
+        fresh, n = "entry.1", 1
+        while fresh in labels:
+            n += 1
+            fresh = f"entry.{n}"
+
+        def rename(ref):
+            return "%" + fresh if ref == "%entry" else ref
+
+        blocks[1:] = [(fresh if label == "entry" else label, insns)
+                      for label, insns in blocks[1:]]
+        for _, insns in blocks:
+            for ins in insns:
+                op = ins["op"]
+                for key in {"br": ("target",), "cbr": ("t", "f"),
+                            "switch": ("default",), "callbr": ("t",)}.get(op, ()):
+                    ins[key] = rename(ins[key])
+                if op == "switch":
+                    ins["cases"] = [(value, rename(to)) for value, to in ins["cases"]]
+                elif op == "callbr":
+                    ins["other"] = [rename(to) for to in ins["other"]]
+                elif op == "phi":
+                    ins["incoming"] = [(value, rename(pred)) for value, pred in ins["incoming"]]
+    blocks[0] = ("entry", blocks[0][1])
+    return slot
 
 
 DEF_RE = re.compile(rf'^define\s+(.*?)@({SYMBOL})\((.*)\)\s*([^{{]*)\{{\s*$')
@@ -1721,11 +1790,12 @@ def iter_functions(text, *, asm_rules=None):
                     if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
                         next_slot += 1
             # LLVM numbers an unnamed entry after the unnamed arguments.
-            # Keep original phi labels in the AST and translate this one
-            # predecessor to the evaluator's synthetic "entry" at emission.
+            # Phi nodes keep the first block's LLVM name in the AST and have
+            # it translated to "entry" at emission.
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            entry_slot = name_entry_block(blocks, entry_slot)
             if asm_rules:
                 for _, block in blocks:
                     for ins in block:
@@ -1784,7 +1854,7 @@ def canon_insn(ins):
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
+            or "call_ranges" in ins or "bundles" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1952,7 +2022,8 @@ def instructions(fn):
 def asm_sites(fn):
     for block, index, ins in instructions(fn):
         if "site" in ins:
-            successors = [ins["t"], *ins["other"]] if ins["op"] == "callbr" else []
+            op = ins.get("call_op", ins["op"])
+            successors = [ins["t"], *ins["other"]] if op == "callbr" else []
             yield {"block": block, "index": index, "result": ins["result"],
                    "successors": successors, **ins["site"]}
 
@@ -2415,9 +2486,11 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, tar
                                        "result": ins["result"], "base": ins["base"], **ins["field"]})
                 if op == "extram":
                     bad = True
-                if report_path and op in ("call", "invoke", "callbr") and "site" not in ins:
+                # A call with operand bundles is still a call graph edge.
+                called = ins.get("call_op", op)
+                if report_path and called in ("call", "invoke", "callbr") and "site" not in ins:
                     all_calls.append(dict(source=e["file"], caller=fn["name"], block=block,
-                                          index=index, op=op, callee=ins["callee"],
+                                          index=index, op=called, callee=ins["callee"],
                                           operand=ins["operand"], argc=len(ins["args"]),
                                           callees=ins.get("callees")))
                 if op in ("atomicrmw", "cmpxchg", "fence"):

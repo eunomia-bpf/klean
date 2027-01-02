@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "solver/flow"))
 import linked_counter
+from resource_tx import boolean_branches
 
 
 IR = '''\
@@ -76,6 +77,25 @@ class CounterTest(unittest.TestCase):
             for target in ("Iris.BI.sep_mono_left", "UPred.bupd_ownM_update",
                            "MoverLogic.thread_effect_reducible", "MoverLogic.right_commute_state"):
                 self.assertTrue(any(line.endswith(" -> " + target) for line in paths), result.stdout)
+
+    def test_boolean_walk(self):
+        text = IR.replace("invoke_pair()", "invoke_pair(i1 %p)").replace(
+            "entry:", "entry:\n  br i1 %p, label %take, label %done\ntake:")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pair.ll").write_text(text)
+            pack = root / "pair.toml"
+            pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                "__preempt_count", "depth"))
+            _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                root, linked_counter.summary.load_pack(pack))
+            view = boolean_branches(fn)
+            self.assertEqual(fn["blocks"][0][1][-1]["cond"], "%p")
+            self.assertEqual(view["blocks"][1], fn["blocks"][1])
+            self.assertEqual(linked_counter.route(view, row, obj, key, ["jne", "inc", "dec"], 0),
+                             ([0, 1], [3]))
+            for events in (["je", "inc", "dec"], ["jne", "inc"], ["jne", "dec", "inc"]):
+                self.assertIsNone(linked_counter.route(view, row, obj, key, events, 0))
 
     def test_pair(self):
         with tempfile.TemporaryDirectory() as tmp:

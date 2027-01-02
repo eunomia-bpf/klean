@@ -29,6 +29,7 @@ inline assembly inventories.
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound with callee execution](#step-bounds-through-direct-callees), SSA functions with direct calls | 16,979 | 201 | 201 | 201 |
 | [Step bound](../solver/Solver/Flow/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
+| [Step bound across straight-line assembly](#step-bounds-across-straight-line-inline-assembly), SSA functions with assembly | 16,979 | 1,788 | 1,788 | 0 |
 | [Defined shared stores](../solver/Solver/Flow/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/Flow/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | [21,753](#faultable-accesses-that-resume-in-line) | 15,818 | 428 |
@@ -46,6 +47,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/Certificate/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots | 4,193 | 1,099 | 1,099 | 1,099 |
 | [First-transfer step bound](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
@@ -473,6 +475,16 @@ The remaining 2,851 landing proofs give no credit for body execution.
 The 783 targets overlap the linked range inventory. The slot counts use
 the decoder at `169aee8`.
 
+For **1,099 slots at 784 targets**, Lean also checks a fair exit under
+interference. These are the slots whose graph is accepted and has only
+forward edges. Between selected instructions, other agents may change data,
+including the slot, and registers, while preserving RIP, liveness and every
+instruction window. The slot must name the destination when the transfer reads
+it, not afterwards. Every run that is weakly fair to the selected CPU takes the
+transfer leaving the range, and such a run exists. The claim does not say where
+a return goes. This measurement used the current decoder, which closes write
+exclusion for 1,121 slots on the same image.
+
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
@@ -870,6 +882,25 @@ functions, so the counts do not overlap. The sweep reports them as
 `read_only.read_templates`. Templates that store, lock a read-modify-write,
 access a port or hold more than one instruction remain rejected.
 
+### Step bounds across straight-line inline assembly
+
+[StepBound.verifiedTemplates](../solver/Solver/EndToEnd/StepBound.lean)
+bounds the own steps of a function on the returning-call machine, counting
+each assembly statement once, when every template passes
+[StraightTemplate.straight](../solver/Solver/Isa/StraightTemplate.lean).
+That check admits only listed mnemonics, optionally after `lock`, and so
+rejects jumps, calls, returns, `rep`, labels and assembler directives. It also
+rejects a trailing `lock`, quotes, block comments and unread escapes. The
+result is a text check paired with a bound on the abstract SSA machine. No
+theorem relates it to the linked image: that each statement executes just those
+instructions is the residual `binaryBinding` premise, so none of these
+certificates is closed. Callee steps are excluded.
+
+A replay over 16,979 emitted functions proposed 1,788 functions with
+assembly, and the kernel accepted all of them. The sweep reports them as
+`step_bounds.straight_templates`. The replay did not repeat the inventory
+identity check of the full sweep.
+
 ### Write exclusion and access order across returning calls
 
 [ReadOnly.verifiedReturning](../solver/Solver/Flow/ReadOnly.lean) and
@@ -919,7 +950,9 @@ A replay over the emitted functions of the minimal build had the kernel accept
 **98** further step bounds in functions with a non-blank template, and reject
 none. These functions appear in neither table above. The replay skipped the
 inventory identity check. The sweep reports them within the returning-loop row
-and again as `step_bounds.returning_loops.inline_assembly`.
+and again as `step_bounds.returning_loops.nonblank_assembly`. The wider
+`inline_assembly` subset of that row also counts functions whose statements are
+all blank barriers, 5 more in the same replay.
 
 The returning-call search also reads either field of a two-word call result,
 whose value the machine leaves arbitrary. A field read of any other aggregate,
@@ -928,6 +961,27 @@ unmodelled member, whose value is likewise arbitrary.
 Replayed over the emitted functions of the minimal build, this adds **63** step
 bound, **10** write exclusion and **11** access order certificates, all
 accepted by the kernel. These too are outside the tables above.
+
+### Functions that access their own stack slots
+
+[PrivateSlot](../solver/Solver/EndToEnd/PrivateSlot.lean) runs integer
+accesses and lifetime markers on a non-escaping `alloca` slot on the frame's
+own memory. Its machines differ from `Hardware.machine`, so the sweep reports
+these rows apart, as `private_slots` and `private_slots_returning`, and only
+for functions that no ordinary search proposes for the same property.
+
+A replay over 16,979 emitted functions had the kernel accept every proposal.
+It did not repeat the inventory identity check of the full sweep.
+
+| Property | Without external calls | Across returning calls |
+| --- | ---: | ---: |
+| Write exclusion outside the slots | 3 | 3 |
+| Access order outside the slots | 9 | 4 |
+
+The yield is small because few slots stay private: of 4,834 slots, 305 are
+used only as the address of an integer access or lifetime marker, and most of
+the others are passed to a call. The certificates do not show that a lowered
+binary keeps a slot apart from shared memory.
 
 ### Write, progress and order contracts for emitted SSA
 

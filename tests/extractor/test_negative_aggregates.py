@@ -95,6 +95,37 @@ class NegativeCheckedIntrinsic(unittest.TestCase):
                       emit("%r = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 %b)"))
 
 
+class NegativeGepAndSamesign(unittest.TestCase):
+    def test_gep_keeps_poison_and_register_indices(self):
+        # A poison index stays `Val.poison` in the step, so the Lean `gep`
+        # defers to poison instead of manufacturing an address; an unbound
+        # register index stays a register, so the Lean `gep` rejects it.
+        self.assertIn("Instr.gep (Ty.i 32) (Val.reg \"p\") [{ ty := (Ty.i 64), value := Val.poison }]",
+                      emit("%q = getelementptr inbounds i32, ptr %p, i64 poison"))
+        self.assertIn("Instr.gep (Ty.i 32) (Val.reg \"p\") [{ ty := (Ty.i 64), value := (Val.reg \"i\") }]",
+                      emit("%q = getelementptr inbounds i32, ptr %p, i64 %i"))
+
+    def test_gep_aggregate_index_is_unsized_not_guessed(self):
+        # An aggregate second index has no resolved layout here: the GEP
+        # degrades to the unsized sentinel instead of guessing a field offset.
+        self.assertIn('Instr.gep (Ty.i 8) (Val.reg "<unsized>") []',
+                      emit("%q = getelementptr inbounds { i32, i32 }, ptr %p, i64 0, i32 2"))
+
+    def test_samesign_on_pointer_is_extram(self):
+        # `samesign` is an integer-only flag: on pointers it stays raw
+        # instead of becoming an integer comparison.
+        self.assertIn('Instr.extram "unsupported comparison"',
+                      emit("%r = icmp samesign ult ptr %a, %b"))
+        self.assertNotIn("Instr.icmpSameSign",
+                         emit("%r = icmp samesign ult ptr %a, %b"))
+
+    def test_samesign_keeps_poison_operand(self):
+        # A poison operand stays `Val.poison` in the comparison, so the Lean
+        # `icmpSameSign` defers to poison instead of giving a bit.
+        self.assertIn("Instr.icmpSameSign (IcmpPred.ult) 32 Val.poison (Val.reg \"b\")",
+                      emit("%r = icmp samesign ult i32 poison, %b"))
+
+
 class NegativeAllocaCount(unittest.TestCase):
     def test_poison_and_undef_counts_are_extram(self):
         self.assertIn('Instr.extram "unresolved alloca count"',

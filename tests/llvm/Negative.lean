@@ -94,7 +94,7 @@ example : evalBinary .add {} 32 .poison (.word 4) = some .poison := by decide
 /-- The counting loop returns `n` for `n < 2^32` and rejects running out of
 fuel: the loop bound is part of the verdict, not an assumption. -/
 private def count : Fn :=
-  { name := "count", params := [("n", .i 32)], ret := .i 32, blocks := [
+  { name := "count", params := [("n", .i 32)], ret := .i 32, inline := false, blocks := [
       ⟨"entry", [], .br "head"⟩,
       ⟨"head", [⟨some "i", .phi (.i 32) [(.int 32 0, "entry"), (.reg "next", "body")]⟩,
                 ⟨some "c", .icmp .ult 32 (.reg "i") (.arg 0)⟩], .cbr (.reg "c") "body" "done"⟩,
@@ -545,3 +545,114 @@ private def signState (x y : Nat) : Rt :=
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.reg "missing")))).isNone
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 0)))).isSome
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some .poison))).isNone
+
+-- Signed remainder by minus one is UB for the minimum dividend and for a
+-- poisoned dividend, but poison for an ordinary poisoned dividend; a poison
+-- dividend over a zero divisor is UB, not poison.
+example : evalBinary .srem {} 8 (.word 128) (.word 255) = none := by decide
+example : evalBinary .srem {} 8 .poison (.word 255) = none := by decide
+example : evalBinary .srem {} 8 .poison (.word 1) = some .poison := by decide
+example : evalBinary .urem {} 8 .poison (.word 0) = none := by decide
+example : evalBinary .udiv {} 8 .poison (.word 0) = none := by decide
+-- `exact` on a shift reads only the discarded part: a clean shift is a word.
+example : evalBinary .shl { exact := true } 8 (.word 3) (.word 1) = some (.word 6) := by decide
+-- `undef` evaluates to word 0 (a havoc witness), `poison` defers: a `trunc`
+-- of `undef` is word 0 while a `trunc` of `poison` stays poison.
+#guard (match applyInstr empty (some "v") (.trunc 32 8 .undef {}) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (match applyInstr empty (some "v") (.trunc 32 8 .poison {}) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (match applyInstr empty (some "v") (.zext 8 32 .undef false) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+-- `undef` in a GEP base is word 0 (a null base), but an `undef` index is
+-- rejected: only the base takes the zero witness.
+#guard (match applyInstr empty (some "q") (.gep (.i 32) .undef [⟨.i 64, .int 64 0⟩]) with
+  | some st => st.get "q" == some (.word 0) | none => false)
+#guard (applyInstr empty (some "q") (.gep (.i 32) (.int 64 0) [⟨.i 64, .undef⟩])).isNone
+#guard (match applyInstr empty (some "q") (.gep (.i 32) .poison [⟨.i 64, .int 64 0⟩]) with
+  | some st => st.get "q" == some .poison | none => false)
+-- `undef` operands are word 0 for `binop` and `icmp`, never a rejection.
+#guard (match applyInstr empty (some "r") (.binop .add {} 32 .undef (.int 32 1)) with
+  | some st => st.get "r" == some (.word 1) | none => false)
+#guard (match applyInstr empty (some "c") (.icmp .eq 32 .undef (.int 32 0)) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+-- A `ret` of `undef` or `null` is word 0, like a void return.
+#guard (match finish empty (.i 32) (.ret (some .undef)) with
+  | some (.done (.word 0)) => true | _ => false)
+#guard (match finish empty (.i 32) (.ret (some .null)) with
+  | some (.done (.word 0)) => true | _ => false)
+-- Loads and stores through `null` or `undef` addresses reject (no block),
+-- while a store of `undef` through a valid pointer writes word 0.
+#guard (applyInstr empty (some "v") (.load (.i 32) .null 4)).isNone
+#guard (applyInstr empty (some "v") (.load (.i 32) .undef 4)).isNone
+#guard (applyInstr empty none (.store (.i 32) .null (.int 32 1) 4)).isNone
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => match applyInstr st none (.store (.i 32) (.reg "p") .undef 4) with
+      | some st' => match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some (.word 0) | none => false
+      | none => false
+  | none => false)
+-- An `undef` argument to an intrinsic is word 0, but an external call with
+-- an `undef` argument still has no oracle entry and rejects.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [.undef], some (.i 32), false⟩) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (applyInstr empty (some "v") (.call ⟨.fn "ext", [.undef], some (.i 32), false⟩)).isNone
+-- A `select` on `undef` takes the else arm, and a phi of `undef` binds 0.
+#guard (match applyInstr empty (some "v") (.select .undef (.i 32) (.int 32 1) (.int 32 2)) with
+  | some st => st.get "v" == some (.word 2) | none => false)
+#guard (match applyInstr { empty with pred := "entry" } (some "i")
+    (.phi (.i 32) [(.undef, "entry")]) with
+  | some st => st.get "i" == some (.word 0) | none => false)
+-- Control on `undef` takes the false/default successor, never a rejection.
+#guard (match finish empty .void (.cbr .undef "a" "b") with
+  | some (.jump "b") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch .undef "d" [⟨1, "one"⟩]) with
+  | some (.jump "d") => true | _ => false)
+-- Append-only guardrail: the phi with an empty incoming list has no edge to
+-- select and is rejected, not defaulted to a predecessor.
+#guard (applyInstr { empty with pred := "entry" } (some "i") (.phi (.i 32) [])).isNone
+-- A store through a poison pointer is rejected (evalVal binds no word).
+#guard (applyInstr empty none (.store (.i 32) .poison (.int 32 1) 4)).isNone
+-- A store of a poison value through a valid pointer poisons, then a load reads poison.
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => match applyInstr st none (.store (.i 32) (.reg "p") .poison 4) with
+      | some st' => match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some .poison | none => false
+      | none => false
+  | none => false)
+-- A `br` to a label with no block rejects the run.
+private def badBr : Fn :=
+  { name := "bad", params := [], ret := .i 32, blocks := [⟨"entry", [], .br "nowhere"⟩] }
+#guard (runEntry badBr 5 [] = none)
+-- A function with no blocks at all rejects the run: `runFn` looks up the
+-- literal label `entry`, so there is no block to execute.
+private def noEntry : Fn :=
+  { name := "bad", params := [], ret := .i 32, blocks := [] }
+#guard (runEntry noEntry 5 [] = none)
+-- Calling a function with too few arguments leaves `.arg 0` unbound.
+private def needArg : Fn :=
+  { name := "need", params := [("n", .i 32)], ret := .i 32,
+    blocks := [⟨"entry", [⟨some "x", .binop .add {} 32 (.arg 0) (.int 32 1)⟩],
+      .ret (some (.reg "x"))⟩] }
+#guard (runEntry needArg 5 [] = none)
+-- The same function with its argument returns the increment.
+#guard (runEntry needArg 5 [4] = some 5)
+
+-- `switch` dispatch masks both the selector and each case value to 64 bits,
+-- so an out-of-range case still matches, a negative case matches the masked
+-- selector, and the first duplicate case wins; a non-matching selector falls
+-- through to the default. A `switch` on `undef` is already pinned above to
+-- take the default, so only the masking and order pins remain here.
+#guard (match finish empty (.i 32) (.switch (.int 64 2) "d" [⟨1, "one"⟩, ⟨2, "two"⟩]) with
+  | some (.jump "two") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 2) "d" [⟨2^64 + 2, "big"⟩]) with
+  | some (.jump "big") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 (-1)) "d" [⟨-1, "neg"⟩]) with
+  | some (.jump "neg") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 1) "d" [⟨1, "first"⟩, ⟨1, "second"⟩]) with
+  | some (.jump "first") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch (.int 64 3) "d" [⟨1, "one"⟩]) with
+  | some (.jump "d") => true | _ => false)
+-- A poison selector has no successor, as pinned above; a `switch` whose
+-- selector is an unbound register rejects rather than taking the default.
+#guard (finish empty (.i 32) (.switch (.reg "missing") "d" [⟨1, "one"⟩])).isNone

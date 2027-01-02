@@ -4,7 +4,8 @@ A declarative pack names the actions: `acquire` adds one to a counter,
 `release` subtracts one and `requires` needs it to be positive. Nesting is
 allowed. Other constant additions to a global counter declared by the pack
 are weighted actions; any other uncovered write to it leaves no summary. So does
-an LLVM instruction other than a load that names such a counter, since it may
+an LLVM instruction other than a load or a flag-only atomic AND/OR that
+names such a counter, since it may
 write it or let its address escape, and an assembly template that spells the
 counter's symbol. Writes through a pointer obtained elsewhere
 remain part of the premise below. For every function the search proposes an entry requirement, a peak,
@@ -33,9 +34,18 @@ bound proves that here, so a narrow restore records the
 its callers: such a function never acquires an unconditional restore
 certificate.
 
+A masked replacement may also keep the expected word's flags and write
+its counter plus a literal delta. Success establishes equality to the
+expected operand, including after a retry. The projection records the
+no-wrap premise for nonzero deltas. Failure never changes the counter.
+
 Under the same conditions on its result, a compare-and-exchange which writes
 `(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
 counter to `K` on the success edge.
+
+An add of a sign-extended i32 difference K - argument may be specialized
+at a direct call with a literal i32. These graph nodes are not additional
+functions. The unspecialized definition still has no summary.
 
 Where a component of the call graph has no bounded height, or a summary has an
 entry requirement or several net changes, blocks are copied per outcome of the
@@ -113,12 +123,55 @@ def update(site, selector, bound, flags):
     if op in ("add", "sub", "xadd"):
         value = -value if op == "sub" else value
         return [("acq" if value > 0 else "rel", abs(value))] if value else []
-    mask = (1 << width) - 1
-    if op == "and" and (value | flags) & mask == mask:
-        return []
-    if op == "or" and value & mask & ~flags == 0:
-        return []
-    return None
+    if op not in ("and", "or") or width not in (32, 64):
+        return None
+    suffix = "q" if width == 64 else "l"
+    text = extract.asm_text(site).strip().lower().rstrip(";").strip()
+    constraints = site["constraints"].split(",")
+    slots = constraints[:3] == ["=*m", "re", "*m"] and text == f"{op}{suffix} $1, %gs:$0"
+    output = constraints[:4] == ["=r", "=*m", "r", "*m"] and text == f"{op}{suffix} $2, %gs:$1"
+    args = site["operands"]
+    if (not (slots or output) or len(args) != 3 or args[0] != args[2]
+            or not re.fullmatch(rf"ptr (?:nonnull )?elementtype\(i{width}\) @" +
+                                re.escape(selector[1]), args[0])):
+        return None
+    return [] if flags_only(op, width, value, flags) else None
+
+
+def flags_only(op, width, value, flags):
+    counter = ((1 << width) - 1) & ~flags
+    return value & counter == (counter if op == "and" else 0)
+
+
+def atomic_flags(line, bound, flags, masks):
+    """A literal whole-word RMW on a single named object, without offset."""
+    match = re.fullmatch(
+        rf"\s*%{extract.SYMBOL}\s*=\s*atomicrmw (?:volatile )?(and|or) ptr @({extract.SYMBOL}), "
+        r"i64 (-?\d+) (?:monotonic|acquire|release|acq_rel|seq_cst)(?:, align \d+)?\s*", line)
+    return (match and match[2] in bound
+            and flags_only(match[1], 64, int(match[3]), flags | masks.get(match[2], 0)))
+
+
+def parameter_add(site, selector, fn, defs, bound):
+    """Recognize addq(sext(K - parameter)) for literal direct calls only."""
+    if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "add"
+            or extract.asm_text(site).strip() != "addq $1, %gs:$0"
+            or site["constraints"].split(",")[:3] != ["=*m", "re", "*m"]):
+        return None
+    args = site["operands"]
+    if (len(args) != 3 or args[0] != args[2] or not args[1].startswith("i64 ")
+            or not re.fullmatch(r"ptr (?:nonnull )?elementtype\(i64\) @" + re.escape(selector[1]), args[0])):
+        return None
+    ext = defs.get(args[1][4:], {})
+    if ext.get("op") != "sext" or ext["from"] != "i32" or ext["to"] != "i64":
+        return None
+    sub = defs.get(ext["v"], {})
+    if (sub.get("op") != "sub" or sub["ty"] != "i32" or not re.fullmatch(r"-?\d+", sub["lhs"])
+            or sub["rhs"] not in fn["pnames"]):
+        return None
+    index = fn["pnames"].index(sub["rhs"])
+    if fn["ptypes"][index] == "i32":
+        return index, int(sub["lhs"])
 
 
 def constant(text, value):
@@ -166,40 +219,88 @@ def written_constant(new, defs, flags):
             value = int(text) % (1 << 64)
             return value & ~flags
 
-    def flags_only(name):
+    def flag_part(name):
         ins = defs.get(name, {})
         return bool(flags) and ins.get("op") == "and" and ins["ty"] == "i64" \
             and constant(ins["rhs"], flags)
 
     if literal(new) is not None:
         return literal(new)
-    if flags_only(new):
+    if flag_part(new):
         return 0
     top = defs.get(new, {})
     if top.get("op") == "or" and top["ty"] == "i64":
         for part, other in ((top["lhs"], top["rhs"]), (top["rhs"], top["lhs"])):
-            if flags_only(part) and literal(other) is not None:
+            if flag_part(part) and literal(other) is not None:
                 return literal(other)
     return None
 
 
+def exchange_delta(new, expected, defs, flags):
+    """Only the comparison operand denotes the live word on success."""
+    if not expected.startswith("%"):
+        return None
+    if new == expected:
+        return 0
+
+    def masked(name, mask):
+        ins = defs.get(name, {})
+        if (ins.get("op") == "and" and ins["ty"] == "i64"
+                and constant(ins["rhs"], mask)):
+            return ins["lhs"]
+
+    low = (1 << 64) - 1 - flags
+    if low <= 0 or low & (low + 1):
+        return None
+    if flags:
+        top = defs.get(new, {})
+        if top.get("op") != "or" or top["ty"] != "i64":
+            return None
+        a, b = top["lhs"], top["rhs"]
+        if masked(a, flags) != expected:
+            a, b = b, a
+        if masked(a, flags) != expected:
+            return None
+        new = masked(b, low)
+        if new == expected:
+            return 0
+    op = defs.get(new, {})
+    if op.get("op") not in ("add", "sub") or op["ty"] != "i64":
+        return None
+    src, rhs = op["lhs"], op["rhs"]
+    if (src != expected and masked(src, low) != expected) or not re.fullmatch(r"-?\d+", rhs):
+        return None
+    delta = int(rhs) if op["op"] == "add" else -int(rhs)
+    return delta if -low <= delta <= low else None
+
+
+def exchange_operands(site, selector, ty="i64"):
+    """Verify the memory tie and the exact register roles before reading SSA operands."""
+    if (selector[0] != "asm_globals" or selector[2] != "cmpxchg" or site["callbr"]
+            or not re.fullmatch(r"\{\s*i8,\s*i64\s*\}", site["signature"])
+            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]
+            or extract.asm_text(site).strip().lower().rstrip(";").strip() != "cmpxchgq $3, %gs:$2"):
+        return None
+    args = site["operands"]
+    ptr = rf"ptr (?:nonnull )?elementtype\({ty}\) @" + re.escape(selector[1])
+    if len(args) != 4 or args[0] != args[3] or not re.fullmatch(ptr, args[0]):
+        return None
+    new, expected = [re.fullmatch(rf"i64 (%{extract.SYMBOL}|-?\d+)", o) for o in args[1:3]]
+    if new and expected:
+        return new[1], expected[1]
+
+
 def write_of(ins, block, defs, bound, flags, masks=None):
-    """The action of a compare-and-exchange which restores a saved value or sets
-    a constant, the SSA value it restores and the success label, if the block
-    branches on its result. Only the exact 64-bit form `cmpxchgq $3, %gs:$2`
-    writes the full word at the global; other widths write only part of it and
-    the operand order names the old value, so they do not count."""
+    """Return the success action, saved value, label and any open premise.
+    Branching on this exchange's success bit is mandatory."""
     site = ins["site"]
     selector = extract.asm_selector(site)
-    if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "cmpxchg"
-            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]
-            or extract.asm_text(site).strip().lower().rstrip(";").strip()
-            != f"cmpxchgq $3, %gs:$2"):
+    operands = exchange_operands(site, selector)
+    if not operands or selector[1] not in bound:
         return None
-    values = [o for o in site["operands"] if not o.endswith(" @" + selector[1])]
-    new = re.fullmatch(rf"i64 (%{extract.SYMBOL}|-?\d+)", values[0]) if len(values) == 2 else None
+    new, expected = operands
     term = block[-1]
-    if not new or term["op"] != "cbr" or term["t"] == term["f"]:
+    if term["op"] != "cbr" or term["t"] == term["f"]:
         return None
     flag = defs.get(term["cond"], {})
     field = defs.get(flag.get("v"), {})
@@ -208,16 +309,20 @@ def write_of(ins, block, defs, bound, flags, masks=None):
         return None
     # The write moves to the success edge, so no action may follow it here.
     after = block[next(k for k, other in enumerate(block) if other is ins) + 1:]
-    if any("site" in i or i["op"] in ("call", "callbr") and not i.get("callee", "").startswith(
-            "llvm.assume") for i in after):
+    if any("site" in i or i["op"] in ("call", "callbr") and i.get("callee") != "llvm.assume"
+           for i in after):
         return None
     # Pack-declared flag bits count as flags, as elsewhere in the scan, so a
     # constant touching only those bits is still a counter constant.
     effective = flags | (masks or {}).get(selector[1], 0)
-    value = written_constant(new[1], defs, effective)
+    value = written_constant(new, defs, effective)
     if value is not None:
-        return ("set", value), None, term["t"], False
-    found = saved_read(new[1], defs, effective)
+        return ("set", value), None, term["t"], None
+    delta = exchange_delta(new, expected, defs, effective)
+    if delta is not None:
+        action = ("acq" if delta >= 0 else "rel", abs(delta))
+        return action, None, term["t"], "counter-no-wrap" if delta else None
+    found = saved_read(new, defs, effective)
     if found is None:
         return None
     name, narrow = found
@@ -225,7 +330,7 @@ def write_of(ins, block, defs, bound, flags, masks=None):
     if "site" not in read or extract.asm_selector(read["site"]) != (
             "asm_globals", selector[1], "read") or read["site"]["signature"].split()[-1:] != ["i64"]:
         return None
-    return ("restore", 0), name, term["t"], narrow
+    return ("restore", 0), name, term["t"], "narrow-restore-bound" if narrow else None
 
 
 def exposes(line, names):
@@ -257,7 +362,10 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
     masks = flag_masks(rules) if masks is None else masks
-    for fn in extract.iter_functions(path.read_text()):
+    text = path.read_text()
+    private_words = set(re.findall(r"^@([a-zA-Z_.$][\w.$]*) = (?:internal|private) global ptr ",
+                                   text, re.MULTILINE)) - bound
+    for fn in extract.iter_functions(text):
         name = fn["name"]
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")
@@ -270,7 +378,8 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             row["reason"] = "unsupported control flow"
             yield row
             continue
-        if any(exposes(line, bound) for line in fn["body"]):
+        if any(exposes(line, bound) and not atomic_flags(line, bound, flags, masks)
+               for line in fn["body"]):
             row["reason"] = "unmodeled counter update"
             yield row
             continue
@@ -286,11 +395,8 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
             # One frame holds one saved value.
             writes = {k: {(i, w) for i, w in ids if not w[1]} for k, ids in writes.items()}
             saved = set()
-        if any(w[3] for ids in writes.values() for _, w in ids):
-            # A narrow restore needs the saved counter below 2^31, which no
-            # checked bound proves: record it as an open premise.
-            row["assumptions"].add("narrow-restore-bound")
-            row["open"] = True
+        row["assumptions"].update(w[3] for ids in writes.values() for _, w in ids if w[3])
+        row["open"] = bool(row["assumptions"])
         blocks = []
         for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
@@ -327,6 +433,12 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                     continue
                 rule = summary.lookup(selector, rules)
                 if "site" in ins and selector[-1] == "cmpxchg":
+                    # Only a distinct, locally defined pointer object qualifies.
+                    # Aliases, mixed operands and unknown widths still fail.
+                    if selector[1] in private_words and exchange_operands(ins["site"], selector, "ptr"):
+                        row["assumptions"].add("assembly")
+                        row["open"] = True
+                        continue
                     row["reason"] = "unmodeled counter update"
                     break
                 if ins.get("result") in saved:
@@ -342,6 +454,8 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         name = next(n for n in bound if any(names_global(o, n)
                                                             for o in ins["site"]["operands"]))
                         found = update(ins["site"], selector, bound, flags | masks.get(name, 0))
+                        if found is None and (param := parameter_add(ins["site"], selector, fn, defs, bound)):
+                            found = [("parameter", param)]
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
@@ -350,7 +464,10 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         row["assumptions"].add("assembly")
                         row["open"] = True
                 else:
-                    acts.append(("call", ins["callee"]))
+                    inputs = zip(ins["arg_tys"], ins["args"])
+                    literals = tuple((j, int(v)) for j, (ty, v) in enumerate(inputs)
+                                     if ty == "i32" and re.fullmatch(r"-?\d+", str(v)))
+                    acts.append(("call", (ins["callee"], literals)))
             if row["reason"]:
                 break
             blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
@@ -368,7 +485,11 @@ def scan(unit, path, rules, resource, flags=0, masks=None):
                         blocks[src]["arms"] = [(new if j == dest else j, c) for j, c in blocks[src]["arms"]]
                         added.update(defs=[], test=None, arms=[(dest, None)])
                     blocks.append(added)
-            row["blocks"] = blocks
+            if any(kind == "parameter" for b in blocks for kind, _ in b["acts"]):
+                row["template"] = blocks
+                row["reason"] = "unmodeled counter update"
+            else:
+                row["blocks"] = blocks
         yield row
 
 
@@ -488,8 +609,38 @@ def resolve(rows, aliases=None):
                 found.update(resolve_alias(u, name) or [])
         return sorted(found)
 
+    instances = {}
+
+    def specialize(j, literals):
+        # Keep the original definition blocked. Each instance is a separate
+        # checked graph node, never a summary for arbitrary arguments.
+        template = rows[j].get("template")
+        if not template:
+            return j
+        if (j, literals) in instances:
+            return instances[j, literals]
+        values = dict(literals)
+        blocks = []
+        for b in template:
+            acts = []
+            for kind, value in b["acts"]:
+                if kind == "parameter":
+                    index, k = value
+                    if index not in values:
+                        return j
+                    delta = (k - values[index] + 2**31) % 2**32 - 2**31
+                    kind, value = ("acq" if delta >= 0 else "rel"), abs(delta)
+                acts.append((kind, value))
+            blocks.append(dict(b, acts=acts))
+        instances[j, literals] = len(rows)
+        rows.append(dict(rows[j], unit="*", origin=rows[j]["unit"], blocks=blocks,
+                         reason=None, assumptions=rows[j]["assumptions"] | {"counter-no-wrap"}))
+        return instances[j, literals]
+
     graph, choices = {}, {}
-    for i, row in enumerate(rows[:]):
+    for i, row in enumerate(rows):
+        if i in graph:  # A choice already contains resolved edges.
+            continue
         edges = set()
         for block in row["blocks"] or []:
             acts = []
@@ -497,12 +648,15 @@ def resolve(rows, aliases=None):
                 if kind != "call":
                     acts.append((kind, callee))
                     continue
-                found = resolve_call(row["unit"], callee)
+                callee, literals = callee
+                found = resolve_call(row.get("origin", row["unit"]), callee)
                 if not found:
                     row["assumptions"].add("undefined")
                     row["open"] = True
                     continue
                 j = found[0]
+                if len(found) == 1 and rows[j]["name"] == callee:
+                    j = specialize(j, literals)
                 if len(found) > 1:
                     # Which definition is linked is unknown. Allow each of them.
                     if callee not in choices:
@@ -802,9 +956,20 @@ def render_net(rows, keys):
     graph, proof = split(0, len(order))
     return "\n".join([*parts, f"def netGraph : Tree := {graph}", *proofs,
                       f"theorem netChecked : checkNet netGraph = true := {proof}", """
+open Solver.Core in
+theorem netReplay {P : Platform} {f : Nat} {F : Fn} {B : Block}
+    (hf : netGraph.lookup f = some F) (hb : F.blocks[0]? = some B)
+    {c₀ : Nat} (req : F.sum.req ≤ c₀) (M : MachineSemantics P) (init : MachineState P)
+    (read : MachineState P → Solver.Resource.State)
+    (ledger : AllAssumptionsHold (residual netGraph M init read f B c₀)) :
+    ContractSatisfied M init
+      { contract read F.sum f B c₀ with post := fun m => NetSafe F.sum c₀ (read m) } :=
+  verifiedNet netChecked hf hb req M init read ledger
+
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``netChecked do
-    throwError "resource summary audit failed: netChecked"
+  for name in [``netChecked, ``netReplay] do
+    unless Klean.constantOk (← Lean.getEnv) name do
+      throwError "counter proof check failed for {name}"
 """])
 
 
@@ -939,27 +1104,57 @@ def blockers(rows):
     names and functions that already have a summary are not blockers and
     are not counted as affected.
     """
-    def reaches(start, target, seen):
-        if start == target:
-            return True
-        if start in seen:
-            return False
-        seen.add(start)
-        return any(kind == "call" and reaches(j, target, seen)
-                   for block in rows[start]["blocks"] or []
-                   for kind, j in block["acts"])
+    # Reverse adjacency of resolved calls, built once. Synthetic choice rows
+    # are traversed through but never counted as affected.
+    callers = defaultdict(list)
+    for src, row in enumerate(rows):
+        for block in row["blocks"] or []:
+            for kind, j in block["acts"]:
+                if kind == "call":
+                    callers[j].append(src)
 
     found = []
     for i, row in enumerate(rows):
         if row["unit"] == "*" or "summary" in row or row.get("reason") not in ROOT_CAUSES:
             continue
-        affected = sum(1 for j, other in enumerate(rows)
-                       if j != i and other["unit"] != "*" and "summary" not in other
-                       and reaches(j, i, set()))
+        seen = {i}
+        stack = [i]
+        affected = 0
+        while stack:
+            for src in callers.get(stack.pop(), ()):
+                if src in seen:
+                    continue
+                seen.add(src)
+                if rows[src]["unit"] != "*" and "summary" not in rows[src]:
+                    affected += 1
+                stack.append(src)
         found.append(dict(unit=row["unit"], name=row["name"], reason=row["reason"],
                           affected=affected))
     found.sort(key=lambda b: (-b["affected"], b["unit"], b["name"]))
     return found
+
+
+def boolean_branches(fn):
+    """Expose an i1 branch as a nonzero test to the linked walk matcher.
+
+    Only the proposal view changes. All block indices, successors, updates
+    and the original Flow certificate stay intact. In particular the release
+    must still feed its original assume, truncation and conditional branch.
+    """
+    import linked_counter
+
+    comparisons = {i["result"] for _, body in fn["blocks"] for i in body if i["op"] == "icmp"}
+    blocks = []
+    for label, body in fn["blocks"]:
+        if body and body[-1]["op"] == "cbr" and body[-1]["cond"] not in comparisons:
+            cond = body[-1]["cond"]
+            if not (len(body) >= 5 and linked_counter.guarded(body, body[-5])):
+                # A fresh key cannot alias an SSA name in the original unit.
+                key = ("nonzero", label)
+                test = dict(op="icmp", result=key, pred="ne", ty="i1", lhs=cond, rhs="0")
+                body = [*body[:-1], test, dict(body[-1], cond=key)]
+        blocks.append((label, body))
+    return dict(fn, blocks=blocks)
 
 
 def main():
@@ -1008,7 +1203,7 @@ def main():
     unbounded = [i for i, r in enumerate(rows) if "net" in r]
     source.write_text(render(rows, keys, accepted, closure(rows, unbounded)))
     if not args.propose_only:
-        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
+        subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true",
                         str(source.resolve())], cwd=ROOT, check=True)
     net = [rows[i] for i in unbounded if rows[i]["unit"] != "*"]
     by_kind = Counter(kind for r in certified for kind in r["assumptions"])

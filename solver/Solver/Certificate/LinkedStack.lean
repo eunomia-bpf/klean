@@ -71,7 +71,7 @@ def classify (op : Op) : Option Action := do
     | .call k => return .call k
     | .push x => return .push x
     | .pop d => return .pop d
-    | .leave => none
+    | .leave | .countZero .. | .countLoop .. => none
     | .ret => return .ret
 
 def decode (bs : List UInt8) : Option Action := do

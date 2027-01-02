@@ -27,12 +27,29 @@ example : decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kerne
 -- Counter branches: rel8 only; `67` selects ECX over RCX.
 example : decode [0xe3, 0xfe] = some (.user ⟨.jcxz false (-2), 2⟩) := by decide +kernel
 example : decode [0x67, 0xe3, 0xfe] = some (.user ⟨.jcxz true (-2), 3⟩) := by decide +kernel
-example : decode [0xe0, 0xfe] = some (.user ⟨.loop .loop false (-2), 2⟩) := by decide +kernel
+example : decode [0xe0, 0xfe] = some (.user ⟨.loop .loopne false (-2), 2⟩) := by decide +kernel
 example : decode [0xe1, 0xfe] = some (.user ⟨.loop .loope false (-2), 2⟩) := by decide +kernel
-example : decode [0xe2, 0xfe] = some (.user ⟨.loop .loopne false (-2), 2⟩) := by decide +kernel
-example : decode [0x67, 0xe0, 0xfe] = some (.user ⟨.loop .loop true (-2), 3⟩) := by decide +kernel
+example : decode [0xe2, 0xfe] = some (.user ⟨.loop .loop false (-2), 2⟩) := by decide +kernel
+example : decode [0x67, 0xe0, 0xfe] = some (.user ⟨.loop .loopne true (-2), 3⟩) := by decide +kernel
 example : decode [0x67, 0xe1, 0xfe] = some (.user ⟨.loop .loope true (-2), 3⟩) := by decide +kernel
-example : decode [0x67, 0xe2, 0xfe] = some (.user ⟨.loop .loopne true (-2), 3⟩) := by decide +kernel
+example : decode [0x67, 0xe2, 0xfe] = some (.user ⟨.loop .loop true (-2), 3⟩) := by decide +kernel
+-- The decoded predicate drives the step: RCX = 2 and ZF = 1, so `E0` (LOOPNE)
+-- falls through while `E1` (LOOPE) and `E2` (LOOP) branch. All write RCX = 1.
+private def counted (bs : List UInt8) : Option (BitVec 64 × BitVec 64) :=
+  (decode bs).bind fun
+    | .user i =>
+      let s : Cpu := { rip := 0x40, regs := { rcx := 2 }, flags := { zf := true } }
+      let t := step i s
+      some (t.rip, t.regs.get .rcx)
+    | _ => none
+
+#guard counted [0xe0, 5] == some (0x42, 1)
+#guard counted [0xe1, 5] == some (0x47, 1)
+#guard counted [0xe2, 5] == some (0x47, 1)
+#guard counted [0x67, 0xe0, 5] == some (0x43, 1)
+#guard counted [0x67, 0xe1, 5] == some (0x48, 1)
+#guard counted [0x67, 0xe2, 5] == some (0x48, 1)
+
 #guard (decode [0xe3]).isNone
 #guard (decode [0xe0]).isNone
 #guard (decode [0x67, 0xe3]).isNone

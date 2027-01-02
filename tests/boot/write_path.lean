@@ -265,14 +265,18 @@ private theorem decoded : Solver.Binary.summarize 0xff3 stub = some (.entry move
 
 -- Fetch and execute MOV before the trap. Replay it on the translated
 -- machine and read the full payload through the preserved frame.
-example : ∃ t, Steps (SyscallEntry.stubMachine base space (TranslatedBlock.tlb entry 0)
-    (Solver.Binary.layout 0xff3 stub)) entry [.tau] t ∧
+example : ∃ t, Steps (UserSegment.machine base space 0 (Solver.Binary.layout 0xff3 stub))
+    entry [.tau] t ∧
     buffer space (TranslatedBlock.tlb t 0) t.memory (t.cpus 0).arch = some data := by
-  obtain ⟨t, path, arch⟩ := UserSegment.shuffle (a := before) lifted moves
-    (List.Subset.refl _) rfl rfl (boundFor space (.inr rfl))
-  obtain ⟨run, ram, cache, _⟩ := UserSegment.replay path
-  refine ⟨t, run, ?_⟩
-  rw [arch, ram, cache]
+  have pure : ∀ m ∈ moves, ∀ ea, m.action ≠ .store ea := by
+    intro m hm ea h
+    cases List.mem_singleton.mp hm
+    cases h
+  obtain ⟨t, path, arch, ram⟩ := UserSegment.shuffle (p := base) (space := space) (i := 0)
+    (sealed := fun _ => false) (s := entry) (a := before) lifted moves
+    (List.Subset.refl _) rfl rfl (boundFor space (.inr rfl)) pure
+  refine ⟨t, path, ?_⟩
+  rw [arch, ram, (UserSegment.replay path).1]
   decide +kernel
 
 -- A successful call cannot hide the missing translation on page two.
@@ -377,8 +381,14 @@ private def output : LinkedWrite.Fragment := ⟨0xff3 - 0x800, stub⟩
 private def lib : Solver.Binary.Artifact.File := ⟨7, .leaf 0x050f0000000cba⟩
 private def text : Solver.Binary.Artifact.Mapping := ⟨0, 7, output.pc, 7, false⟩
 private def image : Image.Image := ⟨0, []⟩
+-- The copy instruction and its recovery record sit in supervisor frames.
+private def dispatchSite : UserCopy.Site := ⟨0x880, 0x880, 0x890, 0x890, 5, 0x89c, 1, 0, 0⟩
 private def ram : PhysicalMemory := fun a =>
   if a = 0xfee then 0xb8
+  else if a = 0x880 then 0xf3
+  else if a = 0x881 then 0xa4
+  else if 0x890 ≤ a ∧ a < 0x89c then
+    [240, 255, 255, 255, 8, 0, 0, 0, 5, 0, 0, 0][a.toNat - 0x890]?.getD 0
   else if 0x700 ≤ a ∧ a < 0x704 then [0xf3, 0x0f, 0x1e, 0xfa][a.toNat - 0x700]?.getD 0
   else if 0xffa ≤ a ∧ a < 0x1006 then data[a.toNat - 0xffa]?.getD 0
   else handler.memory a
@@ -397,7 +407,7 @@ example : ¬ LinkedWrite.installedText layout ⟨0, [⟨0xff9, ByteArray.empty, 
 
 -- Scratch must not overwrite the return instruction.
 example : ¬ FullWrite.Layout.Valid { layout with scratch := 0x800 } site 12 0xffa := by
-  rintro ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, safe⟩
+  rintro ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, safe, _, _, _, _⟩
   exact safe 0 (by decide) 0 (by decide) (by decide +kernel)
 
 private def schedule : List UInt8 := [0, 2, 0] ++ List.replicate 12 2
@@ -412,9 +422,13 @@ private def seed : LinkedBlock.State base :=
       { before with isa := { caller.isa with rip := 0xfee } } } }
 private def loaded := Image.load image (LinkedWrite.provider lib text 0x800 ram)
 private def wrapper := FullWrite.launch seed 0 layout loaded before.isa.mem
-private def start := (UserSegment.follow 0 prefixCuts wrapper).get (by decide +kernel)
+private def protect : Region := fun a =>
+  layout.priv a || decide (0xfee ≤ a.toNat ∧ a.toNat < 0xffa)
+private def start :=
+  (UserSegment.follow layout.space protect 0 prefixCuts wrapper).get (by decide +kernel)
 
-example : UserSegment.follow 0 [⟨0xfef, [0xb8, 0, 0, 0, 0]⟩] wrapper = none := by rfl
+example : UserSegment.follow layout.space protect 0
+    [⟨0xfef, [0xb8, 0, 0, 0, 0]⟩] wrapper = none := by rfl
 
 example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
     let b := Solver.Binary.Stub.shuffle moves (start.cpus 0).arch
@@ -428,17 +442,29 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
       | some (.entry ms) => ms | _ => []) = moves
     rw [decoded]
   rw [parsed] at resume
-  suffices Steps (UserSegment.machine base layout.space 0 ([] ++ prefixCuts))
+  suffices Steps (UserSegment.machine base layout.space 0 ([] ++ prefixCuts) protect)
       wrapper [.tau] start ∧ ∃ u, FullWrite.Completed x stub moves 0 0 data schedule u from this.2
-  refine FullWrite.execute x (site := site) (cuts := []) (route := prefixCuts)
-    (seed := seed) (store := before.isa.mem) (image := loaded)
-    (by decide +kernel) (by decide +kernel) decoded (.refl wrapper) rfl
-    (UserCopy.verified (m := loaded) (by decide +kernel) (by decide +kernel) (by decide))
-    ?_ (LinkedWrite.bindText installed ram) rfl (by dsimp only [x, FullWrite.Context.space]; decide +kernel) ?_
-    (by rw [resume]; decide +kernel) ?_ ?_ ?_
+  refine FullWrite.execute x (site := dispatchSite) (cuts := []) (route := prefixCuts)
+    (seed := seed) (store := before.isa.mem) (image := loaded) (sealed := protect)
+    (by decide +kernel) (by decide +kernel) decoded (.refl wrapper) ?_
+    (UserCopy.verified (m := start.memory) (by decide +kernel) (by decide +kernel) (by decide))
+    (fun pa h => by
+      change (layout.priv pa || _) = true
+      rw [show layout.priv pa = true from h, Bool.true_or])
+    ?_ (LinkedWrite.bindText installed ram (keep := protect) (fun a lo hi => by
+      have lo' : 0xff3 ≤ a.toNat := lo
+      have hi' : a.toNat < 0xffa := hi
+      simp only [protect, Bool.or_eq_true, decide_eq_true_eq]
+      exact .inr ⟨by omega, hi'⟩)) rfl
+    (by dsimp only [x, FullWrite.Context.space]; decide +kernel) ?_
+    (by rw [resume]; decide +kernel) ?_ ?_ (fun _ => ?_)
+  · exact (Option.some_get (by decide +kernel :
+      (UserSegment.follow layout.space protect 0 prefixCuts wrapper).isSome = true)).symm
   · intro cut h
     obtain rfl : cut = ⟨0xfee, [0xb8, 0, 0, 0, 0]⟩ := List.mem_singleton.mp h
-    exact ⟨0xfee, by dsimp only [x, FullWrite.Context.space]; unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+    refine ⟨0xfee, by
+      dsimp only [x, FullWrite.Context.space]; unfold TranslatedBlock.Maps; decide +kernel,
+      by decide +kernel, by decide +kernel⟩
   · intro a z fd size effect
     change z.isa.stopped = false ∧
       (z.isa.regs.get .rax, z.isa.regs.get .rdi, z.isa.regs.get .rsi, (12 : X86.Val)) =
@@ -457,7 +483,8 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
   · rw [resume]
     dsimp only [x]
     unfold FullWrite.Layout.Valid TranslatedBlock.Maps
-    decide +kernel
+    repeat' apply And.intro
+    all_goals decide +kernel
   · dsimp only [FullWrite.Ready, FullWrite.Context.arch, FullWrite.Context.copied,
       FullWrite.Context.space, x]
     refine ⟨?_, ?_⟩
@@ -503,31 +530,121 @@ private def returnedState : LinkedBlock.State base :=
       { before with isa := resultCpu 12 } } } 0 layout
     (Image.load image (LinkedWrite.provider codeFile codeText 0x800 ram)) before.isa.mem
 
-example : ∃ y, Steps (UserSegment.machine base layout.space 0 success)
+example : ∃ keep y, Steps (UserSegment.machine base layout.space 0 success keep)
     returnedState (List.replicate success.length .tau) y ∧
     (LinkedBlock.cpu y 0).rip.toNat = 0x1012 ∧ (LinkedBlock.cpu y 0).regs.get .rdi = 0 ∧
     (LinkedBlock.cpu y 0).stopped = false := by
   have checked : LinkedWrite.installedCuts layout image codeFile codeText 0x800 success := by
     unfold LinkedWrite.installedCuts TranslatedBlock.Maps
     decide +kernel
-  have bound : SyscallEntry.BoundText layout.space (TranslatedBlock.tlb returnedState 0)
+  let keep : Region := fun a => decide (0x1000 ≤ a.toNat ∧ a.toNat < 0x100a)
+  have bound : UserSegment.Frozen keep layout.space (TranslatedBlock.tlb returnedState 0)
       returnedState.memory success := by
     rw [show TranslatedBlock.tlb returnedState 0 = (fun _ => none) by
           funext v; simp [returnedState, FullWrite.launch, TranslatedBlock.tlb, replaceCpu]]
-    exact LinkedWrite.bindCuts checked ram
-  have result : (UserSegment.run success (LinkedBlock.cpu returnedState 0)).map
-      (fun a => (a.rip.toNat, a.regs.get .rdi, a.stopped)) = some (0x1012, 0, false) := by
+    exact LinkedWrite.bindCuts checked ram (fun a lo hi => decide_eq_true ⟨lo, hi⟩)
+  have result : (UserSegment.follow layout.space keep 0 success returnedState).map
+      (fun y => ((LinkedBlock.cpu y 0).rip.toNat, (LinkedBlock.cpu y 0).regs.get .rdi,
+        (LinkedBlock.cpu y 0).stopped)) = some (0x1012, 0, false) := by
     decide +kernel
-  obtain ⟨a, run, good⟩ := Option.map_eq_some_iff.mp result
-  obtain ⟨y, path, eq⟩ := UserSegment.run_sound run bound (List.Subset.refl _)
-  refine ⟨y, path, ?_⟩
-  rw [eq]
+  obtain ⟨y, path, good⟩ := Option.map_eq_some_iff.mp result
+  have run := (UserSegment.follow_sound (p := base) (cuts := success) path bound
+    (List.Subset.refl _)).1
+  refine ⟨keep, y, run, ?_⟩
   simpa only [Prod.mk.injEq] using good
 
 example : ¬ LinkedWrite.installedCuts layout image codeFile codeText 0x800
     [⟨0x1008, [0xeb, 9]⟩] := by
   unfold LinkedWrite.installedCuts TranslatedBlock.Maps
   decide +kernel
+
+-- MOV BYTE [RBX], 'x' fetched from the user page. The byte reaches the
+-- frame which the supervisor copy and the trap buffer read.
+private def poke : Solver.Binary.Slice := ⟨0xff3, [0xc6, 0x03, 0x78]⟩
+private def writer (at' : X86.Val) : LinkedBlock.State base :=
+  { handler with
+    cpus := fun i => { handler.cpus i with
+      tlb := fun _ => none
+      arch := { caller with isa := { caller.isa with
+        rip := 0xff3, regs := caller.isa.regs.set .rbx at', mem := ⟨[(0xffa, 104)]⟩ } } }
+    memory := fun a =>
+      if 0x8f3 ≤ a ∧ a < 0x8f6 then poke.bytes[a.toNat - 0x8f3]?.getD 0 else memory a }
+private def userCode : Region := fun a => decide (0x8f3 ≤ a.toNat ∧ a.toNat < 0x8f6)
+
+example : (UserSegment.follow space userCode 0 [poke] (writer 0xffa)).map
+    (fun t => (t.memory 0x8fa, buffer space (fun _ => none) t.memory (t.cpus 0).arch)) =
+    some (0x78, some (0x78 :: data.tail)) := by decide +kernel
+
+-- The generic theorem: the copy reads what the replayed store produced.
+example : ∃ t, Steps (UserSegment.machine base space 0 [poke] userCode) (writer 0xffa) [.tau] t ∧
+    (List.range 1).mapM (fun j =>
+      userRead space (TranslatedBlock.tlb t 0) t.memory ⟨(0xffa + j).toUInt64⟩) = some [0x78] := by
+  obtain ⟨t, path⟩ := Option.isSome_iff_exists.mp
+    (show (UserSegment.follow space userCode 0 [poke] (writer 0xffa)).isSome = true by
+      decide +kernel)
+  have none_ : TranslatedBlock.tlb (writer 0xffa) 0 = (fun _ => none) := by
+    funext v; rfl
+  have frozen : UserSegment.Frozen userCode space (TranslatedBlock.tlb (writer 0xffa) 0)
+      (writer 0xffa).memory [poke] := by
+    intro x hx
+    obtain rfl := List.mem_singleton.mp hx
+    rw [none_]
+    exact ⟨0x8f3, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel,
+      by decide +kernel⟩
+  have run := (UserSegment.follow_sound (p := base) (cuts := [poke]) path frozen
+    (List.Subset.refl _)).1
+  have written : (UserSegment.follow space userCode 0 [poke] (writer 0xffa)).map
+      (fun t => (LinkedBlock.cpu t 0).mem.read 0xffa) = some 0x78 := by decide +kernel
+  rw [path, Option.map_some, Option.some.injEq] at written
+  refine ⟨t, run, UserSegment.buffer_of_coherent run (base := 0xffa) (payload := [0x78])
+    ?_ ?_ ?_ ?_⟩
+  · intro j hj
+    obtain rfl : j = 0 := Nat.lt_one_iff.mp hj
+    rw [none_]
+    decide +kernel
+  · intro j hj v pa first second
+    obtain rfl : j = 0 := Nat.lt_one_iff.mp hj
+    rw [none_] at first second
+    have hit : UserSegment.phys space (fun _ => none) (BitVec.ofNat 64 (0xffa + 0)) =
+        some 0x8fa := by decide +kernel
+    obtain rfl : pa = 0x8fa := Option.some.inj (first.symm.trans hit)
+    have walked : UserSegment.phys space (fun _ => none) v =
+        if space.permitted ⟨⟨v⟩⟩ then pages ⟨⟨v⟩⟩ else none := by
+      simp only [UserSegment.phys, MMU.translate, Space.restrict, ite_self]
+      rfl
+    rw [walked] at second
+    split at second <;> try contradiction
+    rename_i ok
+    simp only [space, decide_eq_true_eq] at ok
+    have lo : 0xff3 ≤ v.toNat := UInt64.le_iff_toNat_le.mp ok.1
+    have hi : v.toNat < 0x1006 := UInt64.lt_iff_toNat_lt.mp ok.2
+    have only : ∀ k < 19, pages ⟨(0xff3 + k).toUInt64⟩ = some 0x8fa → k = 7 := by
+      decide +kernel
+    have seven := only (v.toNat - 0xff3) (by omega) (by
+      rw [show 0xff3 + (v.toNat - 0xff3) = v.toNat by omega]
+      simpa using second)
+    exact BitVec.eq_of_toNat_eq (show v.toNat = 0xffa by omega)
+  · intro j hj pa hit
+    obtain rfl : j = 0 := Nat.lt_one_iff.mp hj
+    rw [none_] at hit
+    have got : UserSegment.phys space (fun _ => none) (BitVec.ofNat 64 (0xffa + 0)) =
+        some 0x8fa := by decide +kernel
+    obtain rfl : pa = 0x8fa := Option.some.inj (hit.symm.trans got)
+    decide +kernel
+  · intro j hj
+    obtain rfl : j = 0 := Nat.lt_one_iff.mp hj
+    exact congrArg UInt8.ofBitVec written
+
+-- A supervisor address, an address outside the permitted range and a
+-- write-protected frame all leave the store without a successor.
+example : (UserSegment.follow space userCode 0 [poke] (writer 0x100)).isNone := by decide +kernel
+example : (UserSegment.follow space userCode 0 [poke] (writer 0x1006)).isNone := by decide +kernel
+example : (UserSegment.follow space userCode 0 [poke] (writer 0xff3)).isNone := by decide +kernel
+example : (UserSegment.follow layout.space protect 0 [poke] (writer 0x800)).isNone := by
+  decide +kernel
+
+-- A store log which drops an earlier write does not extend the old one.
+example : UserSegment.appended ⟨[(0xffa, 1)]⟩ ⟨[(0xffa, 2)]⟩ = none := by rfl
 
 -- A client sequence: constant descriptor, then payload address and length.
 private def clientSetup (fd : UInt8) : List Solver.Binary.Slice :=
@@ -621,5 +738,105 @@ example : ¬ FullWrite.Handler.Checked
 -- A missing push moves every later slot.
 example : ¬ FullWrite.Handler.Checked { entryFrame with pushes := entryFrame.pushes.dropLast } := by
   decide +kernel
+
+/- The handler frame and dispatcher slices which the replay decodes from a
+built x86-64 kernel, from the register save to the return into the entry code. -/
+private def kernelFrame : FullWrite.Handler :=
+  ⟨⟨18446744071578845255, [101, 72, 137, 37, 197, 223, 134, 0]⟩, ⟨18446744071578845263, [101, 72,
+  139, 37, 193, 207, 135, 0]⟩, [⟨18446744071578845271, [106, 43]⟩, ⟨18446744071578845273, [101, 255,
+  53, 180, 223, 134, 0]⟩, ⟨18446744071578845280, [65, 83]⟩, ⟨18446744071578845282, [106, 51]⟩,
+  ⟨18446744071578845284, [81]⟩, ⟨18446744071578845285, [80]⟩, ⟨18446744071578845286, [87]⟩,
+  ⟨18446744071578845287, [86]⟩, ⟨18446744071578845288, [82]⟩, ⟨18446744071578845289, [81]⟩,
+  ⟨18446744071578845290, [106, 218]⟩, ⟨18446744071578845292, [65, 80]⟩, ⟨18446744071578845294, [65,
+  81]⟩, ⟨18446744071578845296, [65, 82]⟩, ⟨18446744071578845298, [65, 83]⟩, ⟨18446744071578845300,
+  [83]⟩, ⟨18446744071578845301, [85]⟩, ⟨18446744071578845302, [65, 84]⟩, ⟨18446744071578845304, [65,
+  85]⟩, ⟨18446744071578845306, [65, 86]⟩, ⟨18446744071578845308, [65, 87]⟩], ⟨18446744071578845360,
+  [132, 192]⟩, ⟨18446744071578845362, [15, 132, 88, 19, 0, 0]⟩, [⟨18446744071578845368, [65, 95]⟩,
+  ⟨18446744071578845370, [65, 94]⟩, ⟨18446744071578845372, [65, 93]⟩, ⟨18446744071578845374, [65,
+  92]⟩, ⟨18446744071578845376, [93]⟩, ⟨18446744071578845377, [91]⟩, ⟨18446744071578845378, [65,
+  91]⟩, ⟨18446744071578845380, [65, 90]⟩, ⟨18446744071578845382, [65, 89]⟩, ⟨18446744071578845384,
+  [65, 88]⟩, ⟨18446744071578845386, [88]⟩, ⟨18446744071578845387, [89]⟩, ⟨18446744071578845388,
+  [90]⟩, ⟨18446744071578845389, [94]⟩], ⟨18446744071578845390, [72, 137, 231]⟩,
+  ⟨18446744071578845393, [101, 72, 139, 37, 43, 223, 134, 0]⟩, ⟨18446744071578845401, [255, 119,
+  40]⟩, ⟨18446744071578845404, [255, 55]⟩, ⟨18446744071578845406, [95]⟩, ⟨18446744071578845407,
+  [92]⟩⟩
+
+private def kernelBody : FullWrite.Dispatch.Code :=
+  ⟨⟨[(.gs 18446744071587745800, none), (.via 18446744071587745800 8, some 0), (.gs
+  18446744071587745840, none), (.via 18446744071587745800 0, some 0), (.via 18446744071587745800
+  2144, some 0), (.gs 18446744071587684356, none)], [(.part (.reg .r11) 1 .w, 257)], [(.reg .rcx,
+  140737488351232)], 29⟩, [⟨18446744071578845310, [49, 246]⟩, ⟨18446744071578845312, [49, 210]⟩,
+  ⟨18446744071578845314, [49, 201]⟩, ⟨18446744071578845316, [69, 49, 192]⟩, ⟨18446744071578845319,
+  [69, 49, 201]⟩, ⟨18446744071578845322, [69, 49, 210]⟩, ⟨18446744071578845325, [69, 49, 219]⟩,
+  ⟨18446744071578845328, [49, 219]⟩, ⟨18446744071578845330, [49, 237]⟩, ⟨18446744071578845332, [69,
+  49, 228]⟩, ⟨18446744071578845335, [69, 49, 237]⟩, ⟨18446744071578845338, [69, 49, 246]⟩,
+  ⟨18446744071578845341, [69, 49, 255]⟩, ⟨18446744071578845344, [72, 137, 231]⟩,
+  ⟨18446744071578845347, [72, 99, 240]⟩, ⟨18446744071578845350, [144]⟩, ⟨18446744071578845351,
+  [144]⟩, ⟨18446744071578845352, [144]⟩, ⟨18446744071578845353, [144]⟩, ⟨18446744071578845354,
+  [144]⟩, ⟨18446744071578845355, [232, 240, 231, 47, 0]⟩], [⟨18446744071581984928, [243, 15, 30,
+  250]⟩, ⟨18446744071581984932, [65, 87]⟩, ⟨18446744071581984934, [65, 86]⟩, ⟨18446744071581984936,
+  [83]⟩, ⟨18446744071581984937, [72, 137, 251]⟩, ⟨18446744071581984940, [251]⟩,
+  ⟨18446744071581984941, [101, 76, 139, 52, 37, 8, 208, 135, 129]⟩, ⟨18446744071581984950, [77, 139,
+  126, 8]⟩, ⟨18446744071581984954, [65, 246, 199, 191]⟩, ⟨18446744071581984958, [116, 61]⟩,
+  ⟨18446744071581985021, [72, 129, 254, 216, 1, 0, 0]⟩, ⟨18446744071581985028, [15, 135, 50, 1, 0,
+  0]⟩, ⟨18446744071581985034, [72, 129, 254, 217, 1, 0, 0]⟩, ⟨18446744071581985041, [72, 25, 192]⟩,
+  ⟨18446744071581985044, [33, 240]⟩, ⟨18446744071581985046, [72, 137, 223]⟩, ⟨18446744071581985049,
+  [137, 198]⟩, ⟨18446744071581985051, [232, 208, 79, 208, 255]⟩, ⟨18446744071578859760, [129, 254,
+  236, 0, 0, 0]⟩, ⟨18446744071578859766, [126, 101]⟩, ⟨18446744071578859869, [131, 254, 117]⟩,
+  ⟨18446744071578859872, [15, 142, 178, 0, 0, 0]⟩, ⟨18446744071578860056, [131, 254, 58]⟩,
+  ⟨18446744071578860059, [15, 143, 34, 1, 0, 0]⟩, ⟨18446744071578860065, [131, 254, 28]⟩,
+  ⟨18446744071578860068, [15, 142, 8, 3, 0, 0]⟩, ⟨18446744071578860850, [131, 254, 13]⟩,
+  ⟨18446744071578860853, [15, 142, 20, 3, 0, 0]⟩, ⟨18446744071578861647, [131, 254, 6]⟩,
+  ⟨18446744071578861650, [15, 143, 172, 4, 0, 0]⟩, ⟨18446744071578861656, [131, 254, 2]⟩,
+  ⟨18446744071578861659, [15, 142, 88, 11, 0, 0]⟩, ⟨18446744071578864569, [133, 246]⟩,
+  ⟨18446744071578864571, [15, 132, 95, 59, 30, 0]⟩, ⟨18446744071578864577, [131, 254, 1]⟩,
+  ⟨18446744071578864580, [15, 132, 54, 60, 30, 0]⟩, ⟨18446744071580846080, [243, 15, 30, 250]⟩,
+  ⟨18446744071580846084, [139, 71, 112]⟩, ⟨18446744071580846087, [72, 139, 87, 96]⟩,
+  ⟨18446744071580846091, [72, 139, 119, 104]⟩, ⟨18446744071580846095, [137, 199]⟩,
+  ⟨18446744071580846097, [233, 42, 255, 255, 255]⟩], [⟨18446744071581985056, [72, 137, 67, 80]⟩,
+  ⟨18446744071581985060, [77, 139, 126, 8]⟩, ⟨18446744071581985064, [65, 246, 199, 118]⟩,
+  ⟨18446744071581985068, [15, 133, 145, 0, 0, 0]⟩, ⟨18446744071581985074, [250]⟩,
+  ⟨18446744071581985075, [232, 232, 104, 208, 255]⟩, ⟨18446744071578866208, [101, 139, 5, 9, 126,
+  135, 0]⟩, ⟨18446744071578866215, [195]⟩, ⟨18446744071581985080, [73, 139, 6]⟩,
+  ⟨18446744071581985083, [169, 55, 11, 0, 0]⟩, ⟨18446744071581985088, [15, 133, 200, 0, 0, 0]⟩,
+  ⟨18446744071581985094, [72, 137, 199]⟩, ⟨18446744071581985097, [232, 226, 104, 208, 255]⟩],
+  [⟨18446744071581985102, [73, 139, 134, 96, 8, 0, 0]⟩, ⟨18446744071581985109, [72, 133, 192]⟩,
+  ⟨18446744071581985112, [15, 133, 192, 0, 0, 0]⟩, ⟨18446744071581985118, [49, 201]⟩,
+  ⟨18446744071581985120, [190, 1, 0, 0, 0]⟩, ⟨18446744071581985125, [49, 192]⟩,
+  ⟨18446744071581985127, [49, 210]⟩, ⟨18446744071581985129, [144]⟩, ⟨18446744071581985130, [144]⟩,
+  ⟨18446744071581985131, [72, 139, 67, 88]⟩, ⟨18446744071581985135, [72, 59, 131, 128, 0, 0, 0]⟩,
+  ⟨18446744071581985142, [117, 63]⟩, ⟨18446744071581985144, [72, 139, 75, 48]⟩,
+  ⟨18446744071581985148, [72, 59, 139, 144, 0, 0, 0]⟩, ⟨18446744071581985155, [117, 58]⟩,
+  ⟨18446744071581985157, [102, 131, 187, 136, 0, 0, 0, 51]⟩, ⟨18446744071581985165, [117, 48]⟩,
+  ⟨18446744071581985167, [102, 131, 187, 160, 0, 0, 0, 43]⟩, ⟨18446744071581985175, [117, 38]⟩,
+  ⟨18446744071581985177, [72, 185, 0, 240, 255, 255, 255, 127, 0, 0]⟩, ⟨18446744071581985187, [72,
+  57, 200]⟩, ⟨18446744071581985190, [115, 23]⟩, ⟨18446744071581985192, [15, 183, 131, 145, 0, 0,
+  0]⟩, ⟨18446744071581985199, [169, 1, 1, 0, 0]⟩, ⟨18446744071581985204, [15, 148, 193]⟩,
+  ⟨18446744071581985207, [137, 200]⟩, ⟨18446744071581985209, [91]⟩, ⟨18446744071581985210, [65,
+  94]⟩, ⟨18446744071581985212, [65, 95]⟩, ⟨18446744071581985214, [195]⟩], 18446744071580845888,
+  18446744071578866224⟩
+
+example : kernelFrame.Checked := by decide +kernel
+example : kernelBody.Checked kernelFrame 1 := by decide +kernel
+
+-- Replace one decoded instruction, keeping its address.
+private def patched (old new : List UInt8) (xs : List Solver.Binary.Slice) :=
+  xs.map fun q => if q.bytes = old then { q with bytes := new } else q
+
+private def elsewhere : FullWrite.Dispatch.Code :=
+  { kernelBody with middle := patched [72, 137, 67, 80] [72, 137, 67, 72] kernelBody.middle }
+private def failing : FullWrite.Dispatch.Code :=
+  { kernelBody with leave := patched [137, 200] [49, 192] kernelBody.leave }
+
+-- The count is stored beside the result slot: MOV [RBX+0x48], RAX.
+example : elsewhere.middle.map (·.bytes) ≠ kernelBody.middle.map (·.bytes) := by decide +kernel
+example : ¬ elsewhere.Checked kernelFrame 1 := by decide +kernel
+
+-- The body reports failure: XOR EAX, EAX instead of MOV EAX, ECX.
+example : failing.leave.map (·.bytes) ≠ kernelBody.leave.map (·.bytes) := by decide +kernel
+example : ¬ failing.Checked kernelFrame 1 := by decide +kernel
+
+-- The compare tree sends another number elsewhere.
+example : ¬ kernelBody.Checked kernelFrame 2 := by decide +kernel
 
 end WritePathCheck

@@ -23,8 +23,16 @@ PROPERTIES = {
 }
 # Reported inside the named property, with separate receipts: the machine differs.
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
+# Slot accesses and markers run on frame memory, so these rows use another machine.
+# Only functions that no ordinary search proposes, so no row overlaps.
+PRIVATE = {"private_read_only": ("read_only", False),
+           "private_access_order": ("access_order", False),
+           "private_returning_read_only": ("read_only", True),
+           "private_returning_access_order": ("access_order", True)}
 # Write exclusion over read-only inline assembly, conditional on instruction binding.
 TEMPLATES = "template_read_only"
+# Step bounds across straight-line inline assembly, conditional on instruction binding.
+STEP_TEMPLATES = "template_step_bounds"
 # Cyclic functions, so no row overlaps the acyclic step-bound search.
 LOOPS = "loop_step_bounds"
 RETURNING_LOOPS = "returning_loop_step_bounds"
@@ -193,6 +201,34 @@ def template_candidate(fn):
                 for _, ins in blocks))
 
 
+# Mirror Isa.StraightTemplate. Lean decides; this only selects proposals.
+SIZED = ("mov lea add adc sub sbb and or xor inc dec neg not cmp test shl shr sar xadd xchg "
+         "cmpxchg bt bts btr btc bsf bsr tzcnt lzcnt popcnt push pop pushf popf").split()
+STRAIGHT = {m + s for m in SIZED for s in ("", "b", "w", "l", "q")} | set(
+    "sti cli pause mfence lfence sfence cmpxchg8b cmpxchg16b sete setne setz setnz sets setns "
+    "setc setnc seta setae setb setbe setl setle setg setge seto setno".split())
+
+
+def straight_template(ins):
+    text = re.sub(r"\\0[Aa]", "\n", ins["text"]).replace("\\09", " ")
+    # Other escapes, quotes and block comments could hide a line break or `#`.
+    if any(mark in text for mark in ("\\", "/*", '"', "'")):
+        return False
+    locked = False
+    for line in text.split("\n"):
+        for part in line.split("#", 1)[0].split(";"):
+            words = [w for w in re.split(r"[ \t]", part) if w]
+            if words[:1] == ["lock"]:
+                if locked and len(words) == 1:
+                    return False
+                locked, words = True, words[1:]
+            if words:
+                if words[0] not in STRAIGHT:
+                    return False
+                locked = False
+    return not locked
+
+
 def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
@@ -201,20 +237,38 @@ def has_assembly(fn):
     return any(i["op"] == "call_asm" for _, ins in fn["blocks"] for i in ins)
 
 
+def assembly_classes(fn):
+    """Receipt fields: any assembly statement, and any whose template is not blank."""
+    # Escapes are decoded for this count only; admission keeps the printed text.
+    return dict(assembly=has_assembly(fn),
+                nonblank_assembly=any(i["op"] == "call_asm" and extract.asm_text(i["site"]).strip(" \t\r\n")
+                                      for _, ins in fn["blocks"] for i in ins))
+
+
 def resumable(ins):
     """Mirror StepBound.AsmGoto: an inline-assembly `callbr` without outputs."""
     return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
 
 
-def step_plan(fn, *, calls=False, gotos=False):
-    """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
+def step_plan(fn, *, calls=False, assembly=False, templates=False, gotos=False):
+    """Propose longest-path budgets for scalar CFGs, optionally with returning calls.
+
+    `calls` admits returning calls and `assembly` admits body assembly
+    statements; `intrinsic` and `lowered` instructions are always admitted.
+    `templates` also admits straight-line assembly statements, each counted
+    once, conditional on the text check.
+    """
     # An assembly statement counts once, like a returning call.
-    body = SCALAR | {"store"} | ({"call", "call_asm"} if calls else set())
+    body = (SCALAR | {"store"} | ({"call"} if calls else set())
+            | ({"call_asm"} if assembly else set()))
     cfg = []
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
         if not ins or any(
-                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
+                i["op"] not in body and not intrinsic(i) and not modelled(i)
+                and not (calls and barrier(i))
+                and not (templates and i["op"] == "call_asm" and straight_template(i))
+                for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
@@ -235,12 +289,23 @@ def step_plan(fn, *, calls=False, gotos=False):
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
     if calls_out(fn) or has_assembly(fn):
-        return step_plan(fn, calls=True)
+        return step_plan(fn, calls=True, assembly=True)
+    return None
+
+
+def template_step_plan(fn):
+    """Functions with a non-blank assembly statement, so no other step row overlaps."""
+    if any(i["op"] == "call_asm" and not barrier(i) for _, ins in fn["blocks"] for i in ins):
+        return step_plan(fn, calls=True, templates=True)
     return None
 
 
 def goto_step_plan(fn):
-    """Only functions with an `asm goto`, which no other step-bound search admits."""
+    """Only functions with an `asm goto`, which no other step-bound search admits.
+
+    The branching row's replay guard rejects non-blank body assembly, so such
+    mixed functions stay unproposed here.
+    """
     if any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins):
         return step_plan(fn, calls=True, gotos=True)
     return None
@@ -259,13 +324,6 @@ def loop_step_plan(fn):
     plan = forward.solve(fn).get("StepBound")
     # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
     return plan if isinstance(plan, dict) else None
-
-
-def returning_loop_step_plan(fn):
-    """Loops in functions with calls or assembly statements, on the returning machine."""
-    if not (calls_out(fn) or has_assembly(fn)):
-        return None
-    return forward.solve(fn, calls=True).get("StepBound")
 
 
 def store_sources(fn, *, calls=False):
@@ -402,11 +460,13 @@ def returning_plans(fn):
         result[GOTOS] = dict(ranks=bound[0], limit=bound[1])
     if template_candidate(fn):
         result["template_read_only"] = {"residual": ["binaryBinding"]}
+    if bound := template_step_plan(fn):
+        result[STEP_TEMPLATES] = dict(ranks=bound[0], limit=bound[1], residual=["binaryBinding"])
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1],
-                                               assembly=has_assembly(fn))
+                                               **assembly_classes(fn))
     elif loop := returning_loop_step_plan(fn):
-        result[RETURNING_LOOPS] = dict(loop, assembly=has_assembly(fn))
+        result[RETURNING_LOOPS] = dict(loop, **assembly_classes(fn))
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
@@ -421,6 +481,82 @@ def returning_plans(fn):
         marked, counts = order
         result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
                                                 stores=counts["store"])
+    return result
+
+
+MARKERS = ("llvm.lifetime.start.p0", "llvm.lifetime.end.p0")
+
+
+def slot_pointer(ins):
+    """The register a load, store or lifetime marker names as its address.
+
+    None for a store whose operands the emitter replaces by `undef`.
+    """
+    op, raw = ins["op"], ins.get("raw", "")
+    if op == "load":
+        found = re.match(r"load (?:volatile )?i\d+, ptr (%[\w.$-]+)", raw)
+    elif op == "store":
+        found = re.match(r"store (?:volatile )?i\d+ [^,]+, ptr (%[\w.$-]+)", raw)
+        operands = found and extract.memory_operands(raw)
+        if not operands or not re.fullmatch(extract.STORED, operands[1]):
+            return None
+    elif op == "call" and not ins.get("indirect") and ins.get("callee") in MARKERS:
+        args = ins.get("args") or []
+        return args[-1] if len(args) in (1, 2) else None
+    else:
+        return None
+    return found and found[1]
+
+
+def mentions(ins):
+    """Every register in any operand field. Calls carry operands outside `raw`."""
+    pending = [v
+               for k, v in ins.items() if k != "result"]
+    while pending:
+        v = pending.pop()
+        if isinstance(v, str):
+            yield from re.findall(r"%[\w.$-]+", v)
+        elif isinstance(v, dict):
+            pending.extend(v.values())
+        elif isinstance(v, (list, tuple)):
+            pending.extend(v)
+
+
+def without_slots(fn):
+    """Mirror PrivateSlot.erase, or None when there is nothing to erase.
+
+    Lean decides; this only selects proposals. A slot is kept only when no
+    instruction mentions it other than as the address of an erased one.
+    """
+    body = [ins for _, _, ins in extract.instructions(fn)]
+    definitions = Counter(i["result"] for i in body if i.get("result"))
+    slots = {i["result"] for i in body if i["op"] == "alloca" and definitions[i["result"]] == 1
+             and i["result"][1:] not in fn["pnames"] and i["result"] not in fn["pnames"]}
+    for ins in body:
+        if not slots:
+            return None
+        slots -= set(mentions(ins)) - {slot_pointer(ins)}
+    blocks = [(label, [i for i in ins if slot_pointer(i) not in slots]) for label, ins in fn["blocks"]]
+    return dict(fn, blocks=blocks) if blocks != fn["blocks"] else None
+
+
+def private_plans(fn, proposed, returns_twice):
+    """Propose the slot checks for properties the ordinary searches leave out."""
+    erased = without_slots(fn)
+    if erased is None:
+        return {}
+    result = {}
+    for key, (base, returning) in PRIVATE.items():
+        if base in proposed or "returning_" + base in proposed or (returning and returns_twice):
+            continue
+        if base == "read_only":
+            if TEMPLATES in proposed or calls_out(erased) != returning:
+                continue
+            if read_only_candidate(erased, calls=returning):
+                result[key] = {}
+        elif calls_out(erased) == returning and (order := access_plan(erased, calls=returning)):
+            marked, counts = order
+            result[key] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
     return result
 
 
@@ -440,6 +576,7 @@ def candidates(work, build, pack, inventory):
             proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
             if not returns_twice and (plan := rp.store_plan(fn)):
                 proposed["reduced_stores"] = plan
+            proposed |= private_plans(fn, proposed, returns_twice)
             if not proposed:
                 continue
             out = StringIO()
@@ -455,6 +592,7 @@ def candidates(work, build, pack, inventory):
             if not marker or (strict and any(
                     "site" in i and not barrier(i)
                     and not (TEMPLATES in proposed and read_template(i))
+                    and not (STEP_TEMPLATES in proposed and straight_template(i))
                     and not (GOTOS in proposed and resumable(i))
                     for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
@@ -466,6 +604,8 @@ def candidates(work, build, pack, inventory):
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
                 proposed.pop("returning_access_order", None)
+                proposed.pop("private_access_order", None)
+                proposed.pop("private_returning_access_order", None)
             if proposed:
                 row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
                            definition_sha256=sha256(definition.encode()).hexdigest())
@@ -478,6 +618,8 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
+    if key in PRIVATE:
+        return private_certificate(i, name, key, plan)
     if key == GOTOS:
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedBranching {name} "
@@ -487,6 +629,11 @@ def certificate(i, name, key, plan):
         return forward.statement(i, name, "StepBound", plan, returns=key == RETURNING_LOOPS)
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
+    if key == STEP_TEMPLATES:
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        return (f"theorem cert_{i} : Solver.EndToEnd.StepBound.VerifiedTemplates {name} "
+                f"[{ranks}] {plan['limit']} :=\n"
+                "  Solver.EndToEnd.StepBound.verifiedTemplates (by decide +kernel)\n")
     base = RETURNING.get(key, key)
     module = "Solver.EndToEnd." + PROPERTIES[base][0]
     verified, theorem = (("VerifiedReturning", "verifiedReturning") if key in RETURNING
@@ -506,14 +653,32 @@ def certificate(i, name, key, plan):
             f"  {module}.{theorem}{proof} (by decide +kernel)\n")
 
 
+def private_certificate(i, name, key, plan):
+    base, returning = PRIVATE[key]
+    suffix = "Returning" if returning else ""
+    machine = "Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine")
+    if base == "read_only":
+        accepts = "acceptsReturning" if returning else "accepts"
+        return (f"theorem cert_{i} : Solver.EndToEnd.PrivateSlot.WritesExcluded {machine}\n"
+                f"    (fun st => Solver.EndToEnd.ReadOnly.{accepts} st) {name} :=\n"
+                f"  Solver.EndToEnd.PrivateSlot.readOnly_verified{suffix} (by decide +kernel)\n")
+    return (f"theorem cert_{i} : Solver.EndToEnd.PrivateSlot.ReadsFirst {machine} {name} :=\n"
+            f"  Solver.EndToEnd.PrivateSlot.readsFirst_verified{suffix} "
+            f"(m := {json.dumps(plan['marked'])}) (by decide +kernel)\n")
+
+
 def check(batch, guard=None):
     code = [f"import Solver.Flow.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
+    if any(STEP_TEMPLATES in proposed for _, _, proposed in batch):
+        code.insert(len(code) - 1, "import Solver.EndToEnd.StepBound\n")
     if any({LOOPS, RETURNING_LOOPS} & proposed.keys() for _, _, proposed in batch):
         code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
+    if any(PRIVATE.keys() & proposed.keys() for _, _, proposed in batch):
+        code.insert(len(code) - 1, "import Solver.EndToEnd.PrivateSlot\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -540,7 +705,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS,
+             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, LOOPS,
                        RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
@@ -558,9 +723,10 @@ def replay(work, build, pack, lock, inventory, units):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
-                    if receipt.get("assembly"):
-                        assembly[key, "checked"] += 1
-                        assembly[key, "closed"] += not receipt["residual"]
+                    for subset in ("assembly", "nonblank_assembly"):
+                        if receipt.get(subset):
+                            assembly[key, subset, "checked"] += 1
+                            assembly[key, subset, "closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
     result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
@@ -579,6 +745,16 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    for key, (base, returning) in PRIVATE.items():
+        module = PROPERTIES[base][0]
+        theorem = "readOnly" if base == "read_only" else "readsFirst"
+        claim = RETURNING_CLAIMS[base][0] if returning else PROPERTIES[base][1]
+        result[base]["private_slots_returning" if returning else "private_slots"] = dict(
+            property=claim + "; non-escaping stack slots are frame storage",
+            theorem=f"Solver.EndToEnd.PrivateSlot.{theorem}_verified" + ("Returning" if returning else ""),
+            machine="Solver.EndToEnd.PrivateSlot." + ("returning" if returning else "machine"),
+            tiers=tiers(inventory["functions_extracted"], totals[key]),
+            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
     result["step_bounds"]["loops"] = dict(
         property="upper bound on steps by the executing LLVM CPU, functions with ranked loops",
         theorem="Solver.Certificate.LoopBound.Verified",
@@ -595,9 +771,11 @@ def replay(work, build, pack, lock, inventory, units):
     # Subsets of the two returning rows. Nothing inside a statement is claimed.
     for row, key in (("returning_calls", "returning_step_bounds"),
                      ("returning_loops", RETURNING_LOOPS)):
-        result["step_bounds"][row]["inline_assembly"] = tiers(
-            inventory["functions_extracted"],
-            {c: assembly[key, c] for c in ("checked", "closed")})
+        for name, subset in (("inline_assembly", "assembly"),
+                             ("nonblank_assembly", "nonblank_assembly")):
+            result["step_bounds"][row][name] = tiers(
+                inventory["functions_extracted"],
+                {c: assembly[key, subset, c] for c in ("checked", "closed")})
     result["step_bounds"]["asm_goto"] = dict(
         property="upper bound on own steps, functions with asm goto; each return and "
                  "branch counts once, callee and assembly instructions excluded",
@@ -613,4 +791,12 @@ def replay(work, build, pack, lock, inventory, units):
         residual=["binaryBinding"],
         tiers=tiers(inventory["functions_extracted"], totals[TEMPLATES]),
         receipts_sha256=sha256(paths[TEMPLATES].read_bytes()).hexdigest())
+    result["step_bounds"]["straight_templates"] = dict(
+        property="upper bound on own steps; each returning call and straight-line assembly "
+                 "statement counts once, callee steps excluded",
+        theorem="Solver.EndToEnd.StepBound.verifiedTemplates",
+        machine="Solver.EndToEnd.Dispatch.returning",
+        residual=["binaryBinding"],
+        tiers=tiers(inventory["functions_extracted"], totals[STEP_TEMPLATES]),
+        receipts_sha256=sha256(paths[STEP_TEMPLATES].read_bytes()).hexdigest())
     return result

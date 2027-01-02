@@ -80,14 +80,20 @@ libraries, and future self-bootstrapping.
 ## 4. Reusing & Vendoring Third-Party Proof Code
 
 Reusing existing open-source Lean 4 proof libraries is encouraged when licenses
-are compatible with Apache-2.0:
+are compatible with the MIT License:
 
 - **Allowed for direct vendoring** under `solver/Solver/ThirdParty/<Name>/`:
-  **Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC** (zero-Mathlib,
+  **MIT, BSD-2-Clause, BSD-3-Clause, ISC** (zero-Mathlib,
   `v4.35.0`-clean, standard axioms only).
-- **Prohibited for direct vendoring**: GPL, AGPL, LGPL, or non-commercial
-  licenses (keep external dependencies cleanly separated per `NOTICE` and
-  `THIRD_PARTY_NOTICES.md`).
+- **Allowed as an external pinned Lake dependency** (`lakefile.toml` /
+  `.lake/packages/` via `[[require]]`): **MIT, BSD, ISC, Apache-2.0**
+  (e.g., `LNSym`, `Iris-Lean`, `eDieSeL`). **LGPL-2.1-or-later** is allowed
+  only as a clearly documented separate pinned Lake dependency (`proofcert`),
+  with full provenance in `NOTICE` and `THIRD_PARTY_NOTICES.md`.
+- **Prohibited for direct vendoring**: Apache-2.0, GPL, AGPL, LGPL, or
+  non-commercial licenses (keep external dependencies cleanly separated per
+  `NOTICE` and `THIRD_PARTY_NOTICES.md`).
+- **Prohibited**: GPL / AGPL / Non-Commercial licenses in any form.
 - **Mandatory license hygiene** for every vendored file:
   1. Preserve the upstream copyright notice and `SPDX-License-Identifier`
      header at the top of every copied file, plus upstream repo URL and commit

@@ -232,6 +232,28 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["stats"]["rejected_roots"], ["unlock"])
 
+    def test_root_emits_lean_theorem(self):
+        # `nested` is summarized and requires nothing, so the replay carries a
+        # theorem applying `sound` from counter zero, under the axiom audit.
+        code, report = self.run_tool("--root", "nested")
+        self.assertEqual(code, 0)
+        key = next(f["key"] for f in report["functions"] if f["name"] == "nested")
+        self.assertIn(f"theorem root{key}Req", self.source)
+        self.assertIn(f"theorem root{key} ", self.source)
+        self.assertIn(f"(run : Steps graph (initial {key} B 0) u) : Safe F.sum 0 u",
+                      self.source)
+        self.assertIn(f"``root{key}", self.source)
+        self.assertNotIn("sorry", self.source)
+
+    def test_root_ambiguous_or_unknown_rejected(self):
+        # Two defined summaries share the name `either`, and `missing` is not
+        # defined at all: neither can carry a single root theorem.
+        code, report = self.run_tool("--root", "either", "--root", "missing",
+                                     "--propose-only")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["stats"]["rejected_roots"], ["either", "missing"])
+        self.assertNotIn("theorem root", self.source)
+
 
 if __name__ == "__main__":
     unittest.main()

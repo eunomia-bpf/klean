@@ -47,7 +47,7 @@ import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
-import Solver.EndToEnd.LinkedWritesBound
+import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
 import Solver.EndToEnd.Instruction
@@ -119,7 +119,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -297,6 +297,12 @@ run_meta do
     ``Solver.EndToEnd.UserSegment.run_append,
     ``Solver.EndToEnd.UserSegment.Lands.result,
     ``Solver.EndToEnd.LinkedWrite.resume_step,
+    ``Solver.EndToEnd.UserSegment.read_written,
+    ``Solver.EndToEnd.UserSegment.follow_append,
+    ``Solver.EndToEnd.UserSegment.follow_head,
+    ``Solver.EndToEnd.UserSegment.project_jmp,
+    ``Solver.EndToEnd.LinkedWrite.bindClient,
+    ``Solver.EndToEnd.LinkedWrite.supply,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -442,6 +448,13 @@ run_meta do
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
     ``Solver.Isa.ReadTemplate.frame,
+    ``Solver.Isa.ReadTemplate.witness_encodes,
+    ``Solver.Isa.ReadTemplate.EncodesList_witness,
+    ``Solver.EndToEnd.ReadOnly.ExecutesList.preserves,
+    ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
+    ``Solver.EndToEnd.LinkedReadTemplate.Allocation.encodes,
+    ``Solver.EndToEnd.LinkedReadTemplate.replay,
+    ``Solver.EndToEnd.LinkedReadTemplate.replayAll,
     ``Solver.Flow.Edge.verified,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
@@ -1612,6 +1625,15 @@ run_cmd do
   IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
+  let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
+    ``Klean.Llvm.Symbolic.Reader.Fields.verified,
+    ``Solver.CallGraph.ObjectFrame.fieldPath,
+    ``Solver.CallGraph.ObjectFrame.fieldCall]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} private field statements)"
+
+run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Resource.Tx.seq_assoc,
@@ -1713,6 +1735,13 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} linked call statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Klean.Llvm.finish_callbr]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} assembly branch statement)"
 
 run_meta do
   let env ← getEnv

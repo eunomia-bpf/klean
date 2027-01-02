@@ -77,6 +77,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
 import Solver.Llvm.Private
+import Solver.Llvm.Lifetime
 import Solver.Llvm.LoopRefinement
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
@@ -290,6 +291,12 @@ run_meta do
     ``Solver.Machine.Image.parse_check,
     ``Solver.EndToEnd.UserSegment.append_cuts,
     ``Solver.EndToEnd.UserSegment.follow_sound,
+    ``Solver.EndToEnd.UserSegment.return_live,
+    ``Solver.EndToEnd.UserSegment.run_eq,
+    ``Solver.EndToEnd.UserSegment.run_sound,
+    ``Solver.EndToEnd.UserSegment.run_append,
+    ``Solver.EndToEnd.UserSegment.Lands.result,
+    ``Solver.EndToEnd.LinkedWrite.resume_step,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -480,6 +487,9 @@ run_meta do
     ``Klean.Llvm.Mem.hasPoison_storeLE_same,
     ``Klean.Llvm.Mem.hasPoison_storeLE_apart,
     ``Klean.Llvm.Mem.alloc_wf,
+    ``Klean.Llvm.Mem.forget_wf,
+    ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
     ``Klean.Llvm.Mem.alloc_marked,

@@ -2806,16 +2806,21 @@ def lean_val(x, bits=64):
         # Strip leading zeros before conversion so a zero-padded
         # literal does not trip Python's digit-conversion limit. A
         # literal with more significant digits than the conversion
-        # limit folds digit by digit modulo the 64-bit word instead
-        # of aborting extraction.
+        # limit folds digit by digit modulo this width's word
+        # instead of aborting extraction: `evalScalar` masks a
+        # `Val.int` with `mask bits`, so folding at any other width
+        # would drop bits the semantics keeps.
         token = mnum.group(1)
         sign = "-" if token.startswith("-") else ""
         digits = token.lstrip("+-").lstrip("0") or "0"
         if len(digits) > 4300:
+            modulus = 1 << bits
             value = 0
             for digit in digits:
-                value = (value * 10 + int(digit)) % (1 << 64)
-            return f"(Val.int {bits} ({'-' if sign else ''}{value}))"
+                value = (value * 10 + int(digit)) % modulus
+            if sign:
+                value = (-value) % modulus
+            return f"(Val.int {bits} ({value}))"
         return f"(Val.int {bits} ({int(sign + digits, 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):

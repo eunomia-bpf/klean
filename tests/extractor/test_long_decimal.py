@@ -56,6 +56,24 @@ class LongDecimalTest(unittest.TestCase):
         self.assertEqual(padded, plain)
         self.assertIn("Val.int 64 (42)", padded)
 
+    def test_overlong_literal_folds_at_its_width(self):
+        # `Val.int` is masked at its declared width, so the fold must
+        # keep bits past 64 for an i128 literal and stay within the
+        # width for a negative one.
+        wide = "9" * 4301
+
+        def folded(digits, width, sign=1):
+            value = 0
+            for d in digits:
+                value = (value * 10 + int(d)) % (1 << width)
+            return (sign * value) % (1 << width)
+
+        self.assertEqual(K.lean_val(wide, 128),
+                         f"(Val.int 128 ({folded(wide, 128)}))")
+        self.assertEqual(K.lean_val("-" + wide, 64),
+                         f"(Val.int 64 ({folded(wide, 64, -1)}))")
+        self.assertEqual(K.lean_val("0" * 4400 + "42", 64), "(Val.int 64 (42))")
+
     def test_oversized_index_is_extram(self):
         # 2**32 is outside LLVM's 32-bit index domain.
         out = emit(AGGREGATE.replace("IDX", "4294967296"))

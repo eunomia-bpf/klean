@@ -74,7 +74,9 @@ jobs:
             .lake/build
           key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
       - name: Enforce generic-only architecture (DECISIONS.md)
-        run: python3 scripts/check_generic_only.py
+        run: |
+          python3 scripts/check_generic_only.py
+          python3 -m unittest tests.scripts.test_check_generic_only
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -148,13 +150,20 @@ jobs:
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
           python3 tests/binary/test_linked_array.py
+          python3 tests/binary/test_decode_objdump.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py
+          python3 tests/extractor/test_constant_operand.py
+          python3 tests/extractor/test_global_access.py
           python3 tests/extractor/test_dispatch_sweep.py
+          python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
           python3 tests/extractor/test_lowered_admission.py
+          python3 tests/extractor/test_read_templates.py
+          lake env lean -DwarningAsError=true tests/llvm/ReadTemplates.lean
           python3 tests/extractor/test_barrier_admission.py
+          python3 tests/extractor/test_vector_ops.py
           python3 tests/extractor/test_access_type.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
@@ -178,6 +187,7 @@ jobs:
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
+          python3 tests/resource/test_linked_counter.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

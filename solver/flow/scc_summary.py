@@ -36,6 +36,7 @@ import sys
 import tempfile
 
 import indirect_targets as indirect
+import object_frame
 import summary
 from cache import fingerprint
 from summary import digest, extract
@@ -89,7 +90,7 @@ def ssa_body(fn, layout, edges):
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-    if not marker or "Instr.extram " in definition:
+    if not marker or "Instr.extram " in definition or extract.UNSUPPORTED in definition:
         return None
     # The emitter narrows a register immediately before a narrow switch.
     cfg = []
@@ -181,7 +182,8 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False, table_imports=()):
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False,
+         table_imports=(), closed_dso=False):
     text = path.read_text() if text is None else text
     # The forward solver also uses the shared scanner through reduced_product.
     # Keep its raw call inventory intact and specialize only this replay.
@@ -198,7 +200,9 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
         body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
-        row.update(sites=imports, scalar_sites=internal, body=body)
+        row.update(sites=imports, scalar_sites=internal, body=body,
+                   callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
+                   (closed_dso and fn["header"].startswith("define dso_local ")))
 
         if memory and body:
             # Imports use original instruction indices. A split table GEP
@@ -291,7 +295,9 @@ def resolve(rows, rules, frames, *, symbols=None):
                 sources = set()
                 aliases = set()
                 for ref in proposal.initial | proposal.updates:
-                    if isinstance(ref, indirect.ImportedTarget):
+                    if isinstance(ref, indirect.CallbackTarget):
+                        unit, name = ref.unit, ref.name
+                    elif isinstance(ref, indirect.ImportedTarget):
                         unit, name = ref.unit, ref.name
                         sources.add((unit, ref.table, ref.module))
                     else:
@@ -332,6 +338,8 @@ def resolve(rows, rules, frames, *, symbols=None):
                             any(("calls", n) in rules for _, n, _ in aliases)):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
+            site.pop("callback_inputs", None)
+            site.pop("callback_ports", None)
             site["targets"] = []
             # Narrowing creates an ExternalsBound premise at this exact
             # implementation and instruction. No contract is discharged here.
@@ -868,7 +876,7 @@ def result_plan(functions, rows):
 
         linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
         cuts = rp.infer(linked_fn, {ports[k]: v for k, v in bounds.items()})
-        if cuts is not None:
+        if cuts is not None and extract.UNSUPPORTED not in rp.declaration(linked_fn):
             linked[i] = (imports, cuts, bounds)
     for i in selectors.keys() | returns.keys() | linked.keys():
         rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
@@ -1067,12 +1075,18 @@ def render(rows):
             raise ValueError("unknown cached effect")
         return "[" + ", ".join("." + name for name in names) + "]"
 
+    callbacks = []
+
     def call(site):
         if not site["targets"]:
             flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
             return ".unknown " + " ".join(flags)
         if not site["indirect"]:
             return f'singletonSite {site["abi"]} {site["targets"][0]}'
+        if "callback_inputs" in site:
+            name = f"callback{len(callbacks)}"
+            callbacks.append(object_frame.render(site, name))
+            return f'.known {site["abi"]} {name}'
         return (f'.known {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
                 f'{site["targets"]}⟩')
 
@@ -1103,12 +1117,13 @@ def render(rows):
 
     graph, proof = split(0, len(rows))
     return "\n".join(["""import Solver.CallGraph.Budget
+import Solver.CallGraph.ObjectFrame
 import Solver.AxiomGate
 open Solver.CallGraph
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
 def singletonSite (abi j : Nat) : Site := .known abi ⟨[j], [], [j]⟩
-""", *parts, f"def graph : Graph := {graph}", *proofs,
+""", *callbacks, *parts, f"def graph : Graph := {graph}", *proofs,
         f"theorem graphOK : check graph = true := {proof}",
         "theorem replay : Verified graph := verified graphOK", """
 run_meta do
@@ -1264,6 +1279,8 @@ def main():
     ap.add_argument("--pack", type=Path)
     ap.add_argument("--dispatch", action="store_true",
                     help="replay scalar return summaries and selector proofs on emitted SSA")
+    ap.add_argument("--closed-dso", action="store_true",
+                    help="assume all incoming calls to dso_local definitions are in this SSA snapshot")
     ap.add_argument("--owned", action="append", default=[], help="mutable global with ownership obligation")
     ap.add_argument("--require-frame", action="append", default=[],
                     metavar="IMPLEMENTATION:BLOCK:INDEX:EFFECT",
@@ -1276,6 +1293,8 @@ def main():
     ap.add_argument("--out-lean", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip replay and cache writes")
     args = ap.parse_args()
+    if args.closed_dso and (args.dispatch or args.linked):
+        ap.error("--closed-dso requires SSA summary replay")
     if args.max_sites is not None and (not args.linked or args.max_sites < 1):
         ap.error("--max-sites expects a positive count and --linked")
     if args.linked:
@@ -1289,7 +1308,10 @@ def main():
     ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
             for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
-                          table_imports=imports[unit])]
+                          table_imports=imports[unit], closed_dso=args.closed_dso)]
+    object_frame.propose(rows, {unit: text for unit, _, text in loaded})
+    for row in rows:
+        del row["callback_scope"]
     del loaded, imports
     if not rows:
         ap.error("no definitions in input")
@@ -1303,7 +1325,8 @@ def main():
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, forward.__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,
+    sources = [__file__, forward.__file__, indirect.__file__, object_frame.__file__,
+               summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",
                ROOT / "solver/Solver/EndToEnd/ReadOnly.lean",
@@ -1312,6 +1335,8 @@ def main():
                ROOT / "solver/Solver/EndToEnd/AccessOrder.lean",
                ROOT / "solver/Solver/Certificate/Cutpoint.lean",
                ROOT / "solver/Solver/EndToEnd/SSA.lean",
+               ROOT / "solver/Solver/Llvm/Private.lean",
+               ROOT / "solver/Solver/Llvm/Memory.lean",
                ROOT / "solver/Solver/Llvm/Effect.lean",
                ROOT / "solver/Solver/Llvm/Semantics.lean",
                *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
@@ -1321,7 +1346,8 @@ def main():
         sources.append(reduced_product.__file__)
     if args.pack:
         sources.append(args.pack)
-    version = digest([VERSION, fingerprint(sources), args.memory, sorted(args.owned), sorted(args.require_frame)])
+    version = digest([VERSION, fingerprint(sources), args.memory, args.closed_dso,
+                      sorted(args.owned), sorted(args.require_frame)])
     if args.memory:
         # Keep the transient search facts out of cached effect summaries.
         facts = {i: row.pop("memory", None) for i, row in enumerate(rows)}
@@ -1352,10 +1378,13 @@ def main():
                  recursive=sum(c["recursive"] for c in components),
                  resolved_indirect=sum(bool(s["targets"]) and s["indirect"]
                                        for r in rows for s in r["sites"]),
+                 callback_sites=sum("callback_inputs" in s for r in rows for s in r["sites"]),
                  scalar_sites=sum(len(r["scalar_sites"]) for r in rows),
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},
                  replayed=not args.propose_only)
+    if args.closed_dso:
+        stats["assumes_closed_dso"] = True
     if args.memory and not args.propose_only:
         stats.update(memory_coverage(rows, memory, memory_sites))
     elif not args.propose_only:

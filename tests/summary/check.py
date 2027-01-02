@@ -38,9 +38,19 @@ import overflow_pair
 def loop_bounds():
     text = (HERE / "loops.ll").read_text()
     batch = []
+    linear = {}
     for fn in rp.extract.iter_functions(text):
-        assert "StepBound" not in forward.solve(fn)
-        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=forward.search(fn, loop_visits=16))))
+        plans = forward.search(fn, loop_visits=16)
+        # Linear ranking takes precedence over the bounded walk. Replay both
+        # certificates so a new ranking cannot suppress the exact path tests.
+        step = plans["StepBound"]
+        if step.get("ranking") == "linear":
+            linear[fn["name"]] = step
+            plans["StepBound"] = {"visits": 16}
+        else:
+            assert step == {"visits": 16}
+        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=plans)))
+    assert set(linear) == {"choose_trip_count", "copy_twice", "poison_count"}
     proposed = forward.loop_bounds(batch)
     limits = {row["name"]: row["plans"]["StepBound"]["limit"] for _, row in proposed
               if "StepBound" in row["plans"]}
@@ -54,6 +64,8 @@ def loop_bounds():
         chunks.append(definition)
         name = row["name"]
         fn = f"fn_{name}"
+        if name in linear:
+            checks.append(forward.statement(len(checks), fn, "StepBound", linear[name]))
         if name in limits:
             checks.append(forward.statement(len(checks), fn, "StepBound", row["plans"]["StepBound"]))
             checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 ≠ some {limits[name]-1} "
@@ -76,10 +88,60 @@ def loop_bounds():
         checks.append(f"theorem cert_{len(checks)} : {ns}.bound Changed{i}.fn_{name} 16 = none "
                       ":= by decide +kernel\n")
     rp.cache.run_lean("".join(chunks + checks), len(checks), rp.cache.MEMORY_MIB)
-    print(f"Checked {len(limits)} loop bounds and {len(checks) - len(limits)} negative cases")
+    print(f"Checked {len(linear)} linear and {len(limits)} path bounds, "
+          f"{len(checks) - len(limits) - len(linear)} negative cases")
+
+
+def store_payloads():
+    # Only the guarded edge justifies the flagged addition. The call can
+    # return poison, but the saved phi value must survive the return.
+    text = """
+define void @write_loop(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i8 %i, 31
+  br i1 %more, label %body, label %done
+body:
+  %r = call i8 @read_byte()
+  %next = add nuw i8 %i, 1
+  store i8 %next, ptr %p
+  br label %loop
+done:
+  ret void
+}
+"""
+    fn, = rp.extract.iter_functions(text)
+    plan = rp.store_plan(fn)
+    assert plan
+    chunks = [rp.HEADER]
+    call = "call i8 @read_byte()"
+    replies = [call, 'call i8 asm sideeffect "mov $1, $0", "=r,r,~{memory}"(i8 %i)',
+               "call i8 @llvm.expect.i8(i8 %i, i8 0)"]
+    for i, reply in enumerate(replies):
+        caller, = rp.extract.iter_functions(text.replace(call, reply))
+        candidate = rp.store_plan(caller)
+        assert candidate
+        chunks.append(f"namespace Reply{i}\n{rp.declaration(caller)}end Reply{i}\n" +
+                      rp.store_theorem(i, f"Reply{i}.fn_write_loop", candidate))
+
+    result = text.replace("store i8 %next", "store i8 %r")
+    for i, changed in enumerate([
+            *(result.replace(call, reply) for reply in replies),
+            result.replace(call, "load i8, ptr %p"),
+            text.replace("[ %next, %body ]", "[ poison, %body ]"),
+            text.replace("%i, 1", "%i, 255")], len(replies)):
+        bad, = rp.extract.iter_functions(changed)
+        assert rp.store_plan(bad) is None
+        chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"
+                      f"theorem cert_{i} : Reduced.checkPlan Bad{i}.fn_write_loop "
+                      f"(Reduced.storePlan {plan['cuts']}) = false := by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
 
 
 def main():
+    store_payloads()
     loop_bounds()
     text = (HERE / "selectors.ll").read_text()
     functions = {f["name"]: f for f in rp.extract.iter_functions(text)}

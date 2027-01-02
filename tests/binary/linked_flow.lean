@@ -14,6 +14,12 @@ example : decode [0x08, 0xc1] = some (.user ⟨.bin .or .b (.reg .rcx) (.reg .ra
   by decide +kernel
 example : decode [0x66, 0xc1, 0xc0, 8] = some (.user ⟨.rot .rol .w (.reg .rax) (.imm8 8), 4⟩) :=
   by decide +kernel
+example : decode [0xf5] = some (.user ⟨.flagop .cmc, 1⟩) := by decide +kernel
+example : decode [0xf8] = some (.user ⟨.flagop .clc, 1⟩) := by decide +kernel
+example : decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kernel
+#guard (decode [0xf5, 0x90]).isNone
+#guard (decode [0xf8, 0xc3]).isNone
+#guard (decode [0xf9, 0x90]).isNone
 #guard (decode [0x41, 0x0f, 0x94]).isNone
 #guard (decode [0x66, 0xc1, 0xc0]).isNone
 #guard (decode [0x0f, 0x43, 0xc1, 0xc3]).isNone
@@ -34,6 +40,18 @@ example : Verified 100 0 (caller ++ resumeAt ++ callee) true :=
 #guard !check (caller ++ resumeAt ++ [((106, false), [0xc3])]) true 100
 #guard !check [((0, false), [0x75, 0xfe])] false 0
 #guard !check [((0, false), [0x75, 1]), ((2, false), [0xc3])] false 0
+#guard check [((0, false), [0xf5]), ((1, false), [0xc3])] false 0
+#guard check [((0, false), [0xf8]), ((1, false), [0xc3])] false 0
+#guard check [((0, false), [0xf9]), ((1, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf5, 0x90]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf8, 0x90]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf9, 0x90]), ((2, false), [0xc3])] false 0
+example : Verified 0 0 [((0, false), [0xf5]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
+example : Verified 0 0 [((0, false), [0xf8]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
+example : Verified 0 0 [((0, false), [0xf9]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
 
 end FlowTest
 
@@ -76,3 +94,33 @@ example : Verified 0 0
   verified (by decide +kernel)
 
 end CountedBranchTest
+
+namespace FrameEpilogueTest
+open Solver.Certificate.LinkedFlow
+
+-- PUSH immediates are sign-extended to a quadword.
+private def opOf (bs : List UInt8) : Option Op :=
+  (Solver.Certificate.LinkedFlow.decode bs).map Action.op
+
+example : opOf [0x6a, 0xff] = some (.push .q (.imm (-1))) := by decide +kernel
+example : opOf [0x68, 0x78, 0x56, 0x34, 0x92] =
+    some (.push .q (.imm 0xffffffff92345678)) := by decide +kernel
+example : opOf [0xc9] = some .leave := by decide +kernel
+#guard (Solver.Certificate.LinkedFlow.decode [0x6a]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x68, 0, 0, 0]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x66, 0x6a, 1]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x66, 0xc9]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0xc9, 0x90]).isNone
+
+-- push $1; leave; ret
+private def framed : Code :=
+  [((0, false), [0x6a, 1]), ((2, false), [0xc9]), ((3, false), [0xc3])]
+
+example : Verified 0 0 framed true := verified (by decide +kernel)
+#guard !check framed false 0
+#guard !check (framed.take 2) true 0
+-- LEAVE moves RSP off the saved return word of a callee.
+#guard !check [((0, false), [0xe8, 1, 0, 0, 0]), ((5, false), [0xc3]),
+  ((6, true), [0xc9]), ((7, true), [0xc3])] true 0
+
+end FrameEpilogueTest

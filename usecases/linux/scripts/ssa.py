@@ -53,17 +53,14 @@ def lowered(fn):
     A cast can lose pointer provenance, and an untracked member is any word or
     poison, so only properties that hold for every register value may use this.
     """
-    pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
-             if i["op"] == "call" and "checked" in i}
-    pairs |= {i["result"] for _, ins in fn["blocks"] for i in ins
-             if i["op"] == "insertvalue" and "idx" in i and i["v"] in pairs}
     def accepts(ins):
         if "pointer_bits" in ins:
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return (ins["op"] in ("extractvalue", "insertvalue")
-                and (("idx" in ins and ins["v"] in pairs) or "member" in ins))
+        # A member of a checked pair reads a field; any other member is
+        # arbitrary, and both run to completion.
+        return ins["op"] in ("extractvalue", "insertvalue") and ("idx" in ins or "member" in ins)
 
     return accepts
 

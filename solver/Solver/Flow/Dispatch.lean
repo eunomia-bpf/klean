@@ -135,11 +135,24 @@ theorem other {n m : String} (v : Scalar) (ne : m ≠ n) :
 /-- Insertion writes only the pair table, so every register keeps its value. -/
 private theorem insertvalue_get {r t : Rt} {name : Option String} {src ins : Val}
     {idx : Nat} {m : String}
-    (step : applyInstr r name (.insertvalue src ins idx) = some t) : t.get m = r.get m := by
+    (step : applyInstr r name (.insertvalue src ins idx) = some t)
+    (ne : name ≠ some m) : t.get m = r.get m := by
   simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at step
   obtain ⟨x, hx, ht⟩ := step
-  simp only [Rt.get]
-  rw [Rt.insertPair_regs ht]
+  cases found : r.insertPair src x idx name with
+  | some u =>
+    rw [found] at ht
+    obtain ⟨rfl⟩ := Option.some.inj ht
+    simp only [Rt.get]
+    rw [Rt.insertPair_regs found]
+  | none =>
+    rw [found] at ht
+    obtain ⟨rfl⟩ := Option.some.inj ht
+    show (r.havoc name).get m = r.get m
+    unfold Rt.havoc
+    cases hname : name with
+    | none => rfl
+    | some n => exact other _ (fun e => ne (hname.trans (congrArg some e.symm)))
 
 theorem keep {name : Option String} {i : Instr} {m : String}
     (ok : supported i = true) (step : applyInstr r name i = some t)
@@ -150,7 +163,7 @@ theorem keep {name : Option String} {i : Instr} {m : String}
     | some n => exact other v (Ne.symm (fun e => ne (congrArg some e)))
   cases i <;> simp only [supported, Bool.false_eq_true] at ok
   all_goals first
-    | exact insertvalue_get step
+    | exact insertvalue_get step ne
     | skip
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,

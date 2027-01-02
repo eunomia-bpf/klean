@@ -1939,8 +1939,21 @@ private theorem keep {name : Option String} {m : String}
   case insertvalue src insert idx =>
     simp only [applyInstr, Option.bind_eq_bind] at run
     obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp run
-    simp only [Rt.get]
-    rw [Rt.insertPair_regs ht]
+    cases found : r.insertPair src x idx name with
+    | some u =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      simp only [Rt.get]
+      rw [Rt.insertPair_regs found]
+    | none =>
+      rw [found] at ht
+      obtain ⟨rfl⟩ := Option.some.inj ht
+      cases hname : name with
+      | none => rfl
+      | some n =>
+        have hne : m ≠ n := fun e => ne (hname.trans (congrArg some e.symm))
+        show (r.set n _).get m = r.get m
+        exact other _ hne
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at run

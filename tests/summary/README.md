@@ -81,13 +81,93 @@ phi copies and checks for intervening redefinitions. An arbitrary load
 cannot establish the counter's value. The bounds use the full word
 range and may be much larger than a tight trip count.
 
-The proposer requires the update and the final comparison in the
-latch. It leaves nested cycles, pointer-only recurrences and unrelated
-selectors to other searches. Linear certificates additionally have
-`ranking: "linear"` and prove `LoopBound.Verified` for arbitrary
-argument lists. They give a bound on steps, including faulting runs.
+The proposer checks the latch update and final comparison. Signed lower
+guards can justify unsigned countdowns when they exclude the negative
+half and cover the stride. A positive logical right shift decreases a
+nonzero counter. An AND consuming a decrement, as in `x & (x - 1)`, can
+only reduce the result further. The checker follows both operands through
+the actual register writes.
 
-### Replaying the release snapshots
+A positive constant GEP can use an unsigned comparison of the old
+`ptrtoint` offset against an end offset. The update and cast must read the
+same incoming pointer. The checker computes byte displacement from the
+element layout. A variable end permits a unit step. Larger strides need a
+constant bound leaving room before offset wrap. Cross-block pointer order,
+unrelated loads and the size of an unknown allocation supply no progress
+fact. General pointer inequality remains outside this rule.
+
+For a nested component the search removes an outer back edge and checks
+the remaining cyclic components for independent inner latches. A plan
+with `ranking` set to `lexicographic` uses two ranks. Its Nat budget is
+`base + innerScale * innerRank + outerScale * outerRank`. While the outer
+rank is preserved, the inner payment covers the current block. Restarting
+the inner loop spends an outer decrease or a separately prepaid reset.
+The outer scale includes initialization and the entire inner range. Every
+reachable branch, including early exits, has to pay for its successor.
+The checker proves strict descent of total credit by strong induction.
+
+### Zero-visit replay for #1016
+
+Run the following once per IR directory at `edb352b5` and again with the
+new checker, using distinct output paths. These snapshots use Clang
+19.1.7 and the minimal x86-64 Linux build.
+
+```sh
+LEAN_NUM_THREADS=1 lake build Solver.Certificate.LoopBound Solver.Certificate.InductiveBound
+LEAN_NUM_THREADS=1 python3 solver/flow/solve.py --work-dir "$IR" \
+    --step-only --loop-visits 0 --cutpoints "$OUT.json"
+```
+
+The denominator counts each (IR file, function) with a cyclic CFG
+component once, including self-edges, unsupported instructions and
+unreachable cycles. Classification precedes filtering. The numerator
+requires a kernel proof and AxiomGate audit of the emitted function. Count
+JSONL rows with an `induction` field in either plan. An inner and outer
+loop in one function contribute one receipt.
+
+* `StepBound` retains the internal-body requirement of `LoopBound.Verified`.
+  The table counts just its inductive rows. Acyclic receipts are excluded.
+* `CallerBound` proves `LoopBound.Responding` for named calls. Every response,
+  including poison or a fault, is covered by `Within`. The caller pays one
+  step for the call. The bound excludes work inside callees and makes no
+  assumption that a callee terminates. Assembly, indirect calls and
+  unresolved operands do not qualify for this extension.
+* Both prove the same selected-CPU caller budget. The `Loops` summary
+  reports their disjoint counts as `Internal` and `Responding`. `Inductive`
+  sums them. `Nested` is a subset. The ordinary `StepBound` property totals
+  remain separate from the direct-call results.
+
+| Snapshot | IR files | Extracted | Cyclic | Before internal | After internal | Direct callers | All inductive / cyclic | Nested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 1,317 | 1,843 | 362 | 14 (3.87%) | 15 (4.14%) | 27 | 42/362 (11.60%) | 1 |
+| BusyBox 1.37.0 | 148 | 676 | 224 | 4 (1.79%) | 4 (1.79%) | 2 | 6/224 (2.68%) | 0 |
+| Linux 7.4 | 773 | 16,979 | 4,425 | 96 (2.17%) | 107 (2.42%) | 287 | 394/4,425 (8.90%) | 30 |
+| Total | 2,238 | 19,498 | 5,011 | 114 (2.27%) | 126 (2.51%) | 316 | 442/5,011 (8.82%) | 31 |
+
+All 114 baseline inductive receipts replayed again. The earlier 117
+figure includes three more Linux functions than this baseline. At
+`edb352b5` the Linux search proposed 99 and the existing unsupported-value
+filter excluded three before replay. Of the 31 nested proofs, 11 are
+internal and 20 are direct callers. The three new sweeps took 28, 4 and
+223 seconds respectively in one single-threaded run.
+
+The existing internal checker accepts one musl receipt containing an
+unsized access placeholder in both runs. This is a bound on emitted SSA.
+It gives no evidence about the width of the original access.
+
+The table below groups functions lacking an inductive receipt, before
+and after, using the first matching column from left to right. Unresolved
+covers emitted extra instructions, unsupported operands and unsized
+accesses. Control covers switch, invoke and callbr. The last column
+includes local recurrences for which search found no complete ranking.
+
+| Snapshot | Unresolved | Control | Inline assembly | Indirect calls | Other direct calls | Remaining local |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl | 89 → 89 | 63 → 63 | 44 → 44 | 21 → 21 | 114 → 87 | 17 → 16 |
+| BusyBox | 20 → 20 | 48 → 48 | 12 → 12 | 7 → 7 | 108 → 106 | 25 → 25 |
+| Linux | 1,292 → 1,292 | 518 → 518 | 933 → 933 | 197 → 197 | 1,162 → 875 | 227 → 216 |
+
+### Earlier release comparison for #1087
 
 Use the same Clang 19.1.7 IR for each pair of runs. The Linux snapshot
 uses the x86-64 minimal build. Run once per IR directory and budget

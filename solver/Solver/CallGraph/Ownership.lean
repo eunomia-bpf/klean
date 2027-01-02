@@ -1,6 +1,6 @@
 import Solver.CallGraph.SccSummary
 import Solver.Certificate.FlowOwnership
-import Solver.EndToEnd.CallFrame
+import Solver.Flow.CallFrame
 
 namespace Solver.CallGraph
 open Solver.Core Solver.EndToEnd Klean.Flow Solver.Certificate.FlowOwnership Iris

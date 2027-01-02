@@ -11,6 +11,7 @@ from urllib.parse import quote
 import cache
 import reduced_product as rp
 import scc_summary
+import forward
 from forward import intrinsic
 from summary import extract
 
@@ -24,6 +25,8 @@ PROPERTIES = {
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
 # Write exclusion over read-only inline assembly, conditional on instruction binding.
 TEMPLATES = "template_read_only"
+# Cyclic functions, so no row overlaps the acyclic step-bound search.
+LOOPS = "loop_step_bounds"
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
@@ -160,6 +163,13 @@ def returning_step_plan(fn):
     return None
 
 
+def loop_step_plan(fn):
+    """Budgets for call-free loops whose edge certificates Lean can check directly."""
+    plan = forward.solve(fn).get("StepBound")
+    # An acyclic graph yields a (ranks, limit) pair, which step_plan covers.
+    return plan if isinstance(plan, dict) else None
+
+
 def store_sources(fn, *, calls=False):
     """Infer a register invariant backwards from every store, including loop bodies."""
     if not fn["blocks"] or fn["blocks"][0][0] != "entry":
@@ -270,6 +280,8 @@ def plans(fn):
     if bound := step_plan(fn):
         ranks, limit = bound
         result["step_bounds"] = dict(ranks=ranks, limit=limit)
+    elif loop := loop_step_plan(fn):
+        result[LOOPS] = loop
     if sources := store_sources(fn):
         keys, reads, counts = sources
         result["defined_stores"] = dict(registers=keys, loads=counts["load"], stores=counts["store"],
@@ -335,6 +347,8 @@ def candidates(work, build, pack, inventory):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue
+            if extract.UNSUPPORTED in definition:
+                proposed.pop(LOOPS, None)
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
                 proposed.pop("returning_access_order", None)
@@ -350,6 +364,8 @@ def certificate(i, name, key, plan):
     if key == TEMPLATES:
         return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
                 "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
+    if key == LOOPS:
+        return forward.statement(i, name, "StepBound", plan)
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
     base = RETURNING.get(key, key)
@@ -377,6 +393,8 @@ def check(batch, guard=None):
     templates = any(TEMPLATES in proposed for _, _, proposed in batch)
     if templates:
         code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
+    if any(LOOPS in proposed for _, _, proposed in batch):
+        code.insert(len(code) - 1, "import Solver.Certificate.InductiveBound\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -402,7 +420,7 @@ def tiers(total, counts):
 
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES]}
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES, LOOPS]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -436,6 +454,12 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    result["step_bounds"]["loops"] = dict(
+        property="upper bound on steps by the executing LLVM CPU, functions with ranked loops",
+        theorem="Solver.Certificate.LoopBound.Verified",
+        machine="Klean.Llvm.Effect.Hardware.machine",
+        tiers=tiers(inventory["functions_extracted"], totals[LOOPS]),
+        receipts_sha256=sha256(paths[LOOPS].read_bytes()).hexdigest())
     result["read_only"]["read_templates"] = dict(
         property="no RAM or MMIO writes by own steps and recognized read templates; "
                  "callee writes excluded",

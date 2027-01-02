@@ -79,6 +79,7 @@ def propose(elf, ranges, path, *, listing=None):
     whole = {}
     edges = {}
     sources = {}
+    internal_edges = defaultdict(list)
     entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
@@ -88,7 +89,9 @@ def propose(elf, ranges, path, *, listing=None):
             internal = branched = external = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
-                internal |= addr in jumps and pc <= jumps[addr] < end
+                if addr in jumps and pc <= jumps[addr] < end:
+                    internal = True
+                    internal_edges[addr, jumps[addr]].append((pc, size))
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
                 if conditional and addr in branches and not pc <= branches[addr] < end:
@@ -113,6 +116,47 @@ def propose(elf, ranges, path, *, listing=None):
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        # Internal direct jumps need no partition of the rest of the symbol.
+        # A conditional destination also proposes both of its successors.
+        spans = dict(jump={}, fork={})
+        missed = dict(jump=Counter(), fork=Counter())
+        conditionals = 0
+        for (addr, target), owners in sorted(internal_edges.items()):
+            fork = target in branches
+            conditionals += fork
+
+            def skip(reason):
+                missed["jump"][reason] += 1
+                if fork:
+                    missed["fork"][reason] += 1
+
+            if len(owners) != 1:
+                skip("ambiguous_extent")
+                continue
+            low, high = owners[0][0], sum(owners[0])
+
+            def whole_window(at):
+                return low <= at and at in insns and at + len(insns[at]) <= high
+
+            if not whole_window(addr) or not whole_window(target):
+                skip("no_complete_instruction")
+                continue
+            out_spans = [addr, target, len(insns[addr]), len(insns[target])]
+            print("jump", *out_spans, file=out)
+            spans["jump"][addr, target] = owners[0], [insns[addr], insns[target]], ()
+            if not fork:
+                continue
+            successors = branches[target], target + len(insns[target])
+            if not all(map(whole_window, successors)):
+                missed["fork"]["no_complete_successor"] += 1
+                continue
+            for at in successors:
+                out_spans += [at, len(insns[at])]
+            print("fork", *out_spans, file=out)
+            spans["fork"][addr, target] = owners[0], [
+                insns[at] for at in (addr, target, *successors)], successors
+        jump_proposals = dict(spans=spans, missed=missed,
+                              total=dict(jump=len(internal_edges), fork=conditionals))
         landings = {}
         for target in sorted({target for _, target in edges}):
             if target in entries and target in insns:
@@ -124,7 +168,7 @@ def propose(elf, ranges, path, *, listing=None):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, jump_proposals
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -458,7 +502,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
         return report
     listing = disassemble(elf)
     resumed = None if ports_only else continuation_writes(elf, work, ranges, listing, raw)
-    proposals, whole, ports, gates, edges, sources, landings = propose(
+    proposals, whole, ports, gates, edges, sources, landings, jumps = propose(
         elf, ranges, spans, listing=listing)
     del listing
     # Snapshot before the replay loop pops accepted proposals out of `whole`.
@@ -484,6 +528,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
     writes = {}
     ranked = {}
     checked_sources, checked_landings, exclusions = {}, {}, {}
+    checked_jumps = dict(jump=[], fork=[])
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -494,6 +539,12 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind in checked_jumps:
+                owner, expected, successors = jumps["spans"][kind].pop((pc, detail))
+                if parts != expected:
+                    raise ValueError("inconsistent internal jump windows")
+                checked_jumps[kind].append((owner, (pc, detail, *successors), parts))
+                continue
             if kind == "exclusion":
                 key = pc, detail
                 if sources[key] != parts or key in exclusions:
@@ -558,6 +609,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
                              theorem=name, residual=[], **extra))
     conditional, external = replay_exits(
         elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
+    internal, forks = (replay_jumps(elf, work, ranges, jumps, checked_jumps, kind)
+                       for kind in ("jump", "fork"))
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True,
                                   internal_jump_proposals=internal_jump_proposals)
@@ -572,6 +625,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
         translated=instruction_fetch, writes=write_report, interleaved=interleaved,
         range_bound=range_report, conditional_targets=conditional, conditional_write_exclusion=external,
         continuation_writes=resumed,
+        internal_jumps=internal, jump_branches=forks,
         property="Sequential memory preservation through first return or direct jump",
         unit="distinct nonempty STT_FUNC range", exits=counts,
         open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)))
@@ -693,6 +747,74 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
         len({key for origins in edges.values() for key in origins}),
         property="Sequential memory preservation through RET, direct JMP or taken external Jcc",
         unit="distinct STT_FUNC range with an external conditional edge")
+
+
+def replay_jumps(elf, work, ranges, proposals, checked, kind):
+    """Bind each window of an internal jump to one sized symbol and its segment."""
+    module, stem, prop = dict(
+        jump=("Jump", "InternalJumps",
+              "Direct jump and destination execution inside one loaded function"),
+        fork=("Fork", "JumpBranches",
+              "Internal direct jump to Jcc with a complete instruction at the selected successor"),
+    )[kind]
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    missed = Counter(proposals["missed"][kind])
+    missed["rejected"] = len(proposals["spans"][kind])
+    groups = defaultdict(lambda: defaultdict(list))
+    for owner, ats, parts in checked[kind]:
+        text = pointers.locate(loads, *owner)
+        if not text or not text[2] & 1 or owner not in symbols:
+            missed["unbound_range"] += 1
+            continue
+        groups[text[0]][owner].append((ats, parts))
+
+    def claim(ats, parts):
+        slices = [f"⟨{at}, {list(bs)}⟩" for at, bs in zip(ats, parts, strict=True)]
+        jump = f"⟨{slices[0]}, {slices[1]}⟩"
+        return jump if kind == "jump" else f"⟨{jump}, {slices[2]}, {slices[3]}⟩"
+
+    proof = work / f"{stem}.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedRange", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for seg, owners in groups.items():
+            owners = list(owners.items())
+            for start in range(0, len(owners), 16):
+                name = f"{kind}s{seg}_{start}"
+                batch = []
+                for (base, size), edges in owners[start:start+16]:
+                    table, slot = symbols[base, size]
+                    claims = []
+                    for ats, parts in edges:
+                        pc, target = ats[:2]
+                        claims.append(claim(ats, parts))
+                        row = dict(pc=hex(pc), target=hex(target), branch=parts[0].hex(),
+                                   first=parts[1].hex(), source=hex(base), extent=size,
+                                   symbols=sorted(ranges[base, size]), table=table, symbol=slot,
+                                   theorem=name, residual=[])
+                        if kind == "fork":
+                            row.update(taken=hex(ats[2]), taken_first=parts[2].hex(),
+                                       fall=hex(ats[3]), fall_first=parts[3].hex())
+                        rows.append(row)
+                    batch.append(f"(⟨{table}, {slot}, {base}, {size}⟩, [{', '.join(claims)}])")
+                print(f"def {name}Rows : List (Entry × List {module}) := [{', '.join(batch)}]",
+                      f"theorem {name} : ∀ row ∈ {name}Rows, ∀ x ∈ row.2, "
+                      f"{module}.Receipt binary image row.1 x :=",
+                      f"  {module}.batch parsed ok{seg} mem{seg} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "internal jump audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    return receipt_report(
+        proof, work / f"{stem}.jsonl", rows, proposals["total"][kind], property=prop,
+        unit="distinct internal direct edge (jump address, target address)",
+        backward=sum(int(r["target"], 16) <= int(r["pc"], 16) for r in rows),
+        missed=+missed)
 
 
 def replay_symbols(elf, work, ranges, candidates, *, bounds, internal_jump_proposals=None):

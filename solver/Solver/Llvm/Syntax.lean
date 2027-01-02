@@ -126,7 +126,8 @@ inductive Instr where
   | gep (elem : Ty) (base : Val) (steps : List GepStep)
   | load (elem : Ty) (ptr : Val) (align : Nat)
   | store (elem : Ty) (ptr : Val) (value : Val) (align : Nat)
-  | alloca (elem : Ty) (count : Option Val)
+  /-- `countBits` is the declared width of the unsigned element count. -/
+  | alloca (elem : Ty) (count : Option Val) (countBits : Bits := 64)
   | phi (ty : Ty) (incoming : List (Val × String))
   | call (c : Call)
   | extractvalue (v : Val) (idx : Nat)

@@ -1920,11 +1920,11 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
           rw [hx] at hu
           cases hu
           exact fitu
-    case alloca ty count =>
+    case alloca ty count bits =>
       subst b
       cases count <;> simp [applyInstr, Option.bind_eq_some_iff] at run
-      · subst t; exact bind _ trivial
       · obtain ⟨_, _, rfl⟩ := run; exact bind _ trivial
+      · obtain ⟨_, _, _, _, rfl⟩ := run; exact bind _ trivial
     case gep elem base steps =>
       split at fact <;> try contradiction
       rename_i ok

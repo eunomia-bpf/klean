@@ -269,3 +269,7 @@ class ConsoleTest(unittest.TestCase):
             self.assertEqual(fragment["resume"], ip)
             self.assertEqual(fragment["bias"] + fragment["pc"] +
                              sum(map(len, fragment["chunks"])), ip)
+
+
+if __name__ == "__main__":
+    unittest.main()

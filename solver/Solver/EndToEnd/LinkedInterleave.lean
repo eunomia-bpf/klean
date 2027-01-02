@@ -1,6 +1,6 @@
 import Solver.Core.Progress
-import Solver.EndToEnd.LinkedGraph
-import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedBound
+import Solver.Certificate.LinkedPointer
 
 /-! Linked ranges under interference. Between any two instructions of the
 selected CPU, the rest of the machine may change data memory and registers

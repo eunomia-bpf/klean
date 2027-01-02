@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Bounds through internal direct jumps, on the original executable store. -/
 namespace Solver.EndToEnd.LinkedRange

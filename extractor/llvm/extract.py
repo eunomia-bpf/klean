@@ -1764,6 +1764,10 @@ def lean_ty(x):
     return "Ty.ptr"
 
 
+# LLVM names cannot spell this register, so reading it has no result.
+UNSUPPORTED = '(Val.reg "<unsupported>")'
+
+
 def lean_val(x, bits=64):
     if x is None:
         return "Val.undef"
@@ -1788,7 +1792,11 @@ def lean_val(x, bits=64):
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
-    return "Val.undef"
+    # Metadata arguments annotate a call and carry no run-time value.
+    if x.startswith("metadata "):
+        return "Val.undef"
+    # Val.undef evaluates to zero, which an unread expression need not equal.
+    return UNSUPPORTED
 
 
 def iw(ty, default=64):
@@ -1863,6 +1871,29 @@ def lean_call(ins):
     ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
+
+# `lean_val` reads a prefix, so a stored value must be one of these in full.
+# A global's address is omitted: an 8-byte store drops its block number.
+STORED = rf"%{SYMBOL}|-?[0-9]+|null|zeroinitializer|undef|poison|true|false"
+
+
+def memory_operands(raw):
+    """Return the type, stored value and address of a load or store, if read."""
+    kind, _, body = raw.partition(" ")
+    body = re.sub(r"^(?:\s*(?:atomic|volatile)\b)*\s*", "", body)
+    parts = [part.strip() for part in split_top(body)]
+    if len(parts) < 2 or not parts[1].startswith("ptr "):
+        return None
+    address = parts[1][4:].strip()
+    # The scalar replay does not model ordering. Loads drop it; ordered stores
+    # stay unread.
+    suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
+    if kind == "load":
+        return parts[0], None, re.sub(suffix, "", address)
+    if re.search(suffix, address):
+        return None
+    ty, end = read_ty(parts[0], 0)
+    return ty, parts[0][end:].strip(), address
 
 def lanewise(ins):
     """True when the operation computes one value per vector lane."""
@@ -1958,18 +1989,15 @@ def emit_insn(ins, entry_slot=None):
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
     elif op == "load":
-        raw = ins.get("raw", "")
-        m = re.match(r"^load(?:\s+(?:volatile|atomic))?\s+(.*?),\s*ptr\s+(.*?)(?:,\s*align.*|,\s*!.*)?$", raw)
-        ty = m.group(1).strip() if m else "i64"
-        ptr = m.group(2).strip() if m else "undef"
+        ty, _, ptr = memory_operands(ins.get("raw", "")) or ("i64", None, "undef")
         body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
     elif op == "store":
-        raw = ins.get("raw", "")
-        m = re.match(r"^store(?:\s+(?:volatile|atomic))?\s+(.*?)\s+([~%A-Za-z0-9_.$-]+(?:\([^)]*\))?),\s*ptr\s+([~%A-Za-z0-9_.$-]+)(?:,\s*align.*|,.*)?$", raw)
-        if m:
-            ty, value, ptr = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-        else:
-            ty, value, ptr = "i64", "undef", "undef"
+        operands = memory_operands(ins.get("raw", ""))
+        # Address and value `undef` give an unread store no result.
+        if (operands is None or not re.fullmatch(STORED, operands[1])
+                or lean_val(operands[2]) == UNSUPPORTED):
+            operands = "i64", "undef", "undef"
+        ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
         raw = ins.get("raw", "")

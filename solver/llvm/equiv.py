@@ -260,7 +260,10 @@ def definition(fn, name):
                     raise ValueError(f"unsupported relational type: {ins[key]}")
     out = io.StringIO()
     extract.emit_lean_fn(out, dict(fn, name=name))
-    return out.getvalue().partition("\ndef asmSites_")[0] + "\n"
+    body = out.getvalue().partition("\ndef asmSites_")[0] + "\n"
+    if extract.UNSUPPORTED in body:
+        raise ValueError(f"{fn['name']}: unsupported relational operand")
+    return body
 
 
 def posted_prefix(functions, teardown, patterns):

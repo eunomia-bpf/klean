@@ -439,6 +439,35 @@ def signed_guard(s, width, cut, below):
     return Span(pieces[0].lo, pieces[-1].hi) if pieces else s
 
 
+def counter_floor(update, test, side):
+    """Zero denotes a defined no-wrap increase. Otherwise the continuing
+    branch must imply at least one full stride before the next decrement."""
+    ty, value = update["ty"], update["rhs"]
+    if (ty != test["ty"] or not ty.startswith("i") or not ty[1:].isdigit()
+            or not value.lstrip("-").isdigit()):
+        return None
+    width = int(ty[1:])
+    modulus = 1 << width
+    step = int(value) % modulus
+    if not step or not width:
+        return None
+    if update["op"] == "add" and update.get("flags", {}).get("nuw"):
+        return 0
+    stride = modulus - step if update["op"] == "add" else step
+    literal = test["rhs"]
+    if not literal.lstrip("-").isdigit():
+        return None
+    k = int(literal) % modulus
+    pred = test["pred"]
+    if (pred, side) in (("ne", True), ("eq", False)):
+        return stride if k == 0 and stride == 1 else None
+    if (pred, side) in (("ugt", True), ("ule", False)):
+        return stride if k + 1 >= stride else None
+    if (pred, side) in (("uge", True), ("ult", False)):
+        return stride if k >= stride else None
+    return None
+
+
 def guard_bounds(test, selector, env):
     """Refine the compared register only when its full word fits the comparison."""
     pred = test.get("pred")
@@ -745,7 +774,8 @@ def propose(fn, bindings, posts, *, selectors=True):
         deps = {name: i for name, i in deps.items() if name in used}
     results = []
     cuts = infer(fn, {name: posts[i] for name, i in deps.items()}, results, selectors=selectors)
-    if cuts is None:
+    # Lean cannot replay an operand which has no result.
+    if cuts is None or extract.UNSUPPORTED in declaration(fn):
         return None
     post = None
     if results and None not in results:

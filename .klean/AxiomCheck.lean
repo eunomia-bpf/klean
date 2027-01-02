@@ -51,6 +51,7 @@ import Solver.Flow.SSA
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
+import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
 import Solver.Flow.StepBound
@@ -113,6 +114,7 @@ import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
 import Solver.Isa.FaultMove
+import Solver.Isa.FaultUpdate
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
@@ -263,6 +265,12 @@ run_meta do
     ``Solver.Isa.FaultMove.success,
     ``Solver.Isa.FaultMove.denied,
     ``Solver.Isa.FaultMove.precise,
+    ``Solver.Isa.FaultMove.refused,
+    ``Solver.Isa.FaultUpdate.Update.checked,
+    ``Solver.Isa.FaultUpdate.simulation,
+    ``Solver.Isa.FaultUpdate.success,
+    ``Solver.Isa.FaultUpdate.precise,
+    ``Solver.Isa.FaultUpdate.effect,
     ``Solver.Isa.FaultMove.resume,
     ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,
@@ -316,6 +324,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handler.restores,
     ``Solver.EndToEnd.FullWrite.Handler.loaded,
     ``Solver.EndToEnd.FullWrite.Handled.ready,
+    ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -458,6 +467,10 @@ run_meta do
     ``Solver.Certificate.LockCmpxchg.sub_zero,
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
+    ``Solver.Isa.LockedAtomic.atomic,
+    ``Solver.Isa.LockedAtomic.realizable,
+    ``Solver.Isa.LockedAtomic.step_mem,
+    ``Solver.Isa.LockedAtomic.receipt,
     ``Solver.Isa.ReadTemplate.frame,
     ``Solver.Isa.ReadTemplate.witness_encodes,
     ``Solver.Isa.ReadTemplate.EncodesList_witness,

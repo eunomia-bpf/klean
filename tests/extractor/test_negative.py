@@ -241,5 +241,120 @@ class NegativeLeanChecks(unittest.TestCase):
             ssa.check([(dict(name=fn["name"]), emit(tampered), {"defined_stores": good})])
 
 
+class NegativeAggregateAndPhiPlans(unittest.TestCase):
+    def test_checked_extract_stores_no_defined_stores(self):
+        # An extractvalue from a checked pair is untracked once stored: the
+        # pair's fields are only known inside the pair, not as a register
+        # invariant, so no defined-stores plan is proposed.
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)\n"
+            "  %v = extractvalue { i32, i1 } %s, 0\n  store i32 %v, ptr %p\n  ret i32 %v")))
+        # An out-of-range field index is unmodelled, not a defined field.
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)\n"
+            "  %v = extractvalue { i32, i1 } %s, 2\n  store i32 %v, ptr %p\n  ret i32 %v")))
+        # Extracting from a non-pair register is unmodelled too.
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %v = extractvalue { i32, i1 } %x, 0\n  store i32 %v, ptr %p\n  ret i32 %v")))
+        # A poison checked pair extracts poison, not a defined value.
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 poison, i32 1)\n"
+            "  %v = extractvalue { i32, i1 } %s, 0\n  store i32 %v, ptr %p\n  ret i32 %v")))
+
+    def test_insertvalue_out_of_range_still_read_only(self):
+        # An out-of-range insertvalue is havoc, but havoc writes no memory, so
+        # the read-only and step-bound plans survive.
+        plans = ssa.plans(parse("  %s = insertvalue { i32, i1 } poison, i32 1, 2\n  ret i32 %x"))
+        self.assertIn("read_only", plans)
+        self.assertIn("step_bounds", plans)
+
+    def test_phi_with_only_constants_defined_stores(self):
+        # A phi whose incoming values are all constants is defined; the
+        # tampered undef/poison versions drop the plan.
+        self.assertIn("defined_stores", ssa.plans(parse(
+            "  %v = phi i32 [ 1, %entry ], [ 2, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v",
+            decl="define i32 @f(ptr %p)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %v = phi i32 [ undef, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v",
+            decl="define i32 @f(ptr %p)")))
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %v = phi i32 [ poison, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v",
+            decl="define i32 @f(ptr %p)")))
+        # A phi fed by a register is not proved constant.
+        self.assertNotIn("defined_stores", ssa.plans(parse(
+            "  %v = phi i32 [ %x, %entry ]\n  store i32 %v, ptr %p\n  ret i32 %v")))
+
+    def test_switch_on_poison_or_undef_drops_all_plans(self):
+        # A poison/undef switch discriminant has no modelled successor, so
+        # the plain search refuses the function outright.
+        self.assertEqual(ssa.plans(parse(
+            "  switch i32 poison, label %d [ i32 1, label %one ]\nd:\n  ret i32 0\none:\n  ret i32 1")), {})
+        self.assertEqual(ssa.plans(parse(
+            "  switch i32 undef, label %d [ i32 1, label %one ]\nd:\n  ret i32 0\none:\n  ret i32 1")), {})
+        self.assertIn("read_only", ssa.plans(parse(
+            "  switch i32 %x, label %d [ i32 1, label %one ]\nd:\n  ret i32 0\none:\n  ret i32 1")))
+
+    def test_invoke_drops_all_plans(self):
+        fn = parse("  invoke void @ext(i32 %x) to label %ok unwind label %err\nok:\n  ret i32 %x\nerr:\n  ret i32 0")
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertEqual(ssa.returning_plans(fn), {})
+
+    def test_callbr_drops_plain_plans(self):
+        # An inline-assembly `callbr` is no plain terminator: the scalar
+        # searches refuse it. Only the `goto_step_bounds` search, which
+        # models resumable asm gotos, may propose a budget for it.
+        fn = parse('  callbr void asm sideeffect "", "!i"(i32 %x) to label %ok [label %skip]\nok:\n  ret i32 %x\nskip:\n  ret i32 0')
+        self.assertEqual(ssa.plans(fn), {})
+        returning = ssa.returning_plans(fn)
+        self.assertEqual(set(returning), {"goto_step_bounds"})
+        self.assertEqual(returning["goto_step_bounds"], {"ranks": {"entry": 1}, "limit": 2})
+        # A callbr with a result is not a resumable goto, so no search proposes.
+        fn = parse('  %v = callbr i32 asm sideeffect "r", "=r"() to label %ok [label %skip]\nok:\n  ret i32 %v\nskip:\n  ret i32 0')
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertEqual(ssa.returning_plans(fn), {})
+
+    def test_memset_is_returning_only(self):
+        # A memory intrinsic writes, so only the returning search (which
+        # excludes callee writes from its claim) may propose a plan.
+        fn = parse("  call void @llvm.memset.p0.i32(ptr %p, i8 65, i32 4, i1 false)\n  ret i32 %x")
+        self.assertEqual(ssa.plans(fn), {})
+        self.assertIn("returning_step_bounds", ssa.returning_plans(fn))
+
+
+class NegativeAggregateChecks(unittest.TestCase):
+    def test_claimed_defined_stores_for_checked_extract_rejected(self):
+        fn = parse("  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)\n"
+                   "  %v = extractvalue { i32, i1 } %s, 0\n  store i32 %v, ptr %p\n  ret i32 %v")
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"defined_stores": {"registers": ["v"], "loads": 0,
+                                            "stores": 1, "residual": []}})])
+
+    def test_tampered_freeze_undef_defined_stores_rejected(self):
+        # A frozen undef is an arbitrary word, so the certificate needs the
+        # register keyed; dropping it must not satisfy the checker.
+        fn = parse("  %v = freeze i32 undef\n  store i32 %v, ptr %p\n  ret i32 %v")
+        good = ssa.plans(fn)["defined_stores"]
+        ssa.check([(dict(name=fn["name"]), emit(fn), {"defined_stores": good})])
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn),
+                        {"defined_stores": {**good, "registers": []}})])
+
+    def test_claimed_read_only_for_store_rejected(self):
+        fn = parse("  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret i32 %v",
+                   decl="define i32 @f(ptr %p)")
+        with self.assertRaises(Exception):
+            ssa.check([(dict(name=fn["name"]), emit(fn), {"read_only": {}})])
+
+    def test_claimed_access_order_for_load_after_store_rejected(self):
+        # A load after a store in the same block is not ordered, so neither
+        # the empty nor the entry-marked certificate satisfies the checker.
+        fn = parse("  store i32 %x, ptr %p\n  %v = load i32, ptr %p\n  ret i32 %v")
+        for marked in ([], ["entry"]):
+            with self.assertRaises(Exception):
+                ssa.check([(dict(name=fn["name"]), emit(fn),
+                            {"access_order": {"marked": marked, "loads": 1, "stores": 1}})])
+
+
 if __name__ == "__main__":
     unittest.main()

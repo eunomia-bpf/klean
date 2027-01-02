@@ -45,7 +45,16 @@ manifest = ROOT / "lake-manifest.json"
 if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"):
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
 
-bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
+# `axiom`/`opaque` are declarations: they may follow declaration modifiers
+# (`private`, `protected`, `noncomputable`, `irreducible`, `macro`...), so
+# anchor on the keyword itself after a run of modifiers instead of line
+# start. `lean_code_lines` blanks strings and drops comments, so the same
+# text inside a comment or string literal never reaches this pattern.
+bad_kw = re.compile(
+    r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|'
+    r'unsafe\s+theorem|implemented_by|@\[extern)\b'
+    r'|^\s*(?:(?:private|protected|noncomputable|irreducible|macro|'
+    r'nonrec|abbrev)\s+)*(?:axiom|opaque)\b')
 
 
 # A closed Lean 4 char literal: one non-quote/non-backslash character, a

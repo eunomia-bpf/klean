@@ -2785,7 +2785,13 @@ def memory_operands(raw):
     address = ptr_match.group(1).strip()
     # The scalar replay does not model ordering. Loads drop it; ordered stores
     # stay unread.
-    suffix = r'(?:\s+syncscope\("[^"]*"\))?\s+(?:unordered|monotonic|acquire|release|seq_cst)$'
+    # LLVM accepts the syncscope either before or after the ordering, so
+    # both spellings are the suffix; stripping only the leading one let
+    # `release syncscope("device")` leak into the address and be read as
+    # a plain store.
+    suffix = (r'(?:\s+(?:unordered|monotonic|acquire|release|seq_cst)'
+              r'(?:\s+syncscope\("[^"]*"\))?|\s+syncscope\("[^"]*"\)'
+              r'\s+(?:unordered|monotonic|acquire|release|seq_cst))$')
     if kind == "load":
         return parts[0], None, re.sub(suffix, "", address)
     if re.search(suffix, address):

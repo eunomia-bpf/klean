@@ -380,10 +380,6 @@ def selected (p : Platform) (select : Select) (i : CpuId) : MachineSemantics (pl
     select s.memory a.isa.rip.toNat op ∧ ready op a ∧
     l = (effect op i a).1 ∧ t = replaceCpu s i { c with arch := (effect op i a).2 }
 
-theorem selected_step {p : Platform} {select : Select} {i : CpuId}
-    {s t : MachineState (platform p)} {l : Label} (h : (selected p select i).step s l t) :
-    (machine p select).step s l t :=
-  ⟨i, h⟩
 
 /-- Node addresses increase, so an address names at most one instruction. -/
 def ascending : Graph → Bool

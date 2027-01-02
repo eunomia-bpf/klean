@@ -50,7 +50,7 @@ inline assembly inventories.
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges `3140be61` | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges `9dac318a` | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges `bf253604` | 544 | 461 | 461 | 461 |
-| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
+| [Range-exit bound through internal direct jumps](../solver/Solver/Certificate/LinkedPointer.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
 
 The 2,530 SSA step bounds are the historical count published at
 `b28c0c4b`, on the same inventory as 1,847 at `64468253`. The 201
@@ -470,7 +470,7 @@ Their 884 instructions include 16 short and 113 near external branches.
 The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
 with the 3,053 first-transfer receipts above.
 
-[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedRange.lean) checks
+[`LinkedExit.exclusion`](../solver/Solver/Certificate/LinkedPointer.lean) checks
 the full function extent and bytes against an executable ELF mapping.
 The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
@@ -494,7 +494,7 @@ ledger `conditional-targets.jsonl` records the source and target names,
 instruction bytes, displacement, theorem and index within its batch.
 Different extents proposed for the same destination remain open.
 
-[`LinkedExit`](../solver/Solver/EndToEnd/LinkedRange.lean) checks both
+[`LinkedExit`](../solver/Solver/Certificate/LinkedPointer.lean) checks both
 function symbols and the complete source partition against one ELF64 file.
 Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
 boundary with the condition true, the byte machine and lifted graph take

@@ -513,7 +513,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
     proof = work / "ConditionalTargets.lean"
     rows, graphs = [], []
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedRange", "import Solver.AxiomGate",
+        print("import Solver.Certificate.LinkedPointer", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 32768", *header, sep="\n", file=out)
@@ -583,7 +583,8 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds, internal_jump_propo
     rows = []
     with proof.open("w") as out:
         namespace = module.removesuffix("Bound")
-        print(f"import Solver.EndToEnd.{module}\nimport Solver.AxiomGate",
+        source = "Solver.Certificate.LinkedPointer" if bounds else f"Solver.EndToEnd.{module}"
+        print(f"import {source}\nimport Solver.AxiomGate",
               f"open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.{namespace}",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *header, sep="\n", file=out)

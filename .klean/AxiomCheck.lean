@@ -36,7 +36,6 @@ import Solver.Core.Order
 import Solver.EndToEnd.Boot
 import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
-import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA

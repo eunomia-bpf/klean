@@ -175,8 +175,6 @@ theorem Good.keeps {s t : State p} (ok : Good g s i) (k : Keeps g i s t) : Good 
 def shared (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :=
   mix (machine p i g concrete) (Keeps g i)
 
-def sharedSimulation (p : Platform) (i : CpuId) (g : Table) :=
-  ((rule p i g).rely (R := Keeps g i) (fun _ _ h => h.keeps)).simulation
 
 /-- The guarantee applies to the selected CPU, never to outside stores.
 Every finite mixed trace lifts to the graph with the same final state. -/
